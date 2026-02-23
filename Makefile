@@ -511,14 +511,19 @@ endif
 ifneq ($(PLATFORM),ai-generic)
         PKGS_PLATFORM_EXCLUDE=|glibc$$
 endif
+# pkg/qcom and pkg/qcom-flash are only for the qcom-qli platform
+ifneq ($(PLATFORM),qcom-qli)
+        PKGS_QCOM_EXCLUDE=|/qcom
+endif
 ifeq ($(HV),k)
-        PKGS_$(ZARCH)=$(shell find pkg -maxdepth 1 -type d | grep -Ev "eve|alpine|sources$$$(PKGS_PLATFORM_EXCLUDE)")
+        PKGS_$(ZARCH)=$(shell find pkg -maxdepth 1 -type d | grep -Ev "eve|alpine|sources$$$(PKGS_PLATFORM_EXCLUDE)$(PKGS_QCOM_EXCLUDE)")
         ROOTFS_MAXSIZE_MB=10240
 else
         # kube and witness (built from kube) are not in non-k builds
-        PKGS_$(ZARCH)=$(shell find pkg -maxdepth 1 -type d | grep -Ev "eve|alpine|sources|kube|witness$$$(PKGS_PLATFORM_EXCLUDE)")
-        # nvidia platform requires more space
-        ifeq (, $(findstring nvidia,$(PLATFORM)))
+        PKGS_$(ZARCH)=$(shell find pkg -maxdepth 1 -type d | grep -Ev "eve|alpine|sources|kube|witness$$$(PKGS_PLATFORM_EXCLUDE)$(PKGS_QCOM_EXCLUDE)")
+        ifeq (qcom-qli,$(findstring qcom-qli,$(PLATFORM)))
+            ROOTFS_MAXSIZE_MB=1024
+        else ifeq (, $(findstring nvidia,$(PLATFORM)))
             ROOTFS_MAXSIZE_MB=290
         else
             ROOTFS_MAXSIZE_MB=10240
