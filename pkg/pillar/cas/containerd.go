@@ -49,6 +49,9 @@ const (
 var (
 	// ErrImageNotFound describes the error for when image is not found in containerd
 	ErrImageNotFound = errors.New("image not found")
+	// ErrNoPlatformManifest is returned for an index that has no manifest for
+	// the platform of this device
+	ErrNoPlatformManifest = errors.New("no manifest for this platform")
 )
 
 type containerdCAS struct {
@@ -545,6 +548,49 @@ func (c *containerdCAS) GetImageHash(reference string) (string, error) {
 		return "", fmt.Errorf("GetImageHash: Exception while getting image: %s. %s", reference, err.Error())
 	}
 	return image.Target().Digest.String(), nil
+}
+
+// GetImageLayers returns the layers of the manifest that 'reference' points to.
+// If the reference is an index, the manifest for this platform is selected; if
+// it is a plain manifest, its layers are returned directly.
+func (c *containerdCAS) GetImageLayers(reference string) ([]ImageLayer, error) {
+	hash, err := c.GetImageHash(reference)
+	if err != nil {
+		return nil, err
+	}
+	manifestHash := hash
+	// A plain manifest parses as an index with no entries, in which case we
+	// use it directly.
+	if index, ierr := getIndexManifest(c, hash); ierr == nil && len(index.Manifests) > 0 {
+		if manifestHash, err = platformManifest(index.Manifests); err != nil {
+			return nil, fmt.Errorf("GetImageLayers(%s): %w", reference, err)
+		}
+	}
+	manifest, err := getManifest(c, manifestHash)
+	if err != nil {
+		return nil, err
+	}
+	layers := make([]ImageLayer, 0, len(manifest.Layers))
+	for _, l := range manifest.Layers {
+		layers = append(layers, ImageLayer{
+			Digest:      l.Digest.String(),
+			MediaType:   string(l.MediaType),
+			Size:        l.Size,
+			Annotations: l.Annotations,
+		})
+	}
+	return layers, nil
+}
+
+// platformManifest returns the digest of the manifest for this platform.
+func platformManifest(manifests []v1.Descriptor) (string, error) {
+	for _, m := range manifests {
+		if m.Platform != nil && m.Platform.OS == runtime.GOOS &&
+			m.Platform.Architecture == runtime.GOARCH {
+			return m.Digest.String(), nil
+		}
+	}
+	return "", ErrNoPlatformManifest
 }
 
 // GetImageLabels returns the Image Labels of the reference
