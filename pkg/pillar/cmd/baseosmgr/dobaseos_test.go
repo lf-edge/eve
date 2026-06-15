@@ -358,13 +358,18 @@ func TestDoBaseOsActivate_ContentTreeMissingErrors(t *testing.T) {
 	}
 }
 
-func TestDoBaseOsActivate_ImageLargerThanPartition(t *testing.T) {
+// A download larger than the partition is not on its own a reason to refuse an
+// activation: only the rootfs lands in the partition, and an image may carry
+// further disks (a split-rootfs Extension, say) that do not. The fit is decided
+// against the rootfs in zboot.WriteToPartition instead -- see
+// zboot.TestDiskRootLayerSize -- so nothing here may reject on the download
+// size.
+func TestDoBaseOsActivate_WholeImageLargerThanPartitionProceeds(t *testing.T) {
 	tc := newTestCtx(t)
 	tc.pubZbootStatus.items["IMGB"] = types.ZbootStatus{
 		PartitionLabel: "IMGB",
 		PartitionState: "unused",
 	}
-	tc.zb.parts["IMGB"].sizeB = 100
 	tc.subContentTreeStatus.items["uuid-x"] = types.ContentTreeStatus{
 		State:           types.LOADED,
 		MaxDownloadSize: 1 << 30,
@@ -374,12 +379,16 @@ func TestDoBaseOsActivate_ImageLargerThanPartition(t *testing.T) {
 		ContentTreeUUID: "uuid-x",
 		PartitionLabel:  "IMGB",
 	}
-	changed := doBaseOsActivate(tc.ctx, "uuid-x", cfg, &st)
-	if !changed || !st.HasError() {
-		t.Fatalf("expected size error: %+v", st)
+	doBaseOsActivate(tc.ctx, "uuid-x", cfg, &st)
+	if st.HasError() {
+		t.Fatalf("activation failed: %q", st.Error)
 	}
-	if !strings.Contains(st.Error, "greater than partition size") {
-		t.Fatalf("unexpected error text: %q", st.Error)
+	if len(tc.wk.submitted) != 1 {
+		t.Fatalf("%d install jobs submitted, want the rootfs write to be scheduled",
+			len(tc.wk.submitted))
+	}
+	if d := tc.wk.submitted[0].Description.(installWorkDescription); d.target != "IMGB" {
+		t.Fatalf("install scheduled for %q, want IMGB", d.target)
 	}
 }
 
