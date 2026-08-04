@@ -20,7 +20,7 @@ RUN git config --global user.email 'builder@projecteve.dev' && \
 
 # Jetpack tarballs
 ENV JETSON_JP5=https://developer.nvidia.com/downloads/embedded/l4t/r35_release_v5.0/release/jetson_linux_r35.5.0_aarch64.tbz2
-ENV JETSON_JP6=https://developer.nvidia.com/downloads/embedded/l4t/r36_release_v3.0/release/jetson_linux_r36.3.0_aarch64.tbz2
+ENV JETSON_JP6=https://developer.nvidia.com/downloads/embedded/l4t/r36_release_v5.0/release/Jetson_Linux_r36.5.0_aarch64.tbz2
 ENV JETSON_JP7=https://developer.nvidia.com/downloads/embedded/L4T/r38_Release_v4.0/release/Jetson_Linux_R38.4.0_aarch64.tbz2
 
 # Default NVIDIA distro version
@@ -119,7 +119,7 @@ RUN mkdir -p /ldconfig-bin && \
 # for them to be included in the SBOM.
 RUN case "${NVIDIA_VER}" in \
         jp5) JL_VER=r35.5.0 ;; \
-        jp6) JL_VER=r36.3.0 ;; \
+        jp6) JL_VER=r36.5.0 ;; \
         jp7) JL_VER=r38.4.0 ;; \
         *)   JL_VER="${NVIDIA_VER}" ;; \
     esac && \
