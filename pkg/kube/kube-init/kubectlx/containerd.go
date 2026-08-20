@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 
 	containerd "github.com/containerd/containerd/v2/client"
 	ctrdimages "github.com/containerd/containerd/v2/core/images"
@@ -59,6 +58,13 @@ func NewContainerd(ctx context.Context, socketPath string) (*ContainerdClient, e
 	return &ContainerdClient{client: c}, nil
 }
 
+// NewContainerdFromClient wraps a client the caller built, one on
+// in-memory services (containerd.WithServices) for instance, without
+// probing it. The returned client owns c: Close closes it.
+func NewContainerdFromClient(c *containerd.Client) *ContainerdClient {
+	return &ContainerdClient{client: c}
+}
+
 // Close releases the containerd connection. Safe to call multiple
 // times — the underlying gRPC connection Close is idempotent.
 func (cc *ContainerdClient) Close() error {
@@ -75,25 +81,14 @@ func (cc *ContainerdClient) nsCtx(ctx context.Context) context.Context {
 	return namespaces.WithNamespace(ctx, K8sContainerdNamespace)
 }
 
-// ImportImage imports every image in the tarball at tarballPath into
-// the k8s.io namespace and returns the imported references.
-func (cc *ContainerdClient) ImportImage(ctx context.Context, tarballPath string) ([]string, error) {
-	f, err := os.Open(tarballPath)
-	if err != nil {
-		return nil, fmt.Errorf("kubectlx containerd: open %s: %w", tarballPath, err)
-	}
-	defer f.Close()
-	refs, err := cc.ImportImageFrom(ctx, f)
-	if err != nil {
-		return nil, fmt.Errorf("kubectlx containerd: import %s: %w", tarballPath, err)
-	}
-	return refs, nil
-}
-
 // ImportImageFrom imports a docker-archive or OCI-layout tar stream
-// read from r and returns the names of the imported images.
-func (cc *ContainerdClient) ImportImageFrom(ctx context.Context, r io.Reader) ([]string, error) {
-	imgs, err := cc.client.Import(cc.nsCtx(ctx), r)
+// read from r and returns the names of the imported images. opts are
+// containerd's own, e.g. containerd.WithImageLabels to label the
+// records it creates or updates.
+func (cc *ContainerdClient) ImportImageFrom(ctx context.Context, r io.Reader,
+	opts ...containerd.ImportOpt,
+) ([]string, error) {
+	imgs, err := cc.client.Import(cc.nsCtx(ctx), r, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -147,8 +142,9 @@ func (cc *ContainerdClient) DeleteImage(ctx context.Context, ref string) error {
 }
 
 // TagImage creates a new image record named dst pointing at the
-// same descriptor as src. If a record named dst already exists it is
-// overwritten; if src does not exist the error is surfaced.
+// same descriptor as src and carrying src's labels, a pin included.
+// If a record named dst already exists it is overwritten; if src does
+// not exist the error is surfaced.
 func (cc *ContainerdClient) TagImage(ctx context.Context, src, dst string) error {
 	ctx = cc.nsCtx(ctx)
 	is := cc.client.ImageService()

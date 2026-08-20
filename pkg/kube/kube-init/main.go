@@ -970,8 +970,10 @@ func (d *daemon) handleStartingK3s(ctx context.Context, ev Event) {
 		// survive an EVE upgrade, making PhaseSteady the phase on the
 		// first boot of a *new* release — a steady boot that skips the
 		// import leaves :latest on the prior release's image, and no
-		// container app can start. ImportAll pre-checks each image and
-		// is a few containerd lookups when they are already present.
+		// container app can start. Cheap on a repeat: WriteBlob
+		// short-circuits on digests already recorded, snapshot placement
+		// is skipped by a Stat, and the boot image is built once per
+		// release.
 		switch d.phase {
 		case PhaseFirstBoot:
 			d.transition(ctx, StateImporting, "k3s-started/first-boot")
