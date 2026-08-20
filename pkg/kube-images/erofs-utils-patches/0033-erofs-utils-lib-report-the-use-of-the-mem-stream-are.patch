@@ -1,0 +1,195 @@
+From a31f3215d1470cbd0b078475e5ea060e9725fe40 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 16:37:00 +0000
+Subject: [PATCH 33/41] erofs-utils: lib: report the use of the --mem-stream
+ arena
+
+At -d3, print once the stream is over how the arena was used: its size,
+the most of it in use at once, its waste, the allocations that had to
+wait for room and how long they waited in all, the most files in the
+pipeline at once, what is still in use once every file is released (0
+unless memory leaked), and the compression workers and the most of them
+compressing at the same time.  These are the numbers to choose a cap, a
+segment size and an allocator by.
+
+The workers raise the peak with a relaxed compare-exchange, which
+include/erofs/atomic.h gets for it, so that they share no lock.
+
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ include/erofs/atomic.h  |  9 +++++++++
+ lib/compress.c          | 37 +++++++++++++++++++++++++++++++++++++
+ lib/liberofs_compress.h |  2 ++
+ lib/memstream.c         | 26 ++++++++++++++++++++++++++
+ 4 files changed, 74 insertions(+)
+
+diff --git a/include/erofs/atomic.h b/include/erofs/atomic.h
+index 0b455b5..5ef127a 100644
+--- a/include/erofs/atomic.h
++++ b/include/erofs/atomic.h
+@@ -36,6 +36,15 @@ __n;})
+ #define erofs_atomic_sub_return(ptr, i) \
+ 	__atomic_sub_fetch(ptr, i, __ATOMIC_RELAXED)
+ 
++/*
++ * Sets *@ptr to @desired if it still holds *@expected, relaxed; a weak
++ * compare-exchange, which may fail spuriously (use it in a loop).  Returns
++ * whether it did; if not, it loads *@ptr into *@expected.
++ */
++#define erofs_atomic_cmpxchg_weak_relaxed(ptr, expected, desired) \
++	__atomic_compare_exchange_n(ptr, expected, desired, true, \
++				    __ATOMIC_RELAXED, __ATOMIC_RELAXED)
++
+ #define erofs_atomic_inc_return(ptr) erofs_atomic_add_return(ptr, 1)
+ 
+ #define erofs_atomic_dec_return(ptr) erofs_atomic_sub_return(ptr, 1)
+diff --git a/lib/compress.c b/lib/compress.c
+index 527429a..8f11ffa 100644
+--- a/lib/compress.c
++++ b/lib/compress.c
+@@ -2567,6 +2567,32 @@ static void z_erofs_mem_complete(const struct z_erofs_mem_work *w, int ret,
+ }
+ 
+ #ifdef EROFS_MT_ENABLED
++/*
++ * The workers compressing segments now, and the most so far.  Relaxed
++ * atomics, so that the workers share no lock and the statistic orders
++ * nothing between their compressions.
++ */
++static struct {
++	erofs_atomic_t busy, peak;
++} z_erofs_mem_busy;
++
++static void z_erofs_mem_busy_enter(void)
++{
++	erofs_atomic_t busy =
++		erofs_atomic_add_return(&z_erofs_mem_busy.busy, 1);
++	erofs_atomic_t peak = erofs_atomic_read(&z_erofs_mem_busy.peak);
++
++	while (peak < busy &&
++	       !erofs_atomic_cmpxchg_weak_relaxed(&z_erofs_mem_busy.peak, &peak,
++						  busy))
++		;
++}
++
++static void z_erofs_mem_busy_leave(void)
++{
++	erofs_atomic_sub_return(&z_erofs_mem_busy.busy, 1);
++}
++
+ static void z_erofs_mem_workfn(struct erofs_work *work, void *tlsp)
+ {
+ 	struct z_erofs_mem_work *w =
+@@ -2584,11 +2610,13 @@ static void z_erofs_mem_workfn(struct erofs_work *work, void *tlsp)
+ 	if (erofs_atomic_read(&w->ictx->mem->cancelled)) {
+ 		ret = -ECANCELED;
+ 	} else {
++		z_erofs_mem_busy_enter();
+ 		ret = z_erofs_mt_tls_compressor(tls, w->ictx, w->ictx->ccfg,
+ 						&chandle);
+ 		if (!ret)
+ 			ret = z_erofs_mem_run(w, chandle, tls->destbuf,
+ 					      &out_len);
++		z_erofs_mem_busy_leave();
+ 	}
+ 	z_erofs_mem_complete(w, ret, out_len);
+ 	free(w);
+@@ -2616,6 +2644,15 @@ unsigned int z_erofs_mem_workers(void)
+ 	return 0;
+ }
+ 
++unsigned int z_erofs_mem_peak_workers(void)
++{
++#ifdef EROFS_MT_ENABLED
++	return erofs_atomic_read(&z_erofs_mem_busy.peak);
++#else
++	return 0;
++#endif
++}
++
+ int z_erofs_mem_queue_segment(struct z_erofs_compress_ictx *ictx,
+ 			      unsigned int idx, u8 *out, u32 out_cap,
+ 			      void (*done)(void *priv, int err, u32 out_len),
+diff --git a/lib/liberofs_compress.h b/lib/liberofs_compress.h
+index d2c18df..a38fba9 100644
+--- a/lib/liberofs_compress.h
++++ b/lib/liberofs_compress.h
+@@ -72,6 +72,8 @@ int z_erofs_mem_init(struct erofs_sb_info *sbi);
+  * multi-threaded build), or 0: it compresses on the caller's thread.
+  */
+ unsigned int z_erofs_mem_workers(void);
++/* the most workers that compressed segments at the same time so far */
++unsigned int z_erofs_mem_peak_workers(void);
+ /* ERR_PTR on errors; @vf is a vfile on @mf, borrowed as by binding it */
+ struct z_erofs_compress_ictx *
+ z_erofs_mem_prepare(struct erofs_importer *im, struct erofs_inode *inode,
+diff --git a/lib/memstream.c b/lib/memstream.c
+index 6e6179d..95eda83 100644
+--- a/lib/memstream.c
++++ b/lib/memstream.c
+@@ -116,6 +116,7 @@ struct erofs_memstream {
+ 	 */
+ 	erofs_mutex_t lock;
+ 	struct list_head jobs;		/* the writer's, in tar order */
++	unsigned int njobs, peak_jobs;	/* listed now, and at most so far */
+ 	int err;		/* see erofs_memstream_set_err_locked() */
+ #ifdef EROFS_MT_ENABLED
+ 	bool threaded;			/* the writer is a thread of its own */
+@@ -743,6 +744,7 @@ static bool erofs_memstream_step(struct erofs_memstream *ms)
+ 		erofs_memstream_release_job(ms, job);
+ 		erofs_mutex_lock(&ms->lock);
+ 		list_del(&job->list);
++		--ms->njobs;
+ 		free(job);
+ 	}
+ 	return true;
+@@ -829,6 +831,8 @@ int erofs_memstream_add_file(struct erofs_memstream *ms,
+ 	inode->datasource = EROFS_INODE_DATA_SOURCE_NONE;
+ 	erofs_mutex_lock(&ms->lock);
+ 	list_add_tail(&job->list, &ms->jobs);
++	if (++ms->njobs > ms->peak_jobs)
++		ms->peak_jobs = ms->njobs;
+ 	erofs_memstream_wake(ms);
+ 	erofs_mutex_unlock(&ms->lock);
+ 	for (k = 0; k < nsegs; ++k) {
+@@ -876,6 +880,26 @@ int erofs_memstream_finish(struct erofs_memstream *ms)
+ 	return err;
+ }
+ 
++/*
++ * At -d3: the arena's size, the most of it in use at once, its waste, how
++ * many allocations had to wait for room and for how long in all, the most
++ * files in the pipeline at once, then what is still in use (0 once every
++ * job is released), and the workers and the most of them compressing at
++ * once.  After the writer thread has ended.
++ */
++static void erofs_memstream_report(struct erofs_memstream *ms)
++{
++	struct erofs_memalloc_stats st;
++
++	erofs_memalloc_stats(ms->ma, &st);
++	erofs_info("mem-stream: cap %llu high_water %llu waste %llu allocs %llu waits %llu wait_ms %llu jobs %u in_use %llu workers %u busy_peak %u",
++		   st.cap | 0ULL, st.high_water | 0ULL, st.waste | 0ULL,
++		   st.allocs | 0ULL, st.waits | 0ULL,
++		   (st.wait_ns / 1000000) | 0ULL, ms->peak_jobs,
++		   st.in_use | 0ULL, z_erofs_mem_workers(),
++		   z_erofs_mem_peak_workers());
++}
++
+ void erofs_memstream_exit(struct erofs_memstream *ms)
+ {
+ 	struct erofs_memstream_job *job, *n;
+@@ -899,8 +923,10 @@ void erofs_memstream_exit(struct erofs_memstream *ms)
+ 	/* without a writer thread, if finish never ran, drop the rest here */
+ 	list_for_each_entry_safe(job, n, &ms->jobs, list) {
+ 		list_del(&job->list);
++		--ms->njobs;
+ 		erofs_memstream_release_job(ms, job);
+ 		free(job);
+ 	}
++	erofs_memstream_report(ms);
+ 	erofs_memstream_free(ms);
+ }
+-- 
+2.43.0
+

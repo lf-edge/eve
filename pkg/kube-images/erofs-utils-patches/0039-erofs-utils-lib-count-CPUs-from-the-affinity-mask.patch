@@ -1,0 +1,161 @@
+From b6908c7c3460a793c7ed1ab0edf833c848d5ec1f Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 16:37:00 +0000
+Subject: [PATCH 39/41] erofs-utils: lib: count CPUs from the affinity mask
+
+mkfs sizes its compression workers with the number of online CPUs, even
+when the process may run on only some of them: containerd, for one,
+runs mkfs.erofs inside a restricted cpuset, and mkfs then starts more
+workers than it can run at once.
+
+Count the CPUs in the process's affinity mask instead, where
+sched_getaffinity() exists (checked by configure).  The kernel leaves
+the CPUs that are not online out of the mask, so the count needs no
+clamp.  When the fixed-size set is too small for the machine (EINVAL:
+more CPU ids than CPU_SETSIZE, or sparse ones), ask again with sets that
+double in size until the kernel accepts one.  Only when the mask cannot
+be read, and on systems without sched_getaffinity(), count the online
+CPUs, and use one worker if that cannot be counted either, never the
+-1 that sysconf() fails with.  The --workers entry of the man page says
+so.
+
+The worker count does not change the output.
+
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ configure.ac     |  1 +
+ lib/config.c     | 72 +++++++++++++++++++++++++++++++++++++++++++++++-
+ man/mkfs.erofs.1 |  4 ++-
+ 3 files changed, 75 insertions(+), 2 deletions(-)
+
+diff --git a/configure.ac b/configure.ac
+index 166b054..dc997e2 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -329,6 +329,7 @@ AC_CHECK_FUNCS(m4_flatten([
+ 	pwrite64
+ 	pwritev
+ 	posix_fadvise
++	sched_getaffinity
+ 	fstatfs
+ 	sendfile
+ 	strdup
+diff --git a/lib/config.c b/lib/config.c
+index b158581..b8f2ed4 100644
+--- a/lib/config.c
++++ b/lib/config.c
+@@ -4,7 +4,11 @@
+  *             http://www.huawei.com/
+  * Created by Li Guifu <bluce.liguifu@huawei.com>
+  */
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
+ #include <string.h>
++#include <errno.h>
+ #include <stdlib.h>
+ #include <stdarg.h>
+ #include <unistd.h>
+@@ -14,6 +18,9 @@
+ #ifdef HAVE_SYS_IOCTL_H
+ #include <sys/ioctl.h>
+ #endif
++#ifdef HAVE_SCHED_GETAFFINITY
++#include <sched.h>
++#endif
+ #ifdef HAVE_UNISTD_H
+ #include <unistd.h>
+ #endif
+@@ -175,10 +182,73 @@ void erofs_update_progressinfo(const char *fmt, ...)
+ 	fputc('\n', stdout);
+ }
+ 
++#if defined(HAVE_SCHED_GETAFFINITY) && defined(HAVE_UNISTD_H) && \
++    defined(HAVE_SYSCONF)
++/* more CPUs than this are not worth asking the kernel about */
++#define EROFS_MAX_AFFINITY_CPUS	(1 << 20)
++
++/* the CPUs this process may run on, or 0 if the kernel does not tell */
++static unsigned int erofs_count_affinity_cpus(void)
++{
++	cpu_set_t set;
++	int count;
++
++	if (!sched_getaffinity(0, sizeof(set), &set)) {
++		count = CPU_COUNT(&set);
++		return count > 0 ? count : 0;
++	}
++#ifdef CPU_ALLOC
++	/*
++	 * EINVAL: @set has fewer bits than the kernel has CPU ids (more
++	 * than CPU_SETSIZE CPUs, or sparse ids: the number of CPUs does not
++	 * tell the highest id), so ask with bigger sets until one is.
++	 */
++	if (errno == EINVAL) {
++		unsigned int ncpus;
++
++		for (ncpus = 2 * CPU_SETSIZE; ncpus <= EROFS_MAX_AFFINITY_CPUS;
++		     ncpus *= 2) {
++			size_t size = CPU_ALLOC_SIZE(ncpus);
++			cpu_set_t *dyn = CPU_ALLOC(ncpus);
++			int ret, err;
++
++			if (!dyn)
++				break;
++			ret = sched_getaffinity(0, size, dyn);
++			err = errno;
++			count = ret ? 0 : CPU_COUNT_S(size, dyn);
++			CPU_FREE(dyn);
++			if (!ret)
++				return count > 0 ? count : 0;
++			errno = err;
++			if (err != EINVAL)
++				break;
++		}
++	}
++#endif
++	erofs_dbg("cannot read the CPU affinity mask: %s", strerror(errno));
++	return 0;
++}
++#endif
++
++/*
++ * The number of CPUs this process may use, at least 1 where CPUs can be
++ * counted at all: those in its affinity mask (a cpuset, such as the one
++ * containerd confines mkfs to, shows there; the kernel leaves out the
++ * offline CPUs), or, if the mask cannot be read, the online CPUs.
++ */
+ unsigned int erofs_get_available_processors(void)
+ {
+ #if defined(HAVE_UNISTD_H) && defined(HAVE_SYSCONF)
+-	return sysconf(_SC_NPROCESSORS_ONLN);
++	long online;
++#ifdef HAVE_SCHED_GETAFFINITY
++	unsigned int avail = erofs_count_affinity_cpus();
++
++	if (avail)
++		return avail;
++#endif
++	online = sysconf(_SC_NPROCESSORS_ONLN);
++	return online > 0 ? online : 1;
+ #elif defined(_WIN32)
+ 	SYSTEM_INFO info;
+ 
+diff --git a/man/mkfs.erofs.1 b/man/mkfs.erofs.1
+index a66025c..b8b2fec 100644
+--- a/man/mkfs.erofs.1
++++ b/man/mkfs.erofs.1
+@@ -461,7 +461,9 @@ Generate a VMDK descriptor file to merge sub-filesystems, which can be used
+ for tar index or rebuild mode.
+ .TP
+ .BI "\-\-workers=" #
+-Set the number of worker threads to # (default: number of CPUs).
++Set the number of worker threads to # (default: the number of CPUs the process
++may run on, according to its affinity mask; where the system does not tell, the
++number of CPUs online).
+ .TP
+ .BI "\-\-xattr-inode-digest=" name
+ Specify extended attribute name to record inode digests.
+-- 
+2.43.0
+

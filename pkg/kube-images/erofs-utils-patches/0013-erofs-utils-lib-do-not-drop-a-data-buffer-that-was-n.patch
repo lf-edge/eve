@@ -1,0 +1,37 @@
+From 9a9372f524e4324550aa0e1a7252da6ad5af2278 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 22:36:49 +0000
+Subject: [PATCH 13/41] erofs-utils: lib: do not drop a data buffer that was
+ never allocated
+
+When erofs_balloc() fails in erofs_write_compressed_file(), out of
+memory for one, the error path calls erofs_bdrop() on the ERR_PTR() it
+returned, which dereferences it.  mkfs then crashes instead of failing
+on the shared compression context: without compression workers, with
+-Eall-fragments, and for the packed and metabox inodes.
+
+Only drop a buffer head that was allocated.
+
+Fixes: af61e61a8935 ("erofs-utils: mkfs: prepare inter-file multi-threaded compression")
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/compress.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/lib/compress.c b/lib/compress.c
+index 2685648..420d121 100644
+--- a/lib/compress.c
++++ b/lib/compress.c
+@@ -2216,7 +2216,8 @@ int erofs_write_compressed_file(struct z_erofs_compress_ictx *ictx)
+ 	goto out;
+ 
+ err_free_idata:
+-	erofs_bdrop(bh, true);	/* revoke buffer */
++	if (!IS_ERR(bh))
++		erofs_bdrop(bh, true);	/* revoke buffer */
+ 	if (inode->idata) {
+ 		free(inode->idata);
+ 		inode->idata = NULL;
+-- 
+2.43.0
+

@@ -1,0 +1,374 @@
+From efe029a492fd2e7f195dfa8464c07eabf8b08e3e Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 22:24:50 +0000
+Subject: [PATCH 09/41] erofs-utils: lib: release a non-directory job on every
+ error path
+
+A non-directory job holds the source file opened for it, the inode's
+spooled data, and, for a compressed file, its compression context,
+whose segments may still be compressing on the workers.  Only
+erofs_mkfs_job_write_file() released them, and not the context when
+its first lseek() fails.  The other ways a job can end leak them:
+
+ - erofs_mkfs_handle_nondirectory() returns when
+   erofs_prepare_xattr_ibody() fails, before the data is written;
+ - erofs_mkfs_begin_nondirectory() returns without closing the source
+   when erofs_begin_compressed_file() fails;
+ - erofs_mkfs_go() returns -ECHILD and forgets the job when the job
+   worker has exited and the queue is full.
+
+A context of its own then stays allocated, with its segments still
+compressing on the workers from a source that may be closed; the
+shared context (without compression workers, or with -Eall-fragments)
+stays held, as it does when erofs_begin_compressed_file() fails on it.
+erofs_mkfs_build_special_from_fd(), which builds the packed and
+metabox inodes, also leaks its inode on its errors.
+
+Release what a job holds in one place, erofs_mkfs_ndir_release(), on
+every path, and let erofs_mkfs_go() own the job even when it cannot
+queue it.  A new helper, erofs_abort_compressed_file(), drops a
+compression context whose data will not be written: it waits for the
+segments of a context of its own, frees what they produced and the
+context, or releases the shared context, marked as failed, as
+erofs_write_compressed_file() does on errors.
+erofs_begin_compressed_file() uses it on its errors too, and
+erofs_mkfs_build_special_from_fd() puts its inode on its errors.
+
+Fixes: 9fa9b017f773 ("erofs-utils: mkfs: support fragments")
+Fixes: dafce405358a ("erofs-utils: lib: introduce non-directory jobitem context")
+Fixes: 93badc027964 ("erofs-utils: mkfs: handle early exit of the dfops worker")
+Fixes: edd57fffa738 ("erofs-utils: lib: delay erofs_prepare_xattr_ibody()")
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/compress.c          |  61 +++++++++++++++++++---
+ lib/inode.c             | 112 +++++++++++++++++++++++++++-------------
+ lib/liberofs_compress.h |   1 +
+ 3 files changed, 131 insertions(+), 43 deletions(-)
+
+diff --git a/lib/compress.c b/lib/compress.c
+index e651009..c62540e 100644
+--- a/lib/compress.c
++++ b/lib/compress.c
+@@ -1864,6 +1864,14 @@ int z_erofs_mt_compress(struct z_erofs_compress_ictx *ictx)
+ 	return 0;
+ }
+ 
++/* free what a compressed segment produced when it will not be written */
++static void z_erofs_mt_drop_segment(struct z_erofs_compress_sctx *sctx)
++{
++	z_erofs_free_extents(&sctx->extents);
++	free(sctx->membuf);
++	sctx->membuf = NULL;
++}
++
+ int erofs_mt_write_compressed_file(struct z_erofs_compress_ictx *ictx)
+ {
+ 	struct erofs_sb_info *sbi = ictx->inode->sbi;
+@@ -2025,7 +2033,8 @@ void *erofs_prepare_compressed_file(struct erofs_importer *im,
+ #endif
+ 		ictx = &g_ictx;
+ 	} else {
+-		ictx = malloc(sizeof(*ictx));
++		/* no segments (->mtworks) until z_erofs_mt_compress() */
++		ictx = calloc(1, sizeof(*ictx));
+ 		if (!ictx)
+ 			return ERR_PTR(-ENOMEM);
+ 	}
+@@ -2150,12 +2159,7 @@ int erofs_begin_compressed_file(struct z_erofs_compress_ictx *ictx)
+ #endif
+ 	return 0;
+ err_out:
+-	if (inode->idata) {
+-		free(inode->idata);
+-		inode->idata = NULL;
+-	}
+-	if (ictx != &g_ictx)
+-		free(ictx);
++	erofs_abort_compressed_file(ictx);
+ 	return ret;
+ }
+ 
+@@ -2226,6 +2230,49 @@ out:
+ 	return ret;
+ }
+ 
++/*
++ * Drop a file whose compression has begun but whose data will not be
++ * written, along with its tail data (inode->idata).  A context of its own is
++ * freed, once the segments still being compressed are done and what they
++ * produced is freed; the shared context is not freed but released, marked
++ * as failed, as erofs_write_compressed_file() does on errors.  @ictx cannot
++ * be used afterwards.
++ */
++void erofs_abort_compressed_file(struct z_erofs_compress_ictx *ictx)
++{
++	struct erofs_inode *inode = ictx->inode;
++
++#ifdef EROFS_MT_ENABLED
++	if (ictx != &g_ictx) {
++		struct erofs_compress_work *cur, *head = ictx->mtworks;
++
++		while (head) {
++			cur = head;
++			head = cur->next;
++			pthread_mutex_lock(&ictx->mutex);
++			while (cur->errcode > 0)
++				pthread_cond_wait(&cur->cond, &ictx->mutex);
++			pthread_mutex_unlock(&ictx->mutex);
++
++			z_erofs_mt_drop_segment(&cur->ctx);
++
++			pthread_mutex_lock(&z_erofs_mt_ctrl.mutex);
++			cur->next = z_erofs_mt_ctrl.idle;
++			z_erofs_mt_ctrl.idle = cur;
++			pthread_mutex_unlock(&z_erofs_mt_ctrl.mutex);
++		}
++		free(ictx);
++	} else {
++		pthread_mutex_lock(&ictx->mutex);
++		ictx->seg_num = INT_MAX;
++		pthread_cond_signal(&ictx->cond);
++		pthread_mutex_unlock(&ictx->mutex);
++	}
++#endif
++	free(inode->idata);
++	inode->idata = NULL;
++}
++
+ int erofs_begin_compress_dir(struct erofs_importer *im,
+ 			     struct erofs_inode *inode)
+ 
+diff --git a/lib/inode.c b/lib/inode.c
+index 668dd57..8004384 100644
+--- a/lib/inode.c
++++ b/lib/inode.c
+@@ -1523,6 +1523,38 @@ struct erofs_mkfs_job_ndir_ctx {
+ 	u64 fpos;
+ };
+ 
++/*
++ * Release what a non-directory job holds once its data is written, or will
++ * never be: a compression context not yet consumed, the source file opened
++ * for the job, and the inode's spooled data.
++ */
++static void erofs_mkfs_ndir_release(struct erofs_mkfs_job_ndir_ctx *ctx)
++{
++	struct erofs_inode *inode = ctx->inode;
++
++	/* first, as its compression workers may still read the source */
++	if (ctx->ictx) {
++		erofs_abort_compressed_file(ctx->ictx);
++		ctx->ictx = NULL;
++	}
++	/* the diskbuf's fd is shared and released along with the diskbuf */
++	if (ctx->fd >= 0 &&
++	    inode->datasource != EROFS_INODE_DATA_SOURCE_DISKBUF)
++		close(ctx->fd);
++	ctx->fd = -1;
++
++	if (inode->datasource == EROFS_INODE_DATA_SOURCE_DISKBUF) {
++		erofs_diskbuf_close(inode->i_diskbuf);
++		free(inode->i_diskbuf);
++		inode->i_diskbuf = NULL;
++		inode->datasource = EROFS_INODE_DATA_SOURCE_NONE;
++	} else if (inode->datasource == EROFS_INODE_DATA_SOURCE_REBUILD_BLOB) {
++		free(inode->rebuild_blobpath);
++		inode->rebuild_blobpath = NULL;
++		inode->datasource = EROFS_INODE_DATA_SOURCE_NONE;
++	}
++}
++
+ static int erofs_mkfs_job_write_file(const struct erofs_mkfs_btctx *btctx,
+ 				     struct erofs_mkfs_job_ndir_ctx *ctx)
+ {
+@@ -1537,6 +1569,7 @@ static int erofs_mkfs_job_write_file(const struct erofs_mkfs_btctx *btctx,
+ 
+ 	if (ctx->ictx) {
+ 		ret = erofs_write_compressed_file(ctx->ictx);
++		ctx->ictx = NULL;	/* consumed, whatever the result */
+ 		if (ret != EROFS_RETVAL_FALLBACK)
+ 			goto out;
+ 		if (erofs_os_lseek(ctx->fd, ctx->fpos, SEEK_SET) < 0) {
+@@ -1547,21 +1580,7 @@ static int erofs_mkfs_job_write_file(const struct erofs_mkfs_btctx *btctx,
+ 	/* fallback to all data uncompressed */
+ 	ret = erofs_write_unencoded_file(btctx->im, inode, ctx->fd, ctx->fpos);
+ out:
+-	if (inode->datasource == EROFS_INODE_DATA_SOURCE_DISKBUF) {
+-		erofs_diskbuf_close(inode->i_diskbuf);
+-		free(inode->i_diskbuf);
+-		inode->i_diskbuf = NULL;
+-		inode->datasource = EROFS_INODE_DATA_SOURCE_NONE;
+-	} else if (inode->datasource == EROFS_INODE_DATA_SOURCE_REBUILD_BLOB) {
+-		free(inode->rebuild_blobpath);
+-		inode->rebuild_blobpath = NULL;
+-		inode->datasource = EROFS_INODE_DATA_SOURCE_NONE;
+-		DBG_BUGON(ctx->fd < 0);
+-		close(ctx->fd);
+-	} else {
+-		DBG_BUGON(ctx->fd < 0);
+-		close(ctx->fd);
+-	}
++	erofs_mkfs_ndir_release(ctx);
+ 	return ret;
+ }
+ 
+@@ -1573,8 +1592,10 @@ static int erofs_mkfs_handle_nondirectory(const struct erofs_mkfs_btctx *btctx,
+ 
+ 	ret = erofs_prepare_xattr_ibody(inode,
+ 					btctx->incremental && IS_ROOT(inode));
+-	if (ret)
++	if (ret) {
++		erofs_mkfs_ndir_release(ctx);
+ 		return ret;
++	}
+ 
+ 	if (S_ISLNK(inode->i_mode)) {
+ 		char *symlink = inode->i_link;
+@@ -1733,6 +1754,15 @@ static void erofs_mkfs_pop_jobitem(struct erofs_mkfs_dfops *q)
+ 	pthread_mutex_unlock(&q->lock);
+ }
+ 
++/* release what a job holds when it will never run */
++static void erofs_mkfs_drop_jobitem(enum erofs_mkfs_jobtype type, void *elem)
++{
++	if (type == EROFS_MKFS_JOB_NDIR)
++		erofs_mkfs_ndir_release(elem);
++	else if (type == EROFS_MKFS_JOB_DIR_BH)
++		erofs_iput(*(struct erofs_inode **)elem);
++}
++
+ static void *z_erofs_mt_dfops_worker(void *arg)
+ {
+ 	const struct erofs_mkfs_btctx *ctx = arg;
+@@ -1754,6 +1784,7 @@ static void *z_erofs_mt_dfops_worker(void *arg)
+ 	return (void *)(intptr_t)(ret < 0 ? ret : 0);
+ }
+ 
++/* the job owns @elem from here on, even if it cannot be queued */
+ static int erofs_mkfs_go(const struct erofs_mkfs_btctx *ctx,
+ 			 enum erofs_mkfs_jobtype type, void *elem, int size)
+ {
+@@ -1765,6 +1796,7 @@ static int erofs_mkfs_go(const struct erofs_mkfs_btctx *ctx,
+ 	while (q->tail - q->head >= q->entries) {
+ 		if (q->exited) {
+ 			pthread_mutex_unlock(&q->lock);
++			erofs_mkfs_drop_jobitem(type, elem);
+ 			return -ECHILD;
+ 		}
+ 		pthread_cond_wait(&q->full, &q->lock);
+@@ -2061,6 +2093,7 @@ static int erofs_mkfs_begin_nondirectory(const struct erofs_mkfs_btctx *btctx,
+ 	struct erofs_importer *im = btctx->im;
+ 	struct erofs_mkfs_job_ndir_ctx ctx =
+ 		{ .inode = inode, .fd = -1 };
++	void *ictx;
+ 	int ret;
+ 
+ 	if (S_ISREG(inode->i_mode) && inode->i_size) {
+@@ -2088,30 +2121,29 @@ static int erofs_mkfs_begin_nondirectory(const struct erofs_mkfs_btctx *btctx,
+ 
+ 		ret = erofs_set_inode_fingerprint(inode, ctx.fd, ctx.fpos);
+ 		if (ret < 0)
+-			goto err_close;
++			goto err;
+ 
+ 		if (inode->datasource != EROFS_INODE_DATA_SOURCE_REBUILD_BLOB &&
+ 		    inode->sbi->available_compr_algs &&
+ 		    erofs_file_is_compressible(im, inode)) {
+-			ctx.ictx = erofs_prepare_compressed_file(im, inode);
+-			if (IS_ERR(ctx.ictx)) {
+-				ret = PTR_ERR(ctx.ictx);
+-				goto err_close;
++			ictx = erofs_prepare_compressed_file(im, inode);
++			if (IS_ERR(ictx)) {
++				ret = PTR_ERR(ictx);
++				goto err;
+ 			}
+-			erofs_bind_compressed_file_with_fd(ctx.ictx,
++			erofs_bind_compressed_file_with_fd(ictx,
+ 							   ctx.fd, ctx.fpos);
+-			ret = erofs_begin_compressed_file(ctx.ictx);
++			ret = erofs_begin_compressed_file(ictx);
++			/* it releases ictx when it fails */
+ 			if (ret)
+-				return ret;
++				goto err;
++			ctx.ictx = ictx;
+ 		}
+ 	}
+ out:
+ 	return erofs_mkfs_go(btctx, EROFS_MKFS_JOB_NDIR, &ctx, sizeof(ctx));
+-
+-err_close:
+-	/* the diskbuf fd is shared and released along with the diskbuf */
+-	if (inode->datasource != EROFS_INODE_DATA_SOURCE_DISKBUF)
+-		close(ctx.fd);
++err:
++	erofs_mkfs_ndir_release(&ctx);
+ 	return ret;
+ }
+ 
+@@ -2421,22 +2453,26 @@ struct erofs_inode *erofs_mkfs_build_special_from_fd(struct erofs_importer *im,
+ 	if (sbi->available_compr_algs &&
+ 	    erofs_file_is_compressible(im, inode)) {
+ 		ictx = erofs_prepare_compressed_file(im, inode);
+-		if (IS_ERR(ictx))
+-			return ERR_CAST(ictx);
++		if (IS_ERR(ictx)) {
++			ret = PTR_ERR(ictx);
++			goto err_iput;
++		}
+ 
+ 		erofs_bind_compressed_file_with_fd(ictx, fd, 0);
+ 		ret = erofs_begin_compressed_file(ictx);
+ 		if (ret)
+-			return ERR_PTR(ret);
++			goto err_iput;
+ 		ret = erofs_write_compressed_file(ictx);
+ 		if (!ret)
+ 			goto out;
+ 		if (ret != EROFS_RETVAL_FALLBACK)
+-			 return ERR_PTR(ret);
++			goto err_iput;
+ 
+ 		ret = erofs_os_lseek(fd, 0, SEEK_SET);
+-		if (ret < 0)
+-			return ERR_PTR(-errno);
++		if (ret < 0) {
++			ret = -errno;
++			goto err_iput;
++		}
+ 	}
+ 
+ 	inode->datalayout = EROFS_INODE_FLAT_INLINE;
+@@ -2445,11 +2481,15 @@ struct erofs_inode *erofs_mkfs_build_special_from_fd(struct erofs_importer *im,
+ 			inode->datasource == EROFS_INODE_DATA_SOURCE_DISKBUF,
+ 			0);
+ 	if (ret)
+-		return ERR_PTR(ret);
++		goto err_iput;
+ out:
+ 	erofs_prepare_inode_buffer(im, inode);
+ 	erofs_write_tail_end(im, inode);
+ 	return inode;
++err_iput:
++	/* buffer heads using the inode hold their own references */
++	erofs_iput(inode);
++	return ERR_PTR(ret);
+ }
+ 
+ int erofs_fixup_root_inode(struct erofs_inode *root)
+diff --git a/lib/liberofs_compress.h b/lib/liberofs_compress.h
+index 43227a2..a1aa433 100644
+--- a/lib/liberofs_compress.h
++++ b/lib/liberofs_compress.h
+@@ -22,6 +22,7 @@ void erofs_bind_compressed_file_with_fd(struct z_erofs_compress_ictx *ictx,
+ void z_erofs_free_metadata(struct erofs_inode *inode);
+ char *z_erofs_write_metadata(struct erofs_inode *inode);
+ int erofs_begin_compressed_file(struct z_erofs_compress_ictx *ictx);
++void erofs_abort_compressed_file(struct z_erofs_compress_ictx *ictx);
+ int erofs_write_compressed_file(struct z_erofs_compress_ictx *ictx);
+ 
+ int erofs_begin_compress_dir(struct erofs_importer *im,
+-- 
+2.43.0
+

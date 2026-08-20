@@ -1,0 +1,125 @@
+From 4d61e9cc23d26967d1fad806f91a941591d35747 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 16:37:00 +0000
+Subject: [PATCH 41/41] erofs-utils: mkfs: set --mem-stream defaults from
+ measurements
+
+Make 1M the default --mem-stream segment size (was 4M) and buddy the
+default allocator (was ring); the default cap stays 256M.
+
+Measured on the largest layer of alpine, busybox, debian, ubuntu,
+python:3.10, gcc:11.2.0, postgres:14.2, tomcat:10.1.0-jdk17, node:22,
+golang:1.25 and vllm/vllm-openai (9.1 GB of data in 80068 files), and on
+a 3.1 GB model layer (Qwen2.5-1.5B-Instruct), with -zlz4hc --aufs
+-Enoinline_data, mkfs pinned to 4 or 8 CPUs or on all 56, three runs or
+more per point, medians.  The timings are provisional: they come from a
+shared build host whose load average (about 10-55, at times above 100)
+kept changing, so medians are good to about 5-10%, and they are to be
+measured again on a quiet machine.  The segment size rests on wall
+times whose order held at 4 workers and on 56 CPUs and matches the
+reader's waits; the allocator and the cap rest on what the noise moves
+least: the reader's waits for room, high-water marks and RSS.
+
+- segment: 1M has the best wall time.  Relative to each input's best
+  segment size (geometric mean over the inputs taking a second or
+  more), 1M, 2M, 4M, 8M and 16M give 1.03, 1.07, 1.14, 1.11 and 1.12 at
+  4 workers, and 1.05, 1.21, 1.29, 1.39 and 1.81 on 56 CPUs: whole-file
+  mode holds up to cap / 16 at any segment size, and smaller units keep
+  more of them in flight.  The vLLM layer on 56 CPUs takes 27 s at 1M,
+  41 s at 4M.  Images grow by at most 0.25% against 16M (4M: 0.08%).
+- alloc: buddy waits less for room at every cap where either waits: the
+  readers' waits summed over the inputs at 4 and 8 workers are 0.5 s
+  against 3.0 s at 256M (27 s against 36 s at 64M), with a lower
+  high-water mark (1425 against 2079 MiB summed).  It also keeps far less
+  of the arena resident: the ring's head passes over all of it, so its
+  RSS reaches the cap on any layer larger than the cap (gcc's at 256M:
+  274 MiB against 88 MiB).
+- cap: 256M is the smallest cap at which the reader waits for room at
+  most 5% of the wall time on every input at 4 and 8 workers, which
+  bounds what the cap costs; at 128M the vLLM layer waits 7.5% of its
+  run at 8 workers.
+
+At these defaults and 4 workers, --mem-stream writes exactly the image
+(write_bytes; the default path writes 2.0-3.6 times it, with its spool),
+and on every layer of the corpus that takes a second or more it needs
+0.39-0.88 of the default path's time (the vLLM layer: 84 s against
+158 s, peak RSS 324 MiB against 2.5 GB with the spool's mapped pages).
+Four layers of a few KiB take about 14 ms either way.
+
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ man/mkfs.erofs.1 | 12 ++++++++----
+ mkfs/main.c      | 10 +++++-----
+ 2 files changed, 13 insertions(+), 9 deletions(-)
+
+diff --git a/man/mkfs.erofs.1 b/man/mkfs.erofs.1
+index 31cf2d4..30b80e9 100644
+--- a/man/mkfs.erofs.1
++++ b/man/mkfs.erofs.1
+@@ -388,7 +388,7 @@ uncompressed, as without \fB\-\-mem-stream\fR.  With the default cap it is
+ streamed and stays compressed, and the image is a little larger.
+ 
+ The image also differs from one made without \fB\-\-mem-stream\fR in where the
+-compressor starts afresh: at every segment boundary, which is every 4M by
++compressor starts afresh: at every segment boundary, which is every 1M by
+ default here and every 16M without \fB\-\-mem-stream\fR.  With
+ \fB\-\-mem-stream-segment=16M\fR the compressed extents are the same, except
+ for the mixed files described above.
+@@ -406,17 +406,21 @@ flight.  At most max(64, cap / 32 KiB) files are held at once, which adds about
+ .TP
+ .BI "\-\-mem-stream-alloc=" ring | buddy
+ Choose how \fB\-\-mem-stream\fR manages its arena (default:
+-.BR ring ).
++.BR buddy ).
+ \fBring\fR hands out memory in tar order and takes it back as the data is
+ written.  \fBbuddy\fR hands out power-of-two blocks of at least one block of
+ the filesystem and merges them back when they are freed.  Since it rounds
+ every allocation up to a power of two, the same cap holds less data with
+ \fBbuddy\fR, and it keeps about 0.6% of the cap in bookkeeping outside the
+-arena (at 4 KiB blocks).  It needs \fB\-\-mem-stream\fR.
++arena (at 4 KiB blocks).  \fBbuddy\fR hands out the memory freed last
++first, so the reader waits less for room and the part of the arena that
++becomes resident stays close to what is in use at once; \fBring\fR passes
++over the whole arena as it goes, so a layer larger than the cap makes all of
++it resident.  It needs \fB\-\-mem-stream\fR.
+ .TP
+ .BI "\-\-mem-stream-segment=" #
+ Cut the files of \fB\-\-mem-stream\fR into segments of # bytes (K, M or G
+-suffix allowed; default: 4M).  # must be a multiple of the filesystem block
++suffix allowed; default: 1M).  # must be a multiple of the filesystem block
+ size.  A segment is the unit of compression work and of memory: the arena must
+ have room for nine allocations of this size (see \fB\-\-mem-stream\fR).
+ It needs \fB\-\-mem-stream\fR.
+diff --git a/mkfs/main.c b/mkfs/main.c
+index 94b1cc9..49c7991 100644
+--- a/mkfs/main.c
++++ b/mkfs/main.c
+@@ -226,9 +226,9 @@ static void usage(int argc, char **argv)
+ 		"                        of it in memory (default 256M, room for nine\n"
+ 		"                        segment-sized allocations);\n"
+ 		"                        needs -E^inline_data\n"
+-		" --mem-stream-alloc=X   --mem-stream allocator, X=ring|buddy (default ring)\n"
++		" --mem-stream-alloc=X   --mem-stream allocator, X=ring|buddy (default buddy)\n"
+ 		" --mem-stream-segment=# cut --mem-stream files into #-byte segments (K/M/G),\n"
+-		"                        a multiple of the block size (default 4M)\n"
++		"                        a multiple of the block size (default 1M)\n"
+ 		" --mount-point=X        X=prefix of target fs path (default: /)\n"
+ 		" --omit-fsmeta          omit source fsmeta devices in blob-index rebuilds\n"
+ 		" --preserve-mtime       keep per-file modification time strictly\n"
+@@ -350,10 +350,10 @@ static bool mkfs_mem_stream;
+ static const char *mkfs_mem_stream_opt;
+ static struct erofs_memstream_cfg mkfs_mscfg = {
+ 	.cap = 256ULL << 20,
+-	.segsz = 4U << 20,
+-	.alloc = EROFS_MEMALLOC_RING,
++	.segsz = 1U << 20,
++	.alloc = EROFS_MEMALLOC_BUDDY,
+ };
+-static const char *mkfs_mem_stream_alloc = "ring";
++static const char *mkfs_mem_stream_alloc = "buddy";
+ /* the --tar= mode that set erofstar.index_mode, for messages */
+ static char mkfs_tar_index_opt[sizeof("--tar=headerball")];
+ static const char *manifest_file;
+-- 
+2.43.0
+

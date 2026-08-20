@@ -1,0 +1,67 @@
+From 30aa557d92c80f4d98c8820b77aeed94926e78dd Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 22:20:47 +0000
+Subject: [PATCH 06/41] erofs-utils: lib: set the lz4 distance only when it
+ grows
+
+The lz4 and lz4hc compressors store max(lz4.max_distance,
+LZ4_DISTANCE_MAX) in the superblock info when they are set up.  With
+multi-threaded compression, each worker sets up its own compressors on
+its own thread, after the main thread's compressors have stored that
+very value, so the workers race to rewrite it.  ThreadSanitizer reports
+it for any multi-threaded run that compresses with lz4 or lz4hc, such
+as "mkfs.erofs -zlz4hc foo.erofs foo/" built with -fsanitize=thread.
+
+Store it only when it grows.  The main thread's compressors are set up
+before any work is queued, so the workers then only read the value.
+
+Fixes: 830b27bc2334 ("erofs-utils: mkfs: introduce inner-file multi-threaded compression")
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/compressor_lz4.c   | 9 +++++++--
+ lib/compressor_lz4hc.c | 9 +++++++--
+ 2 files changed, 14 insertions(+), 4 deletions(-)
+
+diff --git a/lib/compressor_lz4.c b/lib/compressor_lz4.c
+index 5f3530a..9fb473b 100644
+--- a/lib/compressor_lz4.c
++++ b/lib/compressor_lz4.c
+@@ -32,8 +32,13 @@ static int compressor_lz4_exit(struct erofs_compress *c)
+ 
+ static int compressor_lz4_init(struct erofs_compress *c)
+ {
+-	c->sbi->lz4.max_distance = max_t(u16, c->sbi->lz4.max_distance,
+-					 LZ4_DISTANCE_MAX);
++	/*
++	 * Only write it when it grows: compression workers run this too, on
++	 * their own threads, after the main thread's compressors have set
++	 * the value, and must only read it.
++	 */
++	if (c->sbi->lz4.max_distance < LZ4_DISTANCE_MAX)
++		c->sbi->lz4.max_distance = LZ4_DISTANCE_MAX;
+ 	return 0;
+ }
+ 
+diff --git a/lib/compressor_lz4hc.c b/lib/compressor_lz4hc.c
+index 073e330..8be7c9b 100644
+--- a/lib/compressor_lz4hc.c
++++ b/lib/compressor_lz4hc.c
+@@ -42,8 +42,13 @@ static int compressor_lz4hc_init(struct erofs_compress *c)
+ 	if (!c->private_data)
+ 		return -ENOMEM;
+ 
+-	c->sbi->lz4.max_distance = max_t(u16, c->sbi->lz4.max_distance,
+-					 LZ4_DISTANCE_MAX);
++	/*
++	 * Only write it when it grows: compression workers run this too, on
++	 * their own threads, after the main thread's compressors have set
++	 * the value, and must only read it.
++	 */
++	if (c->sbi->lz4.max_distance < LZ4_DISTANCE_MAX)
++		c->sbi->lz4.max_distance = LZ4_DISTANCE_MAX;
+ 	return 0;
+ }
+ 
+-- 
+2.43.0
+

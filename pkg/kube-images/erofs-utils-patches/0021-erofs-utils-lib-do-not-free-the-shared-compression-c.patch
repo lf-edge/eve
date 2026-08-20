@@ -1,0 +1,47 @@
+From ab7eb44f13b7d3436e3ec747cd070f3a88d64f3f Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 22:40:33 +0000
+Subject: [PATCH 21/41] erofs-utils: lib: do not free the shared compression
+ context
+
+erofs_prepare_compressed_file() checks the maximum compressed extent
+size only after it has picked the file's compression context, and
+frees that context when the size is invalid: when it is below the block
+size, or negative (unaligned extents) without the 48-bit layout.
+Without compression workers (--workers=0, or a build without
+multi-threading) or with -Eall-fragments, that context is the static
+g_ictx, and mkfs aborts in free() ("free(): invalid pointer") instead
+of reporting the error:
+
+  mkfs.erofs --workers=0 -zlz4hc --max-extent-bytes=1024 \
+        --tar=f foo.erofs foo.tar
+  mkfs.erofs --workers=0 -zlz4hc --max-extent-bytes=-4096 \
+        --tar=f foo.erofs foo.tar
+
+Drop the context with erofs_abort_compressed_file(), which frees a
+context of its own and releases the shared one, marked as failed, as
+erofs_begin_compressed_file() does on its errors.
+
+Fixes: 45509948d26f ("erofs-utils: lib: migrate `c_max_decompressed_extent_bytes`")
+Fixes: 25eb24dac1b2 ("erofs-utils: lib: fix `ictx` leak in the failure path")
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/compress.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/lib/compress.c b/lib/compress.c
+index 76375cb..701911f 100644
+--- a/lib/compress.c
++++ b/lib/compress.c
+@@ -2132,7 +2132,7 @@ void *erofs_prepare_compressed_file(struct erofs_importer *im,
+ 	ictx->dedupe = false;
+ 	return ictx;
+ err_out:
+-	free(ictx);
++	erofs_abort_compressed_file(ictx);
+ 	return ERR_PTR(-EINVAL);
+ }
+ 
+-- 
+2.43.0
+

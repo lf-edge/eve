@@ -1,0 +1,134 @@
+From 9ff82fdffab5948d433b77fdf17a7d13d6f3b990 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 22:37:08 +0000
+Subject: [PATCH 14/41] erofs-utils: lib: fix a use-after-free of fragment
+ slots at teardown
+
+z_erofs_mt_f_workfn() runs the works queued on one fragment slot in
+turn.  It reported each work done before it took the slot lock to look
+for the next one, so once the last work of a build was reported, mkfs
+could free the slots in z_erofs_compress_exit() while the worker was
+still reading fs->pending.  On an error exit, where the teardown
+follows the wait closely, AddressSanitizer reports that use-after-free:
+with -Efragments and compression workers, a write error (a full disk,
+say) is enough to get there.
+
+Report each work done only once the worker is done with the slot.
+
+Fixes: 5b8fa3f8af05 ("erofs-utils: mkfs: add multi-bucket fragment queues")
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/compress.c | 62 ++++++++++++++++++++++++++++++++------------------
+ 1 file changed, 40 insertions(+), 22 deletions(-)
+
+diff --git a/lib/compress.c b/lib/compress.c
+index 420d121..8bcb1ec 100644
+--- a/lib/compress.c
++++ b/lib/compress.c
+@@ -1657,9 +1657,8 @@ void *z_erofs_mt_wq_tls_free(struct erofs_workqueue *wq, void *priv)
+ 	return NULL;
+ }
+ 
+-void z_erofs_mt_workfn(struct erofs_work *work, void *tlsp)
++static int __z_erofs_mt_workfn(struct erofs_compress_work *cwork, void *tlsp)
+ {
+-	struct erofs_compress_work *cwork = (struct erofs_compress_work *)work;
+ 	struct erofs_compress_wq_tls *tls = tlsp;
+ 	struct z_erofs_compress_sctx *sctx = &cwork->ctx;
+ 	struct z_erofs_compress_ictx *ictx = sctx->ictx;
+@@ -1678,7 +1677,7 @@ void z_erofs_mt_workfn(struct erofs_work *work, void *tlsp)
+ 		ret = erofs_compressor_init(sbi, &lc->handle, &lc->zset,
+ 					    pclustersize_max);
+ 		if (ret)
+-			goto out;
++			return ret;
+ 		lc->algorithmtype =
+ 			z_erofs_get_compress_algorithm_id(&lc->handle);
+ 		lc->enable = true;
+@@ -1691,14 +1690,22 @@ void z_erofs_mt_workfn(struct erofs_work *work, void *tlsp)
+ 	sctx->chandle = &lc->handle;
+ 	erofs_compressor_reset(sctx->chandle);
+ 	sctx->membuf = malloc(round_up(sctx->remaining, erofs_blksiz(sbi)));
+-	if (!sctx->membuf) {
+-		ret = -ENOMEM;
+-		goto out;
+-	}
+-	ret = z_erofs_compress_segment(sctx, sctx->seg_idx * cfg.c_mkfs_segment_size,
+-				       EROFS_NULL_ADDR);
++	if (!sctx->membuf)
++		return -ENOMEM;
++	return z_erofs_compress_segment(sctx,
++			sctx->seg_idx * cfg.c_mkfs_segment_size,
++			EROFS_NULL_ADDR);
++}
++
++/*
++ * The work's waiter may free what the work used, the fragment slots
++ * included, as soon as it is woken: report a work done only once the
++ * worker no longer touches them.
++ */
++static void z_erofs_mt_work_done(struct erofs_compress_work *cwork, int ret)
++{
++	struct z_erofs_compress_ictx *ictx = cwork->ctx.ictx;
+ 
+-out:
+ 	DBG_BUGON(ret > 0);
+ 	pthread_mutex_lock(&ictx->mutex);
+ 	cwork->errcode = ret;
+@@ -1706,30 +1713,41 @@ out:
+ 	pthread_mutex_unlock(&ictx->mutex);
+ }
+ 
++void z_erofs_mt_workfn(struct erofs_work *work, void *tlsp)
++{
++	struct erofs_compress_work *cwork = (struct erofs_compress_work *)work;
++
++	z_erofs_mt_work_done(cwork, __z_erofs_mt_workfn(cwork, tlsp));
++}
++
+ void z_erofs_mt_f_workfn(struct erofs_work *work, void *tlsp)
+ {
+ 	struct erofs_compress_work *cwork = (struct erofs_compress_work *)work;
+ 	struct erofs_sb_info *sbi = cwork->ctx.ictx->inode->sbi;
+ 	u32 tofh = cwork->ctx.ictx->tofh;
+ 	struct z_erofs_compress_fslot *fs = &sbi->zmgr->fslot[tofh & 1023];
++	struct erofs_compress_work *next;
++	int ret;
+ 
+-	while (1) {
+-		z_erofs_mt_workfn(work, tlsp);
++	do {
++		ret = __z_erofs_mt_workfn(cwork, tlsp);
+ 		pthread_mutex_lock(&fs->lock);
+-
+ 		if (list_empty(&fs->pending)) {
++			next = NULL;
+ 			fs->inprogress = false;
+-			pthread_mutex_unlock(&fs->lock);
+-			break;
++		} else {
++			next = list_first_entry(&fs->pending,
++						struct erofs_compress_work,
++						ctx.sibling);
++			list_del(&next->ctx.sibling);
+ 		}
+-		cwork = list_first_entry(&fs->pending,
+-					 struct erofs_compress_work,
+-					 ctx.sibling);
+-		list_del(&cwork->ctx.sibling);
+ 		pthread_mutex_unlock(&fs->lock);
+-		init_list_head(&cwork->ctx.extents);
+-		work = &cwork->work;
+-	}
++		/* done with the slot: report the work only now */
++		z_erofs_mt_work_done(cwork, ret);
++		if (next)
++			init_list_head(&next->ctx.extents);
++		cwork = next;
++	} while (cwork);
+ }
+ 
+ int z_erofs_merge_segment(struct z_erofs_compress_ictx *ictx,
+-- 
+2.43.0
+
