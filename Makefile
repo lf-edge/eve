@@ -531,8 +531,8 @@ ifeq ($(HV),k)
         PKGS_$(ZARCH)=$(shell find pkg -maxdepth 1 -type d | grep -Ev "eve|alpine|sources$$$(PKGS_PLATFORM_EXCLUDE)$(PKGS_QCOM_EXCLUDE)")
         ROOTFS_MAXSIZE_MB=10240
 else
-        # kube and witness (built from kube) are not in non-k builds
-        PKGS_$(ZARCH)=$(shell find pkg -maxdepth 1 -type d | grep -Ev "eve|alpine|sources|kube|witness$$$(PKGS_PLATFORM_EXCLUDE)$(PKGS_QCOM_EXCLUDE)")
+        # kube, kube-images and witness (built from kube) are not in non-k builds
+        PKGS_$(ZARCH)=$(shell find pkg -maxdepth 1 -type d | grep -Ev "eve|alpine|sources|kube(-images)?|witness$$$(PKGS_PLATFORM_EXCLUDE)$(PKGS_QCOM_EXCLUDE)")
         ifeq (qcom-qli,$(findstring qcom-qli,$(PLATFORM)))
             ROOTFS_MAXSIZE_MB=1024
         else ifeq (, $(findstring nvidia,$(PLATFORM)))
@@ -619,6 +619,19 @@ test: $(LINUXKIT) pkg/pillar | $(DIST)
 	go test -C pkg/kube/kube-init/ -v -race ./...
 	go test -C pkg/kube/lh-snap-revert/ -v -race ./...
 	go test -C pkg/kube/update-component/ -v -race -mod=vendor ./...
+	$(MAKE) test-kube-images
+	$(QUIET): $@: Succeeded
+
+## Tests for the kube-images payload build: the layer-rewrite tool and the
+## catalog, which must still derive offline to what is committed -- the drift
+## check the digest pinning relies on. The tool's tests run in the
+## payload build's erofs-tools stage, against the patched mkfs.erofs and
+## fsck.erofs that build uses, not whatever the host has.
+.PHONY: test-kube-images
+test-kube-images: kube-images-catalog-check
+	img=$$(docker build -q --target erofs-tools pkg/kube-images) && \
+	docker run --rm -e PYTHONDONTWRITEBYTECODE=1 -v $(CURDIR):/src:ro -w /src $$img \
+		python3 -m unittest discover -s tools/tests -p 'test_oci_*.py' -v
 	$(QUIET): $@: Succeeded
 
 # The bpftrace-compiler tests boot QEMU for both amd64 and arm64, so they need
@@ -1132,6 +1145,39 @@ pkgs: $(LINUXKIT) $(PKGS) $(LK_POSSIBLE_BUILD_ARG_TARGETS)
 # pkg/witness copies kube-init from KUBE_TAG, substituted into the gitignored
 # generated Dockerfile, so its tag does not change when pkg/kube does. Forced
 # via FORCE_BUILD_PKGS above, applied by the eve-% rule below.
+
+# Auto-derived catalog: tools/kube-images-catalog-gen.py reads it out of
+# the YAMLs / Go consts that already pin the versions the running cluster
+# consumes (KubeVirt, Longhorn, Multus, kube-vip, CDI). Builds read the
+# committed list and never regenerate it, so after bumping one of those
+# versions run `make kube-images-catalog-pin` and commit the list with the
+# bump. kube-images-catalog-check, which `make test` runs, re-derives it
+# and fails on drift in CI.
+
+## Resolve a digest for every catalog ref that has none, and rewrite the
+## list. Needs network and skopeo; deriving the catalog does not, because
+## digests already recorded for an unchanged repo:tag are carried
+## forward. Run this after bumping a component version.
+.PHONY: kube-images-catalog-pin
+kube-images-catalog-pin:
+	@tmp=$$(mktemp) && trap "rm -f $$tmp" EXIT && \
+	    ./tools/kube-images-catalog-gen.py --pin > $$tmp && \
+	    mv $$tmp pkg/kube-images/upstream-images.list && \
+	    echo "pinned $$(grep -c '^[^#]' pkg/kube-images/upstream-images.list) refs"
+
+## Fail if pkg/kube-images/upstream-images.list drifts from what
+## tools/kube-images-catalog-gen.py would derive today. Intended for CI.
+.PHONY: kube-images-catalog-check
+kube-images-catalog-check:
+	@tmp=$$(mktemp) && trap "rm -f $$tmp" EXIT && \
+	./tools/kube-images-catalog-gen.py > $$tmp && \
+	if diff -u pkg/kube-images/upstream-images.list $$tmp; then \
+	    echo "pkg/kube-images/upstream-images.list is in sync with sources"; \
+	else \
+	    echo "ERROR: catalog list is stale;" >&2; \
+	    echo "       run: make kube-images-catalog-pin" >&2; \
+	    exit 1; \
+	fi
 
 pkg/%: eve-% FORCE
 	$(QUIET): $@: Succeeded
