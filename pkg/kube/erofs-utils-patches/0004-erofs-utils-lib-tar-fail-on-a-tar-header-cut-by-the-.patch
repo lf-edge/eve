@@ -1,0 +1,56 @@
+From b17eac099967aea0a855314962fd7bc9757dcb75 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Fri, 11 Dec 2026 18:36:35 +0000
+Subject: [PATCH 04/46] erofs-utils: lib: tar: fail on a tar header cut by the
+ end of the input
+
+A tar without end-of-archive blocks ends where the next header would
+start, and the parser takes the end of the input there for the end of
+the archive, with a warning ("may be non-standard tar without end of
+archive zeros").  It does the same when the input ends inside a
+header, although no writer ends a tar there: the input is cut, and
+mkfs.erofs exits 0 with an image that lacks the cut entry.  For
+example, a tar cut 100 bytes into its third header:
+
+  mkdir dir && echo hello >dir/a && echo hello >dir/b
+  tar cf dir.tar dir
+  head -c 1636 dir.tar >cut.tar
+  mkfs.erofs --tar=f cut.erofs cut.tar
+
+builds an image of dir and one of the files.  GNU tar and Python's
+tarfile read such an input without an error, as the entries before the
+cut; bsdtar and busybox tar fail on it ("Truncated tar archive", "short
+read"), and so did mkfs.erofs before the warning came in ("failed to
+read header block").
+
+Take the end of the input for the end of the archive only between
+headers, and fail with "unexpected end of file in a header" inside
+one.
+
+Fixes: 0c1571392aec ("erofs-utils: tar: support archives without end-of-archive entry")
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/tar.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/lib/tar.c b/lib/tar.c
+index 62609a0..a822a72 100644
+--- a/lib/tar.c
++++ b/lib/tar.c
+@@ -837,6 +837,13 @@ restart:
+ 	tar_offset = tar->offset;
+ 	ret = erofs_iostream_read(&tar->ios, (void **)&th, sizeof(*th));
+ 	if (ret != sizeof(*th)) {
++		/* the input may end between headers, but not inside one */
++		if (tar->ios.feof && ret) {
++			erofs_err("unexpected end of file in a header @ %llu",
++				  tar_offset);
++			ret = -EIO;
++			goto out;
++		}
+ 		if (tar->ios.feof) {
+ 			erofs_warn("unexpected end of file @ %llu (may be non-standard tar without end of archive zeros)", tar_offset);
+ 			ret = 1;
+-- 
+2.43.0
+

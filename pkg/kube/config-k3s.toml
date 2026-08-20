@@ -18,8 +18,46 @@ root = "/persist/vault/containerd"
   cdi_spec_dirs = ["/etc/cdi", "/var/run/cdi"]
 
 [plugins."io.containerd.grpc.v1.cri".containerd]
-  snapshotter = "overlayfs"
+  snapshotter = "erofs"
   disable_snapshot_annotations = true
+
+# Layers are converted once to erofs (one sequential write) and mounted
+# instead of being untarred onto dirsync /persist. They are lz4hc, for images
+# pulled on the device and the pre-built payload alike: both end up on
+# /persist, where nothing else compresses them. The differ needs mkfs.erofs
+# in PATH (from pkg/kube) and checks for it, and from containerd v2.2 for its
+# --tar support, at plugin init.
+#
+# --mem-stream (pkg/kube's patched erofs-utils) compresses a layer through
+# a memory arena, 256M by default, instead of first spooling its
+# uncompressed file data to disk, so a layer costs one write of its image
+# to /persist. mkfs.erofs runs in containerd's cgroup, /eve/services/kube,
+# peaking at about the arena plus the layer's metadata; containerd converts
+# an image's layers one at a time.
+[plugins."io.containerd.differ.v1.erofs"]
+  mkfs_options = ["-zlz4hc", "--mem-stream"]
+
+# Prefer the erofs differ for ALL unpack paths (CRI CreateContainer and the
+# client Unpack kube-init uses), not just the transfer-service pull path. The
+# diff service default order is ["walking"], which untars each layer onto
+# dirsync /persist and then the erofs snapshotter re-converts the upperdir to
+# erofs, doing the work twice. With erofs first, layers apply via
+# mkfs.erofs --tar=f straight from the layer stream (no untar); it falls back
+# to walking (ErrNotImplemented) for anything erofs can't handle.
+[plugins."io.containerd.service.v1.diff-service"]
+  default = ["erofs", "walking"]
+
+# CRI pulls via the transfer service, which only unpacks images whose
+# snapshotter matches an unpack_config entry. The built-in default lists
+# overlayfs only, so with snapshotter=erofs images silently don't unpack
+# ("Unpack configuration not supported, skipping") and pods hang in
+# ContainerCreating. Declare erofs here. check_platform_supported defaults
+# to false, so the platform is treated as "all" — this one entry serves
+# every arch (the "linux/amd64" string is just a parseable placeholder).
+[[plugins."io.containerd.transfer.v1.local".unpack_config]]
+  platform = "linux/amd64"
+  snapshotter = "erofs"
+  differ = "erofs"
 
 [grpc]
   address = "/run/containerd-user/containerd.sock"
