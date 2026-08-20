@@ -1,0 +1,54 @@
+From b0ae13bf59ebce4b875fc801910c2a60bbe18038 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Fri, 11 Dec 2026 18:37:09 +0000
+Subject: [PATCH 05/46] erofs-utils: lib: tar: fail on a pax header cut by the
+ end of the input
+
+tarerofs_parse_pax_header() returns what erofs_iostream_bread() returns
+when it reads fewer bytes than the extended header holds.  At the end
+of the input, that is the positive count of the bytes it did read, and
+tarerofs_parse_tar() passes it on to its callers, which take a positive
+result for the end of the archive: a tar cut inside a pax extended
+header is imported up to the entry before it, without a word.  For
+example, a tar cut 50 bytes into the extended header that GNU tar
+writes for its first entry:
+
+  mkdir dir && echo hello >dir/file
+  tar --format=pax -cf dir.tar dir
+  head -c 562 dir.tar >cut.tar
+  mkfs.erofs --tar=f cut.erofs cut.tar
+
+exits 0 with an empty image and no message, where GNU tar reports
+"Unexpected EOF in archive".
+
+Fail with "unexpected end of file in a pax header" instead.  A cut GNU
+long name or long link name already fails ("invalid tar").
+
+Fixes: 95d315fd7958 ("erofs-utils: introduce tarerofs")
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/tar.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/lib/tar.c b/lib/tar.c
+index a822a72..e2c6d6e 100644
+--- a/lib/tar.c
++++ b/lib/tar.c
+@@ -490,8 +490,13 @@ int tarerofs_parse_pax_header(struct erofs_iostream *ios,
+ 	p = buf;
+ 
+ 	ret = erofs_iostream_bread(ios, buf, size);
+-	if (ret != size)
++	if (ret != size) {
++		if (ret >= 0) {
++			erofs_err("unexpected end of file in a pax header");
++			ret = -EIO;
++		}
+ 		goto out;
++	}
+ 	buf[size] = '\0';
+ 
+ 	while (p < buf + size) {
+-- 
+2.43.0
+
