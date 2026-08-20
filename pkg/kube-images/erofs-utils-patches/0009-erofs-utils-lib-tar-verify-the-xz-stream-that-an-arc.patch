@@ -1,0 +1,125 @@
+From d90b68374e1bfa959a3f9aad99e3b829462515b4 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Fri, 11 Dec 2026 18:41:22 +0000
+Subject: [PATCH 09/46] erofs-utils: lib: tar: verify the xz stream that an
+ archive ends in
+
+The parser stops reading at the end-of-archive blocks, and the xz
+decoder stops once the parser has what it asked for.  The integrity
+checks of an xz stream come after the data they cover, at the end of
+each block and in the index, so they are verified only if the decoder
+has got that far by then, which depends on what follows the archive
+and on how the input arrives.  For example, a tar written in 1 MiB
+records, whose .tar.xz has lost its last byte:
+
+  mkdir dir && echo hello >dir/file
+  tar -b 2048 -cf dir.tar dir && xz dir.tar
+  head -c -1 dir.tar.xz >cut.tar.xz
+  mkfs.erofs --tar=f --unxz cut.erofs cut.tar.xz
+
+exits 0, where xz -t reports "Unexpected end of input".  A damaged
+block check is missed the same way, and a pipe that delivers the
+stream in pieces leaves the decoder short of the checks more often.
+
+At the end of the archive, decode the rest of the xz stream it ends in,
+which verifies its checks, and read nothing after that stream: the
+writer of a pipe may keep it open.  The previous patch decodes one
+stream at a time, so the end of the stream is known without reading
+past it.  A dump file (--unxz=FILE) now holds the decompressed data to
+the end of that stream, rather than to wherever the read-ahead
+stopped.
+
+Fixes: 0266f3a45cc5 ("erofs-utils: support xz/lzma/lzip streams for tarerofs")
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ include/erofs/tar.h |  6 ++++++
+ lib/tar.c           | 35 +++++++++++++++++++++++++++++++++--
+ 2 files changed, 39 insertions(+), 2 deletions(-)
+
+diff --git a/include/erofs/tar.h b/include/erofs/tar.h
+index cc1df17..6997cc8 100644
+--- a/include/erofs/tar.h
++++ b/include/erofs/tar.h
+@@ -42,6 +42,12 @@ struct erofs_iostream {
+ 	};
+ 	u64 sz;
+ 	char *buffer;
++	/*
++	 * buffer[head, tail) is what was read ahead of the parser.  feof: no
++	 * more is read into it, because the input ended, or because the
++	 * archive did, and erofs_iostream_finish() decoded the rest of the
++	 * compressed stream it ends in and dropped it (head == tail).
++	 */
+ 	unsigned int head, tail, bufsize;
+ 	int decoder, dumpfd;
+ 	bool feof;
+diff --git a/lib/tar.c b/lib/tar.c
+index 1ad8509..f6a7e52 100644
+--- a/lib/tar.c
++++ b/lib/tar.c
+@@ -55,6 +55,7 @@ struct erofs_iostream_liblzma {
+ 	int magic;	/* the first byte of the input: its format (-1: none) */
+ 	bool inend;	/* the input hit EOF: LZMA_FINISH from now on */
+ 	bool streamend;	/* a stream ended: another one may follow */
++	bool last;	/* the archive ended: read no stream after this one */
+ };
+ 
+ /* report why liblzma failed, as xz(1) words it: -ENOMEM or -EIO */
+@@ -310,7 +311,8 @@ int erofs_iostream_read(struct erofs_iostream *ios, void **buf, u64 bytes)
+ 						return ret;
+ 				}
+ 				if (lzma->streamend) {
+-					ret = erofs_iostream_lzma_next(lzma);
++					ret = lzma->last ? 0 :
++						erofs_iostream_lzma_next(lzma);
+ 					if (ret < 0)
+ 						return ret;
+ 					if (!ret) {
+@@ -419,6 +421,35 @@ int erofs_iostream_lskip(struct erofs_iostream *ios, u64 sz)
+ 	return sz ? -EIO : 0;
+ }
+ 
++/*
++ * At the end of the archive, decode the rest of the compressed stream that
++ * it ends in, so that the stream's integrity check covers all that was
++ * imported (and a dump file gets the rest of it), but read nothing after
++ * that stream: the writer of a pipe may keep it open.  No more bytes come
++ * after this (feof), however often it is called: 0 or -errno.
++ */
++static int erofs_iostream_finish(struct erofs_iostream *ios)
++{
++	void *buf;
++	int ret;
++
++	if (ios->decoder == EROFS_IOS_DECODER_LIBLZMA) {
++#ifdef HAVE_LIBLZMA
++		ios->lzma->last = true;
++#endif
++	} else {
++		ios->feof = true;	/* no integrity check to verify */
++	}
++	while (!ios->feof) {
++		ios->head = ios->tail;	/* the archive needs none of it */
++		ret = erofs_iostream_read(ios, &buf, ios->bufsize);
++		if (ret < 0)
++			return ret;
++	}
++	ios->head = ios->tail;
++	return 0;
++}
++
+ static long long tarerofs_otoi(const char *ptr, int len)
+ {
+ 	char inp[32];
+@@ -987,7 +1018,7 @@ restart:
+ 		if (*th->name == '\0') {
+ out_eot:
+ 			if (e) {	/* end of tar 2 empty blocks */
+-				ret = 1;
++				ret = erofs_iostream_finish(&tar->ios) ?: 1;
+ 				goto out;
+ 			}
+ 			e = true;	/* empty jump to next block */
+-- 
+2.43.0
+

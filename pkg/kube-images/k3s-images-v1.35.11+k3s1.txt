@@ -1,0 +1,13 @@
+# Copyright (c) 2026 Zededa, Inc.
+# SPDX-License-Identifier: Apache-2.0
+# The images k3s v1.35.11+k3s1 runs, as its release publishes them:
+# https://github.com/k3s-io/k3s/releases/download/v1.35.11%2Bk3s1/k3s-images.txt
+# tools/kube-images-catalog-gen.py takes those EVE's k3s config enables.
+docker.io/rancher/klipper-helm:v0.14.0-build20261106
+docker.io/rancher/klipper-lb:v0.4.18
+docker.io/rancher/local-path-provisioner:v0.0.37
+docker.io/rancher/mirrored-coredns-coredns:1.15.0
+docker.io/rancher/mirrored-library-busybox:1.38.0
+docker.io/rancher/mirrored-library-traefik:3.7.19
+docker.io/rancher/mirrored-metrics-server:v0.9.1
+docker.io/rancher/mirrored-pause:3.10.2
