@@ -1,0 +1,404 @@
+From 5fcf1bdc254360164e180eeb7e1865f8ebd9be51 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 16:36:58 +0000
+Subject: [PATCH 24/41] erofs-utils: lib: add a borrow operation and a
+ memory-backed vfile
+
+Add an optional borrow vfile operation that lends a pointer to a range
+of the file's data without copying, and an erofs_io_borrow() wrapper.
+It returns NULL when the range cannot be lent, and the caller reads it
+with erofs_io_pread() instead: always for plain fds, for a length of 0
+or a range past the end, and in dry-run mode, where pread reads nothing
+either.  The lent data must not change while it is borrowed.
+
+Add a read-only vfile backed by memory segments, for compressing file
+data straight out of memory.  The owner describes the segments in a
+struct erofs_memfile; erofs_io_open_memfile() checks that the segment
+count matches the size and attaches it to a vfile.  A segment pointer
+of NULL means the segment is not available: pread fails with -EIO and
+borrow returns NULL.  borrow lends ranges inside one segment, valid
+until the owner frees that segment.  pread and borrow keep no state
+and are safe to call from several threads; read and lseek share one
+position kept in the memfile, which every copy of the vfile shares and
+the open rewinds.  There are no holes: SEEK_DATA returns the offset and
+SEEK_HOLE the size.
+
+Make every vfile operation optional: the dispatchers return -EOPNOTSUPP
+for an operation a vfile does not implement instead of calling a NULL
+pointer, and erofs_io_close() skips a missing close (erofs_iopen()
+vfiles have none).
+
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ include/erofs/io.h |  61 +++++++++++++++
+ lib/io.c           | 185 ++++++++++++++++++++++++++++++++++++++++++---
+ 2 files changed, 235 insertions(+), 11 deletions(-)
+
+diff --git a/include/erofs/io.h b/include/erofs/io.h
+index eafcaa6..45b54fa 100644
+--- a/include/erofs/io.h
++++ b/include/erofs/io.h
+@@ -39,6 +39,13 @@ extern "C"
+ 
+ struct erofs_vfile;
+ 
++/*
++ * The operations of a vfile that is not a plain file descriptor.  Every
++ * one is optional: the erofs_io_*() helpers return -EOPNOTSUPP for a
++ * missing one, erofs_io_borrow() returns NULL, erofs_io_close() does
++ * nothing, erofs_io_pwritev() falls back to pwrite, and
++ * erofs_io_sendfile() to pread or read, then write.
++ */
+ struct erofs_vfops {
+ 	ssize_t (*pread)(struct erofs_vfile *vf, void *buf, size_t len, u64 offset);
+ 	ssize_t (*pwrite)(struct erofs_vfile *vf, const void *buf, u64 offset, size_t len);
+@@ -56,6 +63,8 @@ struct erofs_vfops {
+ 	int (*xcopy)(struct erofs_vfile *vout, off_t pos,
+ 		     struct erofs_vfile *vin, unsigned int len, bool noseek);
+ 	void (*close)(struct erofs_vfile *vf);
++	/* see erofs_io_borrow() */
++	const void *(*borrow)(struct erofs_vfile *vf, u64 pos, size_t len);
+ };
+ 
+ /* don't extend this; instead, use payload for any extra information */
+@@ -104,6 +113,58 @@ static inline int erofs_pread(struct erofs_vfile *vf, void *buf,
+ 
+ void erofs_io_close(struct erofs_vfile *vf);
+ 
++/*
++ * Zero-copy access: a pointer to the @len bytes at @pos of the file's data,
++ * or NULL when the vfile cannot lend that range, and the caller reads it
++ * with erofs_io_pread() instead.  NULL for a plain fd, for a @len of 0, for
++ * a range that is not wholly inside the file, and in dry-run mode, where
++ * erofs_io_pread() reads nothing either.  The caller must not write
++ * through the pointer, and the data does not change while it is lent.  How
++ * long the pointer stays valid is up to the vfile: see the memfile below.
++ */
++const void *erofs_io_borrow(struct erofs_vfile *vf, u64 pos, size_t len);
++
++/*
++ * A read-only file whose data lives in memory segments: segment k holds
++ * the bytes [k * segsz, min(size, (k + 1) * segsz)), so there are
++ * DIV_ROUND_UP(size, segsz) of them.  The owner fills in size, segsz,
++ * nsegs and seg, then attaches the memfile to a vfile with
++ * erofs_io_open_memfile(); seg may be NULL only when there are no
++ * segments.  The structure must outlive every vfile on it.  A NULL seg[k]
++ * means that segment k is not available (not filled yet, or freed by the
++ * owner already): reading it fails with -EIO and borrowing it gives NULL.
++ *
++ * The rule is per segment: seg[k], the pointer and the memory it points
++ * to, changes only while no vfile reads segment k.  pread() and borrow()
++ * load seg[k] once with a plain load and take no lock, so the owner
++ * fills a segment and sets seg[k] before it hands the segment to a
++ * reader, and the hand-off goes through the owner's own synchronisation
++ * (a queue lock, say), which orders the stores before the reads.  It
++ * frees a segment, or reuses its memory, only once no reader can still
++ * reach it, and then clears or replaces seg[k].
++ *
++ * The vfile's payload holds only a pointer to this structure, so every
++ * copy of the vfile shares it and its read position, and opening a vfile
++ * on a memfile rewinds every vfile on it.  pread() and borrow() keep no
++ * state, so several threads may call them at once; read() and lseek()
++ * move the shared position, so two callers of those race.
++ *
++ * fstat() reports a regular file of size bytes.  There are no holes:
++ * SEEK_DATA returns the offset and SEEK_HOLE the size, both -ENXIO at or
++ * past the end.  borrow() lends a range only if it lies in one segment;
++ * the pointer stays valid until the owner frees that segment.  The write
++ * operations return -EOPNOTSUPP, and closing the vfile frees nothing.
++ */
++struct erofs_memfile {
++	u64 size;
++	u32 segsz;		/* every segment but the last is segsz bytes */
++	u32 nsegs;
++	void *const *seg;	/* seg[k]: the memory of segment k */
++	u64 pos;		/* the read position, set by the open */
++};
++/* 0, or -EINVAL: segsz 0, nsegs not fitting size, or no seg but segments */
++int erofs_io_open_memfile(struct erofs_vfile *vf, struct erofs_memfile *mf);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/lib/io.c b/lib/io.c
+index 53a452c..7c4e59e 100644
+--- a/lib/io.c
++++ b/lib/io.c
+@@ -61,8 +61,11 @@ int erofs_io_fstat(struct erofs_vfile *vf, erofs_os_stat_t *buf)
+ 		return 0;
+ 	}
+ 
+-	if (vf->ops)
++	if (vf->ops) {
++		if (!vf->ops->fstat)
++			return -EOPNOTSUPP;
+ 		return vf->ops->fstat(vf, buf);
++	}
+ 	ret = erofs_os_fstat(vf->fd, buf);
+ 	return ret < 0 ? -errno : ret;
+ }
+@@ -96,8 +99,11 @@ ssize_t erofs_io_pwrite(struct erofs_vfile *vf, const void *buf,
+ 	if (__erofs_unlikely(cfg.c_dry_run))
+ 		return 0;
+ 
+-	if (vf->ops)
++	if (vf->ops) {
++		if (!vf->ops->pwrite)
++			return -EOPNOTSUPP;
+ 		return vf->ops->pwrite(vf, buf, pos, len);
++	}
+ 	return __erofs_io_pwrite(vf->fd, buf, len, pos + vf->offset);
+ }
+ 
+@@ -140,8 +146,11 @@ int erofs_io_fsync(struct erofs_vfile *vf)
+ 	if (__erofs_unlikely(cfg.c_dry_run))
+ 		return 0;
+ 
+-	if (vf->ops)
++	if (vf->ops) {
++		if (!vf->ops->fsync)
++			return -EOPNOTSUPP;
+ 		return vf->ops->fsync(vf);
++	}
+ 
+ 	ret = erofs_os_fsync(vf->fd);
+ 	if (ret) {
+@@ -179,8 +188,11 @@ int erofs_io_fallocate(struct erofs_vfile *vf, u64 offset,
+ 	if (__erofs_unlikely(cfg.c_dry_run))
+ 		return 0;
+ 
+-	if (vf->ops)
++	if (vf->ops) {
++		if (!vf->ops->fallocate)
++			return -EOPNOTSUPP;
+ 		return vf->ops->fallocate(vf, offset, len, zeroout);
++	}
+ 
+ #if defined(HAVE_FALLOCATE) && defined(FALLOC_FL_PUNCH_HOLE)
+ 	if (!zeroout && fallocate(vf->fd, FALLOC_FL_PUNCH_HOLE |
+@@ -209,8 +221,11 @@ int erofs_io_ftruncate(struct erofs_vfile *vf, u64 length)
+ 	if (__erofs_unlikely(cfg.c_dry_run))
+ 		return 0;
+ 
+-	if (vf->ops)
++	if (vf->ops) {
++		if (!vf->ops->ftruncate)
++			return -EOPNOTSUPP;
+ 		return vf->ops->ftruncate(vf, length);
++	}
+ 
+ 	ret = erofs_os_fstat(vf->fd, &st);
+ 	if (ret) {
+@@ -231,8 +246,11 @@ ssize_t erofs_io_pread(struct erofs_vfile *vf, void *buf, size_t len, u64 pos)
+ 	if (__erofs_unlikely(cfg.c_dry_run))
+ 		return 0;
+ 
+-	if (vf->ops)
++	if (vf->ops) {
++		if (!vf->ops->pread)
++			return -EOPNOTSUPP;
+ 		return vf->ops->pread(vf, buf, len, pos);
++	}
+ 
+ 	pos += vf->offset;
+ 	do {
+@@ -531,8 +549,11 @@ ssize_t erofs_io_read(struct erofs_vfile *vf, void *buf, size_t bytes)
+ {
+ 	ssize_t i = 0;
+ 
+-	if (vf->ops)
++	if (vf->ops) {
++		if (!vf->ops->read)
++			return -EOPNOTSUPP;
+ 		return vf->ops->read(vf, buf, bytes);
++	}
+ 
+ 	while (bytes) {
+ 		int len = bytes > INT_MAX ? INT_MAX : bytes;
+@@ -557,8 +578,11 @@ ssize_t erofs_io_read(struct erofs_vfile *vf, void *buf, size_t bytes)
+ 
+ ssize_t erofs_io_write(struct erofs_vfile *vf, void *buf, size_t len)
+ {
+-	if (vf->ops)
++	if (vf->ops) {
++		if (!vf->ops->write)
++			return -EOPNOTSUPP;
+ 		return vf->ops->write(vf, buf, len);
++	}
+ 	return __erofs_io_write(vf->fd, buf, len);
+ }
+ 
+@@ -570,8 +594,11 @@ off_t erofs_io_lseek(struct erofs_vfile *vf, u64 offset, int whence)
+ {
+ 	off_t ret;
+ 
+-	if (vf->ops)
++	if (vf->ops) {
++		if (!vf->ops->lseek)
++			return -EOPNOTSUPP;
+ 		return vf->ops->lseek(vf, offset, whence);
++	}
+ 
+ 	ret = erofs_os_lseek(vf->fd, offset, whence);
+ 	return ret < 0 ? -errno : ret;
+@@ -632,8 +659,11 @@ ssize_t erofs_io_sendfile(struct erofs_vfile *vout, struct erofs_vfile *vin,
+ int erofs_io_xcopy(struct erofs_vfile *vout, off_t pos,
+ 		   struct erofs_vfile *vin, unsigned int len, bool noseek)
+ {
+-	if (vout->ops)
++	if (vout->ops) {
++		if (!vout->ops->xcopy)
++			return -EOPNOTSUPP;
+ 		return vout->ops->xcopy(vout, pos, vin, len, noseek);
++	}
+ 
+ 	if (len && !vin->ops) {
+ 		off_t ret __maybe_unused;
+@@ -677,10 +707,143 @@ int erofs_io_xcopy(struct erofs_vfile *vout, off_t pos,
+ 	return 0;
+ }
+ 
++const void *erofs_io_borrow(struct erofs_vfile *vf, u64 pos, size_t len)
++{
++	if (__erofs_unlikely(cfg.c_dry_run))
++		return NULL;
++	if (vf->ops && vf->ops->borrow)
++		return vf->ops->borrow(vf, pos, len);
++	return NULL;
++}
++
++static struct erofs_memfile *erofs_memfile_of(struct erofs_vfile *vf)
++{
++	struct erofs_memfile *mf;
++
++	memcpy(&mf, vf->payload, sizeof(mf));
++	return mf;
++}
++
++static ssize_t erofs_memfile_pread(struct erofs_vfile *vf, void *buf,
++				   size_t len, u64 pos)
++{
++	const struct erofs_memfile *mf = erofs_memfile_of(vf);
++	size_t done = 0;
++
++	if (pos >= mf->size)
++		return 0;
++	len = min_t(u64, len, mf->size - pos);
++	while (done < len) {
++		u64 cur = pos + done, idx = cur / mf->segsz;
++		u64 off = cur % mf->segsz;
++		size_t n = min_t(u64, len - done, mf->segsz - off);
++		const u8 *seg;
++
++		if (idx >= mf->nsegs)
++			return -EIO;
++		seg = mf->seg[idx];	/* one load: see struct erofs_memfile */
++		if (!seg)
++			return -EIO;
++		memcpy(buf + done, seg + off, n);
++		done += n;
++	}
++	return done;
++}
++
++static ssize_t erofs_memfile_read(struct erofs_vfile *vf, void *buf, size_t len)
++{
++	struct erofs_memfile *mf = erofs_memfile_of(vf);
++	ssize_t ret = erofs_memfile_pread(vf, buf, len, mf->pos);
++
++	if (ret > 0)
++		mf->pos += ret;
++	return ret;
++}
++
++static off_t erofs_memfile_lseek(struct erofs_vfile *vf, u64 offset,
++				 int whence)
++{
++	struct erofs_memfile *mf = erofs_memfile_of(vf);
++	s64 base, pos;
++
++	switch (whence) {
++	case SEEK_SET:
++		base = 0;
++		break;
++	case SEEK_CUR:
++		base = mf->pos;
++		break;
++	case SEEK_END:
++		base = mf->size;
++		break;
++	case SEEK_DATA:
++	case SEEK_HOLE:
++		/* no holes: data from @offset to the end, then the end */
++		if (offset >= mf->size)
++			return -ENXIO;
++		mf->pos = whence == SEEK_DATA ? offset : mf->size;
++		return mf->pos;
++	default:
++		return -EINVAL;
++	}
++	/* a signed displacement for SEEK_CUR and SEEK_END (u64 ABI) */
++	if (check_add_overflow(base, (s64)offset, &pos))
++		return -EOVERFLOW;
++	if (pos < 0)
++		return -EINVAL;
++	mf->pos = pos;
++	return pos;
++}
++
++static const void *erofs_memfile_borrow(struct erofs_vfile *vf, u64 pos,
++					size_t len)
++{
++	const struct erofs_memfile *mf = erofs_memfile_of(vf);
++	const u8 *seg;
++	u64 idx;
++
++	if (!len || pos >= mf->size || len > mf->size - pos)
++		return NULL;
++	idx = pos / mf->segsz;
++	if ((pos + len - 1) / mf->segsz != idx || idx >= mf->nsegs)
++		return NULL;
++	seg = mf->seg[idx];	/* one load: see struct erofs_memfile */
++	return seg ? seg + pos % mf->segsz : NULL;
++}
++
++static int erofs_memfile_fstat(struct erofs_vfile *vf, erofs_os_stat_t *buf)
++{
++	memset(buf, 0, sizeof(*buf));
++	buf->st_size = erofs_memfile_of(vf)->size;
++	buf->st_mode = S_IFREG | 0444;
++	return 0;
++}
++
++static struct erofs_vfops erofs_memfile_vfops = {
++	.pread = erofs_memfile_pread,
++	.read = erofs_memfile_read,
++	.lseek = erofs_memfile_lseek,
++	.fstat = erofs_memfile_fstat,
++	.borrow = erofs_memfile_borrow,
++};
++
++int erofs_io_open_memfile(struct erofs_vfile *vf, struct erofs_memfile *mf)
++{
++	if (!mf->segsz || (!mf->seg && mf->nsegs) ||
++	    mf->nsegs != DIV_ROUND_UP(mf->size, (u64)mf->segsz))
++		return -EINVAL;
++	mf->pos = 0;
++	memset(vf, 0, sizeof(*vf));
++	vf->ops = &erofs_memfile_vfops;
++	memcpy(vf->payload, &mf, sizeof(mf));
++	return 0;
++}
++
+ void erofs_io_close(struct erofs_vfile *vf)
+ {
+ 	if (vf->ops) {
+-		vf->ops->close(vf);
++		if (vf->ops->close)
++			vf->ops->close(vf);
+ 		return;
+ 	}
+ 	close(vf->fd);
+-- 
+2.43.0
+

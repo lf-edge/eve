@@ -1,0 +1,1214 @@
+From 412d80f223f9a165ecc072592401f8bf3de2cbb0 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 16:37:00 +0000
+Subject: [PATCH 32/41] erofs-utils: lib: compress --mem-stream segments on all
+ workers
+
+So far --mem-stream read, compressed and laid out every file on one
+thread.  Compress each segment on the workers of the compression
+workqueue instead, and lay the files out on a writer thread of their
+own, so that reading, compressing and writing overlap:
+
+ - z_erofs_mem_queue_segment() hands a segment to a worker, which
+   compresses it with its own compressor and scratch buffer
+   (z_erofs_mt_tls_compressor()) straight from the arena, into the room
+   for its output that the reader allocated, and then reports to a
+   done() callback.  Workers allocate no arena memory, so only the
+   reader ever waits for room, never the compression queue.  The
+   pcluster size is still chosen on the reader's thread, in segment
+   order (compress hints set inode fields).
+
+ - erofs_memstream_init() starts the writer thread.  It commits the
+   files in tar order, each segment once its done() has reported, and
+   drops each file's inode reference after the commit.  It is the only
+   one to allocate blocks of the image until erofs_memstream_finish()
+   returns, which waits for it to lay out everything queued.
+
+ - The first error of any stage is kept, under the pipeline's lock.  It
+   aborts the arena, which wakes the reader if it waits for room; of
+   the files listed at that point, the segments that no worker has
+   started yet are skipped (a per-file flag, z_erofs_mem_cancel(): they
+   report -ECANCELED without being compressed); and the writer drops
+   the files left without writing, each once every segment queued for
+   it has reported.  It never waits for a segment that a failed reader
+   did not queue.  erofs_memstream_finish() returns that error.  A
+   compressor reports nothing itself: the pipeline reports its failure
+   once, when it is the first error, so a failure that every worker
+   meets is not reported by each of them.
+
+Without workers (--workers=0, or a build without multi-threading),
+everything still runs on the reader's thread, and an allocation that
+would have to wait for room, which nothing could end, is an internal
+error rather than a hang.  The writer does the same work in the same
+order either way, so the image depends neither on the number of workers
+nor on whether there are any.
+
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/compress.c           | 218 ++++++++++++++----
+ lib/liberofs_compress.h  |  65 ++++--
+ lib/liberofs_memstream.h |  25 ++-
+ lib/memstream.c          | 472 ++++++++++++++++++++++++++++++---------
+ 4 files changed, 618 insertions(+), 162 deletions(-)
+
+diff --git a/lib/compress.c b/lib/compress.c
+index 88829fc..527429a 100644
+--- a/lib/compress.c
++++ b/lib/compress.c
+@@ -67,7 +67,7 @@ struct z_erofs_compress_ictx {		/* inode context */
+ 
+ 	struct erofs_compress_work *mtworks;
+ #endif
+-	/* a memfile's segments: see z_erofs_mem_compress_segment() */
++	/* a memfile's segments: see z_erofs_mem_prepare() */
+ 	struct z_erofs_mem_file *mem;
+ };
+ 
+@@ -2363,11 +2363,18 @@ out:
+  * extents are those of the multi-threaded path at that segment size.
+  */
+ enum z_erofs_mem_seg_state {
+-	Z_EROFS_MEM_SEG_PENDING,	/* not compressed yet */
++	Z_EROFS_MEM_SEG_PENDING,	/* not handed to a compressor yet */
++	Z_EROFS_MEM_SEG_QUEUED,		/* handed to one, no result yet */
+ 	Z_EROFS_MEM_SEG_COMPRESSED,	/* its extents and output ready */
++	Z_EROFS_MEM_SEG_FAILED,		/* not compressed: never committed */
+ 	Z_EROFS_MEM_SEG_COMMITTED,	/* placed after the one before */
+ };
+ 
++/*
++ * The compressor of a segment fills it in, then reports to its done(),
++ * whose caller must publish it (a lock, see z_erofs_mem_queue_segment())
++ * to the thread that commits it.
++ */
+ struct z_erofs_mem_seg {
+ 	struct list_head extents;	/* placed when committed */
+ 	const u8 *out;			/* its compressed data */
+@@ -2385,8 +2392,16 @@ struct z_erofs_mem_file {
+ 	u64 segsz;			/* the memfile's segment size */
+ 	unsigned int nsegs;
+ 	unsigned int next;		/* the next segment to commit */
+-	/* segments handed to a compressor that has not returned yet */
++	/*
++	 * Segments handed to a compressor that has not finished with the
++	 * file yet (atomic: the caller hands them out, workers finish them).
++	 * It drops before done() is called (z_erofs_mem_complete()), so 0
++	 * does not mean that every done() has returned: the caller knows
++	 * that from done() itself.
++	 */
+ 	unsigned int inflight;
++	/* segments not started yet are skipped (z_erofs_mem_cancel()) */
++	erofs_atomic_bool_t cancelled;
+ 	enum z_erofs_mem_mode mode;
+ 	struct erofs_buffer_head *bh;	/* the file's data, till the end */
+ 	erofs_off_t pstart;		/* where its data starts */
+@@ -2457,46 +2472,66 @@ static void z_erofs_mem_drop(struct z_erofs_compress_ictx *ictx)
+ 	ictx->mem = NULL;
+ }
+ 
++/* a segment handed to a compressor: see z_erofs_mem_queue_segment() */
++struct z_erofs_mem_work {
++#ifdef EROFS_MT_ENABLED
++	struct erofs_work work;		/* on the compression workqueue */
++#endif
++	struct z_erofs_compress_ictx *ictx;
++	unsigned int idx;
++	/* chosen in segment order on the caller's thread: see the queueing */
++	unsigned int pclustersize;
++	u8 *out;
++	u32 out_cap;
++	void (*done)(void *priv, int err, u32 out_len);
++	void *priv;
++};
++
+ /*
+- * Compresses segment @idx into @out with the compressor @chandle and its
+- * scratch buffer @destbuf (Z_EROFS_DESTBUF_SZ bytes, zeroed: the bytes in
+- * front of compressed data in it are its padding).  The caller owns both,
+- * so a thread passes its own.  @out_cap must hold the segment's size
+- * rounded up to the block size: a pcluster is kept compressed only if it
+- * saves a block, so the compressed data never needs more.
++ * Compresses segment @w->idx into @w->out with the compressor @chandle and
++ * its scratch buffer @destbuf (Z_EROFS_DESTBUF_SZ bytes, zeroed: the bytes
++ * in front of compressed data in it are its padding).  The caller owns
++ * both, so a thread passes its own.  @w->out_cap must hold the segment's
++ * size rounded up to the block size: a pcluster is kept compressed only if
++ * it saves a block, so the compressed data never needs more.  The segment's
++ * state is its own: other segments of the file may be compressed at the
++ * same time on other threads.
+  */
+-static int z_erofs_mem_run(struct z_erofs_compress_ictx *ictx,
+-			   unsigned int idx, u8 *out, u32 out_cap,
++static int z_erofs_mem_run(const struct z_erofs_mem_work *w,
+ 			   struct erofs_compress *chandle, char *destbuf,
+ 			   u32 *out_len)
+ {
++	struct z_erofs_compress_ictx *ictx = w->ictx;
+ 	struct erofs_inode *inode = ictx->inode;
+ 	struct z_erofs_mem_file *mf = ictx->mem;
+-	const u64 off = (u64)idx * mf->segsz;
++	const u64 off = (u64)w->idx * mf->segsz;
+ 	struct z_erofs_compress_sctx sctx = {
+ 		.ictx = ictx,
+ 		.chandle = chandle,
+ 		.destbuf = destbuf,
+ 		.remaining = min_t(u64, mf->segsz, inode->i_size - off),
+-		.seg_idx = idx,
++		.seg_idx = w->idx,
+ 		.pivot = &dummy_pivot,
+-		.pclustersize = z_erofs_get_pclustersize(ictx),
+-		.membuf = out,
+-		.membuf_size = out_cap,
++		.pclustersize = w->pclustersize,
++		.membuf = w->out,
++		.membuf_size = w->out_cap,
+ 		/* no queue: the window slides over the memfile's memory */
+ 	};
+-	struct z_erofs_mem_seg *seg = &mf->seg[idx];
++	struct z_erofs_mem_seg *seg = &mf->seg[w->idx];
+ 	int ret;
+ 
++	/* the file is being dropped: not worth compressing */
++	if (erofs_atomic_read(&mf->cancelled))
++		return -ECANCELED;
+ 	if (!destbuf ||
+-	    out_cap < round_up(sctx.remaining, erofs_blksiz(inode->sbi)))
++	    w->out_cap < round_up(sctx.remaining, erofs_blksiz(inode->sbi)))
+ 		return z_erofs_mem_bug(inode, "no room for compressed data");
+ 	init_list_head(&sctx.extents);
+ 	/* as on the multi-threaded path: no state from the last segment */
+ 	erofs_compressor_reset(chandle);
+ 	ret = z_erofs_compress_segment(&sctx, off, EROFS_NULL_ADDR);
+ 	/* each copy into @out is checked against out_cap first */
+-	if (!ret && sctx.poff > out_cap) {
++	if (!ret && sctx.poff > w->out_cap) {
+ 		DBG_BUGON(1);
+ 		ret = -EFAULT;
+ 	}
+@@ -2504,44 +2539,145 @@ static int z_erofs_mem_run(struct z_erofs_compress_ictx *ictx,
+ 		if (sctx.pivot != &dummy_pivot)
+ 			free(sctx.pivot);
+ 		z_erofs_free_extents(&sctx.extents);
+-		erofs_err("--mem-stream: failed to compress segment %u of %s: %s",
+-			  idx, inode->i_srcpath, erofs_strerror(ret));
+-		return ret;
++		return ret;	/* done()'s caller reports it */
+ 	}
+ 	list_splice_tail(&sctx.extents, &seg->extents);
+-	seg->out = out;
++	seg->out = w->out;
+ 	seg->out_len = sctx.poff;
+ 	seg->state = Z_EROFS_MEM_SEG_COMPRESSED;
+ 	*out_len = sctx.poff;
+ 	return 0;
+ }
+ 
+-int z_erofs_mem_compress_segment(struct z_erofs_compress_ictx *ictx,
+-				 unsigned int idx, u8 *out, u32 out_cap,
+-				 u32 *out_len)
++/*
++ * Reports the result of @w to its caller.  The segment stops counting as in
++ * flight first, and nothing of the file is touched afterwards: once done()
++ * has seen the last segment, the caller may end the commit or drop the file.
++ */
++static void z_erofs_mem_complete(const struct z_erofs_mem_work *w, int ret,
++				 u32 out_len)
++{
++	struct z_erofs_mem_file *mf = w->ictx->mem;
++
++	if (ret)
++		mf->seg[w->idx].state = Z_EROFS_MEM_SEG_FAILED;
++	DBG_BUGON(!erofs_atomic_read(&mf->inflight));
++	erofs_atomic_dec_return(&mf->inflight);
++	w->done(w->priv, ret, ret ? 0 : out_len);
++}
++
++#ifdef EROFS_MT_ENABLED
++static void z_erofs_mem_workfn(struct erofs_work *work, void *tlsp)
++{
++	struct z_erofs_mem_work *w =
++		container_of(work, struct z_erofs_mem_work, work);
++	struct erofs_compress_wq_tls *tls = tlsp;
++	struct erofs_compress *chandle;
++	u32 out_len = 0;
++	int ret;
++
++	/*
++	 * A file being dropped is not worth setting up for: once an error
++	 * cancels it, its other segments are skipped without trying again.
++	 * done()'s caller reports a failure.
++	 */
++	if (erofs_atomic_read(&w->ictx->mem->cancelled)) {
++		ret = -ECANCELED;
++	} else {
++		ret = z_erofs_mt_tls_compressor(tls, w->ictx, w->ictx->ccfg,
++						&chandle);
++		if (!ret)
++			ret = z_erofs_mem_run(w, chandle, tls->destbuf,
++					      &out_len);
++	}
++	z_erofs_mem_complete(w, ret, out_len);
++	free(w);
++}
++#endif
++
++int z_erofs_mem_init(struct erofs_sb_info *sbi)
++{
++	struct z_erofs_mgr *zmgr = sbi->zmgr;
++
++	/* workers use their own compressors and scratch */
++	if (z_erofs_mt_enabled || !sbi->available_compr_algs ||
++	    zmgr->mem_destbuf)
++		return 0;
++	zmgr->mem_destbuf = calloc(1, Z_EROFS_DESTBUF_SZ);
++	return zmgr->mem_destbuf ? 0 : -ENOMEM;
++}
++
++unsigned int z_erofs_mem_workers(void)
++{
++#ifdef EROFS_MT_ENABLED
++	if (z_erofs_mt_enabled)
++		return z_erofs_mt_ctrl.wq.nworker;
++#endif
++	return 0;
++}
++
++int z_erofs_mem_queue_segment(struct z_erofs_compress_ictx *ictx,
++			      unsigned int idx, u8 *out, u32 out_cap,
++			      void (*done)(void *priv, int err, u32 out_len),
++			      void *priv)
+ {
+-	struct z_erofs_mgr *zmgr = ictx->inode->sbi->zmgr;
+ 	struct z_erofs_mem_file *mf = ictx->mem;
++	struct z_erofs_mem_work w = {
++		.ictx = ictx,
++		.idx = idx,
++		.out = out,
++		.out_cap = out_cap,
++		.done = done,
++		.priv = priv,
++	};
++	u32 out_len = 0;
+ 	int ret;
+ 
+ 	if (!mf || idx >= mf->nsegs ||
+ 	    mf->seg[idx].state != Z_EROFS_MEM_SEG_PENDING)
+ 		return z_erofs_mem_bug(ictx->inode,
+ 				       "a segment compressed twice");
+-	/* the scratch of ccfg[]'s compressors: one thread compresses inline */
+-	if (!zmgr->mem_destbuf) {
+-		zmgr->mem_destbuf = calloc(1, Z_EROFS_DESTBUF_SZ);
+-		if (!zmgr->mem_destbuf) {
++	/*
++	 * Here, not on a worker: compress hints set inode fields, and
++	 * random pcluster sizes (a debug option) come in segment order.
++	 */
++	w.pclustersize = z_erofs_get_pclustersize(ictx);
++	DBG_BUGON(w.pclustersize > Z_EROFS_PCLUSTER_MAX_SIZE);
++	mf->seg[idx].state = Z_EROFS_MEM_SEG_QUEUED;
++	erofs_atomic_inc_return(&mf->inflight);
++#ifdef EROFS_MT_ENABLED
++	if (z_erofs_mt_enabled) {
++		struct z_erofs_mem_work *qw = malloc(sizeof(*qw));
++
++		if (!qw) {
++			erofs_atomic_dec_return(&mf->inflight);
++			mf->seg[idx].state = Z_EROFS_MEM_SEG_PENDING;
+ 			erofs_err("--mem-stream: no memory to compress %s",
+ 				  ictx->inode->i_srcpath);
+ 			return -ENOMEM;
+ 		}
++		*qw = w;
++		qw->work.fn = z_erofs_mem_workfn;
++		ret = erofs_queue_work(&z_erofs_mt_ctrl.wq, &qw->work);
++		if (ret) {
++			erofs_atomic_dec_return(&mf->inflight);
++			mf->seg[idx].state = Z_EROFS_MEM_SEG_PENDING;
++			free(qw);
++		}
++		return ret;
+ 	}
+-	++mf->inflight;
+-	ret = z_erofs_mem_run(ictx, idx, out, out_cap, &ictx->ccfg->handle,
+-			      zmgr->mem_destbuf, out_len);
+-	--mf->inflight;
+-	return ret;
++#endif
++	/* no workers: on this thread, with the configuration's compressors */
++	ret = z_erofs_mem_run(&w, &ictx->ccfg->handle,
++			      ictx->inode->sbi->zmgr->mem_destbuf, &out_len);
++	z_erofs_mem_complete(&w, ret, out_len);
++	return 0;
++}
++
++void z_erofs_mem_cancel(struct z_erofs_compress_ictx *ictx)
++{
++	if (ictx->mem)
++		erofs_atomic_set(&ictx->mem->cancelled, 1);
+ }
+ 
+ int z_erofs_mem_commit_begin(struct z_erofs_compress_ictx *ictx,
+@@ -2679,7 +2815,7 @@ int z_erofs_mem_commit_end(struct z_erofs_compress_ictx *ictx)
+ 	int ret;
+ 
+ 	if (!mf || mf->mode == Z_EROFS_MEM_UNCOMMITTED ||
+-	    mf->next != mf->nsegs || mf->inflight) {
++	    mf->next != mf->nsegs || erofs_atomic_read(&mf->inflight)) {
+ 		ret = z_erofs_mem_bug(inode, "a commit ended early");
+ 		goto out;
+ 	}
+@@ -2726,16 +2862,16 @@ out:
+  * produced is freed; the shared context is not freed but released, marked
+  * as failed, as erofs_write_compressed_file() does on errors.  @ictx cannot
+  * be used afterwards.  A memfile's file (z_erofs_mem_prepare()) is not
+- * waited for: the caller makes sure first that no compressor still works on
+- * any of its segments, those it handed out and that have not returned
+- * (z_erofs_mem_file's inflight).
++ * waited for: the caller makes sure first that every segment it queued has
++ * reported to its done(): inflight (z_erofs_mem_file) being 0 does not say
++ * so, as it drops before done() is called.
+  */
+ void erofs_abort_compressed_file(struct z_erofs_compress_ictx *ictx)
+ {
+ 	struct erofs_inode *inode = ictx->inode;
+ 
+ 	if (ictx->mem) {
+-		DBG_BUGON(ictx->mem->inflight);
++		DBG_BUGON(erofs_atomic_read(&ictx->mem->inflight));
+ 		z_erofs_mem_drop(ictx);
+ 	}
+ #ifdef EROFS_MT_ENABLED
+diff --git a/lib/liberofs_compress.h b/lib/liberofs_compress.h
+index 447f6d8..d2c18df 100644
+--- a/lib/liberofs_compress.h
++++ b/lib/liberofs_compress.h
+@@ -35,15 +35,16 @@ int erofs_write_compressed_file(struct z_erofs_compress_ictx *ictx);
+  *
+  * z_erofs_mem_prepare() sets the file up: its context is its own (never the
+  * shared one), so several such files may be in flight at once, and it knows
+- * the segments from the start.  Segment @idx is compressed into @out, which
+- * must hold the segment's size rounded up to the block size (a pcluster is
+- * kept compressed only if it saves a block).  The commit then runs on one
++ * the segments from the start.  z_erofs_mem_queue_segment() hands segment
++ * @idx to a compressor, which writes it into @out; @out must hold the
++ * segment's size rounded up to the block size (a pcluster is kept
++ * compressed only if it saves a block).  The commit then runs on one
+  * thread, in segment order: z_erofs_mem_commit_begin(), then
+- * z_erofs_mem_commit_segment() for each segment once it is compressed, then
+- * z_erofs_mem_commit_end().  The file's data goes after everything mapped so
+- * far, and its blocks are mapped as its segments are committed, so between
+- * begin and end no other buffer may be allocated: the commit fails if one
+- * was.
++ * z_erofs_mem_commit_segment() for each segment once its done() has
++ * reported success, then z_erofs_mem_commit_end().  The file's data goes
++ * after everything mapped so far, and its blocks are mapped as its segments
++ * are committed, so between begin and end no other buffer may be allocated:
++ * the commit fails if one was.
+  * - Whole-file mode (@streaming false): nothing is written before the end has
+  *   decided whether compression saves space, so @out must stay valid until
+  *   then.  If it saves nothing, the caller writes the file unencoded.
+@@ -54,17 +55,55 @@ int erofs_write_compressed_file(struct z_erofs_compress_ictx *ictx);
+  *   path would store it (z_erofs_mem_is_flat() has the exact rule);
+  *   otherwise it stays compressed even if compression saves no space.
+  * Until z_erofs_mem_commit_end(), erofs_abort_compressed_file() drops the
+- * file, once no segment of it is being compressed.
++ * file, once every segment queued has reported to its done().
+  */
+ struct erofs_memfile;
++/*
++ * Sets up what compressing segments shares before the first file, so that
++ * nothing shared is set up lazily while threads run: without workers and
++ * with compression (-z), one scratch buffer for the configuration's
++ * compressors.  Each worker sets up its own compressors on first use.
++ * 0 or -ENOMEM.
++ */
++int z_erofs_mem_init(struct erofs_sb_info *sbi);
++/*
++ * How many workers of the compression workqueue z_erofs_mem_queue_segment()
++ * hands segments to, calling done() on them (--workers=N, N > 0, in a
++ * multi-threaded build), or 0: it compresses on the caller's thread.
++ */
++unsigned int z_erofs_mem_workers(void);
+ /* ERR_PTR on errors; @vf is a vfile on @mf, borrowed as by binding it */
+ struct z_erofs_compress_ictx *
+ z_erofs_mem_prepare(struct erofs_importer *im, struct erofs_inode *inode,
+ 		    struct erofs_vfile *vf, const struct erofs_memfile *mf);
+-/* inline, on the caller's thread: the compressors of the configuration */
+-int z_erofs_mem_compress_segment(struct z_erofs_compress_ictx *ictx,
+-				 unsigned int idx, u8 *out, u32 out_cap,
+-				 u32 *out_len);
++/*
++ * Compresses segment @idx into @out, of @out_cap bytes, then calls
++ * @done(@priv, err, out_len) with the length of the compressed data, or 0
++ * and the error, which @done reports (only internal errors are logged
++ * here).  With workers it is queued and @done runs on the worker,
++ * which uses its own compressor and scratch; otherwise it runs now, on the
++ * caller's thread, and @done runs before this returns.  The compressed data
++ * goes only into @out, which the caller provides: a worker never allocates
++ * the room it writes to.  The segments of a file are queued in segment
++ * order, each once, from one thread: the pcluster sizes are chosen here,
++ * in that order (compress hints, random sizes).  The worker leaves the
++ * segment's result in the file's context without a barrier: @done must
++ * publish it (take a lock the committing thread takes too) before
++ * z_erofs_mem_commit_segment() reads it.  Once @done is called, the
++ * compressor touches nothing of the file, so @done may let the file be
++ * committed or dropped.  0 once @done is certain to be called, or an
++ * error, when it never is.
++ */
++int z_erofs_mem_queue_segment(struct z_erofs_compress_ictx *ictx,
++			      unsigned int idx, u8 *out, u32 out_cap,
++			      void (*done)(void *priv, int err, u32 out_len),
++			      void *priv);
++/*
++ * The file is going to be dropped: segments that no compressor has started
++ * report -ECANCELED to their done() without being compressed.  Any thread,
++ * until the file's context is released.
++ */
++void z_erofs_mem_cancel(struct z_erofs_compress_ictx *ictx);
+ int z_erofs_mem_commit_begin(struct z_erofs_compress_ictx *ictx,
+ 			     bool streaming);
+ int z_erofs_mem_commit_segment(struct z_erofs_compress_ictx *ictx,
+diff --git a/lib/liberofs_memstream.h b/lib/liberofs_memstream.h
+index 8c6a901..4a54b1d 100644
+--- a/lib/liberofs_memstream.h
++++ b/lib/liberofs_memstream.h
+@@ -36,11 +36,14 @@ struct erofs_memstream_cfg {
+ struct erofs_memstream;
+ 
+ /*
+- * Sets up the arena once compression is set up (z_erofs_compress_init()).
+- * ERR_PTR(-EINVAL) for a segment size that is not a multiple of the block
+- * size, ERR_PTR(-ENOSPC) for a cap with room for fewer than 9 segments
+- * (erofs_memstream_min_cap() gives the least that works), or the arena's
+- * error (erofs_memalloc_create()).
++ * Sets up the arena once compression is set up (z_erofs_compress_init()),
++ * and the writer thread when segments are compressed on the workers of the
++ * compression workqueue (z_erofs_mem_workers(); otherwise the caller's
++ * thread does everything).  ERR_PTR(-EINVAL) for a segment size that is
++ * not a multiple of the block size, ERR_PTR(-ENOSPC) for a cap with room
++ * for fewer than 9 segments (erofs_memstream_min_cap() gives the least that
++ * works), the arena's error (erofs_memalloc_create()), -ENOMEM, or the
++ * error of pthread_create().
+  */
+ struct erofs_memstream *erofs_memstream_init(struct erofs_importer *im,
+ 				const struct erofs_memstream_cfg *mscfg);
+@@ -61,9 +64,17 @@ u64 erofs_memstream_min_cap(const struct erofs_memstream_cfg *mscfg,
+ int erofs_memstream_add_file(struct erofs_memstream *ms,
+ 			     struct erofs_inode *inode,
+ 			     struct erofs_iostream *ios);
+-/* after the last file: lays out everything queued; the first error */
++/*
++ * After the last file: returns once everything queued is laid out (until
++ * then the pipeline may allocate blocks of the image, so nothing else may)
++ * or dropped after an error; the first error of any stage.
++ */
+ int erofs_memstream_finish(struct erofs_memstream *ms);
+-/* also after an error, finished or not: drops whatever is still queued */
++/*
++ * Also after an error, finished or not: drops whatever is still queued and
++ * stops the writer thread.  Called before the tree is put: queued files
++ * hold references to its inodes.
++ */
+ void erofs_memstream_exit(struct erofs_memstream *ms);
+ 
+ #endif
+diff --git a/lib/memstream.c b/lib/memstream.c
+index d4ba65b..6e6179d 100644
+--- a/lib/memstream.c
++++ b/lib/memstream.c
+@@ -10,13 +10,22 @@
+  * it is ready, and is the only one to allocate blocks of the image while
+  * the stream runs.
+  *
+- * For now everything runs on the reader's thread: a segment is compressed
+- * as it is queued, and the writer is a step the reader runs after queueing
+- * each segment and before it starts the next file, so a file's commit ends
+- * when the next file starts or in erofs_memstream_finish().
++ * With compression workers (z_erofs_mem_workers()), segments are compressed
++ * on them and the writer is a thread of its own, so reading, compressing
++ * and writing overlap; only the reader allocates arena memory, so only it
++ * waits for room.  Otherwise everything runs on the reader's thread: a
++ * segment is compressed as it is queued, and the writer is a step the
++ * reader runs after queueing each segment and before it starts the next
++ * file, so a file's commit ends when the next file starts or in
++ * erofs_memstream_finish().  The image is the same either way: the writer
++ * does the same work in the same order.
+  */
++#ifdef EROFS_MT_ENABLED
++#include <pthread.h>
++#endif
+ #include <stdlib.h>
+ #include <string.h>
++#include "erofs/lock.h"
+ #include "erofs/print.h"
+ #include "erofs/inode.h"
+ #include "erofs/io.h"
+@@ -50,19 +59,34 @@ enum erofs_memstream_state {
+ 
+ /* a segment of a compressed file */
+ struct erofs_memstream_seg {
++	struct erofs_memstream_job *job;
+ 	u8 *out;			/* room for its compressed data */
+ 	u32 out_len;
+-	bool done;			/* compressed: ready for the writer */
++	/*
++	 * Its compressor has reported, with success or not: under the lock.
++	 * A failure sets the pipeline's error in the same locked section, and
++	 * the writer commits nothing once there is one, so a done segment it
++	 * commits is one that succeeded.
++	 */
++	bool done;
+ };
+ 
+-/* a regular file in the pipeline, from its header to its commit */
++/*
++ * A regular file in the pipeline, from its header to its commit.  The
++ * reader sets it up and fills it; nqueued and state change under the
++ * pipeline's lock, as do the segments' results (seg[], ndone).  The rest is
++ * the writer's once the job is listed: begun, ncommitted, the commit's
++ * buffers, and the inputs and outputs of the segments it has committed.
++ */
+ struct erofs_memstream_job {
+ 	struct list_head list;		/* the writer's, in tar order */
++	struct erofs_memstream *ms;
+ 	enum erofs_memstream_kind kind;
+ 	enum erofs_memstream_state state;
+ 	struct erofs_inode *inode;	/* a reference, till the job is put */
+ 	unsigned int nsegs;
+ 	unsigned int nqueued;		/* segments read and queued */
++	unsigned int ndone;		/* compressed kinds: results reported */
+ 	unsigned int ncommitted;	/* segments committed by the writer */
+ 	bool begun;			/* the writer has begun the commit */
+ 
+@@ -85,27 +109,75 @@ struct erofs_memstream {
+ 	u32 segsz;
+ 	/* M: the longest compressed file in whole-file mode, in segments */
+ 	u64 max_whole_segs;
++	/*
++	 * The pipeline's lock: the list, each job's nqueued and state, the
++	 * segments' results, err and stop.  Never held while waiting for the
++	 * arena or the compression workqueue, nor around the writer's work.
++	 */
++	erofs_mutex_t lock;
+ 	struct list_head jobs;		/* the writer's, in tar order */
+-	int err;			/* see erofs_memstream_set_err() */
++	int err;		/* see erofs_memstream_set_err_locked() */
++#ifdef EROFS_MT_ENABLED
++	bool threaded;			/* the writer is a thread of its own */
++	bool stop;			/* exit: the writer ends when idle */
++	pthread_t writer;
++	pthread_cond_t wake;		/* for the writer: something changed */
++	pthread_cond_t idle;		/* for finish: the list is empty */
++#endif
+ };
+ 
++/* a change the writer may be waiting for; under the lock */
++static void erofs_memstream_wake(struct erofs_memstream *ms)
++{
++#ifdef EROFS_MT_ENABLED
++	if (ms->threaded)
++		pthread_cond_signal(&ms->wake);
++#endif
++}
++
+ /*
+  * Records the first error of any stage and stops the pipeline: the reader
+- * queues nothing more (an allocation waiting for room fails), and the
+- * writer drops the jobs left without writing.  Returns that first error,
+- * the root cause, which callers report instead of their own (-ECANCELED
+- * from the arena, say).
++ * queues nothing more (an allocation waiting for room fails), the writer
++ * drops the jobs left without writing, and segments not compressed yet are
++ * skipped.  Returns that first error, the root cause, which callers report
++ * instead of their own (-ECANCELED from the arena, say).  Under the lock.
+  */
+-static int erofs_memstream_set_err(struct erofs_memstream *ms, int err)
++static int erofs_memstream_set_err_locked(struct erofs_memstream *ms,
++					  int err)
+ {
+-	DBG_BUGON(err >= 0);
++	/* a result that is not an error must not stop the stream silently */
++	if (__erofs_unlikely(err >= 0)) {
++		erofs_err("--mem-stream: stopped with %d (internal error)",
++			  err);
++		DBG_BUGON(1);
++		err = -EFAULT;
++	}
+ 	if (!ms->err) {
+ 		ms->err = err;
+ 		erofs_memalloc_abort(ms->ma);
++		erofs_memstream_wake(ms);
+ 	}
+ 	return ms->err;
+ }
+ 
++static int erofs_memstream_set_err(struct erofs_memstream *ms, int err)
++{
++	erofs_mutex_lock(&ms->lock);
++	err = erofs_memstream_set_err_locked(ms, err);
++	erofs_mutex_unlock(&ms->lock);
++	return err;
++}
++
++static int erofs_memstream_err(struct erofs_memstream *ms)
++{
++	int err;
++
++	erofs_mutex_lock(&ms->lock);
++	err = ms->err;
++	erofs_mutex_unlock(&ms->lock);
++	return err;
++}
++
+ static u64 erofs_memstream_capacity(const struct erofs_memstream_cfg *mscfg,
+ 				    u64 cap, unsigned int blksz)
+ {
+@@ -145,12 +217,27 @@ u64 erofs_memstream_min_cap(const struct erofs_memstream_cfg *mscfg,
+ 	return hi;
+ }
+ 
++#ifdef EROFS_MT_ENABLED
++static void *erofs_memstream_writer(void *arg);
++#endif
++
++/* frees what erofs_memstream_init() set up, the writer thread stopped */
++static void erofs_memstream_free(struct erofs_memstream *ms)
++{
++	erofs_memalloc_destroy(ms->ma);
++#ifdef EROFS_MT_ENABLED
++	pthread_mutex_destroy(&ms->lock);
++#endif
++	free(ms);
++}
++
+ struct erofs_memstream *erofs_memstream_init(struct erofs_importer *im,
+ 				const struct erofs_memstream_cfg *mscfg)
+ {
+ 	unsigned int blksz = erofs_blksiz(im->sbi);
+ 	struct erofs_memstream *ms;
+ 	u64 n;
++	int err;
+ 
+ 	if (!mscfg->segsz || mscfg->segsz % blksz)
+ 		return ERR_PTR(-EINVAL);
+@@ -167,11 +254,11 @@ struct erofs_memstream *erofs_memstream_init(struct erofs_importer *im,
+ 		free(ms);
+ 		return err;
+ 	}
++	erofs_mutex_init(&ms->lock);
+ 	n = erofs_memalloc_capacity(ms->ma, mscfg->segsz);
+ 	if (n < EROFS_MEMSTREAM_MIN_ALLOCS) {
+-		erofs_memalloc_destroy(ms->ma);
+-		free(ms);
+-		return ERR_PTR(-ENOSPC);
++		err = -ENOSPC;
++		goto err_out;
+ 	}
+ 	ms->im = im;
+ 	ms->segsz = mscfg->segsz;
+@@ -188,14 +275,34 @@ struct erofs_memstream *erofs_memstream_init(struct erofs_importer *im,
+ 			  mscfg->cap | 0ULL, n | 0ULL, ms->segsz,
+ 			  ms->max_whole_segs | 0ULL);
+ 		DBG_BUGON(1);
+-		erofs_memalloc_destroy(ms->ma);
+-		free(ms);
+-		return ERR_PTR(-EINVAL);
++		err = -EINVAL;
++		goto err_out;
+ 	}
++	err = z_erofs_mem_init(im->sbi);
++	if (err)
++		goto err_out;
++#ifdef EROFS_MT_ENABLED
++	/* compression on workers: the writer is a thread of its own */
++	if (z_erofs_mem_workers()) {
++		pthread_cond_init(&ms->wake, NULL);
++		pthread_cond_init(&ms->idle, NULL);
++		ms->threaded = true;
++		err = -pthread_create(&ms->writer, NULL, erofs_memstream_writer,
++				      ms);
++		if (err) {
++			pthread_cond_destroy(&ms->wake);
++			pthread_cond_destroy(&ms->idle);
++			goto err_out;
++		}
++	}
++#endif
+ 	erofs_dbg("mem-stream: cap %llu, %u-byte segments, %llu of them at once, whole files of up to %llu",
+ 		  mscfg->cap | 0ULL, ms->segsz, n | 0ULL,
+ 		  ms->max_whole_segs | 0ULL);
+ 	return ms;
++err_out:
++	erofs_memstream_free(ms);
++	return ERR_PTR(err);
+ }
+ 
+ static u32 erofs_memstream_seglen(struct erofs_memstream *ms,
+@@ -212,6 +319,7 @@ erofs_memstream_new_job(struct erofs_memstream *ms, struct erofs_inode *inode,
+ {
+ 	const unsigned int blksz = erofs_blksiz(inode->sbi);
+ 	struct erofs_memstream_job *job;
++	unsigned int k;
+ 	int ret;
+ 
+ 	if (nsegs > (SIZE_MAX - sizeof(*job)) / sizeof(job->in[0]))
+@@ -219,6 +327,7 @@ erofs_memstream_new_job(struct erofs_memstream *ms, struct erofs_inode *inode,
+ 	job = calloc(1, sizeof(*job) + nsegs * sizeof(job->in[0]));
+ 	if (!job)
+ 		return ERR_PTR(-ENOMEM);
++	job->ms = ms;
+ 	job->inode = erofs_igrab(inode);
+ 	job->nsegs = nsegs;
+ 	job->state = EROFS_MEMSTREAM_FILLING;
+@@ -235,6 +344,8 @@ erofs_memstream_new_job(struct erofs_memstream *ms, struct erofs_inode *inode,
+ 		ret = -ENOMEM;
+ 		goto err_out;
+ 	}
++	for (k = 0; k < nsegs; ++k)
++		job->seg[k].job = job;
+ 	job->mf = (struct erofs_memfile) {
+ 		.size = inode->i_size,
+ 		.segsz = ms->segsz,
+@@ -259,35 +370,60 @@ err_out:
+ }
+ 
+ /*
+- * Releases @job, which its reader is done with: drops what was not
+- * committed (no segment of it is being compressed), frees its memory and
+- * its inode reference.
++ * Releases what @job holds, once its reader is done with it: drops what was
++ * not committed (every segment queued has reported, so none is being
++ * compressed), frees its memory and its inode reference.  The job itself
++ * is left for the caller to take off the list and free.  The writer's.
+  */
+-static void erofs_memstream_put_job(struct erofs_memstream *ms,
+-				    struct erofs_memstream_job *job)
++static void erofs_memstream_release_job(struct erofs_memstream *ms,
++					struct erofs_memstream_job *job)
+ {
+ 	unsigned int k;
+ 
+ 	DBG_BUGON(job->state == EROFS_MEMSTREAM_FILLING);
+-	if (job->ictx)
++	if (job->ictx) {
+ 		erofs_abort_compressed_file(job->ictx);
+-	if (job->bh)
++		job->ictx = NULL;
++	}
++	if (job->bh) {
+ 		erofs_bdrop(job->bh, true);	/* revoke buffer */
++		job->bh = NULL;
++	}
+ 	for (k = 0; k < job->nsegs; ++k) {
+ 		erofs_memalloc_free(ms->ma, job->in[k]);
+ 		if (job->seg)
+ 			erofs_memalloc_free(ms->ma, job->seg[k].out);
+ 	}
+ 	free(job->seg);
++	job->seg = NULL;
+ 	erofs_iput(job->inode);
+-	free(job);
++	job->inode = NULL;
+ }
+ 
+ static void *erofs_memstream_alloc(struct erofs_memstream *ms,
+ 				   struct erofs_memstream_job *job, u32 size)
+ {
+-	void *ptr = erofs_memalloc_alloc(ms->ma, size);
++	void *ptr;
+ 
++#ifdef EROFS_MT_ENABLED
++	if (ms->threaded) {
++		ptr = erofs_memalloc_alloc(ms->ma, size);
++	} else
++#endif
++	{
++		/*
++		 * Without a writer thread nothing else frees: a file's
++		 * working set must fit (see max_whole_segs), so a wait would
++		 * never end.
++		 */
++		ptr = erofs_memalloc_alloc_nowait(ms->ma, size);
++		if (ptr == ERR_PTR(-EDEADLK)) {
++			erofs_err("--mem-stream: no room for %u bytes for %s without workers (internal error)",
++				  size, job->inode->i_srcpath);
++			DBG_BUGON(1);
++			return ERR_PTR(-EFAULT);
++		}
++	}
+ 	/* -ECANCELED: an error elsewhere stopped the pipeline */
+ 	if (IS_ERR(ptr) && PTR_ERR(ptr) != -ECANCELED)
+ 		erofs_err("--mem-stream: failed to allocate %u bytes for %s: %s",
+@@ -332,29 +468,56 @@ static int erofs_memstream_fill(struct erofs_memstream *ms,
+ 	return 0;
+ }
+ 
++/* a compressor's result for a segment: see z_erofs_mem_queue_segment() */
++static void erofs_memstream_done(void *priv, int err, u32 out_len)
++{
++	struct erofs_memstream_seg *seg = priv;
++	struct erofs_memstream_job *job = seg->job;
++	struct erofs_memstream *ms = job->ms;
++	const unsigned int k = seg - job->seg;
++
++	erofs_mutex_lock(&ms->lock);
++	seg->out_len = out_len;
++	seg->done = true;
++	++job->ndone;
++	/*
++	 * A failed segment is never committed: the error drops the job.  The
++	 * compressors report nothing themselves, so the failure is reported
++	 * once, if it is the first error (-ECANCELED never is: only an error
++	 * cancels), here, under the lock, while the job is held.
++	 */
++	if (err && !ms->err && err != -ECANCELED)
++		erofs_err("--mem-stream: failed to compress segment %u of %s: %s",
++			  k, job->inode->i_srcpath, erofs_strerror(err));
++	if (err)
++		erofs_memstream_set_err_locked(ms, err);
++	erofs_memstream_wake(ms);
++	erofs_mutex_unlock(&ms->lock);
++}
++
+ /*
+- * Hands segment @k on, in order: a compressed file's is compressed (inline
+- * for now), then it is ready for the writer.
++ * Hands segment @k on, in order: a compressed file's goes to a compressor,
++ * then it is ready for the writer once the compressor has reported.
+  */
+ static int erofs_memstream_queue(struct erofs_memstream *ms,
+ 				 struct erofs_memstream_job *job,
+ 				 unsigned int k)
+ {
+ 	const u32 len = erofs_memstream_seglen(ms, job, k);
+-	struct erofs_memstream_seg *seg;
+ 	int ret;
+ 
+ 	DBG_BUGON(k != job->nqueued || !job->in[k]);
+ 	if (job->kind != EROFS_MEMSTREAM_PLAIN) {
+-		seg = &job->seg[k];
+-		ret = z_erofs_mem_compress_segment(job->ictx, k, seg->out,
++		ret = z_erofs_mem_queue_segment(job->ictx, k, job->seg[k].out,
+ 				round_up(len, erofs_blksiz(job->inode->sbi)),
+-				&seg->out_len);
++				erofs_memstream_done, &job->seg[k]);
+ 		if (ret)
+ 			return ret;
+-		seg->done = true;
+ 	}
++	erofs_mutex_lock(&ms->lock);
+ 	++job->nqueued;
++	erofs_memstream_wake(ms);
++	erofs_mutex_unlock(&ms->lock);
+ 	return 0;
+ }
+ 
+@@ -484,73 +647,148 @@ static int erofs_memstream_end(struct erofs_memstream *ms,
+ }
+ 
+ /*
+- * The writer's work on @job: commits each segment that is ready, in order,
+- * and ends the commit once every segment is committed and the reader has
+- * closed the job.  1: the job is laid out; 0: it waits for its reader (a
+- * segment not ready yet, or the close); or an error.
++ * The reader is done with @job, and every segment it queued has reported.
++ * While the job is FILLING, ndone may run ahead of nqueued: a compressor
++ * may report a segment before the reader counts it as queued, so the two
++ * are compared only once the reader is done.  Under the lock.
+  */
+-static int erofs_memstream_commit(struct erofs_memstream *ms,
+-				  struct erofs_memstream_job *job)
++static bool erofs_memstream_settled(struct erofs_memstream_job *job)
+ {
+-	int ret;
++	if (job->state == EROFS_MEMSTREAM_FILLING)
++		return false;
++	DBG_BUGON(job->ndone > job->nqueued);
++	return job->kind == EROFS_MEMSTREAM_PLAIN ||
++		job->ndone == job->nqueued;
++}
++
++/* after an error: the segments no compressor has started are skipped */
++static void erofs_memstream_cancel(struct erofs_memstream *ms)
++{
++	struct erofs_memstream_job *job;
++
++	list_for_each_entry(job, &ms->jobs, list)
++		if (job->ictx)
++			z_erofs_mem_cancel(job->ictx);
++}
+ 
+-	if (!job->begun) {
++/*
++ * One step of the writer, on the first job in tar order: it begins the
++ * job's commit, commits its next segment once that is ready, or ends the
++ * commit once the reader has closed the job and every segment is
++ * committed, and then puts it.  After an error it puts the job without
++ * writing, once its reader is done with it and none of its segments is
++ * being compressed; it never waits for a segment past nqueued, which a
++ * failed reader never queues.  Under the pipeline's lock, which it drops
++ * around the work.  False when there is nothing to do until the reader, a
++ * compressor or an error changes something.
++ */
++static bool erofs_memstream_step(struct erofs_memstream *ms)
++{
++	struct erofs_memstream_job *job;
++	bool put = false;
++	unsigned int k;
++	int ret = 0;
++
++	if (list_empty(&ms->jobs))
++		return false;
++#if defined(EROFS_MT_ENABLED) && !defined(NDEBUG)
++	/* only the writer allocates blocks of the image while it has jobs */
++	DBG_BUGON(ms->threaded && !pthread_equal(pthread_self(), ms->writer));
++#endif
++	job = list_first_entry(&ms->jobs, struct erofs_memstream_job, list);
++	if (ms->err) {
++		if (!erofs_memstream_settled(job)) {
++			erofs_memstream_cancel(ms);
++			return false;
++		}
++		put = true;
++	} else if (!job->begun) {
++		erofs_mutex_unlock(&ms->lock);
+ 		ret = erofs_memstream_begin(ms, job);
+-		if (ret)
+-			return ret;
+-		job->begun = true;
+-	}
+-	while (job->ncommitted < job->nqueued) {
+-		/* never past nqueued: a segment there may never come */
+-		if (job->seg && !job->seg[job->ncommitted].done)
+-			return 0;
+-		ret = erofs_memstream_commit_segment(ms, job,
+-						     job->ncommitted);
+-		if (ret)
+-			return ret;
+-		++job->ncommitted;
++		erofs_mutex_lock(&ms->lock);
++		job->begun = !ret;
++	} else if (job->ncommitted < job->nqueued) {
++		k = job->ncommitted;
++		if (job->kind != EROFS_MEMSTREAM_PLAIN && !job->seg[k].done)
++			return false;
++		erofs_mutex_unlock(&ms->lock);
++		ret = erofs_memstream_commit_segment(ms, job, k);
++		erofs_mutex_lock(&ms->lock);
++		if (!ret)
++			++job->ncommitted;
++	} else if (job->state == EROFS_MEMSTREAM_CLOSED) {
++		/* closed: every segment is queued, so every one is committed */
++		if (job->ncommitted != job->nsegs) {
++			erofs_err("--mem-stream: %s ends with %u of %u segments (internal error)",
++				  job->inode->i_srcpath, job->ncommitted,
++				  job->nsegs);
++			DBG_BUGON(1);
++			ret = -EFAULT;
++		} else {
++			erofs_mutex_unlock(&ms->lock);
++			ret = erofs_memstream_end(ms, job);
++			erofs_mutex_lock(&ms->lock);
++			put = !ret;
++		}
++	} else {
++		/* its reader is still on it (a failed one set the error) */
++		DBG_BUGON(job->state != EROFS_MEMSTREAM_FILLING);
++		return false;
+ 	}
+-	if (job->state != EROFS_MEMSTREAM_CLOSED)
+-		return 0;
+-	/* closed: every segment is queued, so every one is committed */
+-	if (job->ncommitted != job->nsegs) {
+-		erofs_err("--mem-stream: %s ends with %u of %u segments (internal error)",
+-			  job->inode->i_srcpath, job->ncommitted, job->nsegs);
+-		DBG_BUGON(1);
+-		return -EFAULT;
++	if (ret)
++		erofs_memstream_set_err_locked(ms, ret);
++	if (put) {
++		/* off the list only once released: finish waits for that */
++		erofs_mutex_unlock(&ms->lock);
++		erofs_memstream_release_job(ms, job);
++		erofs_mutex_lock(&ms->lock);
++		list_del(&job->list);
++		free(job);
+ 	}
+-	ret = erofs_memstream_end(ms, job);
+-	return ret ? ret : 1;
++	return true;
+ }
+ 
+ /*
+- * The writer: commits the jobs in tar order, as far as their readers have
+- * got, and puts each one laid out.  After an error it puts every job its
+- * reader is done with, without writing.  It stops at a job that waits for
+- * its reader; it never waits for a segment of a job whose reader failed.
+- * Inline for now: the reader runs it, and it returns where a writer thread
+- * would wait.
++ * Without workers, the reader runs the writer's steps itself, as far as
++ * they go; with them, the writer thread does.
+  */
+ static void erofs_memstream_write(struct erofs_memstream *ms)
+ {
+-	struct erofs_memstream_job *job, *n;
+-	int ret;
++#ifdef EROFS_MT_ENABLED
++	if (ms->threaded)
++		return;
++#endif
++	erofs_mutex_lock(&ms->lock);
++	while (erofs_memstream_step(ms))
++		;
++	erofs_mutex_unlock(&ms->lock);
++}
+ 
+-	list_for_each_entry_safe(job, n, &ms->jobs, list) {
+-		if (!ms->err) {
+-			ret = erofs_memstream_commit(ms, job);
+-			if (!ret)
+-				return;
+-			if (ret < 0)
+-				erofs_memstream_set_err(ms, ret);
++#ifdef EROFS_MT_ENABLED
++/*
++ * The writer thread: the only one to allocate blocks of the image until
++ * erofs_memstream_finish() returns.  It ends once the list is empty after
++ * erofs_memstream_exit() asked it to stop.
++ */
++static void *erofs_memstream_writer(void *arg)
++{
++	struct erofs_memstream *ms = arg;
++
++	erofs_mutex_lock(&ms->lock);
++	while (1) {
++		if (erofs_memstream_step(ms))
++			continue;
++		if (list_empty(&ms->jobs)) {
++			pthread_cond_broadcast(&ms->idle);
++			if (ms->stop)
++				break;
+ 		}
+-		/* its reader is still on it: it marks the job failed */
+-		if (job->state == EROFS_MEMSTREAM_FILLING)
+-			return;
+-		list_del(&job->list);
+-		erofs_memstream_put_job(ms, job);
++		pthread_cond_wait(&ms->wake, &ms->lock);
+ 	}
++	erofs_mutex_unlock(&ms->lock);
++	return NULL;
+ }
++#endif
+ 
+ int erofs_memstream_add_file(struct erofs_memstream *ms,
+ 			     struct erofs_inode *inode,
+@@ -563,8 +801,9 @@ int erofs_memstream_add_file(struct erofs_memstream *ms,
+ 
+ 	/* the file before may still hold memory: let the writer end it */
+ 	erofs_memstream_write(ms);
+-	if (ms->err)
+-		return ms->err;
++	ret = erofs_memstream_err(ms);
++	if (ret)
++		return ret;
+ 	if (!inode->i_size) {
+ 		erofs_err("--mem-stream: %s has no data (internal error)",
+ 			  inode->i_srcpath);
+@@ -587,37 +826,54 @@ int erofs_memstream_add_file(struct erofs_memstream *ms,
+ 	 * read, so the job is on its list first.  The inode needs no data
+ 	 * source: its data never leaves the pipeline.
+ 	 */
+-	list_add_tail(&job->list, &ms->jobs);
+ 	inode->datasource = EROFS_INODE_DATA_SOURCE_NONE;
++	erofs_mutex_lock(&ms->lock);
++	list_add_tail(&job->list, &ms->jobs);
++	erofs_memstream_wake(ms);
++	erofs_mutex_unlock(&ms->lock);
+ 	for (k = 0; k < nsegs; ++k) {
+ 		ret = erofs_memstream_fill(ms, job, k, ios);
+ 		if (!ret)
+ 			ret = erofs_memstream_queue(ms, job, k);
+-		if (ret) {
+-			erofs_memstream_set_err(ms, ret);
++		if (ret)
+ 			break;
+-		}
+ 		erofs_memstream_write(ms);
+-		if (ms->err)		/* the writer failed */
++		if (erofs_memstream_err(ms))	/* the writer or a compressor */
+ 			break;
+ 	}
++	erofs_mutex_lock(&ms->lock);
++	if (ret)
++		erofs_memstream_set_err_locked(ms, ret);
+ 	/* the writer never waits for segments past nqueued of a failed job */
+ 	job->state = ms->err ? EROFS_MEMSTREAM_FAILED : EROFS_MEMSTREAM_CLOSED;
+-	if (ms->err)
++	ret = ms->err;
++	erofs_memstream_wake(ms);
++	erofs_mutex_unlock(&ms->lock);
++	if (ret)
+ 		erofs_memstream_write(ms);	/* drops it */
+-	return ms->err;
++	return ret;
+ }
+ 
+ int erofs_memstream_finish(struct erofs_memstream *ms)
+ {
++	int err;
++
+ 	/* the writer ends the last file's commit */
+ 	erofs_memstream_write(ms);
++	erofs_mutex_lock(&ms->lock);
++#ifdef EROFS_MT_ENABLED
++	/* the writer allocates blocks until every job is off its list */
++	while (ms->threaded && !list_empty(&ms->jobs))
++		pthread_cond_wait(&ms->idle, &ms->lock);
++#endif
+ 	if (!ms->err && !list_empty(&ms->jobs)) {
+ 		erofs_err("--mem-stream: a file is left uncommitted (internal error)");
+ 		DBG_BUGON(1);
+-		return erofs_memstream_set_err(ms, -EFAULT);
++		erofs_memstream_set_err_locked(ms, -EFAULT);
+ 	}
+-	return ms->err;
++	err = ms->err;
++	erofs_mutex_unlock(&ms->lock);
++	return err;
+ }
+ 
+ void erofs_memstream_exit(struct erofs_memstream *ms)
+@@ -626,11 +882,25 @@ void erofs_memstream_exit(struct erofs_memstream *ms)
+ 
+ 	if (!ms)
+ 		return;
+-	/* if finish never ran (an error stopped the import), drop the rest */
++#ifdef EROFS_MT_ENABLED
++	if (ms->threaded) {
++		erofs_mutex_lock(&ms->lock);
++		/* no finish (an error stopped the import): drop the rest */
++		if (!list_empty(&ms->jobs))
++			erofs_memstream_set_err_locked(ms, -ECANCELED);
++		ms->stop = true;
++		pthread_cond_signal(&ms->wake);
++		erofs_mutex_unlock(&ms->lock);
++		pthread_join(ms->writer, NULL);
++		pthread_cond_destroy(&ms->wake);
++		pthread_cond_destroy(&ms->idle);
++	}
++#endif
++	/* without a writer thread, if finish never ran, drop the rest here */
+ 	list_for_each_entry_safe(job, n, &ms->jobs, list) {
+ 		list_del(&job->list);
+-		erofs_memstream_put_job(ms, job);
++		erofs_memstream_release_job(ms, job);
++		free(job);
+ 	}
+-	erofs_memalloc_destroy(ms->ma);
+-	free(ms);
++	erofs_memstream_free(ms);
+ }
+-- 
+2.43.0
+

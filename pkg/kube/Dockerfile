@@ -24,8 +24,58 @@ FROM lfedge/eve-alpine:ce3d0be803cf6912083f71ec01761123faf9144f AS build
 ARG TARGETARCH
 ENV PKGS="alpine-baselayout musl-utils iproute2 iptables curl openrc \
          open-iscsi libvirt libvirt-client util-linux grep findutils jq \
-         cni-plugins nfs-utils inotify-tools sqlite"
+         cni-plugins nfs-utils inotify-tools sqlite \
+         lz4-libs xz-libs zlib libuuid"
+# Build-stage-only deps (installed into the build root, not /out) for
+# compiling patched erofs-utils from source below.
+ENV BUILD_PKGS="build-base autoconf automake libtool pkgconf lz4-dev \
+         zlib-dev xz-dev util-linux-dev git"
 RUN eve-alpine-deploy.sh
+
+# Alpine 3.22 ships erofs-utils 1.8.6, whose mkfs.erofs --tar mangles
+# usr-merge base layers (files under a symlinked dir like lib64 -> usr/lib64)
+# into a bogus ~2TiB image and fails. Build erofs-utils from source instead
+# and install it over the apk binary; the erofs snapshotter's differ execs
+# mkfs.erofs at containerd startup, so it must be the runtime one.
+#
+# The source is upstream's dev branch, which has the usr-merge fix, pinned
+# by commit: a branch or tag moves, and linuxkit's cache would then serve
+# an image built from different source under an unchanged package hash.
+# erofs-utils-patches/ holds our patches on top, applied in filename order:
+# tar and mkfs error-path fixes, then --mem-stream, which converts a
+# compressed layer without spooling its file data to a temporary file
+# (config-k3s.toml). They are sent upstream and carried here until a
+# release has them. pkg/kube-images builds the same pin and patches for
+# the payload; keep the two in step.
+#
+# Source via ADD (BuildKit fetches it out-of-band, no build-sandbox
+# network); toolchain + lz4-dev come from the eve-alpine mirror. The apk
+# erofs-utils package is deliberately NOT installed: the only thing it
+# provided was a mkfs.erofs this build overwrites, so PKGS above asks for
+# the shared libs the binaries link against (lz4-libs/xz-libs/zlib/libuuid)
+# and nothing else. fsck.erofs is installed alongside mkfs.erofs so a
+# device keeps a matching-version tool for inspecting an image.
+ARG EROFS_UTILS_COMMIT=5f61b0fd301c7e7cf7db11b9ddf800a4b1810565
+ADD https://github.com/erofs/erofs-utils.git#${EROFS_UTILS_COMMIT} /erofs-src
+COPY erofs-utils-patches/ /erofs-patches/
+WORKDIR /erofs-src
+# The source has no .git for erofs-utils' version script to describe, so
+# the version is spelled out the way that script would for the pinned
+# commit, plus the number of patches: VERSION alone names the last release.
+# The SBOM records the same version; erofs-utils is ONLY this build.
+RUN set -- /erofs-patches/*.patch && \
+    for p; do git apply "$p" || exit 1; done && \
+    version="$(head -n1 VERSION)-g$(printf '%.8s' "$EROFS_UTILS_COMMIT")+$#patches" && \
+    EROFS_UTILS_VERSION="$version" ./autogen.sh && \
+    ./configure --enable-lz4 && make -j"$(nproc)" && \
+    install -D -m0755 mkfs/mkfs.erofs /out/usr/bin/mkfs.erofs && \
+    install -D -m0755 fsck/fsck.erofs /out/usr/bin/fsck.erofs && \
+    /out/usr/bin/mkfs.erofs --version && \
+    /out/usr/bin/mkfs.erofs --help > /tmp/mkfs-help && \
+    grep -q -e '--mem-stream' /tmp/mkfs-help && grep -q -e '--workers' /tmp/mkfs-help && \
+    register-sbom-pkg.sh -n erofs-utils -v "$version" \
+        -l GPL-2.0-or-later -u https://github.com/erofs/erofs-utils
+WORKDIR /
 
 ENV ETCDCTL_VERSION=v3.5.5
 ADD https://github.com/etcd-io/etcd/releases/download/${ETCDCTL_VERSION}/etcd-${ETCDCTL_VERSION}-linux-${TARGETARCH}.tar.gz /tmp/etcd.tar.gz

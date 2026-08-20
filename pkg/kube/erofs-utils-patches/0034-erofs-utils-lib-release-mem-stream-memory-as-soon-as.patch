@@ -1,0 +1,213 @@
+From 75da2ea60ce583defc86ebf0d1f1056ae60831bd Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 16:37:00 +0000
+Subject: [PATCH 34/41] erofs-utils: lib: release --mem-stream memory as soon
+ as it is unused
+
+The room for a segment's compressed data is its size rounded up to the
+block size, the most compression can produce, and it stayed reserved
+until the file was laid out; a streamed segment's input stayed until its
+compressed data was written.  The arena allows frees and shrinks in any
+order, so give memory back as soon as it is unused, where the reader may
+be waiting for room:
+
+ - when a segment is compressed, its worker shrinks the room for its
+   compressed data to what it used, and, for a streamed file, frees its
+   input, which nothing reads again.  Freeing never waits, so workers
+   still never wait on the arena;
+
+ - a file in whole-file mode keeps its inputs until the writer has
+   decided how to store it: when compression saves nothing, the writer
+   frees the compressed data before writing the inputs.
+
+How soon the memory can be reused depends on the allocator: the buddy
+reuses it at once; the ring only once everything allocated before it is
+freed too.
+
+After an error, the writer marks the segments of the listed files to be
+skipped once, rather than every time it wakes up: no file is listed
+after the first error.
+
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/memstream.c | 83 ++++++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 71 insertions(+), 12 deletions(-)
+
+diff --git a/lib/memstream.c b/lib/memstream.c
+index 95eda83..b621b08 100644
+--- a/lib/memstream.c
++++ b/lib/memstream.c
+@@ -8,7 +8,8 @@
+  * queues each segment: it is compressed (if the file is) and then ready for
+  * the writer.  The writer commits the jobs in tar order, each segment once
+  * it is ready, and is the only one to allocate blocks of the image while
+- * the stream runs.
++ * the stream runs.  Memory a segment no longer needs goes back to the
++ * arena at once (erofs_memstream_done()).
+  *
+  * With compression workers (z_erofs_mem_workers()), segments are compressed
+  * on them and the writer is a thread of its own, so reading, compressing
+@@ -60,8 +61,7 @@ enum erofs_memstream_state {
+ /* a segment of a compressed file */
+ struct erofs_memstream_seg {
+ 	struct erofs_memstream_job *job;
+-	u8 *out;			/* room for its compressed data */
+-	u32 out_len;
++	u8 *out;			/* its compressed data */
+ 	/*
+ 	 * Its compressor has reported, with success or not: under the lock.
+ 	 * A failure sets the pipeline's error in the same locked section, and
+@@ -77,6 +77,9 @@ struct erofs_memstream_seg {
+  * pipeline's lock, as do the segments' results (seg[], ndone).  The rest is
+  * the writer's once the job is listed: begun, ncommitted, the commit's
+  * buffers, and the inputs and outputs of the segments it has committed.
++ * A compressed segment's memory passes from the reader to its compressor's
++ * done() when it is queued, which may give some of it back (see
++ * erofs_memstream_done()), and then to the writer when done() reports.
+  */
+ struct erofs_memstream_job {
+ 	struct list_head list;		/* the writer's, in tar order */
+@@ -117,7 +120,14 @@ struct erofs_memstream {
+ 	erofs_mutex_t lock;
+ 	struct list_head jobs;		/* the writer's, in tar order */
+ 	unsigned int njobs, peak_jobs;	/* listed now, and at most so far */
+-	int err;		/* see erofs_memstream_set_err_locked() */
++	/*
++	 * The first error, the one stop signal of the pipeline (see
++	 * erofs_memstream_set_err_locked()); and whether the writer has
++	 * passed it on to the compressors of the listed files, as their
++	 * per-file flag (see erofs_memstream_cancel()), which is all they see.
++	 */
++	int err;
++	bool cancelled;
+ #ifdef EROFS_MT_ENABLED
+ 	bool threaded;			/* the writer is a thread of its own */
+ 	bool stop;			/* exit: the writer ends when idle */
+@@ -374,7 +384,8 @@ err_out:
+  * Releases what @job holds, once its reader is done with it: drops what was
+  * not committed (every segment queued has reported, so none is being
+  * compressed), frees its memory and its inode reference.  The job itself
+- * is left for the caller to take off the list and free.  The writer's.
++ * is left for the caller to take off the list and free.  The writer's, or
++ * the reader's for a job it never listed (nothing of it was committed).
+  */
+ static void erofs_memstream_release_job(struct erofs_memstream *ms,
+ 					struct erofs_memstream_job *job)
+@@ -469,16 +480,37 @@ static int erofs_memstream_fill(struct erofs_memstream *ms,
+ 	return 0;
+ }
+ 
+-/* a compressor's result for a segment: see z_erofs_mem_queue_segment() */
++/*
++ * A compressor's result for a segment (see z_erofs_mem_queue_segment()),
++ * on its worker.  The memory the segment no longer needs goes back to the
++ * arena at once, where the reader may be waiting for room: the end of the
++ * room for its compressed data, and, in streaming mode, its input, which
++ * nothing reads again.  A whole-mode file keeps its inputs until the
++ * writer has decided how to store it: it writes them if compression saves
++ * nothing.  Freeing never waits, so the worker never blocks on the arena.
++ * The lock taken here publishes the segment's result, which the compressor
++ * left in the file's context without a barrier, to the writer: it commits
++ * the segment only once it has seen seg->done under the same lock.
++ */
+ static void erofs_memstream_done(void *priv, int err, u32 out_len)
+ {
+ 	struct erofs_memstream_seg *seg = priv;
+ 	struct erofs_memstream_job *job = seg->job;
+ 	struct erofs_memstream *ms = job->ms;
++	const unsigned int blksz = erofs_blksiz(ms->im->sbi);
+ 	const unsigned int k = seg - job->seg;
+ 
++	if (!err) {
++		erofs_memalloc_shrink(ms->ma, seg->out,
++				      round_up(out_len, blksz));
++		if (job->kind == EROFS_MEMSTREAM_STREAMING) {
++			void *in = job->in[k];
++
++			job->in[k] = NULL;	/* the memfile's segment k */
++			erofs_memalloc_free(ms->ma, in);
++		}
++	}
+ 	erofs_mutex_lock(&ms->lock);
+-	seg->out_len = out_len;
+ 	seg->done = true;
+ 	++job->ndone;
+ 	/*
+@@ -579,6 +611,11 @@ static int erofs_memstream_write_raw(struct erofs_memstream *ms,
+ 	unsigned int k;
+ 	int ret;
+ 
++	/* the compressed data is of no use now */
++	for (k = 0; k < job->nsegs; ++k) {
++		erofs_memalloc_free(ms->ma, job->seg[k].out);
++		job->seg[k].out = NULL;
++	}
+ 	ret = erofs_memstream_plain_begin(ms, job);
+ 	for (k = 0; !ret && k < job->nsegs; ++k)
+ 		ret = erofs_memstream_plain_segment(ms, job, k);
+@@ -607,11 +644,10 @@ static int erofs_memstream_commit_segment(struct erofs_memstream *ms,
+ 	ret = z_erofs_mem_commit_segment(job->ictx, k);
+ 	if (ret || job->kind != EROFS_MEMSTREAM_STREAMING)
+ 		return ret;
+-	/* written: its memory goes back to the arena at once */
++	/* written: its output goes back to the arena at once (its input did) */
++	DBG_BUGON(job->in[k]);
+ 	erofs_memalloc_free(ms->ma, job->seg[k].out);
+ 	job->seg[k].out = NULL;
+-	erofs_memalloc_free(ms->ma, job->in[k]);
+-	job->in[k] = NULL;
+ 	return 0;
+ }
+ 
+@@ -662,14 +698,25 @@ static bool erofs_memstream_settled(struct erofs_memstream_job *job)
+ 		job->ndone == job->nqueued;
+ }
+ 
+-/* after an error: the segments no compressor has started are skipped */
++/*
++ * After an error: the segments no compressor has started are skipped.
++ * Once is enough.  The flag is per file and stays set, so a segment the
++ * reader queues later for a file listed now is skipped too; and no file is
++ * listed after the first error (erofs_memstream_add_file() checks under
++ * the lock).  The writer's: it releases the ictx, so no other thread may
++ * use it here.  Under the lock.
++ */
+ static void erofs_memstream_cancel(struct erofs_memstream *ms)
+ {
+ 	struct erofs_memstream_job *job;
+ 
++	DBG_BUGON(!ms->err);
++	if (ms->cancelled)
++		return;
+ 	list_for_each_entry(job, &ms->jobs, list)
+ 		if (job->ictx)
+ 			z_erofs_mem_cancel(job->ictx);
++	ms->cancelled = true;
+ }
+ 
+ /*
+@@ -828,8 +875,20 @@ int erofs_memstream_add_file(struct erofs_memstream *ms,
+ 	 * read, so the job is on its list first.  The inode needs no data
+ 	 * source: its data never leaves the pipeline.
+ 	 */
+-	inode->datasource = EROFS_INODE_DATA_SOURCE_NONE;
+ 	erofs_mutex_lock(&ms->lock);
++	/*
++	 * None is listed after the first error, so that the writer's one
++	 * erofs_memstream_cancel() covers every listed file.
++	 */
++	if (ms->err) {
++		ret = ms->err;
++		erofs_mutex_unlock(&ms->lock);
++		job->state = EROFS_MEMSTREAM_FAILED;
++		erofs_memstream_release_job(ms, job);
++		free(job);
++		return ret;
++	}
++	inode->datasource = EROFS_INODE_DATA_SOURCE_NONE;
+ 	list_add_tail(&job->list, &ms->jobs);
+ 	if (++ms->njobs > ms->peak_jobs)
+ 		ms->peak_jobs = ms->njobs;
+-- 
+2.43.0
+

@@ -1,0 +1,97 @@
+From 203585a42662e8bc65893288f0b3a357d755b95a Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 22:45:26 +0000
+Subject: [PATCH 22/41] erofs-utils: lib: bind a compressed file to a vfile
+
+erofs_bind_compressed_file_with_fd() gives the compression context a
+vfile made from a file descriptor, and every reader of the context's
+source already goes through that vfile.  Take the vfile from the
+caller instead, as erofs_bind_compressed_file(), so that a source
+which is not a file descriptor can be compressed the same way: the
+memory-backed vfile of --mem-stream, which a later patch adds.
+
+The context keeps a copy of the vfile, which shares the caller's file
+position: for a file descriptor the kernel keeps it, and the vfiles
+with ops that are bound keep it behind their payload.  The comment
+says so.
+
+No functional change.
+
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/compress.c          | 15 ++++++++++++---
+ lib/inode.c             |  8 +++++---
+ lib/liberofs_compress.h |  4 ++--
+ 3 files changed, 19 insertions(+), 8 deletions(-)
+
+diff --git a/lib/compress.c b/lib/compress.c
+index 701911f..deee535 100644
+--- a/lib/compress.c
++++ b/lib/compress.c
+@@ -2136,10 +2136,19 @@ err_out:
+ 	return ERR_PTR(-EINVAL);
+ }
+ 
+-void erofs_bind_compressed_file_with_fd(struct z_erofs_compress_ictx *ictx,
+-					int fd, u64 fpos)
++/*
++ * @vf is borrowed: it is copied by value and never closed here.  The caller
++ * keeps it open until erofs_write_compressed_file() or
++ * erofs_abort_compressed_file() has consumed @ictx, as the copy refers to the
++ * caller's file and must not outlive it.  The copy and @vf share the file
++ * position only where it lives outside the bytes copied: in the kernel for a
++ * file descriptor, or behind the payload of a vfile with ops.  A vfile that
++ * keeps its state in the bytes copied, or around them, cannot be bound.
++ */
++void erofs_bind_compressed_file(struct z_erofs_compress_ictx *ictx,
++				const struct erofs_vfile *vf, u64 fpos)
+ {
+-	ictx->_vf = (struct erofs_vfile){ .fd = fd };
++	ictx->_vf = *vf;
+ 	ictx->vf = &ictx->_vf;
+ 	ictx->fpos = fpos;
+ }
+diff --git a/lib/inode.c b/lib/inode.c
+index ab28751..acc6475 100644
+--- a/lib/inode.c
++++ b/lib/inode.c
+@@ -2162,8 +2162,9 @@ static int erofs_mkfs_begin_nondirectory(const struct erofs_mkfs_btctx *btctx,
+ 				ret = PTR_ERR(ictx);
+ 				goto err;
+ 			}
+-			erofs_bind_compressed_file_with_fd(ictx,
+-							   ctx.fd, ctx.fpos);
++			erofs_bind_compressed_file(ictx,
++					&(struct erofs_vfile){ .fd = ctx.fd },
++					ctx.fpos);
+ 			ret = erofs_begin_compressed_file(ictx);
+ 			/* it releases ictx when it fails */
+ 			if (ret)
+@@ -2492,7 +2493,8 @@ struct erofs_inode *erofs_mkfs_build_special_from_fd(struct erofs_importer *im,
+ 			goto err_iput;
+ 		}
+ 
+-		erofs_bind_compressed_file_with_fd(ictx, fd, 0);
++		erofs_bind_compressed_file(ictx,
++				&(struct erofs_vfile){ .fd = fd }, 0);
+ 		ret = erofs_begin_compressed_file(ictx);
+ 		if (ret)
+ 			goto err_iput;
+diff --git a/lib/liberofs_compress.h b/lib/liberofs_compress.h
+index a1aa433..ddb8703 100644
+--- a/lib/liberofs_compress.h
++++ b/lib/liberofs_compress.h
+@@ -17,8 +17,8 @@ struct z_erofs_compress_ictx;
+ int z_erofs_drop_inline_pcluster(struct erofs_inode *inode);
+ void *erofs_prepare_compressed_file(struct erofs_importer *im,
+ 				    struct erofs_inode *inode);
+-void erofs_bind_compressed_file_with_fd(struct z_erofs_compress_ictx *ictx,
+-					int fd, u64 fpos);
++void erofs_bind_compressed_file(struct z_erofs_compress_ictx *ictx,
++				const struct erofs_vfile *vf, u64 fpos);
+ void z_erofs_free_metadata(struct erofs_inode *inode);
+ char *z_erofs_write_metadata(struct erofs_inode *inode);
+ int erofs_begin_compressed_file(struct z_erofs_compress_ictx *ictx);
+-- 
+2.43.0
+
