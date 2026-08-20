@@ -24,8 +24,39 @@ FROM lfedge/eve-alpine:baaf760745e9195ab7785673983a7d9d51586166 AS build
 ARG TARGETARCH
 ENV PKGS="alpine-baselayout musl-utils iproute2 iptables curl openrc \
          open-iscsi libvirt libvirt-client util-linux grep findutils jq \
-         cni-plugins nfs-utils inotify-tools sqlite"
+         cni-plugins nfs-utils inotify-tools sqlite \
+         lz4-libs xz-libs zlib libuuid"
+# Build-stage-only deps (installed into the build root, not /out) for
+# compiling patched erofs-utils from source below.
+ENV BUILD_PKGS="build-base autoconf automake libtool pkgconf lz4-dev \
+         zlib-dev xz-dev util-linux-dev git"
 RUN eve-alpine-deploy.sh
+
+# erofs-utils from source: Alpine's 1.8.6 mangles usr-merge base layers.
+# upstream's dev branch, pinned by commit, plus erofs-utils-patches/ (tar
+# and mkfs error-path fixes, then --mem-stream; sent upstream, carried
+# until released). pkg/kube-images builds the same pin and patches; keep
+# the two in step. The apk package is not installed: PKGS asks only for
+# the libraries these binaries link against.
+ARG EROFS_UTILS_COMMIT=5f61b0fd301c7e7cf7db11b9ddf800a4b1810565
+ADD https://github.com/erofs/erofs-utils.git#${EROFS_UTILS_COMMIT} /erofs-src
+COPY erofs-utils-patches/ /erofs-patches/
+WORKDIR /erofs-src
+# No .git to describe, so spell the version out as erofs-utils' script
+# would, plus the patch count; the SBOM records the same version.
+RUN set -- /erofs-patches/*.patch && \
+    for p; do git apply "$p" || exit 1; done && \
+    version="$(head -n1 VERSION)-g$(printf '%.8s' "$EROFS_UTILS_COMMIT")+$#patches" && \
+    EROFS_UTILS_VERSION="$version" ./autogen.sh && \
+    ./configure --enable-lz4 && make -j"$(nproc)" && \
+    install -D -m0755 mkfs/mkfs.erofs /out/usr/bin/mkfs.erofs && \
+    install -D -m0755 fsck/fsck.erofs /out/usr/bin/fsck.erofs && \
+    /out/usr/bin/mkfs.erofs --version && \
+    /out/usr/bin/mkfs.erofs --help > /tmp/mkfs-help && \
+    grep -q -e '--mem-stream' /tmp/mkfs-help && grep -q -e '--workers' /tmp/mkfs-help && \
+    register-sbom-pkg.sh -n erofs-utils -v "$version" \
+        -l GPL-2.0-or-later -u https://github.com/erofs/erofs-utils
+WORKDIR /
 
 ENV ETCDCTL_VERSION=v3.5.5
 ADD https://github.com/etcd-io/etcd/releases/download/${ETCDCTL_VERSION}/etcd-${ETCDCTL_VERSION}-linux-${TARGETARCH}.tar.gz /tmp/etcd.tar.gz

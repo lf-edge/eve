@@ -1,0 +1,51 @@
+From 063954b613e8ff57443bac301eb2396b69fede4b Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Fri, 11 Dec 2026 18:37:35 +0000
+Subject: [PATCH 06/46] erofs-utils: lib: tar: fail on a header read error in
+ headerball mode
+
+With --tar=headerball, and in ddtaridx mode, the parser takes a header
+read that does not return a whole header for the end of the archive,
+and a failed read is one: a read or decompression error at a header,
+which in these modes is every read, ends the import as a success, and
+mkfs.erofs exits 0 with the headers before it.  For example, a .tar.gz
+of headers cut in the middle:
+
+  python3 -c 'if 1:
+      import tarfile
+      with open("hb.tar", "wb") as f:
+          for i in range(40):
+              t = tarfile.TarInfo("f%02d" % i); t.size = 1000
+              f.write(t.tobuf())
+          f.write(bytes(1024))'
+  gzip hb.tar && head -c 200 hb.tar.gz >cut.tar.gz
+  mkfs.erofs --tar=headerball --ungzip cut.erofs cut.tar.gz
+
+prints "failed to gzread: <fd:3>: unexpected end of file" and exits 0.
+
+Take only a short read for the end in these modes, and fail on a read
+error with "failed to read header block", as the other modes do.
+
+Fixes: 660921b13a76 ("erofs-utils: tar: support ddtaridx format informally")
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/tar.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/lib/tar.c b/lib/tar.c
+index e2c6d6e..5bae730 100644
+--- a/lib/tar.c
++++ b/lib/tar.c
+@@ -854,7 +854,8 @@ restart:
+ 			ret = 1;
+ 			goto out;
+ 		}
+-		if (tar->headeronly_mode || tar->ddtaridx_mode) {
++		/* a short read ends these streams, but a failed one does not */
++		if (ret >= 0 && (tar->headeronly_mode || tar->ddtaridx_mode)) {
+ 			ret = 1;
+ 			goto out;
+ 		}
+-- 
+2.43.0
+

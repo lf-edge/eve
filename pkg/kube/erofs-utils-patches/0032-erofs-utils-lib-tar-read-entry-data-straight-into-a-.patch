@@ -1,0 +1,420 @@
+From 1e474a3791cef5a700231f1494fef7d89bbca05c Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 16:36:59 +0000
+Subject: [PATCH 32/46] erofs-utils: lib: tar: read entry data straight into a
+ caller buffer
+
+Add erofs_iostream_read_to(), which reads the next @bytes of the
+(decoded) stream into a caller buffer.  The bytes already buffered are
+copied first; the rest is decoded directly into the destination,
+without going through the 32 KiB stream buffer, and no more input is
+read than those bytes take, so a pipe that its writer keeps open is
+not waited on.  It returns 0, -EIO if the stream ends first, or another
+-errno, like erofs_iostream_lskip().  The gzran decoder is refused with
+-EOPNOTSUPP.
+
+To give both readers one decode path, move the plain, gzip and xz
+decoding of erofs_iostream_read() into erofs_iostream_decode(), which
+decodes into any buffer at least the bytes asked for and at most what
+the buffer holds, tees what it decoded to the dump file and sets the
+end-of-stream flag.  erofs_iostream_read() asks it for the bytes it
+lacks, with room up to the end of the stream buffer, and
+erofs_iostream_read_to() for exactly the bytes it needs.  The gzip and
+xz decoders now take a destination, a minimum and a length, and report
+the end of the stream to erofs_iostream_decode().
+
+While at it, a failed write to the dump file is an error now, not just
+a log line, and the end-of-stream flag is not set with it, so the
+header reader cannot take the error for the end of the archive.
+
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ include/erofs/tar.h |  12 ++
+ lib/tar.c           | 268 ++++++++++++++++++++++++++++++--------------
+ 2 files changed, 196 insertions(+), 84 deletions(-)
+
+diff --git a/include/erofs/tar.h b/include/erofs/tar.h
+index 6997cc8..fd6e767 100644
+--- a/include/erofs/tar.h
++++ b/include/erofs/tar.h
+@@ -70,6 +70,18 @@ struct erofs_importer;
+ 
+ void erofs_iostream_close(struct erofs_iostream *ios);
+ int erofs_iostream_open(struct erofs_iostream *ios, int fd, int decoder);
++/*
++ * Read the next @bytes bytes of the decoded stream into @dst: the buffered
++ * bytes first, the rest decoded straight into @dst, as erofs_iostream_read()
++ * decodes, with no wait for input they do not need.  Returns 0, -EIO if the
++ * stream ends first (ios->feof is then set), -EOPNOTSUPP for the gzran
++ * decoder, or another -errno.  After an error the contents of @dst are
++ * undefined.  As for every read of the stream, each byte read is also
++ * written to ios->dumpfd when it is set, and a failed dump write fails the
++ * call.  A pointer that erofs_iostream_read() returned before this call is
++ * no longer valid.
++ */
++int erofs_iostream_read_to(struct erofs_iostream *ios, void *dst, u64 bytes);
+ int tarerofs_parse_tar(struct erofs_importer *im, struct erofs_tarfile *tar);
+ 
+ #ifdef __cplusplus
+diff --git a/lib/tar.c b/lib/tar.c
+index 27ae162..3252307 100644
+--- a/lib/tar.c
++++ b/lib/tar.c
+@@ -151,6 +151,49 @@ static int erofs_iostream_lzma_next(struct erofs_iostream_liblzma *lzma)
+ 	err = erofs_iostream_lzma_init(lzma);
+ 	return err ?: 1;
+ }
++
++/*
++ * Decode into @dst until it holds @min bytes or the input ends, and at most
++ * @len bytes: the count, or -errno; *@eof is set where the stream ends.  One
++ * lzma_code() call may give less, and input is read only once lzma_code()
++ * has used up what it has.
++ */
++static ssize_t erofs_iostream_unxz(struct erofs_iostream *ios, u8 *dst,
++				   size_t min, size_t len, bool *eof)
++{
++	struct erofs_iostream_liblzma *lzma = ios->lzma;
++	bool more = false;
++	lzma_ret ret2;
++	int ret;
++
++	lzma->strm.next_out = dst;
++	lzma->strm.avail_out = len;
++	while (len - lzma->strm.avail_out < min) {
++		if (more) {
++			ret = erofs_iostream_lzma_input(lzma);
++			if (ret)
++				return ret;
++		}
++		if (lzma->streamend) {
++			ret = lzma->last ? 0 : erofs_iostream_lzma_next(lzma);
++			if (ret < 0)
++				return ret;
++			if (!ret) {
++				*eof = true;
++				break;
++			}
++			lzma->streamend = false;
++		}
++		ret2 = lzma_code(&lzma->strm, lzma->inend ?
++				 LZMA_FINISH : LZMA_RUN);
++		if (ret2 == LZMA_STREAM_END)
++			lzma->streamend = true;
++		else if (ret2 != LZMA_OK)
++			return erofs_iostream_lzma_error(ret2);
++		more = ret2 == LZMA_OK;
++	}
++	return len - lzma->strm.avail_out;
++}
+ #endif
+ 
+ #if defined(HAVE_ZLIB)
+@@ -198,27 +241,29 @@ static int erofs_iostream_zlib_input(struct erofs_iostream_zlib *gz,
+ }
+ 
+ /*
+- * Decode until the buffer holds @want bytes or the input ends: 0 or -errno.
++ * Decode into @dst until it holds @min bytes or the input ends, and at most
++ * @len bytes: the count, or -errno; *@eof is set where the stream ends.
+  * More input is read only when no more output can be made without it.  As
+  * gzread() does, a member may follow another, and input that does not
+  * start with one is read as it is.  Where a member ends and more is
+  * needed, the input must end or go on with another member; and once the
+  * archive has ended (last), nothing after its member is read.
+  */
+-static int erofs_iostream_gunzip(struct erofs_iostream *ios,
+-				 unsigned int want)
++static ssize_t erofs_iostream_gunzip(struct erofs_iostream *ios, u8 *dst,
++				     size_t min, size_t len, bool *eof)
+ {
+ 	struct erofs_iostream_zlib *gz = ios->handler;
+ 	z_stream *strm = &gz->strm;
+-	unsigned int n;
++	size_t got = 0, n;
+ 	int ret;
+ 
+-	while (ios->tail < want) {
++	while (got < min) {
+ 		if (gz->state == EROFS_GZ_MEMBER) {
+-			strm->next_out = (u8 *)ios->buffer + ios->tail;
+-			strm->avail_out = ios->bufsize - ios->tail;
++			n = min_t(size_t, len - got, UINT_MAX);
++			strm->next_out = dst + got;
++			strm->avail_out = n;
+ 			ret = inflate(strm, Z_NO_FLUSH);
+-			ios->tail = ios->bufsize - strm->avail_out;
++			got += n - strm->avail_out;
+ 			if (ret == Z_STREAM_END) {
+ 				gz->state = EROFS_GZ_END;
+ 			} else if (ret == Z_BUF_ERROR && !gz->inend) {
+@@ -237,7 +282,7 @@ static int erofs_iostream_gunzip(struct erofs_iostream *ios,
+ 			continue;
+ 		}
+ 		if (gz->last) {
+-			ios->feof = true;
++			*eof = true;
+ 			break;
+ 		}
+ 		if (gz->state != EROFS_GZ_RAW) {
+@@ -259,7 +304,7 @@ static int erofs_iostream_gunzip(struct erofs_iostream *ios,
+ 				return -EIO;
+ 			}
+ 			if (gz->state == EROFS_GZ_END) {
+-				ios->feof = true;
++				*eof = true;
+ 				break;
+ 			}
+ 			/* an empty input, which gzip -d rejects too */
+@@ -272,18 +317,17 @@ static int erofs_iostream_gunzip(struct erofs_iostream *ios,
+ 			if (ret)
+ 				return ret;
+ 			if (!strm->avail_in) {
+-				ios->feof = true;
++				*eof = true;
+ 				break;
+ 			}
+ 		}
+-		n = min_t(unsigned int, strm->avail_in,
+-			  ios->bufsize - ios->tail);
+-		memcpy(ios->buffer + ios->tail, strm->next_in, n);
++		n = min_t(size_t, strm->avail_in, len - got);
++		memcpy(dst + got, strm->next_in, n);
+ 		strm->next_in += n;
+ 		strm->avail_in -= n;
+-		ios->tail += n;
++		got += n;
+ 	}
+-	return 0;
++	return got;
+ eof:
+ 	erofs_err("failed to decompress gzip input: unexpected end of file");
+ 	return -EIO;
+@@ -404,6 +448,79 @@ int erofs_iostream_open(struct erofs_iostream *ios, int fd, int decoder)
+ 	return 0;
+ }
+ 
++/*
++ * Tee @len decoded bytes to the dump file: 0 or -errno.  A write() that
++ * makes no progress is -EIO, since errno says nothing then.
++ */
++static int erofs_iostream_dump(struct erofs_iostream *ios,
++			       const void *buf, size_t len)
++{
++	const u8 *p = buf;
++	int err;
++
++	while (len) {
++		ssize_t n = write(ios->dumpfd, p, len);
++
++		if (n < 0 && errno == EINTR)
++			continue;
++		if (n <= 0) {
++			err = n < 0 ? -errno : -EIO;
++			goto err_out;
++		}
++		p += n;
++		len -= n;
++	}
++	return 0;
++err_out:
++	erofs_err("failed to dump %zu bytes of the raw stream: %s",
++		  len, erofs_strerror(err));
++	return err;
++}
++
++/*
++ * Decode a plain, gzip or xz stream into @dst until it holds @min bytes or
++ * the stream ends, and at most @len bytes (@min <= @len), as a buffered
++ * reader refills: input that is not needed is never waited for.  Tee what
++ * was decoded to the dump file.  Returns the count, fewer than @min only
++ * where the stream ended (ios->feof is then set), or -errno; an error
++ * return never sets ios->feof.
++ */
++static ssize_t erofs_iostream_decode(struct erofs_iostream *ios, void *dst,
++				     size_t min, size_t len)
++{
++	bool eof = false;
++	ssize_t ret;
++	int err;
++
++	DBG_BUGON(min > len || ios->feof);
++	if (ios->decoder == EROFS_IOS_DECODER_GZIP) {
++#if defined(HAVE_ZLIB)
++		ret = erofs_iostream_gunzip(ios, dst, min, len, &eof);
++#else
++		return -EOPNOTSUPP;
++#endif
++	} else if (ios->decoder == EROFS_IOS_DECODER_LIBLZMA) {
++#ifdef HAVE_LIBLZMA
++		ret = erofs_iostream_unxz(ios, dst, min, len, &eof);
++#else
++		return -EOPNOTSUPP;
++#endif
++	} else {
++		ret = erofs_io_read_atleast(&ios->vf, dst, min, len);
++		/* fewer bytes than asked for only at the end */
++		eof = ret >= 0 && (size_t)ret < min;
++	}
++	if (ret < 0)
++		return ret;
++	if (__erofs_unlikely(ios->dumpfd >= 0) && ret) {
++		err = erofs_iostream_dump(ios, dst, ret);
++		if (err)
++			return err;
++	}
++	ios->feof = eof;
++	return ret;
++}
++
+ int erofs_iostream_read(struct erofs_iostream *ios, void **buf, u64 bytes)
+ {
+ 	unsigned int rabytes = ios->tail - ios->head;
+@@ -422,86 +539,31 @@ int erofs_iostream_read(struct erofs_iostream *ios, void **buf, u64 bytes)
+ 	}
+ 
+ 	if (!ios->feof) {
+-		if (ios->decoder == EROFS_IOS_DECODER_GZIP) {
+-#if defined(HAVE_ZLIB)
+-			ret = erofs_iostream_gunzip(ios,
+-					min_t(u64, bytes, ios->bufsize));
+-			if (ret)
+-				return ret;
+-			ret = ios->tail - rabytes;
+-#else
+-			return -EOPNOTSUPP;
+-#endif
+-		} else if (ios->decoder == EROFS_IOS_DECODER_LIBLZMA) {
+-#ifdef HAVE_LIBLZMA
+-			struct erofs_iostream_liblzma *lzma = ios->lzma;
+-			bool more = false;
+-			lzma_ret ret2;
+-
+-			lzma->strm.next_out = (u8 *)ios->buffer + rabytes;
+-			lzma->strm.avail_out = ios->bufsize - rabytes;
+-			/*
+-			 * decode until the buffer holds @bytes (or is full) or
+-			 * the input ends; one call may give less, and input is
+-			 * read only once lzma_code() has used up what it has
+-			 */
+-			while (lzma->strm.avail_out &&
+-			       ios->bufsize - lzma->strm.avail_out < bytes) {
+-				if (more) {
+-					ret = erofs_iostream_lzma_input(lzma);
+-					if (ret)
+-						return ret;
+-				}
+-				if (lzma->streamend) {
+-					ret = lzma->last ? 0 :
+-						erofs_iostream_lzma_next(lzma);
+-					if (ret < 0)
+-						return ret;
+-					if (!ret) {
+-						ios->feof = true;
+-						break;
+-					}
+-					lzma->streamend = false;
+-				}
+-				ret2 = lzma_code(&lzma->strm, lzma->inend ?
+-						 LZMA_FINISH : LZMA_RUN);
+-				if (ret2 == LZMA_STREAM_END)
+-					lzma->streamend = true;
+-				else if (ret2 != LZMA_OK)
+-					return erofs_iostream_lzma_error(ret2);
+-				more = ret2 == LZMA_OK;
+-			}
+-			ret = ios->bufsize - rabytes - lzma->strm.avail_out;
+-			ios->tail += ret;
+-#else
+-			return -EOPNOTSUPP;
+-#endif
+-		} else if (ios->decoder == EROFS_IOS_DECODER_GZRAN) {
++		if (ios->decoder == EROFS_IOS_DECODER_GZRAN) {
+ 			ret = erofs_gzran_builder_read(ios->gb, ios->buffer + rabytes);
+ 			if (ret < 0)
+ 				return ret;
+-			ios->tail += ret;
+-			DBG_BUGON(ios->tail > ios->bufsize);
++			DBG_BUGON(rabytes + ret > ios->bufsize);
++			if (__erofs_unlikely(ios->dumpfd >= 0) && ret) {
++				int err = erofs_iostream_dump(ios,
++						ios->buffer + rabytes, ret);
++
++				if (err)
++					return err;
++			}
+ 			if (!ret)
+ 				ios->feof = true;
+ 		} else {
+ 			unsigned int want = min_t(u64, bytes, ios->bufsize);
+ 
+ 			/* at least what is asked for, at most the buffer */
+-			ret = erofs_io_read_atleast(&ios->vf,
+-					ios->buffer + rabytes, want - rabytes,
+-					ios->bufsize - rabytes);
++			ret = erofs_iostream_decode(ios, ios->buffer + rabytes,
++						    want - rabytes,
++						    ios->bufsize - rabytes);
+ 			if (ret < 0)
+ 				return ret;
+-			ios->tail += ret;
+-			/* fewer bytes than asked for only at the end */
+-			if (ios->tail < want)
+-				ios->feof = true;
+ 		}
+-		if (__erofs_unlikely(ios->dumpfd >= 0))
+-			if (write(ios->dumpfd, ios->buffer + rabytes, ret) < ret)
+-				erofs_err("failed to dump %d bytes of the raw stream: %s",
+-					  ret, erofs_strerror(-errno));
++		ios->tail += ret;
+ 	}
+ 	*buf = ios->buffer;
+ 	ret = min_t(int, ios->tail, min_t(u64, bytes, INT_MAX));
+@@ -528,6 +590,44 @@ int erofs_iostream_bread(struct erofs_iostream *ios, void *buf, u64 bytes)
+ 	return bytes - rem;
+ }
+ 
++int erofs_iostream_read_to(struct erofs_iostream *ios, void *dst, u64 bytes)
++{
++	unsigned int rabytes = ios->tail - ios->head;
++	u8 *out = dst;
++
++	if (ios->decoder == EROFS_IOS_DECODER_GZRAN)
++		return -EOPNOTSUPP;
++
++	if (rabytes) {
++		rabytes = min_t(u64, rabytes, bytes);
++		memcpy(out, ios->buffer + ios->head, rabytes);
++		ios->head += rabytes;
++		out += rabytes;
++		bytes -= rabytes;
++	}
++	if (!bytes)
++		return 0;
++	/* the buffer is empty now */
++	ios->head = ios->tail = 0;
++	while (bytes) {
++		size_t len = min_t(u64, bytes, SIZE_MAX >> 1);
++		ssize_t ret;
++
++		if (ios->feof) {
++			erofs_err("the stream ended %llu bytes early",
++				  (unsigned long long)bytes);
++			return -EIO;
++		}
++		/* all of @len, and not a byte more: nothing else is needed */
++		ret = erofs_iostream_decode(ios, out, len, len);
++		if (ret < 0)
++			return ret;
++		out += ret;
++		bytes -= ret;
++	}
++	return 0;
++}
++
+ /* skip @sz bytes: 0, -EIO if the stream ends first, or another -errno */
+ int erofs_iostream_lskip(struct erofs_iostream *ios, u64 sz)
+ {
+-- 
+2.43.0
+
