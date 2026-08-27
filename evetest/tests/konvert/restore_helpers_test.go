@@ -347,23 +347,11 @@ exit $rc`, backupScriptPath, script, backupScriptPath, backupScriptPath)
 // controller can simply be told everything again, which proves nothing about
 // what it recovered on its own. Done with a firewall rule rather than by
 // stopping the controller, so only this device is affected and the harness
-// keeps working.
-//
-// The network model is deep-copied first: the models are package-level values
-// shared with every other test in the process.
+// keeps working (netmodels.WithoutController, on a copy of baseModel).
 func isolateFromController(baseModel *api.NetworkModel) {
-	isolated := proto.CloneOf(baseModel)
-	if isolated.Firewall == nil {
-		isolated.Firewall = &api.Firewall{}
-	}
-	isolated.Firewall.Rules = append(isolated.Firewall.Rules, &api.FwRule{
-		SrcSubnet: "0.0.0.0/0",
-		DstSubnet: evetest.GetControllerIPv4().String() + "/32",
-		Action:    api.FwAction_FW_DROP,
-	})
 	evetest.Logger().Infof("cutting the device off from the controller at %s",
 		evetest.GetControllerIPv4())
-	evetest.UpdateNetworkModel(isolated)
+	evetest.UpdateNetworkModel(netmodels.WithoutController(baseModel))
 }
 
 // restoreControllerAccess puts the network back the way it was and waits for the

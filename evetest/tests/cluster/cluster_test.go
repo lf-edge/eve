@@ -252,6 +252,11 @@ func TestSingleNodeCluster(test *testing.T) {
 		"curl -sS http://http-server.test/helloworld", sshTimeout, 0)
 	t.Expect(err).ToNot(HaveOccurred())
 	t.Expect(output).To(ContainSubstring("Hello world!"))
+
+	// EVE ships every image a fresh node runs: kubelet pulls nothing.
+	pulls, err := device.ImagePullsSince(time.Time{})
+	t.Expect(err).ToNot(HaveOccurred())
+	t.Expect(pulls).To(BeEmpty(), "kubelet pulled images on a fresh install")
 }
 
 // TestThreeNodesCluster verifies that three EVE-K devices, each with a
