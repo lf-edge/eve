@@ -39,11 +39,16 @@ const (
 	// committed as; set for parity with containerd's own unpacker.
 	snapshotRefLabel = "containerd.io/snapshot.ref"
 
+	// gcSnapshotLabelPrefix plus a snapshotter name labels a content blob
+	// with the snapshot it keeps reachable. containerd's own unpack sets
+	// one per snapshotter on the image's config blob.
+	gcSnapshotLabelPrefix = "containerd.io/gc.ref.snapshot."
+
 	// gcSnapshotRefLabel, set on an image's MANIFEST blob, is how
 	// containerd's GC reaches the snapshots belonging to that image
 	// (v2.1 core/metadata/gc.go follows this prefix). Without it the
 	// snapshots placed here are unreferenced and get reaped.
-	gcSnapshotRefLabel = "containerd.io/gc.ref.snapshot." + erofsSnapshotter
+	gcSnapshotRefLabel = gcSnapshotLabelPrefix + erofsSnapshotter
 )
 
 // placeLayers makes an image's layers available as erofs snapshots

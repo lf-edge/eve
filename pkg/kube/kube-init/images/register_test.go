@@ -8,9 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	ctrdimages "github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/errdefs"
@@ -66,7 +69,8 @@ func TestGcRefLabelsExcludesTheManifestItself(t *testing.T) {
 // filters; Update replaces target and labels, as containerd does when no
 // fieldpaths are given.
 type fakeImageStore struct {
-	images map[string]ctrdimages.Image
+	images      map[string]ctrdimages.Image
+	syncDeletes int
 }
 
 func newFakeImageStore() *fakeImageStore {
@@ -105,7 +109,16 @@ func (f *fakeImageStore) Update(_ context.Context, img ctrdimages.Image, _ ...st
 	return img, nil
 }
 
-func (f *fakeImageStore) Delete(_ context.Context, name string, _ ...ctrdimages.DeleteOpt) error {
+func (f *fakeImageStore) Delete(ctx context.Context, name string, opts ...ctrdimages.DeleteOpt) error {
+	var do ctrdimages.DeleteOptions
+	for _, o := range opts {
+		if err := o(ctx, &do); err != nil {
+			return err
+		}
+	}
+	if do.Synchronous {
+		f.syncDeletes++
+	}
 	if _, ok := f.images[name]; !ok {
 		return errdefs.ErrNotFound
 	}
@@ -210,5 +223,25 @@ func TestRemoveStalePayloadRecordsContinuesPastErrors(t *testing.T) {
 	}
 	if _, ok := fs.images["b"]; !ok || len(fs.images) != 1 {
 		t.Errorf("left %v, want only b", slices.Collect(maps.Keys(fs.images)))
+	}
+}
+
+// Registration probes containerd the same way as the migration, and gives
+// up the same way.
+func TestRegisterLayoutUnreachableContainerd(t *testing.T) {
+	list := filepath.Join(t.TempDir(), "upstream-images.list")
+	if err := os.WriteFile(list, []byte("docker.io/library/alpine:3.21@sha256:"+
+		"56fa17d2a7e7f168a043a2712e63aed1f8543aeafdcee47c58dcffe38ed51099\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for kind, socket := range unreachableSockets(t) {
+		t.Run(kind, func(t *testing.T) {
+			err := returnsWithin(t, 10*time.Second, func() error {
+				return registerLayout(context.Background(), socket, "testdata/layout", list)
+			})
+			if err == nil || !strings.Contains(err.Error(), "containerd not reachable") {
+				t.Errorf("err = %v, want containerd not reachable", err)
+			}
+		})
 	}
 }

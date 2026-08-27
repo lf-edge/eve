@@ -14,8 +14,17 @@
 //
 // Happy path (first boot):
 //
-//	INIT → INSTALLING → STARTING_CTRD → CONFIGURING → STARTING_K3S
-//	     → IMPORTING → WAIT_K3S_READY → DEPLOYING → RUNNING
+//	INIT → INSTALLING → STARTING_CTRD → WAITING_COMMIT → CONFIGURING
+//	     → IMPORTING → STARTING_K3S → WAIT_K3S_READY → DEPLOYING → RUNNING
+//
+// WAITING_COMMIT holds the bring-up while an overlayfs snapshot is left
+// and the running partition is not committed: on the first boot after an
+// upgrade from a release that unpacked its images into overlayfs.
+// IMPORTING moves those images into EROFS, and until the commit EVE can
+// still fall back to that release, which must find them as it left them;
+// IMPORTING checks again and goes back to WAITING_COMMIT. Every other boot
+// passes straight through. The witness, which has no containerd, goes
+// from INSTALLING to CONFIGURING and never waits.
 //
 // Lifecycle branches:
 //
@@ -70,6 +79,7 @@ import (
 	"github.com/lf-edge/eve/pkg/kube/kube-init/update"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/witness"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/witnessstatus"
+	"github.com/lf-edge/eve/pkg/kube/kube-init/zbootstatus"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 )
 
@@ -89,9 +99,10 @@ const (
 	EvPrereqsDone                      // prereqs.RunAll finished
 	EvInstallDone                      // k3s.EnsureInstalled finished
 	EvContainerdReady                  // containerd socket appeared
+	EvCommitWaitDone                   // update committed, or nothing waits for it
 	EvConfigureDone                    // k3s.Configure + CNI staging finished
 	EvK3sStarted                       // kubeconfig appeared after k3s fork
-	EvImagesDone                       // images.ImportAll finished
+	EvImagesDone                       // images.Prepare finished
 	EvK3sReady                         // k3s node reports Ready
 	EvDeployDone                       // components.DeployAll finished
 	EvSnapshotDone                     // /var/lib snapshot + markers written
@@ -130,6 +141,8 @@ func (e EventType) String() string {
 		return "EvInstallDone"
 	case EvContainerdReady:
 		return "EvContainerdReady"
+	case EvCommitWaitDone:
+		return "EvCommitWaitDone"
 	case EvConfigureDone:
 		return "EvConfigureDone"
 	case EvK3sStarted:
@@ -223,6 +236,7 @@ const (
 	StateInit              State = iota // run system prerequisites
 	StateInstalling                     // download / unpack k3s
 	StateStartingCtrd                   // start user containerd, wait for socket
+	StateWaitingCommit                  // hold an overlayfs upgrade until the commit
 	StateConfiguring                    // write k3s config drop-ins
 	StateStartingK3s                    // launch k3s, wait for kubeconfig
 	StateImporting                      // import container images
@@ -249,6 +263,8 @@ func (s State) String() string {
 		return "INSTALLING"
 	case StateStartingCtrd:
 		return "STARTING_CTRD"
+	case StateWaitingCommit:
+		return "WAITING_COMMIT"
 	case StateConfiguring:
 		return "CONFIGURING"
 	case StateStartingK3s:
@@ -280,7 +296,7 @@ func (s State) String() string {
 }
 
 // ===========================================================================
-// Phase — controls what follows STARTING_K3S
+// Phase — controls what follows WAIT_K3S_READY
 // ===========================================================================
 
 // Phase tracks which post-start sequence to follow.
@@ -288,8 +304,9 @@ type Phase int
 
 // Phase values picked by INIT (from the persisted "initialized"
 // marker) and by transitions that need a recycle (cluster mode
-// flip, full-recycle restart). The handleStartingK3s switch
-// dispatches on this to route post-STARTING_K3S work.
+// flip, full-recycle restart). handleWaitK3sReady dispatches on
+// this: a first boot goes on to DEPLOYING, the others straight
+// to RUNNING.
 const (
 	PhaseFirstBoot Phase = iota // full deploy sequence (fresh device)
 	PhaseSteady                 // post-first-boot bring-up; skip DEPLOYING
@@ -548,6 +565,25 @@ type daemon struct {
 	// d.enterState; tests replace it with a no-op to isolate the
 	// transition graph from real work.
 	enterStateFn func(context.Context)
+
+	// containerdRunning reports whether the user containerd process is
+	// running. Defaults to prereqs.ContainerdRunning; tests replace it.
+	containerdRunning func() bool
+
+	// overlayfsLeft reports whether an overlayfs snapshot is left, for
+	// holdForCommit. Defaults to images.OverlayfsSnapshotsLeft on the
+	// user containerd; tests replace it.
+	overlayfsLeft func(context.Context) (bool, error)
+
+	// containerdExited reports whether the user containerd kube-init
+	// recorded is gone. Defaults to prereqs.ContainerdExited; tests
+	// replace it.
+	containerdExited func() bool
+
+	// prepareImages is IMPORTING's work, told whether the running
+	// partition is committed: the migration runs only then. Defaults to
+	// images.Prepare; tests replace it.
+	prepareImages func(ctx context.Context, committed bool) error
 }
 
 // ===========================================================================
@@ -620,6 +656,11 @@ func main() {
 	if !role.IsWitness() {
 		if err := kcus.Register(psMgr); err != nil {
 			log.Fatalf("register KubeClusterUpdateStatus subscription: %v", err)
+		}
+		// WAITING_COMMIT holds an upgrade from an overlayfs release
+		// until the running partition is committed.
+		if err := zbootstatus.Register(psMgr); err != nil {
+			log.Fatalf("register ZbootStatus subscription: %v", err)
 		}
 	}
 	if err := encconfig.Register(psMgr); err != nil {
@@ -698,6 +739,14 @@ func main() {
 	// case. Default to first-boot until then.
 
 	d.enterStateFn = d.enterState
+	d.containerdRunning = prereqs.ContainerdRunning
+	d.containerdExited = prereqs.ContainerdExited
+	d.prepareImages = func(ctx context.Context, committed bool) error {
+		return images.Prepare(ctx, d.eveRelease, d.installKubevirt, committed)
+	}
+	d.overlayfsLeft = func(ctx context.Context) (bool, error) {
+		return images.OverlayfsSnapshotsLeft(ctx, state.ContainerdSocket)
+	}
 	d.run(ctx)
 }
 
@@ -727,6 +776,10 @@ func (d *daemon) run(ctx context.Context) {
 		// limit, and every change in the ready count is proof the node
 		// is converging rather than wedged.
 		k3s.OnProgress = monitor.NoteJoinProgress
+		// The same for the image migration in IMPORTING, which converts
+		// every image of an overlayfs release and can outlast the limit
+		// too.
+		images.OnProgress = monitor.NoteJoinProgress
 
 		// Cluster-config edges are watched for the daemon's whole life,
 		// not just in RUNNING — a node that is not Ready still has to
@@ -828,6 +881,8 @@ func (d *daemon) handleEvent(ctx context.Context, ev Event) {
 		d.handleInstalling(ctx, ev)
 	case StateStartingCtrd:
 		d.handleStartingCtrd(ctx, ev)
+	case StateWaitingCommit:
+		d.handleWaitingCommit(ctx, ev)
 	case StateConfiguring:
 		d.handleConfiguring(ctx, ev)
 	case StateStartingK3s:
@@ -907,12 +962,39 @@ func (d *daemon) handleInstalling(ctx context.Context, ev Event) {
 func (d *daemon) handleStartingCtrd(ctx context.Context, ev Event) {
 	switch ev.Type {
 	case EvContainerdReady:
-		d.transition(ctx, StateConfiguring, "containerd-ready")
+		d.transition(ctx, StateWaitingCommit, "containerd-ready")
 	case EvError:
 		d.lastError = ev.Err
 		log.Printf("STARTING_CTRD error: %v — retrying in %v", ev.Err, errorRetryDelay)
 		d.retryCurrentState(ctx)
 	case EvSocketRestart, EvSIGHUP:
+		d.queueRestart(restartForEvent(ev.Type))
+	}
+}
+
+func (d *daemon) handleWaitingCommit(ctx context.Context, ev Event) {
+	switch ev.Type {
+	case EvCommitWaitDone:
+		d.transition(ctx, StateConfiguring, "commit-wait-done")
+
+	case EvError:
+		// The worker returns an error only with the user containerd gone:
+		// it could not read whether overlayfs snapshots are left, or the
+		// containerd exited during the hold. It holds through any other
+		// failure. Only STARTING_CTRD starts containerd before RUNNING,
+		// and it leads back here.
+		d.lastError = ev.Err
+		if !d.containerdRunning() {
+			log.Printf("WAITING_COMMIT error: %v — user containerd is not running, starting it", ev.Err)
+			d.transition(ctx, StateStartingCtrd, "containerd-not-running")
+			return
+		}
+		d.logRetryOnce("WAITING_COMMIT", ev.Err)
+		d.retryCurrentState(ctx)
+
+	case EvSocketRestart, EvSIGHUP, EvConfigChange, EvClusterRecycle,
+		EvSingleToCluster:
+		// The wait can last the update test window: keep what arrives.
 		d.queueRestart(restartForEvent(ev.Type))
 	}
 }
@@ -933,7 +1015,13 @@ func (d *daemon) handleConfiguring(ctx context.Context, ev Event) {
 		d.retryCurrentState(ctx)
 
 	case EvConfigureDone:
-		d.transition(ctx, StateStartingK3s, "configure-done")
+		if role.IsWitness() {
+			// No IMPORTING: with --disable-agent there is no kubelet
+			// to use the images.
+			d.transition(ctx, StateStartingK3s, "configure-done")
+			return
+		}
+		d.transition(ctx, StateImporting, "configure-done")
 
 	case EvSocketRestart, EvSIGHUP:
 		d.queueRestart(restartForEvent(ev.Type))
@@ -946,10 +1034,10 @@ func (d *daemon) handleStartingK3s(ctx context.Context, ev Event) {
 		d.k3sStartedAt = time.Now()
 		d.lastError = nil
 		if role.IsWitness() {
-			// Skips IMPORTING (no images) and DEPLOYING/SNAPSHOT (no
-			// components), but still goes via WAIT_K3S_READY: a
-			// witness whose k3s is up but has not joined contributes
-			// no vote, and k3s stays running when a join fails.
+			// Skips DEPLOYING/SNAPSHOT (no components), but still
+			// goes via WAIT_K3S_READY: a witness whose k3s is up but
+			// has not joined contributes no vote, and k3s stays
+			// running when a join fails.
 			witnessstatus.SetState(types.WitnessEtcdStateJoining, d.witnessIP)
 			d.transition(ctx, StateWaitK3sReady, "k3s-started")
 			return
@@ -959,33 +1047,8 @@ func (d *daemon) handleStartingK3s(ctx context.Context, ev Event) {
 		// kubeconfig file appeared — k3s writes it before the
 		// API listener is up. Going via WaitK3sReady forces a
 		// real round-trip before enterRunning spawns goroutines
-		// that will call kubectl. The wait against a healthy k3s
-		// returns nearly instantly, so the extra state is cheap.
-		//
-		// Every phase also goes via StateImporting, PhaseSteady
-		// included. ImportAll is per-EVE-release work: it builds the
-		// external-boot-image for the running release, which pillar
-		// references as :latest with imagePullPolicy Never. The
-		// initialization markers are restored from /persist and so
-		// survive an EVE upgrade, making PhaseSteady the phase on the
-		// first boot of a *new* release — a steady boot that skips the
-		// import leaves :latest on the prior release's image, and no
-		// container app can start. Cheap on a repeat: WriteBlob
-		// short-circuits on digests already recorded, snapshot placement
-		// is skipped by a Stat, and the boot image is built once per
-		// release.
-		switch d.phase {
-		case PhaseFirstBoot:
-			d.transition(ctx, StateImporting, "k3s-started/first-boot")
-		case PhaseSteady:
-			d.transition(ctx, StateImporting, "k3s-started/restart")
-		case PhaseRecycle:
-			d.transition(ctx, StateImporting, "k3s-started/recycle")
-		default:
-			log.Printf("BUG: unknown phase %s in STARTING_K3S — routing to WaitK3sReady",
-				d.phase)
-			d.transition(ctx, StateWaitK3sReady, "k3s-started/unknown-phase")
-		}
+		// that will call kubectl.
+		d.transition(ctx, StateWaitK3sReady, "k3s-started")
 
 	case EvK3sExited:
 		d.lastError = ev.Err
@@ -1008,16 +1071,22 @@ func (d *daemon) handleStartingK3s(ctx context.Context, ev Event) {
 func (d *daemon) handleImporting(ctx context.Context, ev Event) {
 	switch ev.Type {
 	case EvImagesDone:
-		d.transition(ctx, StateWaitK3sReady, "images-done")
-
-	case EvK3sExited:
-		d.lastError = ev.Err
-		log.Printf("k3s died during image import: %v", ev.Err)
-		d.computeBackoff()
-		d.transition(ctx, StateBackoff, "k3s-exited-during-import")
+		d.transition(ctx, StateStartingK3s, "images-done")
 
 	case EvError:
+		if errors.Is(ev.Err, errHoldForCommit) {
+			log.Printf("IMPORTING: %v — back to WAITING_COMMIT", ev.Err)
+			d.transition(ctx, StateWaitingCommit, "hold-for-commit")
+			return
+		}
 		d.lastError = ev.Err
+		// Only STARTING_CTRD starts the user containerd before RUNNING,
+		// so a retry here would fail on a dead one forever.
+		if !d.containerdRunning() {
+			log.Printf("IMPORTING error: %v — user containerd is not running, starting it", ev.Err)
+			d.transition(ctx, StateStartingCtrd, "containerd-not-running")
+			return
+		}
 		log.Printf("IMPORTING error: %v — retrying in %v", ev.Err, errorRetryDelay)
 		d.retryCurrentState(ctx)
 
@@ -1557,9 +1626,9 @@ func (d *daemon) transition(ctx context.Context, newState State, reason string) 
 // keep the watchdog fed.
 func joinStageRank(s State) int {
 	switch s {
-	case StateStartingK3s:
-		return 1
 	case StateImporting:
+		return 1
+	case StateStartingK3s:
 		return 2
 	case StateWaitK3sReady:
 		return 3
@@ -1619,6 +1688,9 @@ func (d *daemon) enterState(ctx context.Context) {
 			return prereqs.StartContainerd(workCtx)
 		}, EvContainerdReady)
 
+	case StateWaitingCommit:
+		d.startAsync(ctx, d.workWaitCommit, EvCommitWaitDone)
+
 	case StateConfiguring:
 		d.startAsync(ctx, d.workConfigure, EvConfigureDone)
 
@@ -1627,7 +1699,10 @@ func (d *daemon) enterState(ctx context.Context) {
 
 	case StateImporting:
 		d.startAsync(ctx, func(workCtx context.Context) error {
-			return images.ImportAll(workCtx, d.eveRelease, d.installKubevirt)
+			if err := d.importHold(workCtx); err != nil {
+				return err
+			}
+			return d.prepareImages(workCtx, zbootstatus.CurrentPartitionCommitted())
 		}, EvImagesDone)
 
 	case StateWaitK3sReady:
@@ -1804,6 +1879,123 @@ func (d *daemon) workInstall(workCtx context.Context) error {
 	// what this publishes.
 	if err := k3s.PublishSharedBinary(); err != nil {
 		log.Printf("WARNING: publish k3s for the witness: %v", err)
+	}
+	return nil
+}
+
+// errHoldForCommit is IMPORTING's way back to WAITING_COMMIT: it found
+// the running partition uncommitted with overlayfs snapshots left.
+var errHoldForCommit = errors.New("overlayfs snapshots are left and the update is not committed")
+
+// holdContainerdCheck is how often a hold for the update commit checks
+// that the user containerd is still there. A variable so tests can
+// shorten it.
+var holdContainerdCheck = 5 * time.Second
+
+// holdForCommit is the one predicate for holding the bring-up until the
+// update is committed: the running partition is not committed and an
+// overlayfs snapshot is left in k8s.io or eve-user-apps. Only a release
+// that unpacked its images into overlayfs leaves one, and until the
+// commit EVE can fall back to that release, after a failed update test or
+// any reboot; it must find what it left on /persist as it left it.
+//
+// Records without an overlayfs snapshot (an image whose conversion
+// failed, an unpinned app image, records EVE-kvm left in eve-user-apps) do
+// not hold: an earlier migration leaves them, and they would hold every
+// later upgrade for the whole test window. A committed partition is not
+// even read. An answer that cannot be read holds, with its error.
+func (d *daemon) holdForCommit(ctx context.Context) (bool, error) {
+	if zbootstatus.CurrentPartitionCommitted() {
+		return false, nil
+	}
+	left, err := d.overlayfsLeft(ctx)
+	if err != nil {
+		return true, err
+	}
+	return left, nil
+}
+
+// workWaitCommit holds the bring-up while holdForCommit says so: nothing
+// after this state runs before the commit. CONFIGURING copies CNI plugins
+// onto /var/lib, IMPORTING re-points the payload's image names (and, once
+// committed, migrates), and k3s writes its datastore and starts pods.
+//
+// An EROFS-to-EROFS upgrade, a fresh install and an ordinary reboot pass
+// straight through. The hold ends on the ZbootStatus change that reports
+// the commit. Meanwhile monitor.HoldForCommit keeps the join watchdog
+// from rebooting, since a reboot now is a fallback. And if the user
+// containerd exits, the hold ends with an error, so WAITING_COMMIT goes
+// through STARTING_CTRD and back: pillar's baseosmgr waits for that
+// containerd's socket before it handles the commit, so without one the
+// commit never comes.
+func (d *daemon) workWaitCommit(workCtx context.Context) error {
+	// Before the first read, so that a commit landing after it still
+	// wakes the wait.
+	changed, cancel := zbootstatus.Subscribe()
+	defer cancel()
+	hold, err := d.holdForCommit(workCtx)
+	if err != nil && !d.containerdRunning() {
+		return fmt.Errorf("check for overlayfs snapshots: %w", err)
+	}
+	if !hold {
+		return nil
+	}
+	// The read can take servingTimeout: the commit may have come, or the
+	// state been left, meanwhile.
+	if err := workCtx.Err(); err != nil {
+		return err
+	}
+	if zbootstatus.CurrentPartitionCommitted() {
+		return nil
+	}
+
+	part := "the running partition (no ZbootStatus yet)"
+	if st, ok := zbootstatus.Current(); ok {
+		part = fmt.Sprintf("partition %s (%s)", st.PartitionLabel, st.PartitionState)
+	}
+	if err != nil {
+		log.Printf("WAITING_COMMIT: unknown whether overlayfs snapshots are left (%v); "+
+			"holding until %s is committed", err, part)
+	} else {
+		log.Printf("WAITING_COMMIT: overlayfs snapshots of the previous release are left; "+
+			"holding until %s is committed", part)
+	}
+	release := monitor.HoldForCommit()
+	defer release()
+	start := time.Now()
+	tick := time.NewTicker(holdContainerdCheck)
+	defer tick.Stop()
+	for !zbootstatus.CurrentPartitionCommitted() {
+		select {
+		case <-workCtx.Done():
+			return workCtx.Err()
+		case <-changed:
+		case <-tick.C:
+			if d.containerdExited() {
+				return errors.New("the user containerd exited while holding for the update commit")
+			}
+		}
+	}
+	st, _ := zbootstatus.Current()
+	log.Printf("WAITING_COMMIT: partition %s committed after %s; moving the images",
+		st.PartitionLabel, time.Since(start).Round(time.Second))
+	return nil
+}
+
+// importHold re-checks holdForCommit before IMPORTING changes anything,
+// as defence in depth: an uncommitted partition with overlayfs snapshots
+// left goes back to WAITING_COMMIT, by errHoldForCommit. An answer that
+// cannot be read with the user containerd gone is returned as is, for
+// IMPORTING's restart of it.
+func (d *daemon) importHold(ctx context.Context) error {
+	hold, err := d.holdForCommit(ctx)
+	switch {
+	case err != nil && !d.containerdRunning():
+		return fmt.Errorf("check for overlayfs snapshots: %w", err)
+	case err != nil:
+		return fmt.Errorf("%w (unknown: %v)", errHoldForCommit, err)
+	case hold:
+		return errHoldForCommit
 	}
 	return nil
 }
@@ -2832,7 +3024,7 @@ func (d *daemon) runHealthWorker(ctx context.Context, mon *monitor.Monitor, sup 
 
 	if mon != nil {
 		mon.RunHealthChecks(ctx)
-		mon.CheckContainerd()
+		mon.CheckContainerd(ctx)
 	}
 	if ctx.Err() != nil {
 		return

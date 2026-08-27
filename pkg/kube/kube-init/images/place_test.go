@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/containerd/containerd/v2/core/content"
@@ -32,6 +33,8 @@ type fakeSnapshotter struct {
 	// gives a bind mount for a parentless layer and an overlay otherwise.
 	failCommit   bool
 	commitExists bool
+	usage        map[string]int64 // key -> Usage().Size
+	removeErr    map[string]error // key -> what Remove returns instead
 }
 
 func newFakeSnapshotter(root string) *fakeSnapshotter {
@@ -54,8 +57,8 @@ func (f *fakeSnapshotter) Update(_ context.Context, info snapshots.Info, _ ...st
 	return info, nil
 }
 
-func (f *fakeSnapshotter) Usage(context.Context, string) (snapshots.Usage, error) {
-	return snapshots.Usage{}, nil
+func (f *fakeSnapshotter) Usage(_ context.Context, key string) (snapshots.Usage, error) {
+	return snapshots.Usage{Size: f.usage[key]}, nil
 }
 
 func (f *fakeSnapshotter) Mounts(context.Context, string) ([]mount.Mount, error) {
@@ -104,28 +107,80 @@ func (f *fakeSnapshotter) Commit(_ context.Context, name, key string, _ ...snaps
 	return nil
 }
 
+// Remove refuses a snapshot that is another's parent, as containerd does.
 func (f *fakeSnapshotter) Remove(_ context.Context, key string) error {
-	delete(f.prepared, key)
+	if err, ok := f.removeErr[key]; ok {
+		return err
+	}
+	for _, m := range []map[string]string{f.committed, f.prepared} {
+		for _, parent := range m {
+			if parent == key {
+				return fmt.Errorf("snapshot %s has a child: %w", key, errdefs.ErrFailedPrecondition)
+			}
+		}
+	}
+	if _, ok := f.committed[key]; ok {
+		delete(f.committed, key)
+		return nil
+	}
+	if _, ok := f.prepared[key]; ok {
+		delete(f.prepared, key)
+		return nil
+	}
+	return errdefs.ErrNotFound
+}
+
+func (f *fakeSnapshotter) Walk(ctx context.Context, fn snapshots.WalkFunc, _ ...string) error {
+	for name, parent := range f.committed {
+		if err := fn(ctx, snapshots.Info{Kind: snapshots.KindCommitted, Name: name, Parent: parent}); err != nil {
+			return err
+		}
+	}
+	for key, parent := range f.prepared {
+		if err := fn(ctx, snapshots.Info{Kind: snapshots.KindActive, Name: key, Parent: parent}); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
-func (f *fakeSnapshotter) Walk(context.Context, snapshots.WalkFunc, ...string) error { return nil }
-func (f *fakeSnapshotter) Close() error                                              { return nil }
-func (f *fakeSnapshotter) Cleanup(context.Context) error                             { return nil }
+func (f *fakeSnapshotter) Close() error                  { return nil }
+func (f *fakeSnapshotter) Cleanup(context.Context) error { return nil }
 
-// fakeContentStore captures only the label update placeLayers performs;
-// every other method of the interface is left to panic if ever called.
+// fakeContentStore keeps only blob labels; every other method of the
+// interface is left to panic if ever called.
 type fakeContentStore struct {
 	content.Store
 	labels map[digest.Digest]map[string]string
 }
 
-func (f *fakeContentStore) Update(_ context.Context, info content.Info, _ ...string) (content.Info, error) {
+// Update applies "labels.<key>" fieldpaths as containerd does: an empty or
+// absent value removes the label. Without fieldpaths it replaces them all.
+func (f *fakeContentStore) Update(_ context.Context, info content.Info, fieldpaths ...string) (content.Info, error) {
 	if f.labels == nil {
 		f.labels = map[digest.Digest]map[string]string{}
 	}
-	f.labels[info.Digest] = info.Labels
-	return info, nil
+	if len(fieldpaths) == 0 {
+		f.labels[info.Digest] = info.Labels
+		return info, nil
+	}
+	labels := f.labels[info.Digest]
+	if labels == nil {
+		labels = map[string]string{}
+		f.labels[info.Digest] = labels
+	}
+	for _, fp := range fieldpaths {
+		key, ok := strings.CutPrefix(fp, "labels.")
+		if !ok {
+			return content.Info{}, fmt.Errorf("fieldpath %q: %w", fp, errdefs.ErrInvalidArgument)
+		}
+		if v := info.Labels[key]; v != "" {
+			labels[key] = v
+		} else {
+			delete(labels, key)
+		}
+	}
+	return content.Info{Digest: info.Digest, Labels: labels}, nil
 }
 
 // writeLayout builds a layout holding one image with nLayers native erofs

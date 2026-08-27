@@ -86,12 +86,9 @@ func registerLayout(ctx context.Context, socket, layoutDir, listPath string) err
 	// Probe reachability once up front: a dead or not-yet-listening socket
 	// would otherwise fail every image's first RPC individually, producing
 	// a wall of per-image warnings instead of one clear setup error.
-	if serving, err := client.IsServing(ctx); err != nil || !serving {
+	if err := probeContainerd(ctx, client); err != nil {
 		_ = client.Close()
-		if err == nil {
-			err = fmt.Errorf("health check reports not serving")
-		}
-		return fmt.Errorf("containerd not reachable: %w", err)
+		return err
 	}
 	defer func() { _ = client.Close() }()
 
@@ -153,7 +150,7 @@ func registerLayout(ctx context.Context, socket, layoutDir, listPath string) err
 		// The layers are already erofs images inside the payload, so this
 		// only writes snapshot metadata and a symlink per layer -- see
 		// placeLayers. Best-effort: on any failure fall back to
-		// containerd's own unpack, which copies the blobs but works.
+		// unpackImage, which copies the blobs but works.
 		t0 := time.Now()
 		copied := false
 		if perr := placeLayers(ctx, sn, cs, layoutDir, img); perr != nil {
@@ -223,19 +220,6 @@ func registerLayout(ctx context.Context, socket, layoutDir, listPath string) err
 		"(%d needed a copying unpack), %d failed, stage-time %s, wall %s",
 		registered, staged, unpacked, failed, stageTotal.Round(time.Second),
 		time.Since(importStart).Round(time.Second))
-	return nil
-}
-
-// unpackImage falls back to containerd's own unpack, which copies the
-// layers into snapshots instead of pointing at them.
-func unpackImage(ctx context.Context, client *containerd.Client, name string) error {
-	img, err := client.GetImage(ctx, name)
-	if err != nil {
-		return fmt.Errorf("get image: %w", err)
-	}
-	if err := img.Unpack(ctx, erofsSnapshotter); err != nil {
-		return fmt.Errorf("unpack: %w", err)
-	}
 	return nil
 }
 

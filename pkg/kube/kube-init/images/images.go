@@ -10,14 +10,17 @@
 // which linuxkit unpacks into the rootfs at build time and overlay-mounts
 // read-only at /images before any service starts. Nothing to mount here,
 // and the blob paths live in the rootfs, so a symlink to one survives a
-// reboot. At the IMPORTING phase kube-init:
+// reboot. At the IMPORTING phase, before k3s starts, kube-init:
 //
-//  1. stages the blobs into containerd's content store by symlink, so
+//  1. after an upgrade from a release that unpacked images into
+//     overlayfs, moves what that release left into EROFS (migrate.go),
+//     on a committed partition only;
+//  2. stages the blobs into containerd's content store by symlink, so
 //     registration is metadata-only while the symlink is honoured (a
 //     correct copy otherwise);
-//  2. registers each image under the registry ref kubelet's pod specs
+//  3. registers each image under the registry ref kubelet's pod specs
 //     use and places its layers as erofs snapshots;
-//  3. builds the external-boot-image on the device from the kernel and
+//  4. builds the external-boot-image on the device from the kernel and
 //     initrd in the running rootfs, tagged with the running EVE release
 //     and :latest (bootimage.go). It is not in the payload, so KubeVirt
 //     boots the kernel this rootfs ships.
@@ -25,12 +28,16 @@ package images
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+
+	containerd "github.com/containerd/containerd/v2/client"
 
 	"github.com/lf-edge/eve/pkg/kube/kube-init/kubectlx"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/state"
@@ -46,17 +53,89 @@ const (
 	// release and :latest.
 	ExternalBootImageName = "docker.io/lfedge/eve-external-boot-image"
 
+	// containerdRoot is the user containerd's root: root in
+	// pkg/kube/config-k3s.toml.
+	containerdRoot = "/persist/vault/containerd"
+
 	// contentStoreBlobs is the digest dir of the user-containerd
-	// content store (root from pkg/kube/config-k3s.toml).
-	contentStoreBlobs = "/persist/vault/containerd/io.containerd.content.v1.content/blobs/sha256"
+	// content store.
+	contentStoreBlobs = containerdRoot + "/io.containerd.content.v1.content/blobs/sha256"
 
 	// erofsSnapshotsDir holds the erofs snapshotter's snapshot
-	// directories (root from pkg/kube/config-k3s.toml).
-	erofsSnapshotsDir = "/persist/vault/containerd/io.containerd.snapshotter.v1.erofs/snapshots"
+	// directories.
+	erofsSnapshotsDir = containerdRoot + "/io.containerd.snapshotter.v1.erofs/snapshots"
 
 	// catalogInLayout is the real-ref list shipped inside the layout.
 	catalogInLayout = KubeImagesDir + "/upstream-images.list"
 )
+
+// servingTimeout bounds probeContainerd and DialContainerd. A variable so
+// tests can shorten it.
+var servingTimeout = 30 * time.Second
+
+// probeContainerd returns an error unless the user containerd answers its
+// health check within servingTimeout. The check waits for the connection
+// to become ready, so against a dead or missing socket it would otherwise
+// block for as long as ctx allows, and IMPORTING's has no deadline.
+func probeContainerd(ctx context.Context, client *containerd.Client) error {
+	ctx, cancel := context.WithTimeout(ctx, servingTimeout)
+	defer cancel()
+	serving, err := client.IsServing(ctx)
+	if err == nil && !serving {
+		err = errors.New("health check reports not serving")
+	}
+	if err != nil {
+		return fmt.Errorf("containerd not reachable: %w", err)
+	}
+	return nil
+}
+
+// DialContainerd connects a kubectlx client to the user containerd at
+// socket. Its health check is bounded like probeContainerd's: it waits
+// for the connection to become ready, so against a dead or missing
+// socket a caller whose ctx has no deadline would otherwise wait forever.
+func DialContainerd(ctx context.Context, socket string) (*kubectlx.ContainerdClient, error) {
+	ctx, cancel := context.WithTimeout(ctx, servingTimeout)
+	defer cancel()
+	return kubectlx.NewContainerd(ctx, socket)
+}
+
+// Prepare runs before k3s starts: it migrates the images a pre-EROFS
+// release left in the overlayfs snapshotter, then registers the payload.
+// Only setup failures are returned; per-image failures are logged and left
+// to kubelet's network pull.
+//
+// The migration runs only when committed, that is once the running
+// partition is committed. Until then EVE can fall back to the release the
+// update replaced, which must find what it left as it left it: an
+// overlayfs release its images (kube-init also holds k3s for those), an
+// EVE-kvm one its records in eve-user-apps. Skipped, the migration runs on
+// the next committed boot.
+//
+// Registration runs on every boot, not only after an upgrade: the
+// external-boot-image is tagged with the running EVE release, and
+// repeating it on an unchanged payload changes nothing.
+func Prepare(ctx context.Context, eveRelease string, installKubevirt, committed bool) error {
+	return prepare(ctx, committed,
+		func(ctx context.Context) error {
+			_, err := MigrateFromOverlayfs(ctx, state.ContainerdSocket, KubeImagesDir, catalogInLayout)
+			return err
+		},
+		func(ctx context.Context) error {
+			return ImportAll(ctx, eveRelease, installKubevirt)
+		})
+}
+
+// prepare is Prepare with the migration and the registration passed in.
+func prepare(ctx context.Context, committed bool, migrate, register func(context.Context) error) error {
+	if !committed {
+		log.Printf("migration not run: the running partition is not committed " +
+			"(or its state is not known yet); the next committed boot runs it")
+	} else if err := migrate(ctx); err != nil {
+		return fmt.Errorf("migrate from overlayfs: %w", err)
+	}
+	return register(ctx)
+}
 
 // ImportAll makes the pre-packaged images available to the k3s user
 // containerd with no blob copy to /persist, then, when KubeVirt is
@@ -76,7 +155,7 @@ func ImportAll(ctx context.Context, eveRelease string, installKubevirt bool) err
 		return fmt.Errorf("register kube-images: %w", err)
 	}
 	if installKubevirt {
-		cc, err := kubectlx.NewContainerd(ctx, state.ContainerdSocket)
+		cc, err := DialContainerd(ctx, state.ContainerdSocket)
 		if err != nil {
 			log.Printf("WARNING: containerd client: %v (skipping the external-boot-image)", err)
 		} else {
