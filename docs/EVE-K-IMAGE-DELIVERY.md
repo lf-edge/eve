@@ -346,15 +346,46 @@ the image.
 The failure mode is **not** a disk-full error during conversion — kubelet's
 eviction manager fires first, at a hard floor of **5% of `/persist`**. A
 conversion must fit *above* that floor, not merely fit on the disk. Below it,
-pods are evicted with an explicit ephemeral-storage reason; recovery is
-automatic once space is returned, but lags by kubelet's eviction-pressure
-transition period (5 minutes by default).
+pods are evicted with an explicit ephemeral-storage reason, and the node stays
+tainted for kubelet's eviction-pressure transition period (5 minutes by
+default) after the condition clears. Whether the app then comes back depends on
+whether its image survived — see below.
 
 With the lazy path, an upgrade needed free space exceeding 5% of the partition
 plus ~0.55x the existing overlayfs population, and the 5% term usually
 dominated. The migration needs neither: it frees the overlayfs space first, so
 the peak is what the device held before the upgrade (see "Delete first, then
 convert").
+
+### Disk pressure destroys app images permanently
+
+Eviction is not the worst of it. Before evicting, kubelet garbage-collects
+container images it considers unused, to free the space itself. On an ordinary
+Kubernetes node that is harmless — the image is pulled again next time.
+
+On EVE it is not. Pillar imports app images straight into containerd and sets
+`imagePullPolicy: Never`, because there is no registry for the node to pull
+from: the image arrived through the EVE datastore. Once kubelet deletes it, the
+app cannot start again and nothing on the device can recover it. The pod sits in
+`ErrImageNeverPull` indefinitely, and returning the disk space does not help.
+
+Observed on a device driven below the threshold: kubelet logged
+`"Removing image to free bytes"` for several images, after which *both* deployed
+apps — including one that had been running happily — were stuck in
+`ErrImageNeverPull` and stayed there.
+
+This is a pre-existing EVE exposure rather than something the EROFS work
+introduces, but the lazy conversion made it more reachable: converting
+transiently needs ~1.55x the space of what it is converting, which is precisely
+the condition that provokes kubelet's image GC. The upgrade no longer takes
+that path: the migration converts before k3s starts, after it has freed the
+overlayfs copies, so it never provokes the GC this way.
+
+The finding is closed by keeping EVE's images out of kubelet's reach. The
+payload, the external-boot-image and EVE app image records are pinned (see
+"Pinning" above), so kubelet's image GC does not delete them, including the app
+images a 17.x pillar created, which the migration pins. ZKS images that kubelet
+pulls stay kubelet's to collect.
 
 ## Two kinds of "container app"
 
@@ -388,9 +419,14 @@ files are images converted on the device.
 - **Native Kubernetes (ZKS) workloads are untested.** The migration converts
   their images with all the others, but no test deploys a ZKS workload across an
   upgrade.
-- **A conversion performed by CRI is invisible.** It happens inside container
-  creation, so a slow first pod start after an upgrade cannot be distinguished
-  from a hang.
+- **A conversion performed by CRI is invisible.** After the migration it happens
+  only for an image whose conversion failed (the `failed=` count of the `migrate:`
+  line), and once per release for the external-boot-image, which is small, when
+  the first container app that runs as a VM starts. It runs inside container
+  creation, so a slow first pod start cannot be distinguished from a hang.
+- **ZKS images are not pinned.** kubelet pulls them and collects them under disk
+  pressure, as on any Kubernetes node. The payload, the external-boot-image and
+  EVE app images are pinned (see above).
 
 ## See also
 
