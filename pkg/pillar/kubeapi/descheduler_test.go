@@ -19,6 +19,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	v1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/client-go/kubecli"
+	"sigs.k8s.io/yaml"
 )
 
 func newTestLog() *base.LogObject {
@@ -71,7 +72,7 @@ func TestIsDeschedulerReady_Unschedulable(t *testing.T) {
 	node.Spec.Unschedulable = true
 	client := fake.NewSimpleClientset(node)
 
-	ready, err := isDeschedulerReadyWithClient(newTestLog(), client, "node1")
+	ready, _, err := isDeschedulerReadyWithClient(newTestLog(), client, "node1", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -91,12 +92,32 @@ func TestIsDeschedulerReady_NodeNotReady(t *testing.T) {
 	}
 	client := fake.NewSimpleClientset(node)
 
-	ready, err := isDeschedulerReadyWithClient(newTestLog(), client, "node1")
+	ready, _, err := isDeschedulerReadyWithClient(newTestLog(), client, "node1", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if ready {
 		t.Fatal("expected not-ready for not-Ready node")
+	}
+}
+
+// TestIsDeschedulerReady_KicksWatchdog checks that a check reaching the
+// Longhorn step kicks the watchdog before it: each step may take up to
+// kubeAPITimeout on the caller's main loop.
+func TestIsDeschedulerReady_KicksWatchdog(t *testing.T) {
+	client := fake.NewSimpleClientset(readyNode("node1"))
+
+	kicks := 0
+	ready, _, err := isDeschedulerReadyWithClient(newTestLog(), client, "node1",
+		func() { kicks++ })
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ready {
+		t.Fatal("expected not-ready without Longhorn")
+	}
+	if kicks == 0 {
+		t.Fatal("expected the watchdog to be kicked before the Longhorn step")
 	}
 }
 
@@ -268,4 +289,28 @@ func TestEnsureVMsDeschedulerAnnotated_PatchesUnannotatedVMI(t *testing.T) {
 	if err := ensureVMsDeschedulerAnnotatedWithClient(newTestLog(), mockClient); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+}
+
+// TestDeschedulerPolicyNodeFit pins that the policy parses and that the
+// default evictor checks a pod fits elsewhere before evicting it.
+func TestDeschedulerPolicyNodeFit(t *testing.T) {
+	var policy struct {
+		Profiles []struct {
+			PluginConfig []struct {
+				Name string                 `json:"name"`
+				Args map[string]interface{} `json:"args"`
+			} `json:"pluginConfig"`
+		} `json:"profiles"`
+	}
+	if err := yaml.Unmarshal([]byte(deschedulerPolicyYAML), &policy); err != nil {
+		t.Fatalf("parse policy: %v", err)
+	}
+	for _, profile := range policy.Profiles {
+		for _, pc := range profile.PluginConfig {
+			if pc.Name == "DefaultEvictor" && pc.Args["nodeFit"] == true {
+				return
+			}
+		}
+	}
+	t.Error("policy does not set nodeFit on the DefaultEvictor")
 }
