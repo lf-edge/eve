@@ -8,6 +8,7 @@ package kubeapi
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/lf-edge/eve/pkg/pillar/base"
 	batchv1 "k8s.io/api/batch/v1"
@@ -26,6 +27,11 @@ import (
 // and VMI objects to allow the Kubernetes descheduler to evict them for rebalancing.
 const DeschedulerEvictAnnotation = "descheduler.alpha.kubernetes.io/evict"
 
+// deschedulerTriggerTimeout bounds TriggerDescheduler as a whole: the
+// setup objects and the Job are a dozen short calls, none of which may
+// hang on an apiserver that accepts connections but does not answer.
+const deschedulerTriggerTimeout = 2 * time.Minute
+
 const (
 	deschedulerNamespace              = "kube-system"
 	deschedulerJobName                = "descheduler-job"
@@ -36,12 +42,17 @@ const (
 	deschedulerImage                  = "registry.k8s.io/descheduler/descheduler:v0.29.0"
 
 	// deschedulerPolicyYAML is the inline descheduler policy that rebalances
-	// EVE app pods to meet preferred node-affinity constraints.
+	// EVE app pods to meet preferred node-affinity constraints. nodeFit
+	// leaves a pod alone when no other node can take it: evicted anyway, it
+	// would only restart where it was, every time the Job runs.
 	deschedulerPolicyYAML = `apiVersion: "descheduler/v1alpha2"
 kind: "DeschedulerPolicy"
 profiles:
   - name: EveAppNodeAffinity
     pluginConfig:
+    - name: "DefaultEvictor"
+      args:
+        nodeFit: true
     - name: "RemovePodsViolatingNodeAffinity"
       args:
         namespaces:
@@ -60,25 +71,39 @@ profiles:
 // are satisfied. Returns (false, nil) when conditions are not yet met so the caller
 // can retry, and (false, err) on an API error.
 func IsDeschedulerReady(log *base.LogObject, nodeName string) (bool, error) {
-	client, err := GetClientSet()
-	if err != nil {
-		return false, fmt.Errorf("IsDeschedulerReady: GetClientSet: %w", err)
-	}
-	return isDeschedulerReadyWithClient(log, client, nodeName)
+	ready, _, err := IsDeschedulerReadyWithReason(log, nodeName, nil)
+	return ready, err
 }
 
-func isDeschedulerReadyWithClient(log *base.LogObject, client kubernetes.Interface, nodeName string) (bool, error) {
-	ctx := context.Background()
-
-	node, err := client.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+// IsDeschedulerReadyWithReason additionally reports what it is waiting
+// for, so a caller that keeps retrying can say why rather than only that
+// it is still waiting. wdFunc is kicked between its steps, each bounded by
+// kubeAPITimeout, since the caller runs it on its main loop.
+func IsDeschedulerReadyWithReason(log *base.LogObject, nodeName string,
+	wdFunc func()) (bool, string, error) {
+	client, err := GetClientSet()
 	if err != nil {
-		return false, fmt.Errorf("IsDeschedulerReady: get node %s: %w", nodeName, err)
+		return false, "no kubernetes client", fmt.Errorf("IsDeschedulerReady: GetClientSet: %w", err)
+	}
+	return isDeschedulerReadyWithClient(log, client, nodeName, wdFunc)
+}
+
+func isDeschedulerReadyWithClient(log *base.LogObject, client kubernetes.Interface,
+	nodeName string, wdFunc func()) (bool, string, error) {
+	if wdFunc == nil {
+		wdFunc = func() {}
+	}
+	nodeCtx, nodeCancel := context.WithTimeout(context.Background(), kubeAPITimeout)
+	node, err := client.CoreV1().Nodes().Get(nodeCtx, nodeName, metav1.GetOptions{})
+	nodeCancel()
+	if err != nil {
+		return false, "node not readable", fmt.Errorf("IsDeschedulerReady: get node %s: %w", nodeName, err)
 	}
 	if node.Spec.Unschedulable {
 		// Unschedulable is a permanent state on tie-breaker nodes; suppress
 		// repeated Notice logs since this check runs every 15s for 30 minutes.
 		log.Functionf("IsDeschedulerReady: node %s is unschedulable", nodeName)
-		return false, nil
+		return false, "node is unschedulable", nil
 	}
 	nodeReady := false
 	for _, cond := range node.Status.Conditions {
@@ -89,33 +114,39 @@ func isDeschedulerReadyWithClient(log *base.LogObject, client kubernetes.Interfa
 	}
 	if !nodeReady {
 		log.Noticef("IsDeschedulerReady: node %s is not ready", nodeName)
-		return false, nil
+		return false, "node is not Ready", nil
 	}
 
+	wdFunc()
 	if err := checkLonghornReady(client, nodeName); err != nil {
 		log.Noticef("IsDeschedulerReady: longhorn not ready: %v", err)
-		return false, nil
+		return false, fmt.Sprintf("longhorn not ready: %v", err), nil
 	}
+	wdFunc()
 	if err := checkLonghornSchedulable(nodeName); err != nil {
 		log.Noticef("IsDeschedulerReady: longhorn not schedulable: %v", err)
-		return false, nil
+		return false, fmt.Sprintf("longhorn not schedulable: %v", err), nil
 	}
 
-	_, err = client.CoreV1().Namespaces().Get(ctx, "kubevirt", metav1.GetOptions{})
+	wdFunc()
+	nsCtx, nsCancel := context.WithTimeout(context.Background(), kubeAPITimeout)
+	_, err = client.CoreV1().Namespaces().Get(nsCtx, "kubevirt", metav1.GetOptions{})
+	nsCancel()
 	if err == nil {
 		kubeConfig, err := GetKubeConfig()
 		if err != nil {
-			return false, fmt.Errorf("IsDeschedulerReady: GetKubeConfig: %w", err)
+			return false, "no kubeconfig", fmt.Errorf("IsDeschedulerReady: GetKubeConfig: %w", err)
 		}
+		wdFunc()
 		if err := waitForKubevirtReady(kubeConfig); err != nil {
 			log.Noticef("IsDeschedulerReady: kubevirt not ready: %v", err)
-			return false, nil
+			return false, fmt.Sprintf("kubevirt not ready: %v", err), nil
 		}
 	} else if !k8serrors.IsNotFound(err) {
-		return false, fmt.Errorf("IsDeschedulerReady: check kubevirt namespace: %w", err)
+		return false, "kubevirt namespace not readable", fmt.Errorf("IsDeschedulerReady: check kubevirt namespace: %w", err)
 	}
 
-	return true, nil
+	return true, "", nil
 }
 
 // TriggerDescheduler runs the descheduler Job. The caller must have already
@@ -129,7 +160,8 @@ func TriggerDescheduler(log *base.LogObject, nodeName string) error {
 }
 
 func triggerDeschedulerWithClient(log *base.LogObject, client kubernetes.Interface, nodeName string) error {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), deschedulerTriggerTimeout)
+	defer cancel()
 
 	if err := ensureDeschedulerSetupWithClient(ctx, client); err != nil {
 		return fmt.Errorf("TriggerDescheduler: setup: %w", err)
