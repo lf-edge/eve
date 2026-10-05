@@ -62,6 +62,17 @@ func status(clusterID string, gen uint32) *k3s.ClusterStatus {
 	return &k3s.ClusterStatus{ClusterID: clusterID, QuorumRecoveryGeneration: gen}
 }
 
+// TestMembershipMatchesQuorumGeneration pins the witness's marker to the
+// same type the kube role converges on. A format that drifted would
+// make the witness wipe when it should not, or not wipe when it should.
+func TestMembershipMatchesQuorumGeneration(t *testing.T) {
+	cs := status("cluster-a", 3)
+	want := k3s.Generation{ClusterID: "cluster-a", Counter: 3}
+	if got := membership(cs); got != want {
+		t.Errorf("membership() = %v, want %v", got, want)
+	}
+}
+
 func dbExists() bool {
 	_, err := os.Stat(filepath.Join(dataDir, "server", "db", "f"))
 	return err == nil
@@ -117,6 +128,29 @@ func TestSyncMembership(t *testing.T) {
 		}
 		if dbExists() {
 			t.Error("state from before a quorum recovery must be wiped")
+		}
+	})
+
+	// A marker that does not parse must not wedge the witness: it is
+	// stale like any other mismatch, wiped and rewritten.
+	t.Run("unreadable marker wipes", func(t *testing.T) {
+		stageState(t)
+		if err := os.MkdirAll(filepath.Dir(membershipMarker), 0755); err != nil {
+			t.Fatalf("mkdir marker dir: %v", err)
+		}
+		if err := os.WriteFile(membershipMarker, []byte("garbage\n"), 0644); err != nil {
+			t.Fatalf("write marker: %v", err)
+		}
+		cs := status("cluster-a", 2)
+		if err := SyncMembership(cs); err != nil {
+			t.Fatalf("SyncMembership: %v", err)
+		}
+		if dbExists() {
+			t.Error("state behind an unreadable marker must be wiped")
+		}
+		got, recorded, err := readMembership()
+		if err != nil || !recorded || got != membership(cs) {
+			t.Errorf("marker = %v (recorded=%t, err=%v), want %v", got, recorded, err, membership(cs))
 		}
 	})
 
