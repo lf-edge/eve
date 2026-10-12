@@ -313,3 +313,4 @@ Its controller default is false: unless the controller sets the property to true
 Setting the property to true opens the console at runtime, but a console that is already open is closed only by a reboot.
 If you need console to debug some problem you can enable it for one boot of edge node from grub menu (`Set Boot Options`->`enable getty`).
 For development builds you can put `set_getty` line into `conf/grub.cfg` file.
+None of this applies when the CONFIG partition carries `local_access_disabled` (see [CONFIG.md](CONFIG.md)): the console then stays closed whatever the configuration or the boot options say.

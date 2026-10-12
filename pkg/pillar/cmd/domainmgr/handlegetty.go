@@ -9,10 +9,22 @@ import (
 	"strings"
 
 	"github.com/lf-edge/eve/pkg/pillar/base"
+	"github.com/lf-edge/eve/pkg/pillar/utils"
 )
 
 // cmdlineGettyFlag should be aligned with grub.cfg in grub and 001-getty in dom0-ztools
 const cmdlineGettyFlag = "getty"
+
+// localAccessDisabled reports whether /config/local_access_disabled is
+// present. Indirection so that tests can fake it.
+var localAccessDisabled = utils.LocalAccessDisabled
+
+// allowLocalAccess applies /config/local_access_disabled on top of a
+// configured debug.enable.usb/vga/console value: with the flag file present,
+// local access stays off whatever the configuration says.
+func allowLocalAccess(configured bool) bool {
+	return configured && !localAccessDisabled()
+}
 
 var gettyStarted bool
 

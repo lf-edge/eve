@@ -23,6 +23,7 @@ Welcome to EVE!
             config mount <mountpoint>
             config unmount
             remote-access on|off
+            local-access on|off
             http-debug
             dump-stacks
             dump-memory
@@ -321,6 +322,27 @@ __EOT__
               esac
           else
               echo "Failed to set the remote access configuration!"
+          fi
+          ;;
+ local-access)
+          CONFIGDIR_RW="/tmp/config_rw"
+          mkdir $CONFIGDIR_RW
+          if eval "$(mount_partlabel "CONFIG" $CONFIGDIR_RW)"; then
+              case "$2" in
+                on) rm -f $CONFIGDIR_RW/local_access_disabled
+                    eval "$(unmount_partlabel "CONFIG")" && rm -rf $CONFIGDIR_RW
+                    echo "Local access enabled. Please reboot to apply changes."
+                    ;;
+                off) touch $CONFIGDIR_RW/local_access_disabled
+                     eval "$(unmount_partlabel "CONFIG")" && rm -rf $CONFIGDIR_RW
+                     echo "Local access disabled. Please reboot to apply changes."
+                     ;;
+                *) eval "$(unmount_partlabel "CONFIG")" && rm -rf $CONFIGDIR_RW
+                   help
+                   ;;
+              esac
+          else
+              echo "Failed to set the local access configuration!"
           fi
           ;;
  version)
