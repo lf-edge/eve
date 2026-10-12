@@ -13,73 +13,89 @@ import (
 	"github.com/shirou/gopsutil/process"
 )
 
-// cmdlineGettyFlag should be aligned with grub.cfg in grub and 001-getty in dom0-ztools
-const cmdlineGettyFlag = "getty"
-
+// gettyStarted records that a getty loop is running, whether init or
+// domainmgr started it.
 var gettyStarted bool
 
-func hasInitGettyStarted(log *base.LogObject) bool {
-	data, err := os.ReadFile("/proc/cmdline")
+// gettyLoopPids returns the pids of the rungetty.sh loops (one per console)
+// alive on the host, whichever of init or domainmgr started them. Pillar runs
+// in the host pid namespace, so the init-started loops are visible too.
+// Indirection so that tests can fake the process table.
+var gettyLoopPids = func() ([]int32, error) {
+	procs, err := process.Processes()
 	if err != nil {
-		log.Errorf("cannot read /proc/cmdline: %v", err)
-		return false
+		return nil, err
 	}
-	bootArgs := strings.Fields(string(data))
-	for _, arg := range bootArgs {
-		if arg == cmdlineGettyFlag {
-			return true
+	var pids []int32
+	for _, p := range procs {
+		cmdline, _ := p.Cmdline()
+		if strings.Contains(cmdline, "rungetty.sh") {
+			pids = append(pids, p.Pid)
 		}
 	}
-	return false
+	return pids, nil
 }
 
+// signalProcess sends sig to pid.
+var signalProcess = func(pid int32, sig syscall.Signal) error {
+	proc, err := os.FindProcess(int(pid))
+	if err != nil {
+		return err
+	}
+	return proc.Signal(sig)
+}
+
+// spawnGetty runs rungetty.sh on the host, which starts a getty loop on every
+// console named on the kernel command line and returns (INITGETTY).
+var spawnGetty = func() error {
+	args := []string{"/hostfs", "/bin/sh", "-c", "INITGETTY=true INSECURE=true /usr/bin/rungetty.sh"}
+	cmd := exec.Command("chroot", args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+// startGetty makes sure a getty loop is running. One that init started
+// (because getty is on the kernel command line) is taken over rather than
+// duplicated, so that stopGetty can stop it later.
 func startGetty(log *base.LogObject) {
 	if gettyStarted {
 		log.Noticeln("getty already started")
 		return
 	}
-	if hasInitGettyStarted(log) {
-		log.Noticeln("getty started in init")
+	pids, err := gettyLoopPids()
+	if err != nil {
+		log.Errorf("Cannot list processes: %v", err)
+	}
+	if len(pids) > 0 {
+		log.Noticef("getty already running (pids %v), taking it over", pids)
+		gettyStarted = true
 		return
 	}
-	// INITGETTY option will run the script in background
-	args := []string{"/hostfs", "/bin/sh", "-c", "INITGETTY=true INSECURE=true /usr/bin/rungetty.sh"}
-	cmd := exec.Command("chroot", args...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
+	if err := spawnGetty(); err != nil {
 		log.Fatalf("failed to start getty: %v", err)
 	}
 	log.Noticeln("getty started")
 	gettyStarted = true
 }
 
+// stopGetty stops every getty loop on the host, including one that init
+// started because getty is on the kernel command line: the configuration,
+// not the boot arguments, decides whether the console is open. USR1 makes
+// rungetty.sh kill its getty and exit instead of respawning it.
 func stopGetty(log *base.LogObject) {
-	if !gettyStarted {
-		return
-	}
-	if hasInitGettyStarted(log) {
-		log.Noticeln("Not killing getty because it was started in init")
-		return
-	}
-
-	// Find and send USR1 signal to all rungetty.sh processes
-	procs, err := process.Processes()
+	pids, err := gettyLoopPids()
 	if err != nil {
 		log.Errorf("Cannot list processes: %v", err)
 		return
 	}
-	for _, p := range procs {
-		cmdline, _ := p.Cmdline()
-		if strings.Contains(cmdline, "rungetty.sh") {
-			proc, err := os.FindProcess(int(p.Pid))
-			if err != nil {
-				continue
-			}
-			if err := proc.Signal(syscall.SIGUSR1); err != nil {
-				log.Errorf("Failed to signal pid %d: %v", p.Pid, err)
-			}
+	for _, pid := range pids {
+		if err := signalProcess(pid, syscall.SIGUSR1); err != nil {
+			log.Errorf("Failed to signal pid %d: %v", pid, err)
 		}
+	}
+	if len(pids) > 0 {
+		log.Noticef("getty stopped (pids %v)", pids)
 	}
 	gettyStarted = false
 }

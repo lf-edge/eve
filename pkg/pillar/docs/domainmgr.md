@@ -9,6 +9,7 @@ Domainmgr is the interface to the hypervisor to start DomU instances:
 - It has retry logic for when a domU fails to boot
 - It reports metrics such as CPU and memory from the domains
 - As part of device assignment it also manages the loading and unloading of USB kernel modules based on the debug.enable.usb configuration knob.
+- It also opens and closes the console based on the debug.enable.console configuration knob: a root login (getty) is started on every console named on the kernel command line, or stopped - including a getty that init started because `getty` is on the kernel command line (grub's `set_getty`), so that the controller can revoke it.
 
 ## Key Input/Output
 
