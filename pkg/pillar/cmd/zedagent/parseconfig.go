@@ -26,6 +26,7 @@ import (
 	"github.com/lf-edge/eve/pkg/pillar/pubsub"
 	"github.com/lf-edge/eve/pkg/pillar/sriov"
 	"github.com/lf-edge/eve/pkg/pillar/types"
+	"github.com/lf-edge/eve/pkg/pillar/utils"
 	fileutils "github.com/lf-edge/eve/pkg/pillar/utils/file"
 	"github.com/lf-edge/eve/pkg/pillar/utils/netutils"
 	uuid "github.com/satori/go.uuid"
@@ -2788,6 +2789,10 @@ var itemsPrevConfigHash []byte
 // itemsPrevConfigHash were parsed with.
 var itemsPrevAccessDefault bool
 
+// localAccessDisabled reports whether /config/local_access_disabled is
+// present. Indirection so that tests can fake it.
+var localAccessDisabled = utils.LocalAccessDisabled
+
 // localAccessDefault returns the default for debug.enable.usb, debug.enable.vga
 // and debug.enable.console when the config items do not set them: true until
 // the device is onboarded, so that new hardware can be brought up with an
@@ -2852,6 +2857,24 @@ func parseConfigItems(ctx *getconfigContext, config *zconfig.EdgeDevConfig,
 		}
 		log.Tracef("Processed ConfigItem: key: %s, Value: %s, itemValue: %+v",
 			item.Key, item.Value, itemValue)
+	}
+	if localAccessDisabled() {
+		// Local access stays off whatever the items say; an item that asked
+		// for it is reported back to the controller as not applied.
+		for _, key := range []types.GlobalSettingKey{
+			types.UsbAccess, types.VgaAccess, types.ConsoleAccess} {
+			if !newGlobalConfig.GlobalValueBool(key) {
+				continue
+			}
+			newGlobalConfig.SetGlobalValueBool(key, false)
+			if _, sent := newGlobalStatus.ConfigItems[string(key)]; sent {
+				newGlobalStatus.ConfigItems[string(key)] = types.ConfigItemStatus{
+					Err: fmt.Errorf("%s: local access is disabled by %s",
+						key, types.LocalAccessFlagFileName),
+					Value: "false",
+				}
+			}
+		}
 	}
 	log.Tracef("Done with Parsing ConfigItems. globalStatus: %+v",
 		*newGlobalStatus)

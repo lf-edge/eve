@@ -10,8 +10,20 @@ import (
 	"syscall"
 
 	"github.com/lf-edge/eve/pkg/pillar/base"
+	"github.com/lf-edge/eve/pkg/pillar/utils"
 	"github.com/shirou/gopsutil/process"
 )
+
+// localAccessDisabled reports whether /config/local_access_disabled is
+// present. Indirection so that tests can fake it.
+var localAccessDisabled = utils.LocalAccessDisabled
+
+// allowLocalAccess applies /config/local_access_disabled on top of a
+// configured debug.enable.usb/vga/console value: with the flag file present,
+// local access stays off whatever the configuration says.
+func allowLocalAccess(configured bool) bool {
+	return configured && !localAccessDisabled()
+}
 
 // gettyStarted records that a getty loop is running, whether init or
 // domainmgr started it.

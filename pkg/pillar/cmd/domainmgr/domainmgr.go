@@ -168,11 +168,12 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 	// usbAccess is set to true. Once it connects it will get the default
 	// from the controller which is likely to be false. That is persisted
 	// hence will be overridden in handleGlobalConfig below.
-	// This helps onboarding new hardware by making keyboard etc available
+	// This helps onboarding new hardware by making keyboard etc available,
+	// unless /config/local_access_disabled rules it out (allowLocalAccess).
 	domainCtx := domainContext{
 		ps:                  ps,
-		usbAccess:           true,
-		vgaAccess:           true,
+		usbAccess:           allowLocalAccess(true),
+		vgaAccess:           allowLocalAccess(true),
 		domainBootRetryTime: 600,
 		pids:                make(map[int32]bool),
 		cipherMetrics:       cipher.NewAgentMetrics(agentName),
@@ -484,7 +485,7 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 	if !domainCtx.setInitialUsbAccess {
 		log.Functionf("GCComplete but not setInitialUsbAccess => first boot")
 		// Enable USB keyboard and storage
-		domainCtx.usbAccess = true
+		domainCtx.usbAccess = allowLocalAccess(true)
 		updateUsbAccess(&domainCtx)
 		domainCtx.setInitialUsbAccess = true
 	}
@@ -492,7 +493,7 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 	if !domainCtx.setInitialVgaAccess {
 		log.Functionf("GCComplete but not setInitialVgaAccess => first boot")
 		// Enable VGA
-		domainCtx.vgaAccess = true
+		domainCtx.vgaAccess = allowLocalAccess(true)
 		updateVgaAccess(&domainCtx)
 		domainCtx.setInitialVgaAccess = true
 	}
@@ -501,7 +502,7 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 		log.Functionf("GCComplete but not setInitialConsoleAccess => first boot")
 		// Auto-enable the console only while the device is not yet
 		// onboarded to a controller.
-		domainCtx.consoleAccess = !isDeviceOnboarded(ps)
+		domainCtx.consoleAccess = allowLocalAccess(!isDeviceOnboarded(ps))
 		updateConsoleAccess(&domainCtx)
 		domainCtx.setInitialConsoleAccess = true
 	}
@@ -2784,24 +2785,21 @@ func handleGlobalConfigImpl(ctxArg interface{}, key string,
 			ctx.domainBootRetryTime = gcp.GlobalValueInt(types.DomainBootRetryTime)
 		}
 		// XXX remove the initialized case?
-		if gcp.GlobalValueBool(types.UsbAccess) != ctx.usbAccess ||
-			!ctx.setInitialUsbAccess {
-
-			ctx.usbAccess = gcp.GlobalValueBool(types.UsbAccess)
+		usbAccess := allowLocalAccess(gcp.GlobalValueBool(types.UsbAccess))
+		if usbAccess != ctx.usbAccess || !ctx.setInitialUsbAccess {
+			ctx.usbAccess = usbAccess
 			updateUsbAccess(ctx)
 			ctx.setInitialUsbAccess = true
 		}
-		if gcp.GlobalValueBool(types.VgaAccess) != ctx.vgaAccess ||
-			!ctx.setInitialVgaAccess {
-
-			ctx.vgaAccess = gcp.GlobalValueBool(types.VgaAccess)
+		vgaAccess := allowLocalAccess(gcp.GlobalValueBool(types.VgaAccess))
+		if vgaAccess != ctx.vgaAccess || !ctx.setInitialVgaAccess {
+			ctx.vgaAccess = vgaAccess
 			updateVgaAccess(ctx)
 			ctx.setInitialVgaAccess = true
 		}
-		if gcp.GlobalValueBool(types.ConsoleAccess) != ctx.consoleAccess ||
-			!ctx.setInitialConsoleAccess {
-
-			ctx.consoleAccess = gcp.GlobalValueBool(types.ConsoleAccess)
+		consoleAccess := allowLocalAccess(gcp.GlobalValueBool(types.ConsoleAccess))
+		if consoleAccess != ctx.consoleAccess || !ctx.setInitialConsoleAccess {
+			ctx.consoleAccess = consoleAccess
 			updateConsoleAccess(ctx)
 			ctx.setInitialConsoleAccess = true
 		}
