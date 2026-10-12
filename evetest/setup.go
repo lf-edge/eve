@@ -1818,6 +1818,7 @@ func (th *TestHarness) resetDeviceConfig(dev deviceState) error {
 	th.devicesM.Unlock()
 
 	newConfig.ConfigItems = nil
+	newConfig.omittedDefaultProps = nil
 	newConfig.setDefaultConfigProperties()
 	newConfig.Apps = nil
 	newConfig.NetworkInstances = nil
