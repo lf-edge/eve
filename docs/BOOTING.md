@@ -408,6 +408,7 @@ Its controller default is false: unless the controller sets the property to true
 A change of the property takes effect at runtime, without a reboot.
 If you need console to debug some problem you can enable it for one boot of edge node from grub menu (`Set Boot Options`->`enable getty`).
 For development builds you can put `set_getty` line into `conf/grub.cfg` file.
+A getty enabled this way is subject to `debug.enable.console` too: once the configuration of an onboarded edge node is applied, it is stopped unless the property is set to true.
 
 ## Disabling DIRSYNC for the vault
 
