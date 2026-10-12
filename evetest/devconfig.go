@@ -5,6 +5,7 @@ package evetest
 
 import (
 	"fmt"
+	"maps"
 	"net"
 	"strconv"
 	"strings"
@@ -49,6 +50,11 @@ type EdgeDeviceConfig struct {
 	// clusterToken is the plaintext join token encrypted into Cluster, kept so
 	// that a later test reusing the cluster can keep the token too.
 	clusterToken string
+	// omittedDefaultProps are the config properties that the framework would
+	// normally set on the test's behalf (see setDefaultConfigProperties) but
+	// which UnsetConfigProperty asked to leave out, so that the test observes
+	// EVE's behaviour when the controller does not set them.
+	omittedDefaultProps map[string]struct{}
 }
 
 func (th *TestHarness) newUUID(label string) uuid.UUID {
@@ -1666,10 +1672,11 @@ func MACAddress(macAddr string) net.HardwareAddr {
 // Clone creates a deep copy of the EdgeDeviceConfig.
 func (dc *EdgeDeviceConfig) Clone() *EdgeDeviceConfig {
 	return &EdgeDeviceConfig{
-		EdgeDevConfig: proto.CloneOf(dc.EdgeDevConfig),
-		th:            dc.th,
-		log:           dc.log,
-		clusterToken:  dc.clusterToken,
+		EdgeDevConfig:       proto.CloneOf(dc.EdgeDevConfig),
+		th:                  dc.th,
+		log:                 dc.log,
+		clusterToken:        dc.clusterToken,
+		omittedDefaultProps: maps.Clone(dc.omittedDefaultProps),
 	}
 }
 
@@ -1714,6 +1721,26 @@ func (dc *EdgeDeviceConfig) SetConfigProperties(configProps *pillartypes.ConfigI
 			})
 		}
 	}
+}
+
+// UnsetConfigProperty removes the configuration property from the device
+// configuration and keeps the framework from adding its own default for it
+// (see setDefaultConfigProperties), so that EVE runs with the controller not
+// setting the property at all. The omission is carried over by Clone and thus
+// survives the framework's own re-applications of the config (e.g. the reboot
+// request issued by RequestReboot).
+func (dc *EdgeDeviceConfig) UnsetConfigProperty(key pillartypes.GlobalSettingKey) {
+	items := dc.ConfigItems[:0]
+	for _, item := range dc.ConfigItems {
+		if item.Key != string(key) {
+			items = append(items, item)
+		}
+	}
+	dc.ConfigItems = items
+	if dc.omittedDefaultProps == nil {
+		dc.omittedDefaultProps = make(map[string]struct{})
+	}
+	dc.omittedDefaultProps[string(key)] = struct{}{}
 }
 
 // AddNetwork : add new network configuration.
@@ -2039,8 +2066,11 @@ func (dc *EdgeDeviceConfig) setDefaultConfigProperties() {
 		{Key: string(pillartypes.MintimeUpdateSuccess), Value: "60"},
 	}
 
-	// Do not overwrite test-defined values.
+	// Do not overwrite test-defined values, nor add what the test asked to leave out.
 	for _, item := range defaultConfigItems {
+		if _, omitted := dc.omittedDefaultProps[item.Key]; omitted {
+			continue
+		}
 		if !hasConfigKey(dc.ConfigItems, item.Key) {
 			dc.ConfigItems = append(dc.ConfigItems, item)
 		}
