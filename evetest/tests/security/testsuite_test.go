@@ -32,6 +32,12 @@ import (
 //     signing API responses; device must recover config processing on its own.
 //   - TestControllerEncryptCertChange -- rotation of the controller ECDH
 //     certificate; object-encrypted configuration must be migrated and survive.
+//   - TestConsoleDefaultKeptAcrossReboot -- the controller's default (false)
+//     for debug.enable.console closes the console of an onboarded device and
+//     is not lost on a reboot with an unchanged configuration.
+//   - TestCmdlineGettyRevokedByController -- a getty started by init because
+//     getty is on the kernel command line is stopped by the controller's
+//     setting; needs its own grub options and so its own device.
 func TestSecuritySuite(test *testing.T) {
 	evetest.Init(test)
 	defer evetest.Close()
@@ -65,6 +71,14 @@ func TestSecuritySuite(test *testing.T) {
 		},
 		evetest.TestCase{
 			Test: TestControllerEncryptCertChange,
+		},
+		evetest.TestCase{
+			Test: TestConsoleDefaultKeptAcrossReboot,
+		},
+		// Boots with set_getty in /config/grub.cfg, which the device above
+		// does not, so the framework recreates the device for it.
+		evetest.TestCase{
+			Test: TestCmdlineGettyRevokedByController,
 		},
 	)
 }
