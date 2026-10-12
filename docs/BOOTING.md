@@ -383,6 +383,7 @@ A change of the property takes effect at runtime, without a reboot.
 If you need console to debug some problem you can enable it for one boot of edge node from grub menu (`Set Boot Options`->`enable getty`).
 For development builds you can put `set_getty` line into `conf/grub.cfg` file.
 A getty enabled this way is subject to `debug.enable.console` too: once the configuration of an onboarded edge node is applied, it is stopped unless the property is set to true.
+None of this applies when the CONFIG partition carries `local_access_disabled` (see [CONFIG.md](CONFIG.md)): the console then stays closed whatever the configuration or the boot options say.
 
 ## Disabling DIRSYNC for the vault
 
