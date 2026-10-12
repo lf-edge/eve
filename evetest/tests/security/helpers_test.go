@@ -7,6 +7,7 @@ package security
 
 import (
 	"encoding/base64"
+	"strconv"
 	"strings"
 	"time"
 
@@ -193,6 +194,155 @@ func appBootTime(t *WithT, device *evetest.EdgeDevice, appUUID uuid.UUID) time.T
 	t.Expect(info.GetBootTime().IsValid()).To(BeTrue(),
 		"the device reports no boot time for application %v", appUUID)
 	return info.GetBootTime().AsTime()
+}
+
+// hostCommandTimeout bounds a short command run on the device over SSH.
+const hostCommandTimeout = 20 * time.Second
+
+const (
+	// gettyChangeTimeout bounds how long the device gets to open or close its
+	// console after a configuration change or a boot.
+	gettyChangeTimeout = 3 * time.Minute
+	// consoleClosedWindow is how long after the device is back from a reboot
+	// its console must stay closed. GHSA-88c8-jj7f-grqq opened it as soon as
+	// domainmgr received the global configuration, well within a minute of
+	// pillar starting.
+	consoleClosedWindow = time.Minute
+)
+
+// mgmtPortConfig is the smallest configuration these tests can run under: a
+// single DHCP management port, no network instances and no applications, so the
+// next test's config reset has nothing to wait for.
+func mgmtPortConfig() *evetest.EdgeDeviceConfig {
+	devConfig := evetest.NewEdgeDeviceConfig(devName)
+	dhcpNet := devConfig.AddNetwork(evetest.DHCPNetworkConfig{
+		NetworkType: evecommon.NetworkType_V4Only,
+	})
+	devConfig.AddNetworkAdapter(evetest.NetworkAdapterConfig{
+		LogicalLabel:  "ethernet0",
+		PhysicalLabel: "eth0",
+		InterfaceName: "eth0",
+		NetworkUUID:   dhcpNet,
+		Usage:         evecommon.PhyIoMemberUsage_PhyIoUsageMgmtAndApps,
+	})
+	return devConfig
+}
+
+// consoleDefaultConfig builds the single-management-port configuration with
+// debug.enable.console deliberately left out (the framework normally sets it
+// to true), so that the controller's default decides. debug.enable.usb and
+// debug.enable.vga are not set either.
+func consoleDefaultConfig() *evetest.EdgeDeviceConfig {
+	devConfig := mgmtPortConfig()
+	devConfig.UnsetConfigProperty(pillartypes.ConsoleAccess)
+	return devConfig
+}
+
+// expectConsoleClosed waits until no getty loop is running on the device.
+func expectConsoleClosed(t *WithT, device *evetest.EdgeDevice, reason string) {
+	t.Eventually(gettyLoopCount(device), gettyChangeTimeout, pollingInterval).
+		Should(BeZero(), reason)
+}
+
+// expectConsoleOpen waits until a getty loop is running on the device.
+func expectConsoleOpen(t *WithT, device *evetest.EdgeDevice, reason string) {
+	t.Eventually(gettyLoopCount(device), gettyChangeTimeout, pollingInterval).
+		Should(BeNumerically(">", 0), reason)
+}
+
+// expectConsoleStaysClosed checks for consoleClosedWindow that no getty loop
+// appears on the device.
+func expectConsoleStaysClosed(t *WithT, device *evetest.EdgeDevice, reason string) {
+	t.Consistently(gettyLoopCount(device), consoleClosedWindow, pollingInterval).
+		Should(BeZero(), reason)
+}
+
+// rebootDevice reboots the device through its configuration (which leaves the
+// configuration items untouched) and waits until it is reachable over SSH
+// again.
+func rebootDevice(t *WithT, device *evetest.EdgeDevice) {
+	evetest.Logger().Infof("Rebooting the device...")
+	device.RequestReboot(true)
+	t.Eventually(sshReachable(device), gettyChangeTimeout, pollingInterval).
+		Should(BeTrue(), "device not reachable over SSH after the reboot")
+}
+
+// gettyLoopCount counts the rungetty.sh loops alive on the device, one per
+// console it serves a root autologin on: what domainmgr starts for
+// debug.enable.console=true and stops for false, and what /etc/init.d/001-getty
+// starts when getty is on the kernel command line. The device's SSH access
+// (debug.enable.ssh) is unaffected by the console setting.
+func gettyLoopCount(device *evetest.EdgeDevice) func() (int, error) {
+	return func() (int, error) {
+		// The [r] keeps pgrep from matching the shell running this pipeline.
+		out, _, err := device.RunShellScript(
+			"pgrep -f '[r]ungetty\\.sh' | wc -l", hostCommandTimeout, 0)
+		if err != nil {
+			return 0, err
+		}
+		return strconv.Atoi(strings.TrimSpace(out))
+	}
+}
+
+// sshReachable reports whether the device answers a trivial command over SSH.
+func sshReachable(device *evetest.EdgeDevice) func() bool {
+	return func() bool {
+		_, _, err := device.RunShellScript("true", hostCommandTimeout, 0)
+		return err == nil
+	}
+}
+
+// consoleOutputLength returns how much serial console output the device has
+// produced so far, so that a later check can look at newer output only, or -1
+// when the console output is not available.
+func consoleOutputLength(device *evetest.EdgeDevice) int {
+	out, err := device.ConsoleOutput()
+	if err != nil {
+		evetest.Logger().Warnf("Console output unavailable: %v", err)
+		return -1
+	}
+	return len(out)
+}
+
+// gettyStartedOnConsole is what rungetty.sh prints on a console right before
+// serving a login on it.
+const gettyStartedOnConsole = "getty: starting getty for"
+
+// expectGettyOnConsole checks whether the serial console output produced since
+// the given offset (see consoleOutputLength) shows a getty being started on the
+// console. The console log is best-effort: when it is unavailable the check is
+// skipped with a warning.
+func expectGettyOnConsole(t *WithT, device *evetest.EdgeDevice, since int,
+	expected bool) {
+	if since < 0 {
+		return
+	}
+	out, err := device.ConsoleOutput()
+	if err != nil {
+		evetest.Logger().Warnf("Console output unavailable, skipping the console check: %v", err)
+		return
+	}
+	if since > len(out) {
+		since = 0
+	}
+	if expected {
+		t.Expect(out[since:]).To(ContainSubstring(gettyStartedOnConsole),
+			"no getty was started on the serial console")
+	} else {
+		t.Expect(out[since:]).ToNot(ContainSubstring(gettyStartedOnConsole),
+			"a getty was started on the serial console")
+	}
+}
+
+// withConsoleAccess returns a copy of the configuration with debug.enable.console
+// set explicitly.
+func withConsoleAccess(base *evetest.EdgeDeviceConfig,
+	enabled bool) *evetest.EdgeDeviceConfig {
+	devConfig := base.Clone()
+	cfgProps := pillartypes.NewConfigItemValueMap()
+	cfgProps.SetGlobalValueBool(pillartypes.ConsoleAccess, enabled)
+	devConfig.SetConfigProperties(cfgProps)
+	return devConfig
 }
 
 // singleMgmtPortWithLocalNI builds and applies the device configuration shared by
