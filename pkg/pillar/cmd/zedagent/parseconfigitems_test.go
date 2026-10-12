@@ -167,3 +167,45 @@ func TestParseConfigItemsUnchangedItemsSkipParsing(t *testing.T) {
 	g.Expect(getconfigCtx.zedagentCtx.globalConfig.GlobalValueBool(types.ConsoleAccess)).
 		To(BeTrue(), "an unchanged item list must not be parsed again")
 }
+
+// setLocalAccessDisabled makes parseConfigItems see /config/local_access_disabled
+// as present (or absent) and restores the real check when the test ends.
+func setLocalAccessDisabled(t *testing.T, disabled bool) {
+	t.Helper()
+	saved := localAccessDisabled
+	t.Cleanup(func() { localAccessDisabled = saved })
+	localAccessDisabled = func() bool { return disabled }
+}
+
+// TestParseConfigItemsLocalAccessDisabledFlag checks that with
+// /config/local_access_disabled present USB, VGA and console access stay off
+// whatever the config items say, before and after onboarding, and that an item
+// which tried to enable one of them reports an error back to the controller.
+func TestParseConfigItemsLocalAccessDisabledFlag(t *testing.T) {
+	g := NewGomegaWithT(t)
+	getconfigCtx := newItemsGetConfigCtx(g)
+	setLocalAccessDisabled(t, true)
+
+	for _, onboarded := range []bool{false, true} {
+		setOnboarded(t, onboarded)
+		parseConfigItems(getconfigCtx, configWithItems(
+			&zconfig.ConfigItem{Key: string(types.ConsoleAccess), Value: "true"},
+			&zconfig.ConfigItem{Key: string(types.UsbAccess), Value: "true"},
+			&zconfig.ConfigItem{Key: string(types.MetricInterval), Value: "30"},
+		), fromController)
+
+		gc := getconfigCtx.zedagentCtx.globalConfig
+		for _, key := range localAccessKeys {
+			g.Expect(gc.GlobalValueBool(key)).To(BeFalse(),
+				"%s must stay off with local access disabled (onboarded: %t)",
+				key, onboarded)
+		}
+		status := getconfigCtx.zedagentCtx.globalStatus.ConfigItems
+		for _, key := range []types.GlobalSettingKey{types.ConsoleAccess, types.UsbAccess} {
+			g.Expect(status[string(key)].Err).To(HaveOccurred(),
+				"%s=true must be reported as not applied", key)
+			g.Expect(status[string(key)].Value).To(Equal("false"))
+		}
+		g.Expect(status[string(types.MetricInterval)].Err).ToNot(HaveOccurred())
+	}
+}
