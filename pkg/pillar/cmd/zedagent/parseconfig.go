@@ -3083,6 +3083,20 @@ func parseAppNetAdapterConfigEntry(
 
 var itemsPrevConfigHash []byte
 
+// itemsPrevAccessDefault is the localAccessDefault that the items behind
+// itemsPrevConfigHash were parsed with.
+var itemsPrevAccessDefault bool
+
+// localAccessDefault returns the default for debug.enable.usb, debug.enable.vga
+// and debug.enable.console when the config items do not set them: true until
+// the device is onboarded, so that new hardware can be brought up with an
+// attached keyboard and monitor, and false - the controller's default - from
+// then on, whichever source the items come from (the checkpoint parsed at
+// boot included).
+func localAccessDefault() bool {
+	return !isOnboarded()
+}
+
 // Parses ConfigItemValueMap entries and places the result in
 // ctx.zedagentCtx.globalConfig. Unless source is civmOnly it also
 // publishes it.
@@ -3095,7 +3109,11 @@ func parseConfigItems(ctx *getconfigContext, config *zconfig.EdgeDevConfig,
 		computeConfigElementSha(h, i)
 	}
 	configHash := h.Sum(nil)
-	same := bytes.Equal(configHash, itemsPrevConfigHash)
+	accessDefault := localAccessDefault()
+	// An unchanged item list still needs parsing when the default it is
+	// applied on top of changed, i.e. right after onboarding.
+	same := bytes.Equal(configHash, itemsPrevConfigHash) &&
+		accessDefault == itemsPrevAccessDefault
 	if same {
 		return
 	}
@@ -3103,9 +3121,11 @@ func parseConfigItems(ctx *getconfigContext, config *zconfig.EdgeDevConfig,
 	log.Functionf("parseConfigItems: Applying updated config "+
 		"prevSha: % x, "+
 		"NewSha : % x, "+
+		"accessDefault: %t, "+
 		"items: %v",
-		itemsPrevConfigHash, configHash, items)
+		itemsPrevConfigHash, configHash, accessDefault, items)
 	itemsPrevConfigHash = configHash
+	itemsPrevAccessDefault = accessDefault
 
 	// Start with the defaults so that we revert to default when no data
 	// 1) Use the specified Value if no Errors
@@ -3115,23 +3135,11 @@ func parseConfigItems(ctx *getconfigContext, config *zconfig.EdgeDevConfig,
 	//  value or retain the previous value.
 	gcPtr := &ctx.zedagentCtx.globalConfig
 	newGlobalConfig := types.DefaultConfigItemValueMap()
-	// Note: UsbAccess, VgaAccess and ConsoleAccess are special in that they has two defaults.
-	// When the device first boots the default is "true" as specified
-	// in the DefaultConfigItemValueMap. But when connecting to the
-	// controller, if the controller does not include the item, it
-	// should default to "false".
-	// That way bringup of new hardware models can be done using an
-	// attached keyboard and monitor.
-	if source == fromBootstrap || source == civmOnly {
-		newGlobalConfig.SetGlobalValueBool(types.UsbAccess, true)
-		newGlobalConfig.SetGlobalValueBool(types.VgaAccess, true)
-		newGlobalConfig.SetGlobalValueBool(types.ConsoleAccess, true)
-	} else {
-		// from controller (live or saved)
-		newGlobalConfig.SetGlobalValueBool(types.UsbAccess, false)
-		newGlobalConfig.SetGlobalValueBool(types.VgaAccess, false)
-		newGlobalConfig.SetGlobalValueBool(types.ConsoleAccess, false)
-	}
+	// UsbAccess, VgaAccess and ConsoleAccess have two defaults, see
+	// localAccessDefault.
+	newGlobalConfig.SetGlobalValueBool(types.UsbAccess, accessDefault)
+	newGlobalConfig.SetGlobalValueBool(types.VgaAccess, accessDefault)
+	newGlobalConfig.SetGlobalValueBool(types.ConsoleAccess, accessDefault)
 	newGlobalStatus := types.NewGlobalStatus()
 
 	for _, item := range items {
