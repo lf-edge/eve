@@ -61,6 +61,8 @@ func initGetConfigCtx(g *GomegaWithT) *getconfigContext {
 	bondsPrevConfigHash = nil
 	vlansPrevConfigHash = nil
 	networkConfigPrevConfigHash = nil
+	itemsPrevConfigHash = nil
+	itemsPrevAccessDefault = false
 	return getconfigCtx
 }
 

@@ -34,10 +34,10 @@
 | blob.download.max.retries | 1-10 | 5 | max download retries when image verification fails.|
 | volumemgr.worker.pool.size | 1-200 | 20 | max number of concurrent volumemgr background jobs (loading images into the CAS, preparing/creating/destroying volumes, creating/applying/deleting snapshots). Work exceeding the limit is deferred and retried, so this bounds throughput; raise it on nodes deploying many app instances at once (doesn't need a reboot to take effect) |
 | downloader.transport.handlers | 1-1024 | 11 | number of workers of the downloader's zedUpload transport, which is also the depth of the request queue in front of them; a download whose request finds the queue full retries the submission for up to timer.download.stalled. The transport is sized once, when the downloader starts, so a change takes effect at the next reboot |
-| debug.enable.usb | boolean | false | allow USB e.g. keyboards on device |
-| debug.enable.vga | boolean | false | allow VGA console on device |
+| debug.enable.usb | boolean | true | allow USB e.g. keyboards on device (true until the device is onboarded, then the controller's default of false applies unless the controller sets it) |
+| debug.enable.vga | boolean | true | allow VGA console on device (true until the device is onboarded, then the controller's default of false applies unless the controller sets it) |
 | debug.enable.ssh | authorized ssh key | empty string(ssh disabled) | allow ssh to EVE |
-| debug.enable.console | boolean | false | allow console access to EVE (reboot required to disable) |
+| debug.enable.console | boolean | true | allow console access to EVE, i.e. a root login on every console named on the kernel command line; reboot required to disable (true until the device is onboarded, then the controller's default of false applies unless the controller sets it) |
 | debug.enable.vnc.shim.vm | boolean | false | allow VNC access to the container application shim VM (reboot required to disable) |
 | storage.dom0.disk.minusage.percent | integer percent | 20 | min. percent of persist partition reserved for dom0 |
 | storage.zfs.reserved.percent | integer percent | 20 | min. percent of persist partition reserved for zfs performance |

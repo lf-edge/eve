@@ -199,6 +199,12 @@ func (ctx *getconfigContext) getCachedResolvedIPs(hostname string) []types.Cache
 // current devUUID from OnboardingStatus
 var devUUID uuid.UUID
 
+// isOnboarded reports whether the device has been onboarded to a controller,
+// i.e. whether its UUID is known from zedclient's OnboardingStatus.
+func isOnboarded() bool {
+	return devUUID != nilUUID
+}
+
 // Really a constant
 var nilUUID uuid.UUID
 
