@@ -36,6 +36,12 @@ import (
 //   - TestVaultUnlockNeedsAttestation -- a kernel command line change locks the
 //     vault until the controller accepts the new PCRs in attestation; the
 //     controller-key unlock then re-seals to them.
+//   - TestConsoleDefaultKeptAcrossReboot -- the controller's default (false)
+//     for debug.enable.console closes the console of an onboarded device and
+//     is not lost on a reboot with an unchanged configuration.
+//   - TestCmdlineGettyRevokedByController -- a getty started by init because
+//     getty is on the kernel command line is stopped by the controller's
+//     setting; needs its own grub options and so its own device.
 //   - TestVaultKeyModeRecovery -- the vault still opens when the file recording
 //     which key derivation it was created with names the wrong one; run once per
 //     /persist filesystem, since ext4 and ZFS are separate vault handlers.
@@ -95,6 +101,14 @@ func TestSecuritySuite(test *testing.T) {
 		},
 		evetest.TestCase{
 			Test: TestVaultUnlockNeedsAttestation,
+		},
+		evetest.TestCase{
+			Test: TestConsoleDefaultKeptAcrossReboot,
+		},
+		// Boots with set_getty in /config/grub.cfg, which the device above
+		// does not, so the framework recreates the device for it.
+		evetest.TestCase{
+			Test: TestCmdlineGettyRevokedByController,
 		},
 		// Last: the filesystem is part of the device requirements, so neither
 		// variant can share the device the tests above reuse, and their
