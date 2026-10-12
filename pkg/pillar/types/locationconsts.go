@@ -73,6 +73,9 @@ const (
 	BootstrapConfFileName = IdentityDirname + "/bootstrap-config.pb"
 	// RemoteAccessFlagFileName -- file to check for remote access configuration
 	RemoteAccessFlagFileName = IdentityDirname + "/remote_access_disabled"
+	// LocalAccessFlagFileName -- file whose presence keeps USB, VGA and console
+	// access off whatever the configuration says
+	LocalAccessFlagFileName = IdentityDirname + "/local_access_disabled"
 
 	// ShareCertDirname - directory to place private proxy server certificates
 	ShareCertDirname = "/usr/local/share/ca-certificates"

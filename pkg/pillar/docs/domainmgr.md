@@ -9,6 +9,7 @@ Domainmgr is the interface to the hypervisor to start DomU instances:
 - It has retry logic for when a domU fails to boot
 - It reports metrics such as CPU and memory from the domains
 - As part of device assignment it also manages the loading and unloading of USB kernel modules based on the debug.enable.usb configuration knob.
+- It also opens the console based on the debug.enable.console configuration knob: a root login (getty) is started on every console named on the kernel command line. With `/config/local_access_disabled` present (see [CONFIG.md](../../../docs/CONFIG.md)), USB, VGA and console access stay off whatever the configuration says.
 
 ## Key Input/Output
 

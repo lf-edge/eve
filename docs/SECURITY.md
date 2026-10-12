@@ -151,6 +151,10 @@ To decrypt the key, one has to be on the same device with access to the same TPM
 
 EVE provides a mechanism to build an image with remote access disabled (edge-view and ssh), this can be done by configuring EVE when building an installer. Enabling remote access back requires access to the cloud controller to enable console keyboard access on the edge node, plus physical access to the edge node to issue `eve remote-access` command on the edge node. In addition changing remote access status from its initial value to anything else will result in change of PCR-14 value and subsequent failure in unsealing the vault key that needs to be handled using the cloud controller. Check [config document](CONFIG.md#eve-configuration) for more information.
 
+## Disabling Local Access
+
+EVE provides a mechanism to build an image with local access disabled: with the file `local_access_disabled` present in the CONFIG partition, USB (keyboards and storage), the VGA console and a root login on the serial and VGA consoles stay off whatever the configuration says. This covers `debug.enable.usb`, `debug.enable.vga` and `debug.enable.console` set to true by the controller - the controller is told through the error reported for such a configuration item that it was not applied - as well as `getty` on the kernel command line, whether it comes from `set_getty` in `grub.cfg` or from the `enable getty` grub menu entry. Enabling local access back requires remote access to the edge node (ssh or edge-view) to issue the `eve local-access on` command, and, as with remote access, the change of the CONFIG partition changes the PCR-14 value, so unsealing the vault key needs to be handled using the cloud controller. Check [config document](CONFIG.md#eve-configuration) for more information.
+
 ## Details on keys and certificates
 
 These details are specified in [KEYS-AND-CERTS](KEYS-AND-CERTS.md).
