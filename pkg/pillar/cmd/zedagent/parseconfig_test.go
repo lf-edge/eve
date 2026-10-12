@@ -76,6 +76,8 @@ func initGetConfigCtx(g *GomegaWithT) *getconfigContext {
 	bondsPrevConfigHash = nil
 	vlansPrevConfigHash = nil
 	networkConfigPrevConfigHash = nil
+	itemsPrevConfigHash = nil
+	itemsPrevAccessDefault = false
 	return getconfigCtx
 }
 
@@ -2617,6 +2619,8 @@ func resetFuzzState(getconfigCtx *getconfigContext, allPubs []pubsub.Publication
 	bondsPrevConfigHash = nil
 	vlansPrevConfigHash = nil
 	networkConfigPrevConfigHash = nil
+	itemsPrevConfigHash = nil
+	itemsPrevAccessDefault = false
 }
 
 func FuzzParseConfig(f *testing.F) {
