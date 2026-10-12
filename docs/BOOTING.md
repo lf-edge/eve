@@ -313,8 +313,10 @@ parted /dev/sda print | grep boot
 
 ## Console access
 
-Access via console is enabled during initial bootstrap and will be disabled after first reboot of onboarded edge node.
-In order to have access via console you can set a `debug.enable.console` property to true as specified in [configuration properties](CONFIG-PROPERTIES.md).
+Access via console (a root login on every console named on the kernel command line) is enabled until the edge node is onboarded.
+From the first configuration received from the controller onwards the `debug.enable.console` property decides, as specified in [configuration properties](CONFIG-PROPERTIES.md).
+Its controller default is false: unless the controller sets the property to true, the console is closed, and it stays closed across reboots, also when the configuration does not change between them.
+A change of the property takes effect at runtime, without a reboot.
 If you need console to debug some problem you can enable it for one boot of edge node from grub menu (`Set Boot Options`->`enable getty`).
 For development builds you can put `set_getty` line into `conf/grub.cfg` file.
 
