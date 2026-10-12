@@ -433,6 +433,30 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 		log.Warnf("could not get hardware inventory: %v", err)
 	}
 
+	// Learn whether we have already been onboarded aka know our own UUID
+	// before any config item is parsed: debug.enable.usb/vga/console default
+	// to true only until then (see localAccessDefault).
+	// Onboarding is done by client (pillar/cmd/client).
+	// Activate in the next step so that zedagentCtx.subOnboardStatus is set
+	// before Modify handler is called by SubscriptionImpl.populate()
+	// (only needed for persistent subs).
+	zedagentCtx.subOnboardStatus, err = ps.NewSubscription(pubsub.SubscriptionOptions{
+		AgentName:     "zedclient",
+		MyAgentName:   agentName,
+		TopicImpl:     types.OnboardingStatus{},
+		Activate:      false,
+		Persistent:    true,
+		Ctx:           zedagentCtx,
+		CreateHandler: handleOnboardStatusCreate,
+		ModifyHandler: handleOnboardStatusModify,
+		WarningTime:   warningTime,
+		ErrorTime:     errorTime,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	zedagentCtx.subOnboardStatus.Activate()
+
 	// Check if /persist/checkpoint/lastconfig exists.
 	// If not make sure we have defaults for ConfigItemValueMap.
 	// Does NOT publish yet since we want to get any bootstrap or
@@ -472,27 +496,7 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 
 	log.Noticef("Initialized GlobalConfig: %v", zedagentCtx.globalConfig)
 
-	// Wait until we have been onboarded aka know our own UUID.
-	// Onboarding is done by client (pillar/cmd/client).
-	// Activate in the next step so that zedagentCtx.subOnboardStatus is set
-	// before Modify handler is called by SubscriptionImpl.populate()
-	// (only needed for persistent subs).
-	zedagentCtx.subOnboardStatus, err = ps.NewSubscription(pubsub.SubscriptionOptions{
-		AgentName:     "zedclient",
-		MyAgentName:   agentName,
-		TopicImpl:     types.OnboardingStatus{},
-		Activate:      false,
-		Persistent:    true,
-		Ctx:           zedagentCtx,
-		CreateHandler: handleOnboardStatusCreate,
-		ModifyHandler: handleOnboardStatusModify,
-		WarningTime:   warningTime,
-		ErrorTime:     errorTime,
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	zedagentCtx.subOnboardStatus.Activate()
+	// Wait until we have been onboarded.
 	if parse == "" {
 		waitUntilOnboarded(zedagentCtx, stillRunning)
 	}

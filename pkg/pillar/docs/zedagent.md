@@ -91,16 +91,18 @@ always have a consistent view of device state.
    hardware info is not affected by config-driven device changes (e.g., vfio-pci
    assignments). `domainmgr` enforces this by waiting for `PhysicalIOAdapterList`
    from `zedagent` before binding any device.
-2. **Global config initialization** – looks for a saved checkpoint in
-   `/persist/checkpoint/`. If absent, tries `/config/bootstrap-config.pb`, then
-   `/config/GlobalConfig`, and finally falls back to the compiled-in defaults from
-   `types.DefaultConfigItemValueMap()`. The resolved config is immediately published
-   to pubsub so all agents start with correct settings.
+2. **Global config initialization** – subscribes to `OnboardingStatus` from
+   `zedclient` (so that the device UUID, if the device was already onboarded, is known
+   before any config item is parsed - see [Config Source Hierarchy](#config-source-hierarchy)),
+   then looks for a saved checkpoint in `/persist/checkpoint/`. If absent, tries
+   `/config/bootstrap-config.pb`, then `/config/GlobalConfig`, and finally falls back
+   to the compiled-in defaults from `types.DefaultConfigItemValueMap()`. The resolved
+   config is immediately published to pubsub so all agents start with correct settings.
 3. **Publications created** – all pubsub publications are registered before any
    subscription is activated, ensuring downstream agents never race against a missing
    publisher.
-4. **Onboarding gate** – subscribes to `OnboardingStatus` from `zedclient` and blocks
-   until the device UUID is known. Until this gate releases, `zedagent` itself does
+4. **Onboarding gate** – blocks until the device UUID is known from
+   `OnboardingStatus`. Until this gate releases, `zedagent` itself does
    not contact the controller; `zedclient` performs an unauthenticated controller-cert
    fetch (against `/api/v2/edgedevice/certs` with a nil UUID) as part of the
    onboarding handshake.
@@ -222,6 +224,16 @@ separate path: the compiled-in defaults from `types.DefaultConfigItemValueMap()`
 (see `types/global.go`) are the baseline; `/config/GlobalConfig`, if present, acts
 as a factory/installation override; the controller can override individual items via
 the `ConfigItems` section of the device config; and LOC may further override on top.
+
+`debug.enable.usb`, `debug.enable.vga` and `debug.enable.console` have two defaults:
+true until the device is onboarded, so that new hardware can be brought up with a
+keyboard and monitor, and false (the controller's default) from then on. Which one
+applies depends only on the onboarding status, not on where the config items came
+from: the checkpoint parsed at boot, bootstrap config, saved config and the live
+controller all yield false for an onboarded device unless an item sets the value.
+`parseConfigItems` skips an unchanged item list, but only as long as the default in
+effect is unchanged too, so the first controller config after onboarding is applied
+even when its items are identical to those parsed before.
 
 ## Deferred Queue Mechanism
 
