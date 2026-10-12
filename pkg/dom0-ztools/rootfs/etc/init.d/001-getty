@@ -1,14 +1,55 @@
 #!/bin/sh
 
 # we override content of https://github.com/linuxkit/linuxkit/blob/master/pkg/getty/etc/init.d/001-getty
-# with conditional behavior
-# if we see getty in kernel command line
-# we will start getty
+# with conditional behavior:
+# if we see getty in kernel command line we will start getty,
+# unless the CONFIG partition carries local_access_disabled (see docs/CONFIG.md).
+# The partition is not mounted yet at this point (storage-init does that later),
+# so look at it directly. local_access_disabled succeeds (exit status 0) when the
+# flag file is there, and also whenever the partition cannot be found or read:
+# if anything goes wrong, local access stays off. Installer boots are exempt.
 
-if cat /proc/cmdline | grep -q getty; then
-  export INITGETTY=true
-  export INSECURE=true
-  /usr/bin/rungetty.sh
+local_access_disabled() {
+  if [ -f /config.img ]; then
+    # the installer rootfs carries the config image it would install;
+    # the installer itself does not enforce the flag
+    echo "installer boot, not checking local_access_disabled"
+    return 1
+  fi
+  # Only the disk the rootfs was booted from holds our CONFIG partition.
+  # Another disk, e.g. a plugged-in USB stick, may carry a partition of the
+  # same name, so do not search by name across all disks. The rootfs is
+  # mounted straight from its partition, or from /media/root-ro when the
+  # initramfs stacks an overlay on it.
+  root_part=$(/bin/findmnt -no SOURCE / 2>/dev/null)
+  [ -b "$root_part" ] || root_part=$(/bin/findmnt -no SOURCE /media/root-ro 2>/dev/null)
+  root_disk=$(/bin/lsblk -no PKNAME "$root_part" 2>/dev/null)
+  config_dev=$(/usr/bin/cgpt find -1 -l CONFIG "/dev/$root_disk" 2>/dev/null) || config_dev=
+  if [ -z "$config_dev" ]; then
+    echo "no single CONFIG partition on the boot disk, local access stays disabled"
+    return 0
+  fi
+  mnt=/run/config_early
+  if ! mkdir -p "$mnt" || ! mount -t vfat -o ro,iocharset=iso8859-1 "$config_dev" "$mnt"; then
+    echo "cannot read CONFIG partition $config_dev, local access stays disabled"
+    rmdir "$mnt" 2>/dev/null
+    return 0
+  fi
+  [ -e "$mnt/local_access_disabled" ]
+  rc=$?
+  umount "$mnt"
+  rmdir "$mnt"
+  return $rc
+}
+
+if grep -q -w getty /proc/cmdline; then
+  if local_access_disabled; then
+    echo "local access disabled, not starting getty"
+  else
+    export INITGETTY=true
+    export INSECURE=true
+    /usr/bin/rungetty.sh
+  fi
 else
   echo "no getty"
 fi

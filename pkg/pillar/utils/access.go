@@ -19,3 +19,10 @@ func RemoteAccessDisabled() bool {
 		return false
 	}
 }
+
+// LocalAccessDisabled checks if local access (USB, VGA and console) is
+// disabled by checking if the file /config/local_access_disabled exists.
+func LocalAccessDisabled() bool {
+	_, err := os.Stat(types.LocalAccessFlagFileName)
+	return err == nil
+}

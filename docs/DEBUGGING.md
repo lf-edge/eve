@@ -81,6 +81,8 @@ To enable USB keyboard and/or storage access post onboarding it is necessary to 
 
 Further, to enable any console input post onboarding it is necessary to set debug.enable.console to true as specified in [configuration properties](CONFIG-PROPERTIES.md). Note that this setting is persisted by the device across reboots, hence it is re-applied once the pillar container starts. To see output on a screen post onboarding it is necessary to set debug.enable.vga, which is also persisted and re-applied after a reboot. Some devices might require a reboot in order to get console back after access is enabled.
 
+None of the above applies when the CONFIG partition carries `local_access_disabled` (see [CONFIG.md](CONFIG.md)): USB, VGA and console access then stay off whatever the properties say.
+
 ## VNC access to the shim VM
 
 For security reasons VNC access to the shim VM is disabled by default. To enable such access the `debug.enable.vnc.shim.vm` has to be set to true. The flag is global per node, see the [VNC doc](DEBUGGING.md) for details.

@@ -46,7 +46,7 @@ These, and the excluded files above, are seeded into the file list on every devi
 
 ### Everything else
 
-Every other file in `/config` is measured with its content, including `/config/server`, `/config/remote_access_disabled`, `/config/authorized_keys` and the pinned controller root certificates. A local edit to any of them is detected at the next boot and leaves the vault sealed.
+Every other file in `/config` is measured with its content, including `/config/server`, `/config/remote_access_disabled`, `/config/local_access_disabled`, `/config/authorized_keys` and the pinned controller root certificates. A local edit to any of them is detected at the next boot and leaves the vault sealed.
 
 ## The event log
 
