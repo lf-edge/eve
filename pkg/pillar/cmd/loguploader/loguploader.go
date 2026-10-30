@@ -578,6 +578,7 @@ func handleGlobalConfigImp(ctxArg interface{}, key string, statusArg interface{}
 		ctx.CLIParams().DebugOverride, logger)
 	if gcp != nil {
 		ctx.globalConfig = gcp
+		controllerconn.SetMgmtDSCP(gcp.GlobalValueInt(types.NetworkMgmtDSCP))
 		enabled := gcp.GlobalValueBool(types.AllowLogFastupload)
 		if enabled != ctx.enableFastUpload {
 			// reset the schedule for next 30 minutes

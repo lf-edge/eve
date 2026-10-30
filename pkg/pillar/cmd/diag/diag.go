@@ -1623,6 +1623,7 @@ func handleGlobalConfigImpl(ctxArg interface{}, key string,
 		ctx.CLIParams().DebugOverride, logger)
 	if gcp != nil {
 		ctx.globalConfig = gcp
+		controllerconn.SetMgmtDSCP(gcp.GlobalValueInt(types.NetworkMgmtDSCP))
 	}
 	ctx.remoteProbes = types.GetDiagRemoteEndpointURLs(log, gcp)
 	ctx.GCInitialized = true

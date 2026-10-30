@@ -833,6 +833,7 @@ func handleGlobalConfigImpl(ctxArg interface{}, key string,
 		ctx.CLIParams().DebugOverride, logger)
 	if gcp != nil {
 		ctx.globalConfig = gcp
+		controllerconn.SetMgmtDSCP(gcp.GlobalValueInt(types.NetworkMgmtDSCP))
 	}
 	log.Functionf("handleGlobalConfigImpl done for %s", key)
 }
