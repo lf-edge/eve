@@ -38,6 +38,7 @@ func TestDeriveMembershipPrecedence(t *testing.T) {
 	d = newTestDaemon()
 	d.state = StateClusterTransition
 	d.restartReason = restartClusterToSingle
+	d.updateLeavingCluster()
 	if got := d.deriveMembership(); got != MembershipLeaving {
 		t.Errorf("mid cluster→single: deriveMembership = %q, want %q",
 			got, MembershipLeaving)
@@ -47,6 +48,7 @@ func TestDeriveMembershipPrecedence(t *testing.T) {
 	d = newTestDaemon()
 	d.state = StateClusterTransition
 	d.restartReason = restartSingleToCluster
+	d.updateLeavingCluster()
 	if got := d.deriveMembership(); got == MembershipLeaving {
 		t.Error("single→cluster transition reported as Leaving")
 	}
@@ -79,4 +81,25 @@ func TestBuildStatusCarriesTheFSM(t *testing.T) {
 	if s.UpdatedAt.IsZero() {
 		t.Error("UpdatedAt not stamped; a consumer cannot tell this from a stale publication")
 	}
+}
+
+// TestClusterMembershipConcurrentWithFSM fails under -race if membership
+// reads the FSM fields directly.
+func TestClusterMembershipConcurrentWithFSM(t *testing.T) {
+	d := newTestDaemon()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 1000; i++ {
+			d.clusterMembership()
+		}
+	}()
+	for i := 0; i < 1000; i++ {
+		d.state = StateClusterTransition
+		d.restartReason = restartClusterToSingle
+		d.updateLeavingCluster()
+		d.state = StateRunning
+		d.updateLeavingCluster()
+	}
+	<-done
 }

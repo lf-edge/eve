@@ -46,7 +46,7 @@ func (d *daemon) deriveMembership() string {
 	if converting, err := state.IsConvertToSingleNode(); err == nil && converting {
 		return MembershipRestoring
 	}
-	if d.state == StateClusterTransition && d.restartReason == restartClusterToSingle {
+	if d.leavingCluster.Load() {
 		return MembershipLeaving
 	}
 	if joining, err := state.IsMarked(state.TransitionToCluster); err == nil && joining {
@@ -67,6 +67,13 @@ func (d *daemon) deriveMembership() string {
 		return MembershipLeaving
 	}
 	return MembershipSingle
+}
+
+// updateLeavingCluster refreshes leavingCluster. Called on every state
+// change, which follows every write of restartReason.
+func (d *daemon) updateLeavingCluster() {
+	d.leavingCluster.Store(d.state == StateClusterTransition &&
+		d.restartReason == restartClusterToSingle)
 }
 
 // buildStatus snapshots everything worth publishing about the daemon
@@ -107,4 +114,17 @@ func (d *daemon) publishStatus() {
 		return
 	}
 	_ = kubeinitstatus.Publish(d.buildStatus())
+}
+
+// clusterMembership reports the cluster this node is a member of, if it is
+// one right now.
+func (d *daemon) clusterMembership() (string, bool) {
+	if d.deriveMembership() != MembershipMember {
+		return "", false
+	}
+	cs, err := k3s.GetClusterStatus()
+	if err != nil || cs == nil {
+		return "", false
+	}
+	return cs.ClusterID, true
 }
