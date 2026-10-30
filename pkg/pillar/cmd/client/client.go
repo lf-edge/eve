@@ -508,6 +508,7 @@ func (ctx *clientContext) myPost(led ledNotifier, tlsConfig *tls.Config,
 		NetTraceFolder: types.NetTraceFolder,
 		BailOnHTTPErr:  bailOnHTTPErr,
 		Iteration:      retryCount,
+		DSCP:           ctx.mgmtDSCP(),
 	})
 	if err != nil {
 		switch rv.Status {
@@ -808,6 +809,15 @@ func (ctx *clientContext) doGetUUID(tlsConfig *tls.Config,
 	// Keep on trying until it parses
 	log.Errorf("Failed parsing uuid: %s", err)
 	return false, nilUUID, ""
+}
+
+// mgmtDSCP returns the DSCP value (network.mgmt.dscp) to set on connections
+// to the controller, or 0 if the global config is not known.
+func (ctx *clientContext) mgmtDSCP() uint8 {
+	if ctx.globalConfig == nil {
+		return 0
+	}
+	return uint8(ctx.globalConfig.GlobalValueInt(types.NetworkMgmtDSCP))
 }
 
 func handleGlobalConfigCreate(ctxArg interface{}, key string,

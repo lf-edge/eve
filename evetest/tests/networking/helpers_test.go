@@ -12,6 +12,8 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -305,4 +307,46 @@ func generateUnrelatedCA(commonName string) (certPEM, keyPEM string, err error) 
 	keyPEM = string(pem.EncodeToMemory(&pem.Block{
 		Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
 	return certPEM, keyPEM, nil
+}
+
+// configItemStatus returns the value and the parse error that the device
+// reports in ZInfoDevice.ConfigItemStatus for the given config property.
+// found is false if the device has not reported the property (yet).
+func configItemStatus(dinfo *eveinfo.ZInfoDevice,
+	key pillartypes.GlobalSettingKey) (value, parseErr string, found bool) {
+	item, found := dinfo.GetConfigItemStatus().GetConfigItems()[string(key)]
+	if !found {
+		return "", "", false
+	}
+	return item.GetValue(), item.GetError(), true
+}
+
+// tosOfSYNRe matches the TOS byte that "tcpdump -v" prints for an IPv4 packet.
+var tosOfSYNRe = regexp.MustCompile(`IP \(tos (0x[0-9a-f]+)`)
+
+// captureSYNTOS captures up to count TCP SYN packets that the device sends
+// out through ifName to dstIP:dstPort and returns the TOS byte of each one,
+// as printed by tcpdump (e.g. "0xb8"). Only SYNs are captured, because the TOS
+// is set on a socket when the connection is opened. Returns an error if no
+// such packet is seen within the timeout.
+func captureSYNTOS(device *evetest.EdgeDevice, ifName string, dstIP net.IP,
+	dstPort uint16, count int, timeout time.Duration) ([]string, error) {
+	script := fmt.Sprintf(
+		"timeout %d tcpdump -i %s -n -v -c %d "+
+			"'tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn and dst host %s and dst port %d' "+
+			"2>/dev/null; true",
+		int(timeout.Seconds()), ifName, count, dstIP, dstPort)
+	out, _, err := device.RunShellScript(script, timeout+30*time.Second, 0)
+	if err != nil {
+		return nil, err
+	}
+	var tos []string
+	for _, match := range tosOfSYNRe.FindAllStringSubmatch(out, -1) {
+		tos = append(tos, match[1])
+	}
+	if len(tos) == 0 {
+		return nil, fmt.Errorf("no SYN to %s:%d captured on %s within %v",
+			dstIP, dstPort, ifName, timeout)
+	}
+	return tos, nil
 }
