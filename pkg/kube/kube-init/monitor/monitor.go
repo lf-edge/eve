@@ -504,14 +504,18 @@ func applyUserOverride() bool {
 // ---------------------------------------------------------------------------
 
 // rotatedLogs are the log files kube-init copy-truncates: those whose
-// writer cannot rotate them itself. k3s.log is deliberately absent:
-// k3s rotates it through its own lumberjack logger (the `log:` entry
-// in config.yaml), and truncating a file lumberjack holds open leaves
-// a NUL-filled hole that trips the size check on every tick.
+// writer cannot rotate them itself. k3s and eve-bridge rotate their
+// own file through lumberjack and must not be touched here:
+// truncating a file a long-lived lumberjack holds open leaves a
+// NUL-filled hole that trips the size check on every tick.
+// multus.log is also lumberjack-written but stays here: its limits
+// live in a ConfigMap applied once at first boot, so a 5 MB cap can
+// only be enforced from this side, and each multus invocation is a
+// short-lived process that reopens the file in append mode, which
+// makes the truncate safe.
 func rotatedLogs() []string {
 	return []string{
 		"multus.log",
-		"eve-bridge.log",
 		"containerd-user.log",
 	}
 }
