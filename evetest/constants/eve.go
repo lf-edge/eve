@@ -17,8 +17,9 @@ const (
 	DefaultEVEDeviceDiskSizeInMiB = 65536
 	// EVEInstallationTimeout is the maximum time allowed for the EVE installer to complete.
 	// Used by both the broker (to bound the installer wait) and the harness (to extend
-	// the SetupDevices RPC deadline when installation is requested).
-	EVEInstallationTimeout = 10 * time.Minute
+	// the SetupDevices RPC deadline when installation is requested). Sized for
+	// several devices installing at once on one host.
+	EVEInstallationTimeout = 20 * time.Minute
 	// NetbootDownloadTimeout is the maximum time allowed for a device to boot
 	// over the network (DHCP/TFTP/HTTP) and reach the point of starting the EVE
 	// installer -- i.e. iPXE bootloader plus installer.iso transfer, not the
