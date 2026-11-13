@@ -174,3 +174,40 @@ func TestResolveUserGroup(t *testing.T) {
 		}
 	}
 }
+
+func TestImageLabelsPinImage(t *testing.T) {
+	labels := getImageLabels()
+	if labels[types.EVEDownloadedLabel] != types.EVEDownloadedValue {
+		t.Errorf("labels %v lack %s=%s", labels, types.EVEDownloadedLabel, types.EVEDownloadedValue)
+	}
+	if labels[criPinnedLabel] != criPinnedValue {
+		t.Errorf("labels %v lack %s=%s", labels, criPinnedLabel, criPinnedValue)
+	}
+	if criPinnedLabel != "io.cri-containerd.pinned" || criPinnedValue != "pinned" {
+		t.Errorf("CRI pinned label is %s=%s", criPinnedLabel, criPinnedValue)
+	}
+}
+
+func TestReplaceImageFieldpaths(t *testing.T) {
+	want := []string{
+		"target",
+		"labels." + types.EVEDownloadedLabel,
+		"labels." + criPinnedLabel,
+	}
+	got := replaceImageFieldpaths()
+	if len(got) != len(want) {
+		t.Fatalf("fieldpaths %v, want %v", got, want)
+	}
+	have := map[string]bool{}
+	for _, p := range got {
+		have[p] = true
+	}
+	for _, p := range want {
+		if !have[p] {
+			t.Errorf("fieldpaths %v lack %s", got, p)
+		}
+	}
+	if have["labels"] {
+		t.Errorf("fieldpaths %v hold the bare labels path, which would drop other writers' labels", got)
+	}
+}
