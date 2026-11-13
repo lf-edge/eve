@@ -1,0 +1,81 @@
+# Copyright (c) 2026 Zededa, Inc.
+# SPDX-License-Identifier: Apache-2.0
+---
+#
+# EVE layout for LUN 0 (HLOS LUN) of Qualcomm UFS devices, as a qcom-ptool
+# partition list (the keys of a flavor's partitions). At build time it
+# replaces the LUN 0 partitions of the board's or the base's layout; all
+# other LUNs (boot firmware) are kept as provided by Qualcomm.
+#
+# Partition type and unique GUIDs, labels and sizes match the ones used by
+# pkg/mkimage-raw-efi/make-raw, so storage-init, GRUB and zboot see the same
+# layout as on any other EVE device:
+#
+#   efi         ESP-A, holds GRUB (efi.img). EVE finds ESPs by their unique
+#               GUID (GRUB, installer), but the Qualcomm UEFI looks for the
+#               ESP by its "efi" label (as in the Qualcomm Linux BSP) or by
+#               the ESP type GUID, which must then be unique
+#   IMGA        rootfs A (rootfs.img). GRUB gptprio priority=2 (bit 49) and
+#               successful (bit 56), the same bits make-raw sets with
+#               "sgdisk --attributes=N:set:49/56"
+#   IMGB        rootfs B, empty until the first EVE update
+#   CONFIG      config.img
+#   EFI System B
+#               reserved ESP-B, pre-formatted empty FAT (efi_b.img), same
+#               unique GUID as with make-raw. Unlike make-raw, its type is
+#               Basic Data instead of ESP: with two ESP-type partitions the
+#               Qualcomm UEFI fails to set up the ESP ("More than 1 partition
+#               found for the given GUID")
+#   P3_PENDING  placeholder for /persist (see below). It's the last partition,
+#               so the storage's grow-last-partition (patch0.xml) makes it
+#               span the rest of the LUN when flashing
+#
+# There is no P3 partition: /persist may live on another disk (e.g. NVMe), so
+# storage-init decides on the first boot. While P3_PENDING exists, storage-init
+# either replaces it with a P3 partition on the same space, or removes it when
+# /persist is set up on other disk(s) (eve_persist_disk=). Once P3_PENDING is
+# gone, storage-init never creates /persist on its own again.
+#
+# Unlike the firmware LUNs, there is no trailing zero-type "last_parti" entry
+# (no "grow: false"): sgdisk treats such entries as used partitions, so the
+# space they cover could not be allocated to P3 at runtime.
+#
+# Sizes are in KB. All partitions are writable (readonly: false).
+
+partitions:
+  - name: efi
+    size: 2097152KB
+    type-guid: C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+    unique-guid: ad6871ee-31f9-4cf3-9e09-6f7a25c30051
+    readonly: false
+    filename: efi.img
+  - name: IMGA
+    size: 10485760KB
+    type-guid: 5DFBF5F4-2848-4BAC-AA5E-0D9A20B745A6
+    unique-guid: ad6871ee-31f9-4cf3-9e09-6f7a25c30052
+    readonly: false
+    gptprio-priority: 2
+    gptprio-successful: true
+    filename: rootfs.img
+  - name: IMGB
+    size: 10485760KB
+    type-guid: 5DFBF5F4-2848-4BAC-AA5E-0D9A20B745A6
+    unique-guid: ad6871ee-31f9-4cf3-9e09-6f7a25c30053
+    readonly: false
+  - name: CONFIG
+    size: 5120KB
+    type-guid: 13307E62-CD9C-4920-8F9B-91B45828B798
+    unique-guid: ad6871ee-31f9-4cf3-9e09-6f7a25c30054
+    readonly: false
+    filename: config.img
+  - name: EFI System B
+    size: 2097152KB
+    type-guid: EBD0A0A2-B9E5-4433-87C0-68B6B72699C7
+    unique-guid: ad6871ee-31f9-4cf3-9e09-6f7a25c30056
+    readonly: false
+    filename: efi_b.img
+  - name: P3_PENDING
+    size: 0KB
+    type-guid: 8DA63339-0007-60C0-C436-083AC8230908
+    unique-guid: ad6871ee-31f9-4cf3-9e09-6f7a25c30063
+    readonly: false
