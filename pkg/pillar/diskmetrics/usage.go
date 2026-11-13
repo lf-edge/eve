@@ -84,16 +84,80 @@ func SizeFromDir(log *base.LogObject, dirname string, tick func()) (uint64, erro
 	return sizeFromDir(log, dirname, newWalkHeartbeat(tick))
 }
 
+// deviceOf returns the device a file lives on; a variable so tests can
+// simulate a mount.
+var deviceOf = func(fi os.FileInfo) (uint64, bool) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return uint64(st.Dev), true //nolint:unconvert // Dev is not uint64 on every arch
+}
+
+// isKube reports whether this is EVE-K; a variable so tests can choose.
+var isKube = base.IsHVTypeKube
+
+// dirWalk is the state of one sizeFromDir walk.
+type dirWalk struct {
+	hb *walkHeartbeat
+	// dev is the starting directory's device, when haveDev says the walk
+	// stays on it.
+	dev     uint64
+	haveDev bool
+	// seen holds the files with several hard links counted so far; nil
+	// when each link counts.
+	seen map[fileID]struct{}
+}
+
+// fileID identifies a file by device and inode.
+type fileID struct {
+	dev, ino uint64
+}
+
+// sizeFromDir walks like du -x under EVE-K: it stays on the starting
+// directory's filesystem and counts a file with several hard links once.
+// The layers containerd's EROFS snapshotter mounts under
+// /persist/vault/containerd are visible here, and counting their files
+// would report their uncompressed size; and the copy kube-init makes of
+// the system images before a reboot hard-links each snapshot's
+// layer.erofs to its content-store blob.
 func sizeFromDir(log *base.LogObject, dirname string, hb *walkHeartbeat) (uint64, error) {
-	var totalUsed uint64
 	fileInfo, err := os.Stat(dirname)
 	if err != nil {
 		err = fmt.Errorf("Stat %s: %v", dirname, err)
-		return totalUsed, err
+		return 0, err
 	}
 	if !fileInfo.IsDir() {
 		return uint64(fileInfo.Size()), nil
 	}
+	w := &dirWalk{hb: hb}
+	if isKube() {
+		w.dev, w.haveDev = deviceOf(fileInfo)
+		w.seen = make(map[fileID]struct{})
+	}
+	return w.size(log, dirname)
+}
+
+// countedBefore reports whether fi is a file with several hard links that
+// the walk has counted already, and records it otherwise.
+func (w *dirWalk) countedBefore(fi os.FileInfo) bool {
+	if w.seen == nil {
+		return false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st.Nlink < 2 {
+		return false
+	}
+	id := fileID{dev: uint64(st.Dev), ino: st.Ino} //nolint:unconvert // Dev is not uint64 on every arch
+	if _, ok := w.seen[id]; ok {
+		return true
+	}
+	w.seen[id] = struct{}{}
+	return false
+}
+
+func (w *dirWalk) size(log *base.LogObject, dirname string) (uint64, error) {
+	var totalUsed uint64
 	f, err := os.Open(dirname)
 	if err != nil {
 		err = fmt.Errorf("Exception while opening %s: %v", dirname, err)
@@ -112,14 +176,22 @@ func sizeFromDir(log *base.LogObject, dirname string, hb *walkHeartbeat) (uint64
 		if err != nil {
 			return totalUsed, err
 		}
-		hb.beat()
+		w.hb.beat()
 		for _, location := range locations {
 			filename := dirname + "/" + location.Name()
 			log.Tracef("Looking in %s\n", filename)
 			if location.IsDir() {
-				size, _ := sizeFromDir(log, filename, hb)
+				if w.haveDev {
+					if d, ok := deviceOf(location); ok && d != w.dev {
+						log.Tracef("Skipping %s on another filesystem\n", filename)
+						continue
+					}
+				}
+				size, _ := w.size(log, filename)
 				log.Tracef("Dir %s size %d\n", filename, size)
 				totalUsed += size
+			} else if w.countedBefore(location) {
+				log.Tracef("File %s counted already\n", filename)
 			} else {
 				// The selection of these two persist directories is intended to pick a balance
 				// between:
