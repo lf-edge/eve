@@ -2187,6 +2187,7 @@ func configToStatus(ctx *domainContext, config types.DomainConfig,
 
 	//clean environment variables
 	status.EnvVariables = nil
+	status.ExpandEnvVariables = false
 
 	// Fetch cloud-init userdata
 	if config.IsCipher || config.CloudInitUserData != nil {
@@ -2218,6 +2219,8 @@ func configToStatus(ctx *domainContext, config types.DomainConfig,
 						err)
 				}
 				status.EnvVariables = envList
+				// an entry of runcmd is a line of shell
+				status.ExpandEnvVariables = true
 			} else { // treat like the key value map for envs (old syntax)
 				envPairs := strings.Split(ciStr, "\n")
 				envList, err := parseEnvVariablesFromCloudInit(envPairs)
