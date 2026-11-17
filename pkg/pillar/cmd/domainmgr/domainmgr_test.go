@@ -70,6 +70,10 @@ func TestFetchEnvVariablesFromCloudInit(t *testing.T) {
 	// FOO4=BAR4
 	// environment variables which will be set inside container.
 	testString5 := "Rk9PMT1CQVIxCkZPTzI9CkZPTzMKRk9PND1CQVI0"
+	// testString6 contains
+	// JSON=[ { \"title\":\"Atlas of the World (second edition - 1987)\",\"lent\":true} ]
+	// a JSON document whose double quotes are written as \"
+	testString6 := "SlNPTj1bIHsgXCJ0aXRsZVwiOlwiQXRsYXMgb2YgdGhlIFdvcmxkIChzZWNvbmQgZWRpdGlvbiAtIDE5ODcpXCIsXCJsZW50XCI6dHJ1ZX0gXQ=="
 	testFetchEnvVar := map[string]fetchEnvVar{
 		"Test env var 1": {
 			cloudInitStr: testString1,
@@ -97,6 +101,12 @@ func TestFetchEnvVariablesFromCloudInit(t *testing.T) {
 		},
 		"Negative test env var 5": {
 			cloudInitStr: testString5,
+		},
+		"Test env var 6": {
+			cloudInitStr: testString6,
+			expectOutput: map[string]string{
+				"JSON": `[ { "title":"Atlas of the World (second edition - 1987)","lent":true} ]`,
+			},
 		},
 	}
 	for testname, test := range testFetchEnvVar {
