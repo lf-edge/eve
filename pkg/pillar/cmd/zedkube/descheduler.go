@@ -106,9 +106,25 @@ func placementRetryInterval(settle time.Duration, runs int) time.Duration {
 }
 
 func (z *zedkube) runDeschedulerIfPending(wdFunc func()) {
+	// Readiness can pass between two steps of kube-init's component update
+	// pass, and apps brought back then would attach volumes mid-upgrade. The
+	// pass can also outlast the boot window, so the window counts from its
+	// end.
+	passDone := z.kubeComponentsGate.Ready()
+	if !passDone && !z.deschedulerBootWindowEnd.IsZero() {
+		z.deschedulerBootWindowEnd = time.Now().Add(deschedulerBootWindow)
+	}
 	in := z.deschedulerInputs()
 	if !bootDue(in) && !in.misplaced {
 		z.placementReadySince = time.Time{}
+		return
+	}
+	if !passDone {
+		z.placementReadySince = time.Time{}
+		if time.Since(z.deschedulePendingLogged) > deschedulePendingLogEvery {
+			z.deschedulePendingLogged = time.Now()
+			log.Noticef("runDeschedulerIfPending: waiting for the kube component update pass")
+		}
 		return
 	}
 	ready, why, err := kubeapi.IsDeschedulerReadyWithReason(log, z.nodeName, wdFunc)
