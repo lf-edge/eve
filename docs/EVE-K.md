@@ -143,6 +143,132 @@ to the `HV=k` zvol layout has no path back to a filesystem dataset the other
 flavors can read once the conversion is committed. Before that, the automatic
 fallback described below restores the old vault.
 
+### Kubernetes component upgrades
+
+An EVE upgrade can carry newer versions of the cluster components the kube
+container manages: Multus, KubeVirt, CDI and Longhorn. kube-init upgrades them
+in that order in one pass, once the new image is committed.
+
+Each image carries a kube version number, and each node records the number of
+the last pass it completed in `/var/lib/applied-kube-version` inside the kube
+container. The pass runs only when the image's number is higher than the
+node's. A component version changed without raising the number is therefore
+never applied, and booting an older image never downgrades anything. The pass
+only runs on devices with replicated cluster storage, or with no cluster
+configuration at all.
+
+The pass changes the components only on a node whose new EVE partition is
+committed. A node that falls back to the other partition during its test
+window therefore never leaves them half upgraded, which the other partition
+could not undo.
+
+In a cluster the pass waits until every node runs the new image and has
+committed it, so no node runs an older image against newer components, and no
+fallback can leave a node behind them. Each node marks its own Node object with
+the annotation `eve.lfedge.org/committed-release`, set to the EVE release it
+has committed, and clears it while its image is under test. The first node to
+find every node marked claims the pass, with the ConfigMap
+`eve-kube-component-pass` in `kube-system`, runs it, and deletes the ConfigMap
+once the components are upgraded. That is usually the last node to commit. The
+other nodes defer the pass. Once the claim is gone and every component is at
+its target version, they record the new number. A claim whose node was removed
+from the cluster is taken over by another node; until then the other nodes
+report the pass as waiting for it.
+
+While the pass runs, kube-init is in the state `WAIT_UPGRADE`, before
+`RUNNING`. `eve exec kube k3s-status` shows it, as does the
+`eve.lfedge.org/kube-init-state` annotation on the Node object.
+
+Every step of the pass is bounded, so it always ends, in success, failure or
+deferral. A pass is deferred while the node waits for its own commit, for the
+other nodes to run the new image and commit it, or for the node holding the
+claim. It is
+also deferred when a component is not ready at its current version within 10
+minutes, or the node stays cordoned for 10 minutes, before
+anything is changed. It is also deferred when Longhorn was upgraded, by this
+node or another, but its upgrade version check could not be restored yet, and
+when the pass meets another error, such as the Kubernetes API not answering,
+six times in a row, 5 seconds apart. A deferred pass lets the node carry on,
+and the device does not
+report itself as updating. Every 10 minutes kube-init asks whether the pass
+could now get past those checks, and once it could, runs it again in
+`WAIT_UPGRADE`. A failed pass is not
+retried by the same image. The node carries on with the components as they
+are, the partition is committed, and the failure is reported in the device's
+cluster update status. A later image with a higher kube version number runs
+the pass again.
+
+#### Timeline of a cluster upgrade
+
+The controller upgrades a cluster one node at a time and moves to the next
+node once the last one has committed its image. With three nodes upgraded in
+the order dev3, dev2, dev1:
+
+1. dev3 boots the new image, under test. kube-init briefly enters
+   `WAIT_UPGRADE`, defers the pass and reaches `RUNNING` with the components
+   as they are, and pillar starts volumes and apps as usual. If the image
+   cannot reach the controller, nodeagent falls back to the other partition
+   as on any EVE upgrade: nothing in the cluster has changed yet.
+2. dev3 commits, and marks its Node. Every 10 minutes kube-init asks whether
+   the pass can run, and defers it: dev2 and dev1 still run the old image.
+3. dev2 boots the new image and commits, as dev3 did.
+4. dev1 boots the new image, as dev3 did. Its test window and fallback are
+   those of any EVE upgrade. dev2 and dev3 now defer the pass until dev1
+   commits.
+5. dev1 commits and marks its Node. The first node to check after that,
+   usually dev1, claims the pass, enters `WAIT_UPGRADE` and upgrades Multus,
+   KubeVirt, CDI and Longhorn in that order. Longhorn upgrades the engines
+   of attached volumes live; that step is given up to 60 minutes. The other
+   two stay in `RUNNING` and defer the pass, as claimed.
+6. The claiming node deletes the claim, records the new kube version number
+   and returns to `RUNNING`. The other two find every component at its target
+   version on their next check, and each records the number too, in a brief
+   `WAIT_UPGRADE`.
+
+If the pass fails, the claiming node keeps the claim and reports the failure,
+and the other nodes go on deferring the pass until a later image with a
+higher kube version number.
+
+The k3s binary is not part of the pass: kube-init compares it with the
+image's on every boot, before `RUNNING`, so each node moves to the new k3s
+version when it boots the new image, under test.
+
+The pass used to run on the first node to boot the new image, during its test
+window. A fallback could not undo it, and the nodes not upgraded yet ran the
+older image, with its pillar, against the newer components for the rest of
+the rollout. That pillar was never built or tested against them. In one
+instance Longhorn from v1.11 on marks every disk of a node that runs no
+longhorn-manager, such as the tie-breaker, not ready and unschedulable
+([longhorn/longhorn#12406](https://github.com/longhorn/longhorn/issues/12406)).
+The older pillar counts such a disk as degraded storage, so while a
+node on the older image led the cluster report, the storage health stayed
+degraded until the last node was upgraded. Running the pass once, after
+every node has committed the new image, avoids both.
+
+#### Longhorn
+
+Longhorn supports upgrading by one minor version at a time and refuses
+anything wider, and kube-init applies the same rule before it touches
+anything: same major version, at most one minor version up, never down. A
+wider upgrade is only attempted for an exact pair of versions listed as a
+validated large step in
+`pkg/kube/update-component/longhorn_upgrade.go`. For such a step
+longhorn-manager is started without its own upgrade version check, and the
+check is restored once every volume runs the new engine.
+
+Before applying a Longhorn upgrade kube-init requires that no volume is
+faulted, that no Longhorn CRD still stores objects of an API version the
+target no longer serves, that the node is not cordoned (the tie-breaker node
+excepted), and, for a large step, that every engine image in use is at the
+version being upgraded from. An upgrade that is refused for any of these
+reasons fails the pass with the reason in its error, except a cordoned node,
+which defers it.
+
+The upgrade is complete when Longhorn reports the new version as installed and
+every volume has been moved to the new engine image. Attached volumes are
+upgraded live, one per node at a time, which is what makes this the longest
+step: it is given 60 minutes.
+
 ### Carrying app volumes from EVE-kvm
 
 Every volume except container volumes becomes a Longhorn PVC on `HV=k`. When
