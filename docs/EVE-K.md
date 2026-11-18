@@ -177,7 +177,12 @@ report the pass as waiting for it.
 
 While the pass runs, kube-init is in the state `WAIT_UPGRADE`, before
 `RUNNING`. `eve exec kube k3s-status` shows it, as does the
-`eve.lfedge.org/kube-init-state` annotation on the Node object.
+`eve.lfedge.org/kube-init-state` annotation on the Node object. Until the pass
+ends:
+
+- volumes are not created or prepared and app VMs are not started on this
+  node, and the descheduler does not bring apps back to it, on boot or
+  periodically. The on-boot window for that starts when the pass ends.
 
 Every step of the pass is bounded, so it always ends, in success, failure or
 deferral. A pass is deferred while the node waits for its own commit, for the
@@ -192,7 +197,7 @@ six times in a row, 5 seconds apart. A deferred pass lets the node carry on,
 and the device does not
 report itself as updating. Every 10 minutes kube-init asks whether the pass
 could now get past those checks, and once it could, runs it again in
-`WAIT_UPGRADE`. A failed pass is not
+`WAIT_UPGRADE`, with volumes and apps held as above. A failed pass is not
 retried by the same image. The node carries on with the components as they
 are, the partition is committed, and the failure is reported in the device's
 cluster update status. A later image with a higher kube version number runs
@@ -216,10 +221,11 @@ the order dev3, dev2, dev1:
    those of any EVE upgrade. dev2 and dev3 now defer the pass until dev1
    commits.
 5. dev1 commits and marks its Node. The first node to check after that,
-   usually dev1, claims the pass, enters `WAIT_UPGRADE` and upgrades Multus,
-   KubeVirt, CDI and Longhorn in that order. Longhorn upgrades the engines
-   of attached volumes live; that step is given up to 60 minutes. The other
-   two stay in `RUNNING` and defer the pass, as claimed.
+   usually dev1, claims the pass, enters `WAIT_UPGRADE`, which holds volumes
+   and apps on that node, and upgrades Multus, KubeVirt, CDI and Longhorn in
+   that order. Longhorn upgrades the engines of attached volumes live; that
+   step is given up to 60 minutes. The other two stay in `RUNNING` and defer
+   the pass, as claimed.
 6. The claiming node deletes the claim, records the new kube version number
    and returns to `RUNNING`. The other two find every component at its target
    version on their next check, and each records the number too, in a brief
@@ -244,6 +250,11 @@ The older pillar counts such a disk as degraded storage, so while a
 node on the older image led the cluster report, the storage health stayed
 degraded until the last node was upgraded. Running the pass once, after
 every node has committed the new image, avoids both.
+
+While the pass runs on one node, Longhorn keeps serving the volumes of the
+other nodes, and their apps keep running and can be started there. Longhorn
+needs no maintenance window for an upgrade and upgrades the engines of
+attached volumes live, so these nodes are not held.
 
 #### Longhorn
 
