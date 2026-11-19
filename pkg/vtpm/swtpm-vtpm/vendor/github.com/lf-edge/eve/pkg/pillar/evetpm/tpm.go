@@ -12,9 +12,9 @@ import (
 	"encoding/asn1"
 	"encoding/binary"
 	"encoding/gob"
-	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -25,6 +25,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 	"unsafe"
 
 	"github.com/google/go-tpm/legacy/tpm2"
@@ -33,6 +34,7 @@ import (
 	"github.com/lf-edge/eve/pkg/pillar/base"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	fileutils "github.com/lf-edge/eve/pkg/pillar/utils/file"
+	"github.com/sirupsen/logrus"
 )
 
 const (
@@ -138,6 +140,10 @@ var (
 	// test usage.
 	TpmDevicePath = "/dev/tpmrm0"
 
+	// measurementLogFile is a kernel exposed variable that contains the
+	// TPM measurements and events log. it is not a constant due to test usage.
+	measurementLogFile = "/hostfs/sys/kernel/security/tpm0/binary_bios_measurements"
+
 	// savedSealingPcrsFile is the file that holds a copy of PCR values at the
 	// time of generating and sealing the disk key into the TPM. it is not a
 	// constant due to test usage.
@@ -152,6 +158,10 @@ var (
 	// time EVE fails to unseal the vault key from TPM. it is not a constant due
 	// to test usage.
 	measurementLogUnsealFail = types.PersistStatusDir + "/tpm_measurement_unseal_fail"
+
+	// measurefsTpmEventLog is the file containing the event log from the measure-config.
+	// it is not a constant due to test usage.
+	measurefsTpmEventLog = types.PersistStatusDir + "/measurefs_tpm_event_log"
 
 	// we do not make backup copies of following directories because we use them
 	// only when we couldn't unseal the key from TPM and remote attestation fails
@@ -840,6 +850,15 @@ var vendorRegistry = map[uint32]string{
 	0x474F4F47: "Google",
 }
 
+// till we have next version of go-tpm released, use this
+const (
+	tpmPropertyManufacturer tpm2.TPMProp = 0x105
+	tpmPropertyVendorStr1   tpm2.TPMProp = 0x106
+	tpmPropertyVendorStr2   tpm2.TPMProp = 0x107
+	tpmPropertyFirmVer1     tpm2.TPMProp = 0x10b
+	tpmPropertyFirmVer2     tpm2.TPMProp = 0x10c
+)
+
 // FetchTpmHwInfo returns TPM Hardware properties in a string
 func FetchTpmHwInfo() (string, error) {
 	//If we had done this earlier, return the last result
@@ -855,23 +874,23 @@ func FetchTpmHwInfo() (string, error) {
 	}
 
 	//First time. Fetch it from TPM and cache it.
-	v1, err := GetTpmProperty(tpm2.Manufacturer)
+	v1, err := GetTpmProperty(tpmPropertyManufacturer)
 	if err != nil {
 		return "", err
 	}
-	v2, err := GetTpmProperty(tpm2.VendorString1)
+	v2, err := GetTpmProperty(tpmPropertyVendorStr1)
 	if err != nil {
 		return "", err
 	}
-	v3, err := GetTpmProperty(tpm2.VendorString2)
+	v3, err := GetTpmProperty(tpmPropertyVendorStr2)
 	if err != nil {
 		return "", err
 	}
-	v4, err := GetTpmProperty(tpm2.FirmwareVersion1)
+	v4, err := GetTpmProperty(tpmPropertyFirmVer1)
 	if err != nil {
 		return "", err
 	}
-	v5, err := GetTpmProperty(tpm2.FirmwareVersion2)
+	v5, err := GetTpmProperty(tpmPropertyFirmVer2)
 	if err != nil {
 		return "", err
 	}
@@ -882,26 +901,20 @@ func FetchTpmHwInfo() (string, error) {
 	return tpmHwInfo, nil
 }
 
-// GetSpecVersion returns TPM specification version string
-func GetSpecVersion() (string, error) {
-	value, err := GetTpmProperty(tpm2.FamilyIndicator)
-	if err != nil {
-		return "", err
-	}
-	hx, err := hex.DecodeString(fmt.Sprintf("%08x", value))
-	if err != nil {
-		return "", err
-	}
-	specVersion := bytes.Trim(hx, "\x00")
-	return string(specVersion), nil
-}
-
 // FetchVaultKey retrieves TPM part of the vault key
 func FetchVaultKey(log *base.LogObject) ([]byte, error) {
-	//First try to read from TPM, if it was stored earlier
-	key, err := readDiskKey()
+	present, err := diskKeyPresent(log, TpmDiskKeyHdl, "legacy")
 	if err != nil {
-		log.Noticef("can't read the legacy disk key, generating a new one")
+		return nil, err
+	}
+	var key []byte
+	if present {
+		if key, err = readDiskKey(); err != nil {
+			return nil, fmt.Errorf("reading the legacy disk key: %w", err)
+		}
+		log.Noticef("successfully read the legacy disk key from TPM")
+	} else {
+		log.Noticef("no legacy disk key in the TPM, generating a new one")
 		//
 		//Note on why we are using GetRandom here:
 		//We are using raw_key option to protect the encryption/decryption protector:
@@ -926,8 +939,6 @@ func FetchVaultKey(log *base.LogObject) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("writing legacy Key to TPM failed: %w", err)
 		}
-	} else {
-		log.Noticef("successfully read the legacy disk key from TPM")
 	}
 	return key, nil
 }
@@ -964,6 +975,21 @@ func writeDiskKey(key []byte) error {
 	return nil
 }
 
+// FetchLegacyVaultKey returns the legacy, unsealed vault key for a TPM without
+// a SHA-256 PCR bank, as FetchVaultKey does. It returns an error when the TPM
+// holds a sealed disk key: such a TPM has the bank, so the answer that led here
+// is wrong, and the legacy key does not open a vault sealed with that key.
+func FetchLegacyVaultKey(log *base.LogObject) ([]byte, error) {
+	sealed, err := diskKeyPresent(log, TpmSealedDiskPrivHdl, "sealed")
+	if err != nil {
+		return nil, err
+	}
+	if sealed {
+		return nil, errors.New("refusing the legacy disk key: the TPM reports no SHA-256 PCR bank but holds a sealed disk key")
+	}
+	return FetchVaultKey(log)
+}
+
 func readDiskKey() ([]byte, error) {
 	rw, err := tpm2.OpenTPM(TpmDevicePath)
 	if err != nil {
@@ -984,21 +1010,32 @@ func readDiskKey() ([]byte, error) {
 // and unseals it. If the key is not present, it generates
 // a new key and seals it into TPM2.0.
 func FetchSealedVaultKey(log *base.LogObject) ([]byte, error) {
-	if !PCRBankSHA256Enabled() {
+	sha256Bank, err := PCRBankSHA256Supported(log)
+	if err != nil {
+		return nil, err
+	}
+	if !sha256Bank {
 		//On platforms without PCR Bank SHA256, we can't
 		//generate a sealed key. On those platforms,
-		//FetchSealedVaultKey becomes FetchVaultKey.
+		//FetchSealedVaultKey becomes FetchLegacyVaultKey.
 		//Ideally we should not reach here if we are
 		//creating vault for the first time, this is to
 		//handle upgrade scenario, where vault is already
 		//present with legacy key, and we are trying to
 		//move it to a sealed one.
-		return FetchVaultKey(log)
+		return FetchLegacyVaultKey(log)
 	}
 
-	//gain some knowledge about existing environment
-	sealedKeyPresent := isSealedKeyPresent()
-	legacyKeyPresent := isLegacyKeyPresent()
+	sealedKeyPresent, err := diskKeyPresent(log, TpmSealedDiskPrivHdl, "sealed")
+	if err != nil {
+		return nil, err
+	}
+	legacyKeyPresent := false
+	if !sealedKeyPresent {
+		if legacyKeyPresent, err = diskKeyPresent(log, TpmDiskKeyHdl, "legacy"); err != nil {
+			return nil, err
+		}
+	}
 
 	// Determine the PCR selection to use
 	pcrSelection := GetDiskKeyPolicyPcrOrDefault(types.PolicyPcrFile)
@@ -1183,21 +1220,93 @@ func SealDiskKey(log *base.LogObject, key []byte, pcrSel tpm2.PCRSelection) erro
 	return nil
 }
 
-func isSealedKeyPresent() bool {
+// tpmProbeAttempts and tpmProbeRetryDelay bound the retries of a TPM read
+// whose answer EVE must not guess: whether a disk key exists, or what the TPM
+// supports. The TPM can answer a command with a transient warning such as
+// NV_UNAVAILABLE, and opening the device or talking to it can fail.
+const (
+	tpmProbeAttempts   = 3
+	tpmProbeRetryDelay = time.Second
+)
+
+// retryTPMProbe runs probe until it returns no error, at most tpmProbeAttempts
+// times, logging each failure as an error. A probe error wrapped in
+// tpmNotSupported is the answer false, taken without a retry and logged as a
+// warning. what names the question for the log. A nil log logs through the
+// standard logger.
+func retryTPMProbe(log *base.LogObject, what string, probe func() (bool, error)) (bool, error) {
+	for attempt := 1; ; attempt++ {
+		answer, err := probe()
+		if err == nil {
+			return answer, nil
+		}
+		var notSupported tpmNotSupported
+		if errors.As(err, &notSupported) {
+			probeLogf(log, logrus.WarnLevel, "%s: the TPM answered %v; taking it as not supported",
+				what, notSupported.rc)
+			return false, nil
+		}
+		probeLogf(log, logrus.ErrorLevel, "%s (attempt %d/%d): %v", what, attempt, tpmProbeAttempts, err)
+		if attempt == tpmProbeAttempts {
+			return false, fmt.Errorf("%s: %w", what, err)
+		}
+		time.Sleep(tpmProbeRetryDelay)
+	}
+}
+
+// tpmNotSupported carries the TPM response code that answers a probe "not
+// supported": a format-1 code, about the command's parameters, handles or
+// sessions, which a retry would repeat. A format-0 code such as RC_FAILURE or
+// RC_INITIALIZE describes the TPM's state, not the feature, and is an error.
+type tpmNotSupported struct{ rc error }
+
+func (e tpmNotSupported) Error() string { return e.rc.Error() }
+func (e tpmNotSupported) Unwrap() error { return e.rc }
+
+// probeLogf logs at level through log, or through the standard logger when log
+// is nil.
+func probeLogf(log *base.LogObject, level logrus.Level, format string, args ...interface{}) {
+	switch {
+	case log == nil:
+		logrus.StandardLogger().Logf(level, format, args...)
+	case level == logrus.ErrorLevel:
+		log.Errorf(format, args...)
+	case level == logrus.WarnLevel:
+		log.Warnf(format, args...)
+	default:
+		log.Noticef(format, args...)
+	}
+}
+
+// diskKeyPresent reports whether the disk key NV index at handle holds a key,
+// retrying a TPM error. It returns an error when the TPM keeps failing, which
+// the caller must not read as an absent key: that would replace the key the
+// vault is encrypted with.
+func diskKeyPresent(log *base.LogObject, handle tpmutil.Handle, kind string) (bool, error) {
+	return retryTPMProbe(log, fmt.Sprintf("checking for the %s disk key", kind),
+		func() (bool, error) { return nvIndexWritten(handle) })
+}
+
+// nvIndexWritten reports whether the NV index at handle is defined and has
+// been written. Only the TPM reporting the index undefined, or defined and
+// never written (a seal cut between define and write), yields false; every
+// other failure is returned.
+func nvIndexWritten(handle tpmutil.Handle) (bool, error) {
 	rw, err := tpm2.OpenTPM(TpmDevicePath)
 	if err != nil {
-		return false
+		return false, fmt.Errorf("OpenTPM failed: %w", err)
 	}
 	defer rw.Close()
 
-	_, err = tpm2.NVReadEx(rw, TpmSealedDiskPrivHdl,
-		tpm2.HandleOwner, EmptyPassword, 0)
-	return err == nil
-}
-
-func isLegacyKeyPresent() bool {
-	_, err := readDiskKey()
-	return err == nil
+	pub, err := tpm2.NVReadPublic(rw, handle)
+	var handleErr tpm2.HandleError
+	if errors.As(err, &handleErr) && handleErr.Code == tpm2.RCHandle {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("NVReadPublic(%#x) failed: %w", handle, err)
+	}
+	return pub.Attributes&tpm2.AttrWritten != 0, nil
 }
 
 // UnsealDiskKey unseals key from TPM2.0
@@ -1313,7 +1422,7 @@ func PolicyPCRSession(rw io.ReadWriteCloser, pcrSel tpm2.PCRSelection) (tpmutil.
 // CompareLegacyandSealedKey compares legacy and sealed keys
 // to record if we are using a new key for sealed vault
 func CompareLegacyandSealedKey() SealedKeyType {
-	if !isSealedKeyPresent() {
+	if present, _ := nvIndexWritten(TpmSealedDiskPrivHdl); !present {
 		return SealedKeyTypeUnprotected
 	}
 	legacyKey, err := readDiskKey()
@@ -1355,35 +1464,75 @@ func WipeOutStaleSealedKeyIfAny() error {
 	return nil
 }
 
-// PCRBankSHA256Enabled checks if SHA256 PCR Bank is
-// enabled
+// PCRBankSHA256Enabled reports whether the TPM has a SHA-256 PCR bank. It
+// returns false when the TPM cannot be read; a caller that must not take that
+// for an absent bank uses PCRBankSHA256Supported.
 func PCRBankSHA256Enabled() bool {
-	//Check if we have cached it already, if not fetch, store and return
-	if pcrBank256Status == PCRBank256StatusUnknown {
-		if pcrBankSHA256EnabledHelper() {
-			pcrBank256Status = PCRBank256StatusSupported
-		} else {
-			pcrBank256Status = PCRBank256StatusNotSupported
-		}
-	}
-	return pcrBank256Status == PCRBank256StatusSupported
+	supported, _ := PCRBankSHA256Supported(nil)
+	return supported
 }
 
-func pcrBankSHA256EnabledHelper() bool {
-	//Fetch, cache and return
-	if !IsTpmEnabled() {
-		return false
+// PCRBankSHA256Supported reports whether the TPM has a SHA-256 PCR bank,
+// retrying a failed read. It returns an error when the TPM cannot be read. A
+// definite answer is cached for the life of the process; an error is not.
+func PCRBankSHA256Supported(log *base.LogObject) (bool, error) {
+	switch pcrBank256Status {
+	case PCRBank256StatusSupported:
+		return true, nil
+	case PCRBank256StatusNotSupported:
+		return false, nil
 	}
+	tpmEnabled := IsTpmEnabled()
+	supported := false
+	if tpmEnabled {
+		var err error
+		supported, err = retryTPMProbe(log, "checking for the SHA-256 PCR bank",
+			probePCRBankSHA256)
+		if err != nil {
+			return false, err
+		}
+	}
+	probeLogf(log, logrus.InfoLevel, "SHA-256 PCR bank supported: %t (TPM enabled: %t)",
+		supported, tpmEnabled)
+	if supported {
+		pcrBank256Status = PCRBank256StatusSupported
+	} else {
+		pcrBank256Status = PCRBank256StatusNotSupported
+	}
+	return supported, nil
+}
 
+// probePCRBankSHA256 reads PCR 0 from the SHA-256 bank. The TPM leaves an
+// unallocated bank out of a successful response, and a format-1 TPM error is
+// the same answer to every retry; both mean the bank is absent. Any other
+// failure is returned as an error.
+func probePCRBankSHA256() (bool, error) {
 	rw, err := tpm2.OpenTPM(TpmDevicePath)
 	if err != nil {
-		return false
+		return false, err
 	}
 	defer rw.Close()
 
-	//test is by reading PCR index 0 from SHA256 bank
-	_, err = tpm2.ReadPCR(rw, 0, tpm2.AlgSHA256)
-	return err == nil
+	pcrs, err := tpm2.ReadPCRs(rw, tpm2.PCRSelection{Hash: tpm2.AlgSHA256, PCRs: []int{0}})
+	if err != nil {
+		if isLegacyFmt1TPMError(err) {
+			return false, tpmNotSupported{rc: err}
+		}
+		return false, fmt.Errorf("PCR_Read: %w", err)
+	}
+	_, ok := pcrs[0]
+	return ok, nil
+}
+
+// isLegacyFmt1TPMError reports whether err, from the legacy go-tpm API, is a
+// format-1 TPM response code: a parameter, handle or session error.
+func isLegacyFmt1TPMError(err error) bool {
+	var (
+		param   tpm2.ParameterError
+		handle  tpm2.HandleError
+		session tpm2.SessionError
+	)
+	return errors.As(err, &param) || errors.As(err, &handle) || errors.As(err, &session)
 }
 
 func backupCopiedMeasurementLogs() error {
@@ -1412,12 +1561,12 @@ func removeCopiedMeasurementLogs() {
 
 func copyMeasurementLog(dstPath string) error {
 	var appendErr error
-	tpmEventLog, err := os.ReadFile(types.TpmMeasurementLogFile)
+	tpmEventLog, err := os.ReadFile(measurementLogFile)
 	if err != nil {
 		return fmt.Errorf("failed to read TPM measurements log file: %w", err)
 	}
 
-	measurefsEventLog, err := os.ReadFile(types.TpmMeasurefsEventLog)
+	measurefsEventLog, err := os.ReadFile(measurefsTpmEventLog)
 	if err == nil {
 		// append the measurefs event log to the tpm event log
 		tpmEventLog = append(tpmEventLog, measurefsEventLog...)
