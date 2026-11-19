@@ -331,7 +331,10 @@ func reactToSnapshotRollback(ctx *zedmanagerContext, volumesSnapshotStatus types
 	}
 	unpublishLocalAppInstanceConfig(ctx, appInstanceStatus.Key())
 	publishAppInstanceStatus(ctx, appInstanceStatus)
-	doUpdate(ctx, *config, appInstanceStatus)
+	if doUpdate(ctx, *config, appInstanceStatus) {
+		publishAppInstanceStatus(ctx, appInstanceStatus)
+		publishAppInstanceSummary(ctx)
+	}
 }
 
 func reactToSnapshotCreate(ctx *zedmanagerContext, volumesSnapshotStatus types.VolumesSnapshotStatus) {
