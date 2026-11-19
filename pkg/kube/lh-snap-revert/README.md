@@ -15,12 +15,13 @@ Scheduling, retention and backup of snapshots stay with Longhorn and EVE.
 The responsibility of stopping the application stays with the controller.
 
 EVE-K images include it in the kube container as `/usr/bin/lh-snap-revert`.
-It is also a standalone binary, so it can be built and copied to an EVE-K
-node of an older release that runs Longhorn v1.9.1.
+It is also a standalone binary. It targets the Longhorn version of the EVE
+release it comes from: for a node of an older release, build it from the EVE
+source of that release.
 
 ## Requirements
 
-- An EVE-K cluster running Longhorn v1.9.1. On another version, `revert`
+- An EVE-K cluster running Longhorn v1.12.2. On another version, `revert`
   prints a warning and exits, unless `--ignore-longhorn-version` is passed.
   Then it warns and continues. Check the tool against that Longhorn version
   first.
@@ -113,14 +114,14 @@ All commands accept `--kubeconfig` (default `/run/.kube/k3s/k3s.yaml`) and
 | `--yes` | Do not ask for confirmation |
 | `--node NAME` | Longhorn node to attach on. Default: a Ready node that holds a replica |
 | `--no-safety-snapshot` | Skip the safety-net snapshot |
-| `--ignore-longhorn-version` | Run on a Longhorn version other than v1.9.1, with a warning |
+| `--ignore-longhorn-version` | Run on a Longhorn version other than v1.12.2, with a warning |
 | `--timeout D` | Limit for each wait and for the revert call (default `5m`) |
 
 ## What revert does
 
 First it checks, without changing anything, that:
 
-- the Longhorn version is v1.9.1, unless the version check is overridden
+- the Longhorn version is v1.12.2, unless the version check is overridden
 - the PVC is Bound to a Longhorn PV
 - no pod, VMIRS or VMI uses the PVC
 - the volume is detached with no attachment tickets and no CSI
