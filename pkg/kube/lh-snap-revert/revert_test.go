@@ -204,7 +204,7 @@ func TestRevertSuccess(t *testing.T) {
 
 func TestPreflightRefusesWithoutChanges(t *testing.T) {
 	tests := map[string]func(f *fakeAPI){
-		"tested only with":      func(f *fakeAPI) { f.version = "v1.6.3" },
+		"built for":             func(f *fakeAPI) { f.version = "v1.6.3" },
 		"in use by vmi/app":     func(f *fakeAPI) { f.users = []string{"vmi/app"} },
 		"Longhorn is detaching": func(f *fakeAPI) { f.vol.Status.State = lh.VolumeStateAttached },
 		"cannot purge it": func(f *fakeAPI) {
