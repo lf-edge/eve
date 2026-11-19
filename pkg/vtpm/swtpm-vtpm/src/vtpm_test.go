@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -665,6 +666,10 @@ func TestLaunchWithRealTPMEncryption(t *testing.T) {
 	origTpmPath := etpm.TpmDevicePath
 	etpm.TpmDevicePath = etpm.SimTpmPath
 	isTPMAvailable = func() bool { return true }
+	// The real probe asks IsTpmEnabled, which needs a device cert the test lacks.
+	origSha256PCRAvailable := sha256PCRAvailable
+	sha256PCRAvailable = func() (bool, error) { return true, nil }
+	defer func() { sha256PCRAvailable = origSha256PCRAvailable }()
 	binKeyPath := fmt.Sprintf(stateEncryptionKey, id.String())
 	isEncryptedPath := fmt.Sprintf(stateIsEncryptedPath, id.String())
 	defer func() { etpm.TpmDevicePath = origTpmPath }()
@@ -771,5 +776,44 @@ func TestSwtpmMultipleLaucnhRequest(t *testing.T) {
 
 	if liveInstances != 0 {
 		t.Fatalf("expected liveInstances to be 0, got %d", liveInstances)
+	}
+}
+
+// A failed SHA-256 bank probe must fail the launch, not select the legacy key.
+func TestLaunchFailsWhenPCRBankProbeFails(t *testing.T) {
+	oldTPM, oldPCR, oldKey := isTPMAvailable, sha256PCRAvailable, getEncryptionKey
+	t.Cleanup(func() {
+		isTPMAvailable, sha256PCRAvailable, getEncryptionKey = oldTPM, oldPCR, oldKey
+	})
+	isTPMAvailable = func() bool { return true }
+	sha256PCRAvailable = func() (bool, error) { return false, errors.New("injected PCR_Read failure") }
+	getEncryptionKey = fetchEncryptionKey
+	id := generateUUID()
+	defer cleanupFiles(id)
+	before := liveInstances
+
+	body, status, err := sendLaunchRequest(id)
+	if err == nil || status != http.StatusFailedDependency || !strings.Contains(body, "injected PCR_Read failure") {
+		t.Fatalf("launch returned %d, %v: %s", status, err, body)
+	}
+	if liveInstances != before {
+		t.Fatalf("liveInstances %d after the failed launch, want %d", liveInstances, before)
+	}
+	if _, err := os.Stat(fmt.Sprintf(stateIsEncryptedPath, id.String())); !os.IsNotExist(err) {
+		t.Fatalf("state marked encrypted after the failed launch: %v", err)
+	}
+}
+
+// fetchEncryptionKey must return a failed SHA-256 bank probe as an error rather
+// than read it as an absent bank and take the legacy key. It is called directly
+// because other tests replace getEncryptionKey.
+func TestEncryptionKeyFailsWhenPCRBankProbeFails(t *testing.T) {
+	oldPCR := sha256PCRAvailable
+	t.Cleanup(func() { sha256PCRAvailable = oldPCR })
+	injected := errors.New("injected PCR_Read failure")
+	sha256PCRAvailable = func() (bool, error) { return false, injected }
+
+	if _, err := fetchEncryptionKey(); !errors.Is(err, injected) {
+		t.Fatalf("fetchEncryptionKey returned %v, want the probe error", err)
 	}
 }
