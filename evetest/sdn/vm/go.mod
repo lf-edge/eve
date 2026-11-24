@@ -8,9 +8,9 @@ require (
 	github.com/elazarl/goproxy v1.7.2
 	github.com/elazarl/goproxy/ext v0.0.0-20250305112401-088f758167d2
 	github.com/inconshreveable/go-vhost v1.0.0
-	github.com/lf-edge/eve-libs v0.0.0-20260928172040-a59ba20797d0
-	github.com/lf-edge/eve/evetest v0.0.0-20260820145609-63ab025d6185
-	github.com/lf-edge/eve/pkg/pillar v0.0.0-20260421125048-8d3825045e4e
+	github.com/lf-edge/eve-libs v0.0.0-20260929105339-779d3f2350aa
+	github.com/lf-edge/eve/evetest v0.0.0-20261124155032-5c4404081017
+	github.com/lf-edge/eve/pkg/pillar v0.0.0-20261016095447-da1f21294aba
 	github.com/sirupsen/logrus v1.9.4
 	github.com/vishvananda/netlink v1.3.1
 	github.com/vishvananda/netns v0.0.5
