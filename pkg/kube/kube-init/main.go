@@ -67,6 +67,7 @@ import (
 	"github.com/lf-edge/eve/pkg/kube/kube-init/pubsubclient"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/role"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/state"
+	"github.com/lf-edge/eve/pkg/kube/kube-init/tiebreaker"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/update"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/witness"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/witnessstatus"
@@ -2980,7 +2981,13 @@ func (d *daemon) runHealthWorker(ctx context.Context, mon *monitor.Monitor, sup 
 
 		if err := update.CheckClusterComponents(ctx); err != nil {
 			log.Printf("WARNING: cluster component update: %v", err)
-			return
+		}
+
+		// After the component pass, and on every tick: an apply of a new
+		// CDI manifest drops the nodeSelector this restores, and a pass
+		// may run on any tick.
+		if err := tiebreaker.WorkloadConfigReconcile(ctx); err != nil {
+			log.Printf("WARNING: tie-breaker workload config: %v", err)
 		}
 	}
 }
