@@ -249,6 +249,8 @@ func TestLaunchAndPurgeWithoutStateEncryption(t *testing.T) {
 }
 
 func TestLaunchAndPurgeWithStateEncryption(t *testing.T) {
+	oldTPM, oldKey := isTPMAvailable, getEncryptionKey
+	t.Cleanup(func() { isTPMAvailable, getEncryptionKey = oldTPM, oldKey })
 	id := generateUUID()
 	defer cleanupFiles(id)
 	isTPMAvailable = func() bool {
@@ -272,6 +274,8 @@ func TestExhaustSwtpmInstancesWithoutStateEncryption(t *testing.T) {
 }
 
 func TestExhaustSwtpmInstancesWithStateEncryption(t *testing.T) {
+	oldTPM, oldKey := isTPMAvailable, getEncryptionKey
+	t.Cleanup(func() { isTPMAvailable, getEncryptionKey = oldTPM, oldKey })
 	isTPMAvailable = func() bool {
 		return true
 	}
@@ -285,6 +289,8 @@ func TestExhaustSwtpmInstancesWithStateEncryption(t *testing.T) {
 }
 
 func TestSwtpmStateChange(t *testing.T) {
+	oldTPM, oldKey := isTPMAvailable, getEncryptionKey
+	t.Cleanup(func() { isTPMAvailable, getEncryptionKey = oldTPM, oldKey })
 	id := generateUUID()
 	defer cleanupFiles(id)
 	isTPMAvailable = func() bool {
@@ -335,6 +341,8 @@ func TestSwtpmStateBackupWithStateEncryption(t *testing.T) {
 	if !swtpmSupportsBackup() {
 		t.Skip("swtpm does not support tpmstate-dir-backend-opt-backup")
 	}
+	oldTPM, oldKey := isTPMAvailable, getEncryptionKey
+	t.Cleanup(func() { isTPMAvailable, getEncryptionKey = oldTPM, oldKey })
 	id := generateUUID()
 	key := make([]byte, 32)
 	_, _ = rand.Read(key)
