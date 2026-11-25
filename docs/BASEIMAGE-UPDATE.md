@@ -6,6 +6,31 @@ The EVE code current makes sure the device remains functional (can connect to th
 
 The timer behavior can be controlled by some variables specified in [configuration properties](CONFIG-PROPERTIES.md)
 
+## Image formats
+
+The controller points EVE at the image to install through a datastore. A container registry datastore delivers the image as an OCI image. Any other datastore, such as HTTPS or S3, delivers one file, and that file can be either of:
+
+* The root filesystem image itself (`rootfs.img`).
+* An [OCI image-layout](https://github.com/opencontainers/image-spec/blob/v1.1.1/image-layout.md) directory packed into one tar archive. EVE loads the image the archive holds, as if it had been pulled from a registry. This is the way to deliver an image that carries more than one artifact from a datastore that can only serve single files.
+
+EVE tells the two apart by the content of the file once it is downloaded and its sha256 verified. The file name and the API do not matter.
+
+Rules for the archive:
+
+* It must be an uncompressed tar. The OCI specification names tar as a possible transport for an image layout but defines neither an archive format nor a compressed form of it, and EVE reads the plain tar only. The layers inside the archive may be compressed.
+* It must hold exactly one image for the architecture of the device. Images for other architectures are ignored.
+* Such an archive can be produced with `docker buildx build --output type=oci,dest=image.tar`.
+
+EVE does not check the format of the file before it writes the root filesystem to the unused partition, so a wrong file shows up as a failed update. The device stays on the version it is running. The error is reported in swErr:
+
+| File | Error |
+| ---- | ----- |
+| Compressed archive (for example `.tar.gz`), or any other file that is neither a root filesystem nor an OCI archive | `checkInstalledVersion: image name not match. config <version>, image ver`, with nothing after `image ver`: the file was written to the partition and no version could be read back from it |
+| Root filesystem larger than the partition | `rootfs does not fit: rootfs <n> bytes exceeds partition <label> size <n> bytes` |
+| OCI archive that is damaged, or that holds no image or more than one for the device | an error that contains `reading OCI archive` |
+
+A version of EVE that predates the support for OCI archives handles an archive like any other unknown file.
+
 ## API
 
 The API for the baseimage update consists of specifying the image(s) to download and one to run using [BaseOSConfig](https://github.com/lf-edge/eve-api/tree/main/proto/config/baseosconfig.proto). If activate is set to false the image is downloaded and verified, and if/when activate it set to true the image is also applied by writing to the unused partition, rebooting, and testing the new image for 10 minutes.
