@@ -2,6 +2,73 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-11-29 -- 0.0.0-master-03222b43 (run #72)](https://github.com/lf-edge/eve/actions/runs/46194384535)
+
+[Full report](https://lf-edge.github.io/eve/test/master/runs/72/)
+
+### TestKonvertSuite: failure analysis
+
+#### Shrink
+
+##### Failure
+
+```
+
+Timed out after 720.001s.
+the vault never reported an unlock method
+Expected
+    <string>: 
+not to be empty
+```
+
+##### Claude's conclusion
+
+Host load is unremarkable (3% CPU, 64% RAM assigned, no significant swap) — this isn't infrastructure contention. I have enough evidence now for the root cause.
+
+**Likely root cause:** The `Shrink` subtest (`TestKvmToKRepartitionNoVolmig`) rebooted `edge-dev` and the vault failed to unlock, hitting the device's maintenance-mode vault-lock timeout and leaving it stuck (currently `MAINTENANCE_MODE`, `VaultStatus.Error: "Vault key unavailable"`, `PCRStatus: PCR_DISABLED`). Live `vaultmgr` logs confirm the mechanism precisely: the controller delivered the correct key and `vaultmgr` successfully re-sealed it into the TPM (`"Sealed key in TPM, unlocking Application Data Store"`), but `evetpm.FetchVaultKey` logged `"successfully read the legacy disk key from TPM"` instead of using the sealed-key path — because `PCRStatus` is `PCR_DISABLED`, `FetchSealedVaultKey` falls back to the unsealed legacy-NVRAM key, which doesn't match the vault, so `unlockVaultWithMode` fails with `exit status 1` for both `tpmKeyOnly=true` and `tpmKeyOnly=false`, and the vault never reports an unlock method — exactly what the test timed out waiting for.
+
+This is the identical mechanism already diagnosed in `live-ledger.md` for `TestVaultKeyModeRecoveryOnExt4` (first documented 2026-11-12, run #15): when the TPM's PCR bank is disabled, the controller-key rescue re-seals the right key but then unlocks via the stale/garbage legacy key instead, permanently stranding the vault in `DATASEC_AT_REST_ERROR`. It's a known, recurring pillar-level bug, but this is the first time it's been seen manifesting specifically on `TestKonvertSuite`'s `Shrink`/`TestKvmToKRepartitionNoVolmig` (that test's prior ledger entries were unrelated failure modes — an SDN/gRPC tunnel cascade, a Longhorn `PausedIOError`, and a missing pinned-image tag — none involving the vault). Broker host load is unremarkable (3% CPU, no swap pressure), ruling out infrastructure contention as a contributing factor.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.001s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+Broker is healthy (3% CPU, 54% RAM assigned), ruling out infra contention.
+
+**Root cause:** This is the same long-known, recurring `TestVMAppPurgeDuringFailover` designated-node deadlock documented extensively in the ledger — first seen 2026-10-29 (introduced by commit `98acf1411`) and reproducing in the large majority of nightly runs since (dozens of prior logged occurrences, multiple just last night on 2026-11-28). Live evidence matches exactly: `edge-dev1` (the app's designated node) is `EVE_DEVICE_STATE_SUSPECT`, deliberately taken offline by the test to simulate failover, and `kubectl get vmirs,vmi,vm,pod -A` from `edge-dev2` returns zero VMIRS/VMI/VM anywhere in the cluster — only infra pods (cdi, kubevirt, longhorn-system, kube-system) — exactly matching the test's `found []`. `edge-dev2`'s live `/run/zedkube/ENClusterAppStatus/701b19b2-...json` for the app `failover-purge-app` shows `IsDNidNode:false, ScheduledOnThisNode:false, AppKubeStatus:2 (NotInCluster)`, and `zedkube`'s log is still looping unbroken through the current moment, repeating `newStatus:{...false false Unknown false 0}` every ~10s — no surviving node is the designated node, so none ever re-requests a VMIRS after the purge tore down the old one. The broker host is healthy (3% CPU, load 1.08, no meaningful swap), ruling out resource contention. This is the same month-old, unresolved deadlock, not a new issue, and no other failure has been investigated yet in this run to compare against.
+
+### TestNodeClusterSuite: failure analysis
+
+#### TestAppInstancePurge
+
+##### Failure
+
+```
+Timed out waiting for cluster node "edge-dev" to become ready
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+`edge-dev`'s k3s server has been stuck in an unrecoverable crash-loop since the `BootReasonKubeTransition` reboot that fired when `TestAppInstancePurge`'s config told the device to leave cluster mode. Live `/persist/kubelog/k3s.log` shows etcd fatally failing on every restart with `listen tcp 10.244.244.2:2380: bind: cannot assign requested address` — k3s is resuming as the *same etcd member* it was before (`bootstrap config written (firstBoot=false, etcdInitialized=true)`, `recovered/added member ... peer-urls:["https://10.244.244.2:2380"]`), but `ip addr` on the device shows no interface holds `10.244.244.2` anymore (only `eth0`=172.20.20.123 and a down `bn1`=10.11.12.1) since the device is now single-node. `kube-init`'s phase log also shows `EdgeNodeClusterStatus missing but EdgeNodeClusterConfig still present — waiting for zedkube`, confirming stale cluster config/etcd state wasn't cleaned up across the mode transition. Each restart backs off exponentially (10s→20s→…→5m by 00:58:03), so k3s never gets anywhere near up, the API server stays unreachable (`kubectl`/`zedkube` both report connection-refused / missing `/run/.kube/k3s/k3s.yaml` continuously), and the first attempt had actually stalled long enough that zedkube stopped kicking its watchdog and the hardware watchdog force-rebooted the device once already (NodeAgentStatus: `Watchdog report ... /run/zedkube.touch`) before the harness's 20‑minute "become ready" wait expired. The broker host is healthy (0% CPU, load <2, 33% RAM committed), ruling out resource contention.
+
+This does **not** share a root cause with any of the ledger's prior "Timed out waiting for cluster node … to become ready" entries: those were either severe host-storage iowait contention or a `kube-init` phase-reset bug that skipped installing KubeVirt/Longhorn — both for `TestVaultZvolTrimReclaimsBlocks`, never for `TestAppInstancePurge`. The ledger does have one prior `TestAppInstancePurge` failure on 2026-10-30 from the same cluster-mode-exit reboot (`BootReasonKubeTransition`), but that one failed on an "expected 0 reboot(s) but observed 1" count check, not a stuck-forever etcd bind loop — so tonight's specific mechanism (stale etcd peer-address causing a permanent crash loop after leaving cluster mode) is a new, previously unrecorded failure signature for this test, even though the broader "device-reuse/cluster-mode-transition gap" theme has been noted before.
+
 ## [2026-11-28 -- 0.0.0-master-03222b43 (run #67)](https://github.com/lf-edge/eve/actions/runs/46073844929)
 
 [Full report](https://lf-edge.github.io/eve/test/master/runs/67/)
