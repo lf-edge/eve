@@ -2,6 +2,48 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-11-29 -- 16.0.4-rc3 (run #74)](https://github.com/lf-edge/eve/actions/runs/46218321219)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/74/)
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestLocalNIUplinkFlap
+
+##### Failure
+
+```
+
+Timed out after 300.002s.
+The function passed to Eventually failed at /evetest/tests/networking/uplink_flap_test.go:352 with:
+Unexpected error:
+    <*fmt.wrapError | 0x6ea30ff21a0>: 
+    unable to reach app "2eb4e04e-daa3-49ef-8687-523bb6120124" SSH on device "edge-dev": no reachable endpoint among [172.20.21.42:2222]
+    {
+        msg: "unable to reach app \"2eb4e04e-daa3-49ef-8687-523bb6120124\" SSH on device \"edge-dev\": no reachable endpoint among [172.20.21.42:2222]",
+        err: <*errors.errorString | 0x6ea2f249a40>{
+            s: "no reachable endpoint among [172.20.21.42:2222]",
+        },
+    }
+occurred
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The failure happened in Phase 1 of the test (baseline, before any uplink flap was ever exercised) — the test's own app never got network connectivity in the first place. Live evidence:
+
+- The app (`uplink-flap-app`, vif `nbu1x1` on bridge `bn1`) reached EVE's `RUNNING` state cleanly at 04:01:58, and its cloud-init ISO is correctly attached and contains only password/sshd config (no network-config, by design — it relies on the Alpine image's own ifupdown/dhcpcd).
+- `dnsmasq`'s log for `bn1` shows **zero** `DHCPDISCOVER`/`DHCPOFFER`/`DHCPACK` traffic for the app's MAC the entire run — only the static reservation entry written by zedrouter, never an actual lease negotiated.
+- `ip -s link show nbu1x1` shows only **12 RX packets / 936 bytes** received from the guest over the ~8 minutes since boot — i.e. the guest essentially never sent anything on its interface, consistent with eth0 never being brought up inside the VM.
+- The guest's serial console log stops right after the "Welcome to Alpine Linux 3.24" login banner — no further OpenRC/networking output was ever logged for the rest of the run.
+- Because the app never got a DHCP-assigned IP, EVE never published one in `ZInfoApp`, and the SSH port-forward to `172.20.21.42:2222` had no live endpoint to reach — exactly the error reported.
+
+A contributing factor worth noting: the broker host is overcommitted (13 VMs running, 102% of host RAM assigned, load avg 5.8–7.6 on 40 cores) and the EVE device itself shows elevated iowait (17–30% in `vmstat`), the same disk-I/O-contention pattern already flagged in the ledger for `TestUpgradeSuite` on 2026-11-22/23 — plausible but unconfirmed as the trigger for a stalled/slow guest boot here.
+
+This test (`TestLocalNIUplinkFlap`) has no prior entries in `live-ledger.md`, so this is not a previously known/recurring issue — it appears to be a new failure (either a guest-boot/networking stall under host contention, or a gap in the test's assumption that this pinned Alpine cloud image always auto-configures eth0 without cloud-init network-config). It does not share a root cause with any other failure in this run (this is the only failure reported).
+
 ## [2026-11-27 -- 0.0.0-16.0-stable-3e39d960 (run #64)](https://github.com/lf-edge/eve/actions/runs/45931566491)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/64/)
