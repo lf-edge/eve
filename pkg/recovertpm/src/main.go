@@ -784,7 +784,7 @@ func deriveEncryptDecryptKey() ([32]byte, error) {
 		return [32]byte{}, fmt.Errorf("not an ECDH compatible key: %T", publicKey)
 	}
 
-	EncryptDecryptKey, err := deriveSessionKey(eccPublicKey.X, eccPublicKey.Y, eccPublicKey)
+	EncryptDecryptKey, err := deriveSessionKey(eccPublicKey.X, eccPublicKey.Y, eccPublicKey) //nolint:staticcheck
 	if err != nil {
 		return [32]byte{}, fmt.Errorf("EncryptSecretWithDeviceKey failed with %v", err)
 	}
