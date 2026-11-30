@@ -2,6 +2,90 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-11-30 -- 16.0.4-rc3 (run #79)](https://github.com/lf-edge/eve/actions/runs/46344268419)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/79/)
+
+### TestAppRoutingSuite: failure analysis
+
+#### TestApplicationGateway
+
+##### Failure
+
+```
+
+Unexpected error:
+    <*fmt.wrapError | 0x317d9717f3e0>: 
+    unable to reach app "25220d29-2fd4-4455-9204-0de114b6a557" SSH on device "edge-dev": no reachable endpoint among [172.28.2.3:22]
+    {
+        msg: "unable to reach app \"25220d29-2fd4-4455-9204-0de114b6a557\" SSH on device \"edge-dev\": no reachable endpoint among [172.28.2.3:22]",
+        err: <*errors.errorString | 0x317d972247f0>{
+            s: "no reachable endpoint among [172.28.2.3:22]",
+        },
+    }
+occurred
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live inspection shows `172.28.2.3:22` (app-client2, on airgap2/`bn4`) is now reachable — both `ping` from dom0 and `nc -zv` from the SDN succeed instantly — so the connectivity exists; the failure was a transient drop in the ~04:33:08–04:33:14 window, not a persistent misconfiguration. Pillar's dnsmasq logs show something unusual on that same `bn4` bridge: app-gw's airgap2-facing vif (`vif2`, MAC `02:16:3e:01:00:02`, static-mapped to `172.28.2.2`) and app-client2's own vif were both re-running full DHCP REQUEST/ACK cycles every ~2–3 seconds instead of the expected ~30-minute renewal interval, and app-gw's vif2 even lost its lease entirely and issued a fresh DHCPDISCOVER at 04:33:19 (just after the test gave up). This pattern — the forwarding gateway's own interface repeatedly re-negotiating/flapping — lines up with the exact cadence of the three failed SSH attempts (each ~3s apart) and is consistent with brief guest network-stack stalls dropping the forwarded SYNs. `evetest broker status` shows the Proxmox host (`farfalle`) is memory-overcommitted (111% of host RAM assigned to running VMs, with ~2.6 GiB of swap in use), a known pattern the ledger has already tied to guest-side stalls/slowness on 2026-11-22/23 and 2026-11-29 — a plausible trigger for the app-gw VM being descheduled/stalled just long enough to drop the airgap2 forwarding path during this narrow window.
+
+This is `TestApplicationGateway`'s first-ever appearance in the failure ledger (no prior entries for this test, `app-gw`, or `airgap1/airgap2`), so it is a new failure signature, not a previously confirmed recurring one — but it fits the same host-overcommit-induced-jitter theme documented for other suites on prior nights rather than looking like a product/test-logic bug.
+
+### TestLPSSuite: failure analysis
+
+#### TestDevLocalInfo
+
+##### Failure
+
+```
+Timed out waiting for device "edge-dev" to reboot
+```
+
+##### Claude's conclusion
+
+Confirmed — all three prior tests in this suite passed, so this is isolated to `TestDevLocalInfo`'s own device reboot. I have enough evidence now for a root-cause conclusion.
+
+**Root cause:** The device itself is in a self-triggered reboot loop, not a simple slow boot. The console log shows the test's single requested reboot (issued 04:22:24) instead produced three consecutive kernel restarts (`reboot: Restarting system` at uptimes 928s, 1114s, and 261s) before the 5-minute wait expired, and the third of those was immediately preceded by `ERRO cannot start services, rebooting error="waiting for containerd socket: containerd socket did not appear in time"` — i.e. containerd failed to come up and EVE's init force-rebooted the whole device in response. A 4th boot is now in progress but has been stuck for over a minute at the early `onboot 004-pillar-onboot` stage with no further output, and `evetest eve ssh`/`status` still report no reachable IP (device state is now `SUSPECT`), consistent with the same stall recurring. This device/image (`16.0.4-rc3`) very recently picked up commit `69cb4ac4a` ("images: bump linuxkit init, containerd, memlogd, sysctl and getty", merged 2026-11-24 to 16.0-stable), which re-pinned the containerd/init linuxkit packages — a prime suspect for a containerd-socket-startup regression, though I can't confirm causation purely from the console log. This exact failure/signature (`TestDevLocalInfo`, reboot timeout, containerd-socket boot loop) does not appear anywhere in `live-ledger.md`, so it is not a previously known/recurring issue — it's new. No other test in tonight's run failed (TestAppLocalInfo, TestProfile, TestRadioSilence all passed), so this doesn't share a cause with any other failure in this run. The broker host is heavily overcommitted (124% of RAM assigned to running VMs, load avg 19), which could plausibly contribute to slow/flaky container-runtime startup, but the specific containerd-socket error is the more direct, confirmed trigger.
+
+### TestPcibackErrorSuite: failure analysis
+
+#### TestReportWarningsOnly
+
+##### Failure
+
+```
+failed to onboard device "edge-dev": context deadline exceeded
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The device never failed to connect — it just connected too slowly. The console log shows EVE booted and reached login normally by ~04:54, but NIM's `DeviceNetworkStatus` stayed in `DPC_FAIL` (despite all 4 ports having usable DHCP addresses) from at least 04:54 through past 05:01, which blocked `zedclient` from calling `/register` on Adam the whole time (`"tryRegister: networkState DPC_FAIL"` / `"Waiting for usableAddressCount 4 networkState DPC_FAIL and done false"` repeating every few seconds). Adam's `adam-stdout` confirms the device's actual self-register call only succeeded at **05:02:16** — about 30 seconds *after* evetest's onboarding wait already gave up at **05:01:46** (`gotest.json` shows the "Waiting for device to onboard..." poll running continuously from 04:52:01 to 05:01:46). Right now the device UUID (`b7ccd4c0-...`) is live in Adam's DB (info/metrics/newlogs all serve fine), but `/config` returns "config not found" — expected, since evetest's harness gave up before it could push a config to the newly-registered device.
+
+This is a near-miss timing race, not a connectivity/network-topology bug: the suite's earlier subtest (`TestReportMissingDevice`) onboarded its device in ~105s against the same SDN topology (including the suite's intentional "bad DNS" uplink on network3, which only affects one of four ports and isn't the cause here). `evetest broker status` shows the shared Proxmox host at the time of this check is heavily overcommitted — 127% of host RAM assigned to running VMs and 5.7 of 8 GiB swap in use — which plausibly explains why this particular device's DPC verification took ~10x longer than normal, pushing it just past the onboarding deadline. This specific failure signature ("failed to onboard device... context deadline exceeded") does not appear anywhere in `live-ledger.md`, so it is not a previously known/recurring issue — this is new to this run, and looks like host-contention-induced onboarding slowness rather than a product bug.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestEVEUpgradeKVMtoKVMWithOCIDatastore
+
+##### Failure
+
+```
+timed out after 10m0.000901777s (excluding download) waiting for app "d6b06399-4da4-4c47-b483-256e045ab4b2" (upgrade-test-app) on device "edge-dev" to reach RUNNING state (last state: CREATING_VOLUME)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The app genuinely never finished `CREATING_VOLUME` within the test's window — it's not stuck or crashed, just slow. Live on the device, `ctr -n eve-user-apps snapshot ls` shows an **active** `extract-595888298-Wwyx` snapshot for the `lfedge/evetest-ubuntu-ctr@sha256:333e5cba92...` image still in progress (container image unpack), and `pillar`'s log confirms `zedmanager` has been reporting `CREATING_VOLUME` for this app continuously since `03:44:44`, still ongoing as of `03:53:xx` — i.e. ~9+ minutes and counting, well past the 10‑minute "reach RUNNING" budget that started counting from state `DELIVERED`. `vmstat`/`uptime` on the device show load average 4.9–6.7 on only 4 vCPUs with 25–33% iowait, and the broker (`farfalle`) is heavily overcommitted (load 8.9 on 40 cores, 102% of host RAM assigned to 13 running VMs) — classic disk/CPU contention slowing the unpack, not a hang.
+
+This is the exact same signature already logged in the ledger for `TestUpgradeSuite` disk‑I/O‑contention flakes on **2026-11-22** (`TestEVEUpgradeKVMtoKVMWithOCIDatastore`, unpack ~7m29s, missed by 17s) and **2026-11-23** (`TestEVEUpgradeKVMtoKVM`, same image, missed by ~53s) — same OCI image, same `CREATING_VOLUME`-stuck-at-timeout pattern, same root cause (slow/contended disk I/O during containerd image unpack eating the fixed 10‑minute RUNNING budget). It does not share a root cause with anything else in this run (no earlier failure in this suite run). This is therefore a **known, recurring environment-performance issue, first logged 2026-11-22, now recurring a third time** (and the slowest instance yet — still not done after 9+ minutes), not a new product defect.
+
 ## [2026-11-29 -- 16.0.4-rc3 (run #74)](https://github.com/lf-edge/eve/actions/runs/46218321219)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/74/)
