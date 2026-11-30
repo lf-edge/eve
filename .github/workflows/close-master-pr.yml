@@ -7,9 +7,9 @@ name: Close PRs from master
 # fork does not get, and GitHub blocks pull_request_target on public
 # repositories. Instead, look for open PRs from a master or main branch:
 #   - after "PR Event", so most PRs are closed right after they are opened;
-#   - on a schedule, since GitHub holds a first-time contributor's
-#     "PR Event" run until a maintainer approves it, and those are the PRs
-#     most likely to come from master.
+#   - on a schedule, since GitHub holds the "PR Event" run of every author
+#     outside the lf-edge organization until a maintainer approves it, and
+#     those are the PRs most likely to come from master.
 # The scan reads everything from the API, so nothing from the triggering
 # run is trusted, and it covers PRs into every branch.
 on:  # yamllint disable-line rule:truthy
