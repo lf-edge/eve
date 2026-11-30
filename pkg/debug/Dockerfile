@@ -8,7 +8,7 @@
 # has a fast path for stack unwinding. This also happens
 # to be a perfect place to put any other kind of debug info
 # into the package: see abuild/etc/abuild.conf.
-FROM lfedge/eve-recovertpm:45dfc25d5ee565ae1627b4110e078e89d4e1f252 AS recovertpm
+FROM lfedge/eve-recovertpm:965c5a21f30c3d366df97a4f2522dc74acf833d2 AS recovertpm
 FROM lfedge/eve-bpftrace:b3147383440a44ada4e0fa8e8274113cf315f8ca AS bpftrace
 FROM lfedge/eve-alpine:ce3d0be803cf6912083f71ec01761123faf9144f AS build
 ENV BUILD_PKGS="abuild curl tar make linux-headers patch g++ git gcc gpg gettext gettext-static ncurses-dev jq autoconf openssl-dev zlib-dev zlib-static gpg-agent pciutils usbutils lsblk"
