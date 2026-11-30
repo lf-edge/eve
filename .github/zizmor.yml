@@ -35,9 +35,10 @@ rules:
       # secrets posts the findings.
       - claude-sec-review.yml
       # workflow_run after "PR Event": looks the PR up again by its head
-      # SHA, reads the changed files and the base branch's
-      # .github/CODEOWNERS over the API, and requests reviews. No
-      # checkout; PR-controlled values reach the shell only through env.
+      # SHA and requests reviews from the base branch's .github/CODEOWNERS
+      # owners of the changed files. The checkout is partial: commits and
+      # trees, with only CODEOWNERS present, to run git diff. PR-controlled
+      # values reach the shell only through env.
       - request_codeowners_review.yml
       # workflow_run after a successful "PR build": reads only the
       # gate context artifact produced by the trusted workflow and
