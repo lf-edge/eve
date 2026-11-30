@@ -17,6 +17,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1806,28 +1808,166 @@ func TestSwtpmMultipleLaucnhRequest(t *testing.T) {
 	}
 }
 
-// A failed SHA-256 bank probe must fail the launch, not select the legacy key.
-func TestLaunchFailsWhenPCRBankProbeFails(t *testing.T) {
-	oldWork, oldTPM, oldPCR, oldKey := workDir, isTPMAvailable, sha256PCRAvailable, getEncryptionKey
+// stubStateKeys replaces the bank probe, the sealed-key check and the key
+// fetches. Each fetch returns its own key, so a test can tell which one
+// selectStateKey used. getLegacyVaultKey, which can create a key, fails the
+// test.
+func stubStateKeys(t *testing.T, probeErr error, legacyErr error) (sealed, legacy []byte) {
+	t.Helper()
+	oldTPM, oldPCR, oldKey := isTPMAvailable, sha256PCRAvailable, getEncryptionKey
+	oldSealed, oldLegacy, oldVault := getSealedEncryptionKey, getLegacyEncryptionKey, getLegacyVaultKey
+	oldPresent, oldDelay := sealedDiskKeyPresent, tpmReadRetryDelay
 	t.Cleanup(func() {
-		workDir, isTPMAvailable, sha256PCRAvailable, getEncryptionKey = oldWork, oldTPM, oldPCR, oldKey
+		isTPMAvailable, sha256PCRAvailable, getEncryptionKey = oldTPM, oldPCR, oldKey
+		getSealedEncryptionKey, getLegacyEncryptionKey, getLegacyVaultKey = oldSealed, oldLegacy, oldVault
+		sealedDiskKeyPresent, tpmReadRetryDelay = oldPresent, oldDelay
 	})
-	workDir = filepath.Join(t.TempDir(), "state-%s")
+	tpmReadRetryDelay = 0
+	sealed, legacy = []byte("sealed-key"), []byte("legacy-key")
 	isTPMAvailable = func() bool { return true }
-	sha256PCRAvailable = func() (bool, error) { return false, errors.New("injected PCR_Read failure") }
+	sha256PCRAvailable = func() (bool, error) { return false, probeErr }
 	getEncryptionKey = func() ([]byte, error) {
-		t.Error("encryption key fetched after a failed SHA-256 bank probe")
+		t.Error("getEncryptionKey re-probes the bank after the probe failed")
 		return nil, errors.New("unexpected key fetch")
 	}
+	getSealedEncryptionKey = func() ([]byte, error) { return sealed, nil }
+	getLegacyEncryptionKey = func() ([]byte, error) { return legacy, legacyErr }
+	getLegacyVaultKey = func() ([]byte, error) {
+		t.Error("getLegacyVaultKey, which can create a key, called after the probe failed")
+		return nil, errors.New("unexpected legacy vault key fetch")
+	}
+	sealedDiskKeyPresent = func() (bool, error) { return false, nil }
+	return sealed, legacy
+}
+
+// After a failed bank probe, PCR-protected state was sealed on this TPM, so it
+// has the bank: the launch takes the sealed key instead of failing.
+func TestSelectStateKeyProbeFailsProtectedState(t *testing.T) {
+	sealed, _ := stubStateKeys(t, errors.New("injected PCR_Read failure"), nil)
+	getLegacyEncryptionKey = func() ([]byte, error) {
+		t.Error("legacy key fetched for PCR-protected state")
+		return nil, errors.New("unexpected legacy key fetch")
+	}
+	protectedMode, key, err := selectStateKey(generateUUID(), true)
+	if err != nil || !protectedMode || !bytes.Equal(key, sealed) {
+		t.Fatalf("selectStateKey = %t, %q, %v; want protected mode with the sealed key", protectedMode, key, err)
+	}
+}
+
+// After a failed bank probe, state that is not PCR-protected takes the
+// existing legacy key on a TPM without a sealed disk key, so the guest keeps
+// its vTPM.
+func TestSelectStateKeyProbeFailsUnprotectedState(t *testing.T) {
+	_, legacy := stubStateKeys(t, errors.New("injected PCR_Read failure"), nil)
+	getSealedEncryptionKey = func() ([]byte, error) {
+		t.Error("sealed key fetched for state that is not PCR-protected")
+		return nil, errors.New("unexpected sealed key fetch")
+	}
+	protectedMode, key, err := selectStateKey(generateUUID(), false)
+	if err != nil || protectedMode || !bytes.Equal(key, legacy) {
+		t.Fatalf("selectStateKey = %t, %q, %v; want unprotected mode with the legacy key", protectedMode, key, err)
+	}
+}
+
+// After a failed bank probe, a TPM that holds a sealed disk key has the bank,
+// so state that is not PCR-protected yet takes the sealed key in protected
+// mode, as it would with a definite answer.
+func TestSelectStateKeyProbeFailsSealedKeyPresent(t *testing.T) {
+	sealed, _ := stubStateKeys(t, errors.New("injected PCR_Read failure"), nil)
+	sealedDiskKeyPresent = func() (bool, error) { return true, nil }
+	getLegacyEncryptionKey = func() ([]byte, error) {
+		t.Error("legacy key read on a TPM that holds a sealed disk key")
+		return nil, errors.New("unexpected legacy key read")
+	}
+	protectedMode, key, err := selectStateKey(generateUUID(), false)
+	if err != nil || !protectedMode || !bytes.Equal(key, sealed) {
+		t.Fatalf("selectStateKey = %t, %q, %v; want protected mode with the sealed key", protectedMode, key, err)
+	}
+}
+
+// A transient TPM read failure while looking for the legacy key is retried, so
+// the guest keeps its vTPM.
+func TestSelectStateKeyProbeFailsTransientReadRetried(t *testing.T) {
+	_, legacy := stubStateKeys(t, errors.New("injected PCR_Read failure"), nil)
+	presenceCalls, readCalls := 0, 0
+	sealedDiskKeyPresent = func() (bool, error) {
+		presenceCalls++
+		return false, nil
+	}
+	getLegacyEncryptionKey = func() ([]byte, error) {
+		if readCalls++; readCalls == 1 {
+			return nil, errors.New("injected NV_Read failure")
+		}
+		return legacy, nil
+	}
+	protectedMode, key, err := selectStateKey(generateUUID(), false)
+	if err != nil || protectedMode || !bytes.Equal(key, legacy) {
+		t.Fatalf("selectStateKey = %t, %q, %v; want unprotected mode with the legacy key", protectedMode, key, err)
+	}
+	if presenceCalls != 2 || readCalls != 2 {
+		t.Fatalf("%d presence checks and %d key reads, want 2 and 2", presenceCalls, readCalls)
+	}
+}
+
+// A TPM without a legacy key gives the same answer to every read, so the launch
+// fails without retrying.
+func TestSelectStateKeyProbeFailsNoLegacyKeyNotRetried(t *testing.T) {
+	stubStateKeys(t, errors.New("injected PCR_Read failure"), nil)
+	readCalls := 0
+	getLegacyEncryptionKey = func() ([]byte, error) {
+		readCalls++
+		return nil, errNoLegacyKey
+	}
+	if protectedMode, key, err := selectStateKey(generateUUID(), false); !errors.Is(err, errNoLegacyKey) || key != nil {
+		t.Fatalf("selectStateKey = %t, %q, %v; want errNoLegacyKey", protectedMode, key, err)
+	}
+	if readCalls != 1 {
+		t.Fatalf("%d key reads, want 1", readCalls)
+	}
+}
+
+// When the legacy key cannot be read either, for example because the TPM holds
+// none, the launch fails with both errors and reserves no instance.
+func TestLaunchFailsWhenPCRBankProbeAndLegacyKeyFail(t *testing.T) {
+	oldWork := workDir
+	t.Cleanup(func() { workDir = oldWork })
+	workDir = filepath.Join(t.TempDir(), "state-%s")
+	stubStateKeys(t, errors.New("injected PCR_Read failure"), errors.New("injected legacy key read failure"))
 	before := liveInstances
 
 	w := httptest.NewRecorder()
 	handleLaunch(w, httptest.NewRequest(http.MethodGet, "/launch?id="+generateUUID().String(), nil))
-	if w.Code != http.StatusFailedDependency || !strings.Contains(w.Body.String(), "injected PCR_Read failure") {
-		t.Fatalf("launch returned %d: %s", w.Code, w.Body.String())
+	body := w.Body.String()
+	if w.Code != http.StatusFailedDependency || !strings.Contains(body, "injected PCR_Read failure") ||
+		!strings.Contains(body, "injected legacy key read failure") {
+		t.Fatalf("launch returned %d: %s", w.Code, body)
 	}
 	if liveInstances != before {
 		t.Fatalf("liveInstances %d after the failed launch, want %d", liveInstances, before)
+	}
+}
+
+// A definite bank answer keeps its own path: the bank uses getEncryptionKey,
+// no bank leaves the key to runSwtpm.
+func TestSelectStateKeyDefiniteAnswer(t *testing.T) {
+	stubStateKeys(t, nil, nil)
+	getSealedEncryptionKey = func() ([]byte, error) {
+		t.Error("sealed key fetched outside getEncryptionKey")
+		return nil, errors.New("unexpected sealed key fetch")
+	}
+	getLegacyEncryptionKey = func() ([]byte, error) {
+		t.Error("legacy key fetched outside getEncryptionKey")
+		return nil, errors.New("unexpected legacy key fetch")
+	}
+	if protectedMode, key, err := selectStateKey(generateUUID(), false); err != nil || protectedMode || key != nil {
+		t.Fatalf("no bank: selectStateKey = %t, %q, %v; want unprotected mode, no key", protectedMode, key, err)
+	}
+
+	want := []byte("protected-key")
+	sha256PCRAvailable = func() (bool, error) { return true, nil }
+	getEncryptionKey = func() ([]byte, error) { return want, nil }
+	if protectedMode, key, err := selectStateKey(generateUUID(), false); err != nil || !protectedMode || !bytes.Equal(key, want) {
+		t.Fatalf("bank: selectStateKey = %t, %q, %v; want protected mode with getEncryptionKey's key", protectedMode, key, err)
 	}
 }
 
@@ -1843,4 +1983,66 @@ func TestEncryptionKeyFailsWhenPCRBankProbeFails(t *testing.T) {
 	if _, err := fetchEncryptionKey(); !errors.Is(err, injected) {
 		t.Fatalf("fetchEncryptionKey returned %v, want the probe error", err)
 	}
+}
+
+// Launches that arrive while a bank probe is running share its error instead
+// of each running the retries again in turn, which would push a queued launch
+// past domainmgr's request timeout. A launch after the failure probes anew.
+func TestSHA256PCRAvailableSharesFailedProbe(t *testing.T) {
+	saved := pcrBankSupported
+	t.Cleanup(func() { pcrBankSupported = saved })
+	probeErr := errors.New("injected probe failure")
+	release := make(chan struct{})
+	var calls atomic.Int32
+	pcrBankSupported = func(*base.LogObject) (bool, error) {
+		calls.Add(1)
+		<-release
+		return false, probeErr
+	}
+
+	const launches = 8
+	errs := make(chan error, launches)
+	for range launches {
+		go func() {
+			_, err := sha256PCRAvailable()
+			errs <- err
+		}()
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		bankProbe.mu.Lock()
+		waiting := bankProbe.call != nil && bankProbe.call.waiters == launches-1
+		bankProbe.mu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("launches did not queue on the running probe")
+		}
+	}
+	close(release)
+	for range launches {
+		if err := <-errs; !errors.Is(err, probeErr) {
+			t.Errorf("sha256PCRAvailable returned %v, want the probe error", err)
+		}
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("%d probes for %d concurrent launches, want 1", n, launches)
+	}
+	if _, err := sha256PCRAvailable(); !errors.Is(err, probeErr) || calls.Load() != 2 {
+		t.Fatalf("a later launch returned %v after %d probes; want a new probe", err, calls.Load())
+	}
+}
+
+// Launches for different ids probe the bank concurrently. Under -race this
+// catches unsynchronized access to the vendored evetpm's cached answer.
+func TestSHA256PCRAvailableConcurrent(t *testing.T) {
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = sha256PCRAvailable()
+		}()
+	}
+	wg.Wait()
 }
