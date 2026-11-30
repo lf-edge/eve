@@ -132,7 +132,7 @@ echo "[+] Running tests ..."
 echo "========================================================"
 
 # we dont have many test that require the TPM, so hardcode test paths here.
-cd "$CWD/pkg/pillar/evetpm" && go test -v -coverprofile="evetpm.coverage.txt" -covermode=atomic
+cd "$CWD/pkg/pillar/evetpm" && go test -v -race -coverprofile="evetpm.coverage.txt" -covermode=atomic
 cd "$CWD/pkg/pillar/cmd/msrv" && go test -v -test.run ^TestTpmActivateCred$ -coverprofile="actcred.coverage.txt" -covermode=atomic
 cd "$CWD/pkg/pillar/cmd/vcomlink" && go test -v -coverprofile="vcomlink.coverage.txt" -covermode=atomic
 cd "$CWD/pkg/vtpm/swtpm-vtpm" && go test -v -test.run ^TestLaunchWithRealTPMEncryption$ ./src/ -coverprofile="swtpm-vtpm.coverage.txt" -covermode=atomic
