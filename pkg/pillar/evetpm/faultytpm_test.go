@@ -6,6 +6,7 @@ package evetpm
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -13,10 +14,13 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/go-tpm/legacy/tpm2"
 	"github.com/google/go-tpm/tpmutil"
+	"github.com/lf-edge/eve/pkg/pillar/base"
 )
 
 const (
@@ -382,4 +386,75 @@ func TestSealDiskKeyFailsWhenAESProbeFails(t *testing.T) {
 	if !bytes.Equal(got, want) {
 		t.Fatalf("the sealed disk key was replaced")
 	}
+}
+
+// Callers that arrive while a probe is running share its error instead of each
+// running the retries again in turn, which would push a queued vTPM launch past
+// domainmgr's request timeout. A caller arriving after the failure probes anew.
+func TestPCRBankSHA256SupportedSharesFailedProbe(t *testing.T) {
+	savedStatus, savedProbe := pcrBank256Status, pcrBankSHA256Probe
+	t.Cleanup(func() { pcrBank256Status, pcrBankSHA256Probe = savedStatus, savedProbe })
+	pcrBank256Status = PCRBank256StatusUnknown
+
+	probeErr := errors.New("injected probe failure")
+	release := make(chan struct{})
+	var calls atomic.Int32
+	pcrBankSHA256Probe = func(*base.LogObject) (bool, error) {
+		calls.Add(1)
+		<-release
+		return false, probeErr
+	}
+
+	const callers = 8
+	errs := make(chan error, callers)
+	for range callers {
+		go func() {
+			_, err := PCRBankSHA256Supported(logger)
+			errs <- err
+		}()
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		pcrBank256Mu.Lock()
+		waiting := pcrBank256Probe != nil && pcrBank256Probe.waiters == callers-1
+		pcrBank256Mu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("callers did not queue on the running probe")
+		}
+	}
+	close(release)
+	for range callers {
+		if err := <-errs; !errors.Is(err, probeErr) {
+			t.Errorf("PCRBankSHA256Supported returned %v, want the probe error", err)
+		}
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("%d probes for %d concurrent callers, want 1", n, callers)
+	}
+	if _, err := PCRBankSHA256Supported(logger); !errors.Is(err, probeErr) || calls.Load() != 2 {
+		t.Fatalf("a later call returned %v after %d probes; want a new probe", err, calls.Load())
+	}
+}
+
+// PCRBankSHA256Supported is called from several goroutines at once (vTPM
+// launches, zedagent and vaultmgr in zedbox). Under -race this catches
+// unsynchronized access to the cached answer.
+func TestPCRBankSHA256SupportedConcurrent(t *testing.T) {
+	saved := pcrBank256Status
+	t.Cleanup(func() { pcrBank256Status = saved })
+	pcrBank256Status = PCRBank256StatusUnknown
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := PCRBankSHA256Supported(logger); err != nil {
+				t.Errorf("PCRBankSHA256Supported: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
 }
