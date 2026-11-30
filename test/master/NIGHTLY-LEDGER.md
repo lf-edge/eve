@@ -2,6 +2,137 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-11-30 -- 0.0.0-master-09bb8d6b (run #77)](https://github.com/lf-edge/eve/actions/runs/46315237423)
+
+[Full report](https://lf-edge.github.io/eve/test/master/runs/77/)
+
+### TestAppsSuite: failure analysis
+
+#### TestLotsOfApps
+
+##### Failure
+
+```
+Device "edge-dev" failed to confirm the latest config (version 1): timed out waiting for LastProcessedConfig >= 2026-11-30 00:54:57.378894191 +0000 UTC
+```
+
+##### Claude's conclusion
+
+**Likely root cause:** `TestLotsOfApps` creates ~24 app instances in one shot (the device's own `appInstances` list shows `restarted-app-0`…`restarted-app-24`), and once config v1 landed (`parseConfigItems` applied it promptly at `00:54:59.152`, matching the harness's checkpoint), zedagent had to publish a DeviceInfo update for essentially every one of those apps in quick succession. Adam's live request log for this device (`363ba1bd-...`) shows the mechanism directly: a flood of **704** `/info` POSTs arriving in the minutes after config v1, while `/metrics` POSTs — the only channel that carries `LastProcessedConfig` — go completely silent from `00:54:56` until `00:58:31`, a ~3.5‑minute gap that blew straight through the harness's 2‑minute confirmation window (expired `00:54:57`+2m). So this is the same long-documented "`LastProcessedConfig` is only surfaced via the periodic metrics POST, and that POST gets starved/wedged" failure family recorded repeatedly in the ledger since 2026-11-07 (and again today for `TestKonvertSuite`/`Shrink`'s DPC-flip variant and others) — but the specific wedging mechanism here (a self-inflicted flood of per-app `/info` sends starving the metrics send, rather than a DPC/DNS route stall) doesn't match any previously-logged `TestLotsOfApps` entry in `live-ledger.md` (the one prior `TestLotsOfApps` entry there, from an older run, was an unrelated Proxmox SDN-VM-leak issue). The broker host is quite loaded tonight (99% of host RAM committed to 21 running VMs, load 4.76/32, 0.5 GiB swap), which is a plausible contributing factor to slower per-POST HTTP/TLS handling but not the primary driver — the dominant signal is the app-count-driven info-POST flood on the device itself.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.000s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+Broker is at 92% RAM assigned but CPU/swap look fine; consistent with prior entries that ruled out infra contention for this exact test.
+
+**Root cause:** This is the well-known, recurring `TestVMAppPurgeDuringFailover` designated-node deadlock in `zedkube`, first seen 2026-10-29 (introduced by commit `98acf1411`) and reproducing in the large majority of nightly runs since — including multiple times already this same run (`live-ledger.md` shows this test failing identically on 2026-11-29, 2026-11-28, and 2026-11-27). Live evidence matches exactly: `edge-dev1` (the app's designated node) is `EVE_DEVICE_STATE_SUSPECT`, deliberately taken offline by the test; `kubectl get vmirs,vmi,vm,pod -A` from `edge-dev2` returns zero VMIRS/VMI/VM cluster-wide (only infra pods), matching the test's `found []`; and `edge-dev2`'s live `/run/zedkube/ENClusterAppStatus/31eadc5f-....json` shows `IsDNidNode:false, ScheduledOnThisNode:false, AppKubeStatus:2 (NotInCluster)` — no surviving node is the designated node, so none ever re-requests a VMIRS after the purge tore down the old one. Broker host is at 92% RAM assigned to VMs but CPU (8%) and swap are unremarkable, so this doesn't look like infra contention. This is the same month-old, unresolved issue, not a new one.
+#### TestClusterPVCRedownload
+
+##### Failure
+
+```
+
+vm1's content tree is in state LOADED, not REMOTELOADED -- it was re-downloaded despite the PVC already being complete
+Expected
+    <types.SwState>: 108
+to equal
+    <types.SwState>: 125
+```
+
+##### Claude's conclusion
+
+Host RAM is at 97% assigned, but CPU usage is moderate (28%) and swap is negligible (0.5 GiB). The evidence clearly points to the code-level race rather than infra contention.
+
+**Root cause:** This is the exact same known, recurring `contentTreeSatisfiedByPVCs`/`doUpdateContentTree` PVC-adoption-timing race in `pkg/pillar/cmd/volumemgr`, first seen 2026-10-30 and reproducing in 20+ nightly runs, including identically on 2026-11-27. Live evidence on edge-dev1 matches precisely: at 04:12:38.332 and again at 04:12:43.188, `contentTreeSatisfiedByPVCs(108e1e0e-...)` logs "no local volumes reference this content tree" for vm1-image, because the matching PVC/VolumeConfig hadn't been republished to volumemgr yet when the content tree was recreated for the redownload. `doUpdateContentTree` therefore falls through the ordinary non-PVC path (INITIAL → VERIFIED → LOADING at 04:12:43.218, then "image ... exists in CAS, Content Tree load is completely LOADED" at 04:12:43.387), landing on `LOADED` (108) instead of `REMOTELOADED` (125), exactly matching the on-disk `ContentTreeStatus` (`"State":108`) and the failing assertion. This does not share a root cause with this run's earlier `TestVMAppPurgeDuringFailover` investigation (a separate zedkube/VMIRS designated-node deadlock). The broker host is at 97% RAM committed to VMs but CPU (28%) and swap (0.5 GiB) are unremarkable, so this looks like the long-standing code-level race rather than new infra contention.
+
+### TestNodeClusterSuite: failure analysis
+
+#### TestAppInstancePurge
+
+##### Failure
+
+```
+app "2d9280ef-6d15-4748-a7b5-28a46f9c7f0a" (purge-app) on device "edge-dev" download stalled at 0% for more than 5m0s
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence on `edge-dev` shows the app's `purge-app-image` content tree reused an already-`VERIFIED` manifest blob (`333e5cba...`, `FileLocation` under `/persist/vault/verifier/verified/...`) left over in the local CAS cache from a prior pull, while all 6 child-blob `DownloaderStatus` entries sit permanently at `State:103 (DOWNLOADING)` with `DatastoreIDList:null, Progress:0, TotalSize:0, CurrentSize:0` and no error — the downloader goroutines for each blob start (`runHandler starting`/`handleCreate`) but then do nothing, because `doDownload` iterates an empty `DatastoreIDList` and silently no-ops instead of erroring. The code in `pkg/pillar/cmd/volumemgr/updatestatus.go` (`doUpdateContentTree`, ~line 137-159) only refreshes a reused root blob's `DatastoreIDList` when that blob's state is `LOADED`, not `VERIFIED`; here the blob is `VERIFIED`, so its stale/empty `DatastoreIDList` propagates unchanged to every child blob via `AddBlobsToContentTreeStatus`, leaving `downloader` with nothing to pull from.
+
+This does **not** share a root cause with the earlier failure already logged in this same run (`TestAppInstancePurge`'s prior attempt failed on a stuck etcd/k3s crash loop after the cluster-mode-exit reboot — a different, networking-layer problem that resolved itself by the time this attempt ran). It is also unrelated to the new EVE‑k PVC-adoption code this branch is testing (`contentTreeSatisfiedByPVCs`/`acceptclustercontenttree.go`): that logic ran correctly in the live logs, returning `false` quickly without blocking, since the PVC genuinely doesn't exist yet.
+
+This is a **known, recurring issue**, not new: `live-ledger.md` documents the identical "datastore-ID-loss" mechanism and `download stalled at 0%` signature for this exact test first on 2026-11-06 (run #9), recurring 2026-11-27 (run #62), and now again tonight (2026-11-29, run #72) — a roughly bi-weekly recurrence that remains unfixed.
+#### TestMgmtProxy
+
+##### Failure
+
+```
+Device "edge-dev3" failed to confirm the latest config (version 1): timed out waiting for LastProcessedConfig >= 2026-11-30 00:42:43.417737038 +0000 UTC
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is the same DPC-flip/DNS-stall mechanism already well documented in `live-ledger.md`. Live evidence on `edge-dev3`: the controller pushed config v1 at `2026-11-30T00:42:43.417737038Z` with the real DevicePortConfig (`eth0` DHCP + `eth1` static `10.244.245.4/24` on the cluster network). `nim`'s DPC verifier immediately hit `DPC_ASYNC_WAIT`/`DPC_IPDNS_WAIT` and has been stuck there continuously since — `eth1: no DNS server available` recurs every ~30s from `00:42:45` through at least `00:45:57` (the device is still `BOOTING` right now, well past the harness's `LastProcessedConfig` wait window that expired at `00:42:43`+timeout). Because the verify check gates on *both* ports together, `eth0`'s controller-ping also keeps failing (`context deadline exceeded`) even though `eth0` has a perfectly valid IP (`172.20.20.180`) the whole time. The persisted `DevicePortConfigList` confirms this live: the new `zedagent` DPC (state `4`) still has empty `LastSucceeded` with exactly these two errors, while the old `lastresort` DPC succeeded fine moments earlier.
+
+This does **not** share a root cause with the other failure already investigated in this run (`TestAppInstancePurge`'s volumemgr datastore-ID-loss bug — a completely different layer). It **is** a known, recurring issue: `live-ledger.md` records the identical `"failed to confirm the latest config (version 1): timed out waiting for LastProcessedConfig"` signature dating back to 2026-11-07, recurring 11-09, 11-12, 11-18, 11-24, and twice on 11-25 (with 11-25's `TestMgmtProxy`/`edge-dev2` occurrence flagged as a more severe "~3-minute total silence" variant). Tonight's `edge-dev3` failure reproduces that same severe variant almost identically to a prior-night entry at the same point in the ledger (same error string, same timestamp-offset pattern, same eth1-no-DNS/eth0-ping-timeout mechanism), confirming the `eth1`-DNS-unavailability-blocking-joint-verification mechanism as the specific cause of these long stalls, with the broker running hot tonight (86% host RAM, 21/21 VMs, load 6.65/32) as a plausible contributing factor to degraded DNS responsiveness, consistent with prior nights' correlation.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestEVEUpgradeKubevirtToKubevirt
+
+##### Failure
+
+```
+timed out after 10m0.001806973s (excluding download) waiting for app "c6ede340-303d-47a5-96eb-8263cc42aae9" (upgrade-test-app) on device "edge-dev" to reach RUNNING state (last state: LOADING)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The device is stuck mid-bootstrap of its single-node K3s/Longhorn/CDI control plane, and the app's volume (PVC `0f71308a-...-pvc-0`) can't finish creating because Kubernetes itself isn't stable yet. Live evidence on `edge-dev`:
+
+- `top` shows load average 6.9–7.1 on a 4‑vCPU VM with ~24% iowait, 24 minutes after boot.
+- `kubectl get pods -A` shows numerous control-plane/CSI pods in `Error`/restarting state (`cdi-operator`, `cdi-deployment`, `virt-operator`, `virt-controller`, `csi-provisioner`) — the stack is still flapping, not settled.
+- `volumemgr` logs repeatedly fail `GetPVCInfo`/`dial tcp 127.0.0.1:6443: connect: connection refused` while the app's content tree was still downloading (01:30:xx), and even now the k3s API server intermittently drops connections (`use of closed network connection`) while its sqlite-backed `kine` datastore logs "Slow SQL" `INSERT` calls taking 1.3–2.1s.
+- The app's `VolumeStatus` shows the content fully downloaded (`Progress:100`) but still in `CREATING_VOLUME`/`SubState:2` with zero PVCs actually created yet (`kubectl get pvc -A` → "No resources found").
+
+This is the exact "shared host storage/iowait contention stalling K3s/Longhorn/CDI bring-up past the test's fixed timeout" mechanism that `live-ledger.md` documents extensively and specifically for this test (`TestEVEUpgradeKubevirtToKubevirt`), recurring in prior runs #7, #8, #10, #14, #17 and others, with the broader pattern traced back to 2026-10-29. Broker host (`farfalle`) is also fairly loaded right now (load 11.58/40 CPUs, 86% of host RAM assigned to running VMs, 3.8GiB swap in use), consistent with contention contributing, though that's a post-hoc snapshot, not proof for the exact failure window. This is a known, recurring infrastructure-class flake, not a new EVE/pillar regression. No PR diff was supplied for this investigation.
+#### TestThreeNodesUpgrade
+
+##### Failure
+
+```
+Timed out waiting for cluster nodes [edge-dev1 edge-dev2 edge-dev3] to become ready in cluster "test-cluster" (device "edge-dev2")
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+All three devices are stuck because each one bootstrapped its own standalone single-node k3s cluster instead of two of them joining the first as cluster members. Live evidence on all three: `ps aux` shows each device independently running `/usr/bin/k3s init` + `k3s server` (not `k3s server --server https://<leader>`), and `kubectl get nodes` on edge-dev1, edge-dev2, and edge-dev3 each returns only itself as a lone `Ready control-plane` node — none of them can see the other two. `evetest cluster info` confirms this: all three nodes are permanently stuck in `admission_status:NODE_ADMISSION_JOINING` (never transitioning to admitted) despite being up for ~30 minutes, with edge-dev1 and edge-dev2's storage health `SERVICE_STATUS_FAILED`.
+
+This is the exact "kube-init bootstraps each node standalone despite correct zedkube cluster config" bug documented repeatedly in `live-ledger.md` for this exact test against this exact pinned pre-upgrade base image `0.0.0-master-66475696` — first diagnosed 2026-11-16 (run #20), and recurring on 2026-11-17 (run #21), 2026-11-18 (run #23), 2026-11-21 (run #31), and 2026-11-26 (run #56). Since this image hasn't been bumped, this is the same known, recurring issue reproducing again, not a new regression. It's unrelated to the earlier-investigated `TestEVEUpgradeKubevirtToKubevirt` failure in this run (a Longhorn/CDI iowait-stall mechanism), since that one involved genuine host-storage contention stalling a bring-up in progress, whereas here all three nodes come up cleanly but never attempt/complete the join handshake at all. The broker (`farfalle`: 127% of host RAM committed to running VMs, load 17.95/40, 5.2GiB swap in use) is somewhat overcommitted but is a secondary factor at most, since the failure signature is a deterministic install-path bug rather than a pure timing/resource symptom.
+
 ## [2026-11-29 -- 0.0.0-master-03222b43 (run #72)](https://github.com/lf-edge/eve/actions/runs/46194384535)
 
 [Full report](https://lf-edge.github.io/eve/test/master/runs/72/)
