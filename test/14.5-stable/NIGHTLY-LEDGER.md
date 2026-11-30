@@ -2,6 +2,144 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-11-30 -- 0.0.0-14.5-stable-7864d18e (run #80)](https://github.com/lf-edge/eve/actions/runs/46350461119)
+
+[Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/80/)
+
+### TestAppsSuite: failure analysis
+
+#### TestPurgeNeverActivatedApp
+
+##### Failure
+
+```
+
+Timed out after 300.000s.
+Expected to satisfy: app reaches RUNNING after purge
+AppID:"9dd727ed-201b-46f4-a9a4-64a172b3cfd2" appVersion:"1" AppName:"bad-image-app" state:LOADING volumeRefs:"62000919-90e2-476a-989f-331b84747e3a"
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The app was never actually stuck — it was still mid-purge, progressing correctly through the exact code path that commit a1582bb40 fixed. Live device state confirms:
+
+- `AppInstanceStatus`/`VolumeStatus`/`VolumeRefStatus` for `9dd727ed...`/`62000919...` all show `PurgeInprogress: BringDown`→`RecreateVolumes` transitioning correctly (per `updatestatus.go:220-237`, the fixed code path), `VerifyOnly` correctly getting cleared, and the new content tree (`0c5ec369...`, `library/nginx:stable`) downloading and then reaching `LOADED` at **04:57:29** — nearly 6 minutes after the purge started at 04:51:10, well past the test's 5-minute (`300s`) `Eventually` timeout.
+- Device logs show the download itself finished quickly (all blobs `LOADED`/100% by ~04:51:16), but the volume then sat in `CREATING_VOLUME` while `zedbox`'s containerd CAS layer (`IngestBlob`) unpack processed each of the 9 layers sequentially — one `IngestBlob` completing at 04:56:17 with others still "Attempting to load" at that point, i.e. still unpacking 5+ minutes in.
+- The broker host (`farfalle`) is heavily overcommitted (15/18 VMs running, 80 GiB assigned = 127% of host RAM, 5.8/8 GiB swap in use), which plausibly slows containerd's CAS unpack inside the guest, even though the guest itself isn't swapping (658 MiB/7.8 GiB used, no swap).
+
+This matches a previously-seen pattern in the ledger: the 2026-11-26 `TestDatastoreSuite/TestContainerRegistry` failure, where the same containerd/CAS layer-unpack step took ~10.5 minutes and exceeded that test's (longer, 600s) timeout — same underlying slow-unpack mechanism, different test/timeout. `TestPurgeNeverActivatedApp` itself is new (not previously in the ledger) and uses a tighter 5-minute timeout, making it more exposed to this same class of slowness. This does not look like a bug in the purge fix itself — the fix logic executed correctly; it's an infrastructure-timing issue.
+
+### TestDatastoreSuite: failure analysis
+
+#### TestContainerRegistry
+
+##### Failure
+
+```
+
+Timed out after 600.001s.
+Expected to satisfy: volume is delivered from the container registry
+uuid:"778596c9-0baf-423e-882b-c38a189f4d39" displayName:"container-registry-test" usage:{createTime:{seconds:-62135596800} refCount:1 lastRefcountChangeTime:{seconds:1796017089 nanos:177349837}} state:CREATING_VOLUME progressPercentage:100
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is the same failure as a prior nightly (ledger entry for 2026-11-26, run #59): a normally-fast containerd/CAS unpack of a tiny container image runs long enough to blow past the test's 600s `Eventually` timeout. Live evidence from this run:
+
+- `gotest.json` shows the test applied the app config at **05:38:09** (`lastRefcountChangeTime` 1796017089 = 05:38:09), with the registry-side image pull already done by 05:38:04 (56MB/5 layers in ~4s — the download path is fine).
+- The 600s timeout therefore expired at **05:48:09**, but on the device the volume's `CreateVolume`/`PrepareContainerRootDir` (`pkg/pillar/cas/containerd.go:736`, "written image config...") only completed at **05:48:16.9**, and `volumemgr` marked it `CREATED_VOLUME` at **05:48:17.2** — roughly 8 seconds after evetest gave up, for an image whose `MaxVolSize` is only ~150MB.
+- Device log-rotation intervals on this VM grew from ~15-20s early in the run to 100-119s near the end (`dev.log.*.gz` timestamps), consistent with the VM itself being CPU-starved during the unpack rather than the unpack doing genuinely heavy work.
+- `evetest broker status` currently shows the shared host (`farfalle`) at load 8.35 on 40 CPUs, 86% of host RAM committed to VMs, and 3.6 GiB of swap in use — essentially the same contention profile (89% RAM, load ~8-9.5, 2.6 GiB swap) recorded for the prior 2026-11-26 occurrence of this exact test/uuid-pattern failure.
+
+This is a known, recurring issue, first seen in the ledger on 2026-11-26 (run #59) with an identical signature (same test, same ~10-minute CAS unpack finishing just after the 600s deadline, same broker-contention correlation) — not a new regression. No PR diff was given for this investigation, so no RELATED line.
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestDNSFunctionality
+
+##### Failure
+
+```
+
+Timed out after 420.001s.
+Expected to satisfy: All four ports have expected DNS servers; eth3 has DNS resolution error; DPC is healthy
+machineArch:"x86_64" cpuArch:"x86_64" platform:"x86_64" ncpu:4 memory:7814 storage:63153 powerCycleCounter:-1 minfo:{manufacturer:"QEMU" productName:"Standard PC (Q35 + ICH9, 2009)" version:"pc-q35-11.0" serialNumber:"FDLDSBQT" UUID:"Not Settable" biosVendor:"EDK II" biosVersion:"unknown" biosReleaseDate:"02/02/2022"} network:{macAddr:"da:39:78:d0:19:f2" devName:"ethernet0" IPAddrs:"172.30.0.123" defaultRouters:"172.30.0.1" dns:{DNSservers:"10.35.5.25" DNSservers:"10.35.0.25" DNSdomain:"test."} ipv4_up:true uplink:true networkErr:{timestamp:{seconds:1796017763 nanos:781378423}} localName:"eth0" proxy:{}} network:{macAddr:"1e:68:56:62:e1:30" devName:"ethernet1" IPAddrs:"172.30.1.42" defaultRouters:"172.30.1.1" dns:{DNSservers:"10.35.6.25" DNSservers:"10.35.1.25" DNSservers:"10.35.2.25" DNSdomain:"test."} ipv4_up:true uplink:true networkErr:{timestamp:{seconds:1796017823 nanos:847359793}} localName:"eth1" proxy:{}} network:{macAddr:"ce:30:0f:9c:43:d9" devName:"ethernet2" IPAddrs:"172.30.2.146" defaultRouters:"172.30.2.1" dns:{DNSservers:"10.35.7.25" DNSservers:"10.35.3.25" DNSdomain:"test."} ipv4_up:true uplink:true networkErr:{description:"All attempts to connect to https://adam.evetest:443/api/v2/edgedevice/ping failed: send via eth2 with src IP 172.30.2.146: Get \"https://adam.evetest:443/api/v2/edgedevice/ping\": interface eth2: no DNS server available" timestamp:{seconds:1796017823 nanos:843271737} severity:SEVERITY_ERROR} localName:"eth2" proxy:{}} network:{macAddr:"d6:42:ef:26:d8:c8" devName:"ethernet3" IPAddrs:"172.30.3.10" defaultRouters:"172.30.3.1" dns:{DNSservers:"10.35.4.25" DNSdomain:"test."} ipv4_up:true uplink:true networkErr:{description:"All attempts to connect to https://adam.evetest:443/api/v2/edgedevice/ping failed: send via eth3 with src IP 172.30.3.10: Get \"https://adam.evetest:443/api/v2/edgedevice/ping\": dial tcp: lookup adam.evetest on 10.35.4.25:53: server misbehaving" timestamp:{seconds:1796017823 nanos:842854429} severity:SEVERITY_ERROR} localName:"eth3" proxy:{}} assignableAdapters:{type:PhyIoNetEth name:"ethernet0" members:"ethernet0" usedByBaseOS:true ioAddressList:{macAddress:"da:39:78:d0:19:f2"} usage:PhyIoUsageMgmtOnly} assignableAdapters:{type:PhyIoNetEth name:"ethernet1" members:"ethernet1" usedByBaseOS:true ioAddressList:{macAddress:"1e:68:56:62:e1:30"} usage:PhyIoUsageMgmtAndApps} assignableAdapters:{type:PhyIoNetEth name:"ethernet2" members:"ethernet2" usedByBaseOS:true ioAddressList:{macAddress:"ce:30:0f:9c:43:d9"} usage:PhyIoUsageMgmtAndApps} assignableAdapters:{type:PhyIoNetEth name:"ethernet3" members:"ethernet3" usedByBaseOS:true ioAddressList:{macAddress:"d6:42:ef:26:d8:c8"} usage:PhyIoUsageMgmtOnly} dns:{DNSservers:"10.35.4.25:53" DNSservers:"10.35.0.25:53" DNSservers:"10.35.1.25:53"} storageList:{device:"nbd10"} storageList:{mountPath:"/config" total:1} storageList:{device:"vda2" total:512 partitionLabel:"IMGA" partitionTypeGuid:"5dfbf5f4-2848-4bac-aa5e-0d9a20b745a6" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30052"} storageList:{mountPath:"/hostfs" total:265} storageList:{mountPath:"/persist/patchEnvelopesUsageCache"} storageList:{device:"nbd3"} storageList:{mountPath:"/persist/tmp"} storageList:{mountPath:"/persist/memory-monitor/output"} storageList:{device:"nbd13"} storageList:{device:"vda4" total:1 partitionLabel:"CONFIG" partitionTypeGuid:"13307e62-cd9c-4920-8f9b-91b45828b798" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30054"} storageList:{device:"nbd9"} storageList:{mountPath:"/" total:3907} storageList:{device:"vda3" total:512 partitionLabel:"IMGB" partitionTypeGuid:"5dfbf5f4-2848-4bac-aa5e-0d9a20b745a6" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30053"} storageList:{mountPath:"/persist/checkpoint"} storageList:{device:"nbd7"} storageList:{mountPath:"/persist/vault/downloader"} storageList:{mountPath:"/persist/certs"} storageList:{mountPath:"/persist/vault/containerd"} storageList:{mountPath:"/persist/status"} storageList:{mountPath:"/persist/patchEnvelopesCache"} storageList:{device:"vda1" total:36 partitionLabel:"EFI System" partitionTypeGuid:"c12a7328-f81f-11d2-ba4b-00a0c93ec93b" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30051"} storageList:{mountPath:"/persist" total:63153 storageLocation:true} storageList:{device:"nbd11"} storageList:{device:"nbd15"} storageList:{mountPath:"/persist/pubsub-large"} storageList:{device:"nbd14"} storageList:{device:"nbd0"} storageList:{device:"nbd2"} storageList:{mountPath:"/persist/clear"} storageList:{device:"nbd8"} storageList:{mountPath:"/persist/clear/volumes"} storageList:{mountPath:"/persist/vault/verifier"} storageList:{mountPath:"/persist/agentdebug"} storageList:{mountPath:"/persist/vault/volumes"} storageList:{mountPath:"/persist/vault"} storageList:{device:"nbd6"} storageList:{mountPath:"/persist/containerd-system-root"} storageList:{device:"nbd12"} storageList:{mountPath:"/persist/ingested"} storageList:{mountPath:"/persist/netdump"} storageList:{device:"nbd1"} storageList:{device:"vda9" total:64473 partitionLabel:"P3" partitionTypeGuid:"5f24425a-2dfa-11e8-a270-7b663faccc2c" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30059"} storageList:{mountPath:"/persist/newlog"} storageList:{mountPath:"/persist/log"} storageList:{device:"nbd5"} storageList:{device:"nbd4"} storageList:{device:"vda" total:65536} bootTime:{seconds:1796017393} swList:{activated:true partitionLabel:"IMGA" partitionDevice:"/dev/vda2" partitionState:"active" status:INSTALLED shortVersion:"0.0.0-14.5-stable-7864d18e-kvm-amd64" downloadProgress:100 userStatus:UPDATED} swList:{partitionLabel:"IMGB" partitionDevice:"/dev/vda3" partitionState:"unused" status:INITIAL} HostName:"f4ebfbd0-6c6d-46db-9ba0-fd199f686db6" lastRebootReason:"NORMAL: First boot of device - at 2026-11-30T05:43:49.224916354Z" lastRebootTime:{seconds:1796017429 nanos:224916354} systemAdapter:{status:{version:1 key:"zedagent" timePriority:{seconds:1796017507 nanos:738135006} lastSucceeded:{seconds:1796017823 nanos:847436118} ports:{ifname:"eth0" name:"ethernet0" isMgmt:true dhcpType:4 subnet:"172.30.0.0/24" domainname:"test." proxy:{} macAddr:"da:39:78:d0:19:f2" IPAddrs:"172.30.0.123" defaultRouters:"172.30.0.1" dns:{DNSservers:"10.35.5.25" DNSservers:"10.35.0.25" DNSdomain:"test."} up:true err:{timestamp:{seconds:1796017763 nanos:781378423}} usage:PhyIoUsageMgmtOnly networkUUID:"97c0a17a-e4a4-461a-85b1-eb9bbd0c6906" cost:2 mtu:1500} ports:{ifname:"eth1" name:"ethernet1" isMgmt:true dhcpType:4 subnet:"172.30.1.0/24" domainname:"test." proxy:{} macAddr:"1e:68:56:62:e1:30" IPAddrs:"172.30.1.42" defaultRouters:"172.30.1.1" dns:{DNSservers:"10.35.6.25" DNSservers:"10.35.1.25" DNSservers:"10.35.2.25" DNSdomain:"test."} up:true err:{timestamp:{seconds:1796017823 nanos:847359793}} usage:PhyIoUsageMgmtAndApps networkUUID:"3d5a239e-e68c-4fb6-84d2-71156f3bd40a" cost:2 mtu:1500} ports:{ifname:"eth2" name:"ethernet2" isMgmt:true dhcpType:4 subnet:"172.30.2.0/24" domainname:"test." proxy:{} macAddr:"ce:30:0f:9c:43:d9" IPAddrs:"172.30.2.146" defaultRouters:"172.30.2.1" dns:{DNSservers:"10.35.7.25" DNSservers:"10.35.3.25" DNSdomain:"test."} up:true err:{description:"All attempts to connect to https://adam.evetest:443/api/v2/edgedevice/ping failed: send via eth2 with src IP 172.30.2.146: Get \"https://adam.evetest:443/api/v2/edgedevice/ping\": interface eth2: no DNS server available" timestamp:{seconds:1796017823 nanos:843271737} severity:SEVERITY_ERROR} usage:PhyIoUsageMgmtAndApps networkUUID:"192f8141-bb14-4f00-90d9-2dc61a124852" cost:1 mtu:1500} ports:{ifname:"eth3" name:"ethernet3" isMgmt:true free:true dhcpType:4 subnet:"172.30.3.0/24" domainname:"test." proxy:{} macAddr:"d6:42:ef:26:d8:c8" IPAddrs:"172.30.3.10" defaultRouters:"172.30.3.1" dns:{DNSservers:"10.35.4.25" DNSdomain:"test."} up:true err:{description:"All attempts to connect to https://adam.evetest:443/api/v2/edgedevice/ping failed: send via eth3 with src IP 172.30.3.10: Get \"https://adam.evetest:443/api/v2/edgedevice/ping\": dial tcp: lookup adam.evetest on 10.35.4.25:53: server misbehaving" timestamp:{seconds:1796017823 nanos:842854429} severity:SEVERITY_ERROR} usage:PhyIoUsageMgmtOnly networkUUID:"acf11bf4-ee95-472b-a259-325bdbcb37fb" mtu:1500}}} HSMStatus:NOTFOUND HSMInfo:"Not Available" dataSecAtRestInfo:{status:DATASEC_AT_REST_DISABLED info:"TPM is either absent or not in use" vaultList:{name:"Application Data Store" status:DATASEC_AT_REST_DISABLED vaultErr:{description:"TPM is either absent or not in use" timestamp:{seconds:1796017496 nanos:991497632} severity:SEVERITY_ERROR} pcrStatus:PCR_DISABLED unlock_method:VAULT_UNLOCK_METHOD_NO_TPM}} sec_info:{sha_root_ca:"4;\x8a\xb4\x82\xf7{ܘ\xb7D)\x82ru+\xa4\x93\xf8A\x83\xdd\xea\xed00\x8d\xefi\x07\xba\xa2"} configItemStatus:{configItems:{key:"agent.nim.debug.loglevel" value:{value:"debug"}} configItems:{key:"agent.nim.debug.remote.loglevel" value:{value:"debug"}} configItems:{key:"app.allow.vnc" value:{value:"true"}} configItems:{key:"debug.default.loglevel" value:{value:"debug"}} configItems:{key:"debug.default.remote.loglevel" value:{value:"debug"}} configItems:{key:"debug.enable.console" value:{value:"true"}} configItems:{key:"debug.enable.ssh" value:{value:"ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC+H1RQUqHjFBJgGpslC73XsLz8Fg5WpNPble9naKyWz1Um8D2bOtQK/yguCImPeBYcH7/73z8dtC6d+dT0UF26+o7Vh6RN/U2X/5nkaZr7oM5QwwZTsD7Nd2Szww9wrRhXvpV0aFgUBDM9BIF1qBQxLNd+Jp8uttrgF3zj/cm7+SXllG54sv8WFBMfTX7J8cQ1jxLyp/Sc6PXK0zBaVzZwhmCCmI6CIzJK6ahMRgXm2vSP6doYibkB3ETSskaCXSHxDiZoaQK2ZY+GqNZkUusbau43MXVPTiJknXqUcmXhQmwyMSltQ3G54jcgn4TDObSQnW7vGdLI7zIEAHnk5D1BmKzQUBh5aRLdhBtb6T3uvVtAqGgnXWKD+d2GjMiy4G31zfIlArvC3G8LxwsDoxQL0XKaFjnEmXIptVXC68zq+laIM8YGDDOCEc6RfczP7lA4p6rv0gQUfTNqy0P3a4ulvIDb4hET1Gkh+Azkuw1do9NIhXPxDBmPdkTnKwJv6XelpdCPCw1QT5o7WdOkUgorf/e03jGDnnn1QBWpSPB9gLB/oDmT/Gzm8tCYaq7ggwYUq1fSMBvnbFaclH1KVcC2Gwn8UPLt9HHa/mGywuISZYl3gy7ztlKyAjHEZH053U7I8OaMvv/CFo9aR4Teeb5848REZYAes+yJIz3lJV1K5Q=="}} configItems:{key:"newlog.allow.fastupload" value:{value:"true"}} configItems:{key:"timer.config.interval" value:{value:"5"}} configItems:{key:"timer.download.retry" value:{value:"60"}} configItems:{key:"timer.location.app.interval" value:{value:"20"}} configItems:{key:"timer.location.cloud.interval" value:{value:"300"}} configItems:{key:"timer.metric.interval" value:{value:"20"}} configItems:{key:"timer.port.testduration" value:{value:"10"}} configItems:{key:"timer.port.testinterval" value:{value:"60"}} configItems:{key:"timer.test.baseimage.update" value:{value:"60"}}} last_boot_reason:BOOT_REASON_FIRST hardware_watchdog_present:true capabilities:{HWAssistedVirtualization:true IOVirtualization:true} state:ZDEVICE_STATE_ONLINE storage_info:{pool_name:"/persist" storage_type:STORAGE_TYPE_INFO_EXT4 storage_state:STORAGE_STATUS_ONLINE disks:{disk_name:{name:"/dev/vda9" serial:"unknown"} status:STORAGE_STATUS_ONLINE smart_status:"failed"}} attestation_info:{state:ATTESTATION_STATE_COMPLETE error:{description:"[ATTEST] No escrow data" timestamp:{seconds:1796017506 nanos:950169131} severity:SEVERITY_ERROR}} api_capability:API_CAPABILITY_CELLULAR_ATTACH_CONFIG optional_capabilities:{}
+```
+
+##### Claude's conclusion
+
+Unrelated to resolv.conf/DNS generation — no PR diff was given for this task anyway, so no relatedness verdict is needed. Here's my analysis.
+
+**Root cause:** `eth2` is stuck reporting `interface eth2: no DNS server available` even though its `DeviceNetworkStatus` correctly lists valid DNS servers (`10.35.7.25`, `10.35.3.25`) — confirmed live via `nslookup adam.evetest` against both servers, which resolve successfully. The actual bug is in `/etc/resolv.conf` generation: nim writes 5 `nameserver` lines (one per port's DNS servers, in port-iteration order: eth3, eth0, eth1, eth2, eth1), but Go's resolver (used by `ResolverWithLocalIP` in `pkg/pillar/controllerconn/resolver.go`) only reads the first 3 nameserver lines from `resolv.conf` — a documented, hardcoded Go stdlib limitation called out in that file's own top-of-file comment. eth2's only DNS entry lands on line 4, past that cutoff, so the Go resolver never dials it; the 3 servers it does try all get filtered by `skipNs` as belonging to other interfaces' subnets, so `dnsWasAvail` is never set and `DNSNotAvailError` fires deterministically on every connectivity check for eth2.
+
+This exact symptom (eth2 reporting a spurious "no DNS server available" error despite valid `DNSServers`) is a **known, recurring issue** in the ledger — it previously caused `TestDNSFunctionality` failures on 2026-11-24 and 2026-11-25 (run #49, #54), characterized then as a "stale/raced error." Today's investigation refines that: it isn't a race, it's deterministic — with 4 management ports each contributing DNS servers in this test topology, the combined list reliably exceeds Go's 3-nameserver read limit, and eth2 (not first in iteration order) is the one left out. This is unrelated to the recent SR-IOV interface-ordering commits in this branch's history (`d367381f4`, `7864d18e6`), which touch VF/PCI ordering, not DNS/resolv.conf handling.
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+
+Timed out after 180.001s.
+EVE should get device metrics through to the controller via the app-routed management path (mgmt path migrated to the gateway app)
+Expected
+    <<-chan *metrics.DeviceMetric | len:0, cap:100>: 0x26daa4f77260
+to receive something.
+```
+
+##### Claude's conclusion
+
+Host looks healthy (5% CPU, plenty of memory/swap free, only 3 light sessions) — this isn't an environmental/overload issue. That confirms the delay is a genuine EVE-side reconciler behavior, not host contention.
+
+**Root cause:** This is the same `TestMgmtTrafficRoutedViaApp` failure mode documented in the ledger since **2026-11-20 (run #29)** — a nim DPC-reconciler stall when migrating the mgmt port (eth1) from DHCP to a static config with the app's gateway as default route. Live evidence from this device's `logread`: the new static DPC for eth1 (`10.60.20.5/24`, gateway `10.60.20.150`, DNS `10.16.16.25`) was computed at **06:19:52**, but eth1 kept reporting `interface eth1: no DNS server available` continuously while nim retried `DPC verify` with escalating backoff (1.8s → 3.8s → 14s → 24s…) — the `DHCP-Client/eth1` reconciler item (the thing that actually invokes `dhcpcd` with `--static domain_name_servers=10.16.16.25` and regenerates `/etc/resolv.conf`) was never deleted/recreated during that whole window. It was only torn down and rebuilt after a `DPC verify: Restarting verification, reason: testConnectivityToController` event fired at **06:23:06** (after nim exhausted the DPC list and fell back to "All management ports are marked failed; trying all"), and the DPC finally reached `DPC_SUCCESS` at **06:23:18** — about 3 minutes 26 seconds after being computed, well past the test's 180s wait budget. Current state (post-pause) confirms full self-healing: `/etc/resolv.conf` has `nameserver 10.16.16.25`, routes are correct, and the DPC shows `LastSucceeded` with no error. `evetest broker status` shows the host at 5% CPU with ample free memory/swap, ruling out host contention as a contributing factor.
+
+This shares a root cause with the earlier `TestDNSFunctionality` failure in this same suite run (also a transient "no DNS server available" error on a port whose `DeviceNetworkStatus` already listed valid DNS servers, which self-healed shortly after that test's own timeout) — both point to the same underlying class of bug: nim's DPC/DNS reconciliation lagging well behind the `DeviceNetworkStatus` it publishes. This specific test/symptom is a **known, recurring issue** per the ledger, first seen on 2026-11-20 (run #29) with nearly identical timing (DPC applied, DNS unavailable for ~3.5 minutes, self-heals just after the test's own pause) — the issue has now recurred at least once more ten days later, so it is still unresolved as of today's run.
+
+### TestDiagSuite: failure analysis
+
+#### TestDiagOutput
+
+##### Failure
+
+```
+timed out after 30m0.000174409s (excluding download) waiting for app "4fdfa6f5-c5d8-40a5-b98b-4d3d9a7c93ed" (diag-reader) on device "edge-dev" to reach RUNNING state (last state: CREATING_VOLUME)
+```
+
+##### Claude's conclusion
+
+zedbox is alive and simply blocked in a futex wait (normal goroutine scheduling), not crashed/deadlocked — consistent with it actively working through a slow I/O-bound task.
+
+###### Root cause
+
+The app's volume (`d47295f5…#0`, a container rootfs) entered `CREATING_VOLUME` at 04:30:17 and `volumemgr` logged the `CreateVolume`/CAS layer-unpack call at 04:30:18.812 — but it still hadn't finished when evetest's 30-minute wait expired at ~04:52:30, and as of my live check (04:56, over 26 minutes after it started) the unpack was **still actively running**: `/persist/vault/volumes/.../image-config.json` was written at 04:54 and `rootfs/` was still being populated at 04:55. Inside the device, `top` shows 32.4% iowait with load 7.1 on a 4-CPU VM — i.e. this is a genuine (if extreme) slow I/O stall in the containerd/CAS unpack step, not a deadlock (zedbox is alive, blocked on a normal futex wait). `evetest broker status` shows the shared Proxmox host `farfalle` at 127% of host RAM committed to running VMs with 4.5 GiB of 8 GiB swap in use — a more overcommitted state than previously observed, which corroborates the I/O slowness, though it only reflects current host load, not load at failure time.
+
+This matches a known, recurring pattern in the ledger: the 2026-11-26 entry (`TestDatastoreSuite/TestContainerRegistry`) diagnosed the identical mechanism — containerd CAS layer-unpack taking far longer than expected (~10.5 min vs. a 600s timeout) under host overcommit (89% RAM, swap in use at the time). Today's host is even more overcommitted (127% vs 89%), and the stall is correspondingly worse (>26 min and still ongoing vs. ~10.5 min). However, `TestDiagSuite`/`TestDiagOutput` itself has not appeared in the ledger before, so while the failure mode is a recurring/known class of issue (CAS unpack stalls under host resource contention), this exact test hitting it is new.
+
+### TestStorageSuite: failure analysis
+
+#### TestVolumes
+
+##### Failure
+
+```
+
+Told to stop trying after 11.296s.
+Stop waiting for: volume v-docker is created
+Volume reports an error: Found error in content tree v-docker-image attached to volume v-docker: lookupDatastoreConfig(271df9cb-98f5-48f0-87eb-8cc36d06adec) error: Get(zedagent/DatastoreConfig) unknown key 271df9cb-98f5-48f0-87eb-8cc36d06adec
+uuid:"947a6cf4-a243-4a45-b8a6-0e899c6d3275"  displayName:"v-docker"  usage:{createTime:{seconds:-62135596800}  refCount:1  lastRefcountChangeTime:{seconds:1796019442  nanos:933786921}}  state:RESOLVING_TAG  volumeErr:{description:"Found error in content tree v-docker-image attached to volume v-docker: lookupDatastoreConfig(271df9cb-98f5-48f0-87eb-8cc36d06adec) error: Get(zedagent/DatastoreConfig) unknown key 271df9cb-98f5-48f0-87eb-8cc36d06adec"  timestamp:{seconds:1796019445  nanos:877602440}  severity:SEVERITY_NOTICE  entities:{entity:ENTITY_CONTENT_TREE  entity_id:"a4dd2e73-0c6a-4b3c-965b-2aa2f1d43cac"}  retry_condition:"Will retry when datastore available"}
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is the same self-healing `DatastoreConfig` pubsub race documented in the ledger for 2026-11-21 (`TestStorageSuite/TestVolumes`, then on `v-vmdk`), now recurring on `v-docker`. Live device logs show at 06:17:22.905 `volumemgr`'s `populateDatastoreFields(a4dd2e73-...)` hit `lookupDatastoreConfig(271df9cb-...) error: ... unknown key` — the downloader/volumemgr's pubsub subscription to `zedagent/DatastoreConfig` momentarily hadn't yet received the datastore object that zedagent had just created in the same initial config-apply batch. The error logged exactly once and never recurred; live inspection confirms full recovery: `/run/zedagent/DatastoreConfig/271df9cb-....json` is present and populated, `ContentTreeStatus` for `a4dd2e73-...` shows `State:103` (LOADED) with `Error:""` and `AllDatastoresResolved:true`, and `VolumeStatus` for `947a6cf4-...` shows `State:107` with `Error:""` and `Progress:100`.
+
+This is a known/recurring issue in the ledger, first seen 2026-11-21 (same mechanism, different volume: `v-vmdk`/datastore `479a4390-...` there vs. `v-docker`/datastore `271df9cb-...` here). As before, the underlying EVE behavior is a harmless transient pubsub-propagation race that self-heals within seconds; the test failure stems from the evetest harness's `StopIf(volumeHasError)` treating the first error sighting as fatal rather than tolerating the subsequent successful state.
+
 ## [2026-11-26 -- 0.0.0-14.5-stable-04b81506 (run #59)](https://github.com/lf-edge/eve/actions/runs/45752390105)
 
 [Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/59/)
