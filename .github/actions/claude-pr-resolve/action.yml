@@ -7,7 +7,9 @@ description: >-
   workflow_run or issue_comment event is about and decides whether to review
   it. Nothing from a "Claude Review Request" run is trusted, since a PR can
   rewrite that workflow: the PR is looked up again by its head branch and
-  SHA. Outputs are empty when the PR should not be reviewed.
+  SHA. Automatic reviews are for non-draft PRs into the default branch by
+  authors with write or triage access; @claude works on a PR into any
+  branch. Outputs are empty when the PR should not be reviewed.
 
 inputs:
   github-token:
@@ -47,14 +49,21 @@ runs:
                  '[.[] | select(.head.sha == $sha)][0] // empty')
           [ -n "$pr" ] || skip "No open PR has $HEAD_SHA as its head"
           [ "$(jq -r .draft <<<"$pr")" != true ] || skip "Draft PR"
+          # Changes into other branches, mostly backports, were reviewed
+          # on their way into the default branch.
+          base=$(jq -r .base.ref <<<"$pr")
+          [ "$base" = "$(jq -r .base.repo.default_branch <<<"$pr")" ] ||
+            skip "PR into $base, not the default branch"
           # author_association hides private org membership, so ask for
-          # the author's permission on the repo instead.
+          # the author's role on the repo instead. The legacy .permission
+          # field reports triage as read, so the role name is needed too.
           author=$(jq -r .user.login <<<"$pr")
-          perm=$(gh api "repos/$REPO/collaborators/$author/permission" \
-                   --jq .permission 2>/dev/null || echo none)
-          case "$perm" in
-            admin|maintain|write) ;;
-            *) skip "$author has no write access (permission: $perm)" ;;
+          access=$(gh api "repos/$REPO/collaborators/$author/permission" \
+                     --jq '[.permission, .role_name] | join("/")' \
+                     2>/dev/null || echo none)
+          case "$access" in
+            admin/*|maintain/*|write/*|*/triage) ;;
+            *) skip "$author has no write or triage access ($access)" ;;
           esac
         elif [ "$EVENT" = issue_comment ]; then
           pr=$(gh api "repos/$REPO/pulls/$ISSUE")

@@ -161,18 +161,18 @@ Two workflows review pull requests with Claude and post the result as a PR revie
   [claude-code-security-review](https://github.com/anthropics/claude-code-security-review)
   and posts each finding as an inline comment.
 
-Both run automatically when a pull request is opened, pushed to, reopened or marked ready for
-review, if its author has write access to the repository. Draft pull requests are skipped. Anyone
-who has contributed to the repository can also ask for a code review by writing `@claude` in a
-comment on the pull request's Conversation tab; a comment on a line of code does not work.
+Both run automatically when a pull request into master is opened, pushed to, reopened or marked
+ready for review, if its author has write or triage access to the repository. Draft pull requests
+are skipped, and so are pull requests into other branches, mostly backports of changes already
+reviewed on master. Anyone who has contributed to the repository can also ask for a code review of
+a pull request into any branch by writing `@claude` in a comment on its Conversation tab; a comment
+on a line of code does not work.
 
 Pull requests come from forks, and a `pull_request` run on a fork gets neither secrets nor a token
 that can write. So the `Claude Review Request` workflow only runs on `pull_request` and does
 nothing else; the reviews run after it on `workflow_run`, from the master branch, with the
 secrets. They trust nothing from that run and look the pull request up again. Claude runs with a
-read-only token and returns its review as data, and a separate job without secrets posts it. A
-pull request into a stable branch is only reviewed automatically if that branch has the
-`Claude Review Request` workflow.
+read-only token and returns its review as data, and a separate job without secrets posts it.
 
 These runs belong to master's commit, so they do not appear among the pull request's checks.
 Instead, each review sets a commit status on the pull request's head, `Claude Review` or
