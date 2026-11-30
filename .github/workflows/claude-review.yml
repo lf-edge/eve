@@ -208,10 +208,7 @@ jobs:
 
   report:
     needs: [resolve, review, post]
-    # A cancelled run was superseded; the run that replaced it reports.
-    if: >-
-      always() && needs.resolve.outputs.number != '' &&
-      needs.review.result != 'cancelled' && needs.post.result != 'cancelled'
+    if: always() && needs.resolve.outputs.number != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -226,9 +223,23 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
+          # A newer run on the same commit sets its pending status before
+          # it cancels this one's review, and then reports itself. Statuses
+          # come newest first.
+          latest=$(gh api "repos/$REPO/commits/$SHA/statuses" \
+                     --jq '[.[] | select(.context == "Claude Review")][0].target_url' \
+                     || true)
+          if [ -n "$latest" ] && [ "$latest" != "$RUN_URL" ]; then
+            echo "A newer run owns the status: $latest"
+            exit 0
+          fi
+          # A job that reaches its timeout is also "cancelled"
           if [ "$REVIEW_RESULT" = success ] && [ "$POST_RESULT" = success ]; then
             state=success
             description="Review posted"
+          elif [ "$REVIEW_RESULT" = cancelled ] || [ "$POST_RESULT" = cancelled ]; then
+            state=error
+            description="Timed out or cancelled: review $REVIEW_RESULT, post $POST_RESULT"
           else
             state=error
             description="Failed: review $REVIEW_RESULT, post $POST_RESULT"

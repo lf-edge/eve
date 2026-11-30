@@ -229,11 +229,7 @@ jobs:
 
   report:
     needs: [resolve, security-review, post]
-    # A cancelled run was superseded; the run that replaced it reports.
-    if: >-
-      always() && needs.resolve.outputs.number != '' &&
-      needs.security-review.result != 'cancelled' &&
-      needs.post.result != 'cancelled'
+    if: always() && needs.resolve.outputs.number != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -250,7 +246,21 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          if [ "$AUDIT_RESULT" != success ] || [ "$POST_RESULT" != success ]; then
+          # A newer run on the same commit sets its pending status before
+          # it cancels this one's audit, and then reports itself. Statuses
+          # come newest first.
+          latest=$(gh api "repos/$REPO/commits/$SHA/statuses" \
+                     --jq "[.[] | select(.context == \"$STATUS_CONTEXT\")][0].target_url" \
+                     || true)
+          if [ -n "$latest" ] && [ "$latest" != "$RUN_URL" ]; then
+            echo "A newer run owns the status: $latest"
+            exit 0
+          fi
+          # A job that reaches its timeout is also "cancelled"
+          if [ "$AUDIT_RESULT" = cancelled ] || [ "$POST_RESULT" = cancelled ]; then
+            state=error
+            description="Timed out or cancelled: audit $AUDIT_RESULT, post $POST_RESULT"
+          elif [ "$AUDIT_RESULT" != success ] || [ "$POST_RESULT" != success ]; then
             state=error
             description="Failed: audit $AUDIT_RESULT, post $POST_RESULT"
           elif [ "$UNCHANGED" = true ]; then

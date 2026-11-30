@@ -176,7 +176,8 @@ read-only token and returns its review as data, and a separate job without secre
 
 These runs belong to master's commit, so they do not appear among the pull request's checks.
 Instead, each review sets a commit status on the pull request's head, `Claude Review` or
-`Claude Security Review`: pending while it runs, then success or error, linking to the run.
+`Claude Security Review`: pending while it runs, then success, or error if it failed or timed
+out, linking to the run.
 
 The security review skips a push whose changes were already audited, such as a rebase, and does
 not post a finding again when one of the same category was already posted near the same line.
