@@ -30,6 +30,10 @@
 #                   draft has it, else every target of the host's arch). A run
 #                   covers only these; every target of the release needs its
 #                   own comparison, and the RESULT line names those left out.
+#   ALLOW_EMULATION=1  let TARGETS name another arch than the host's: the VM
+#                   builds it under qemu-user, pulling the cross-compilers
+#                   image after eve-cosign.sh verifies it. Both scripts come
+#                   from this checkout, not from the tag.
 #   REBUILD         compare this rootfs.img instead of the VM's (tests only;
 #                   one target)
 #   FAKE_BUILD=1    plumbing test: the VM copies the release's own rootfs out of
@@ -111,7 +115,8 @@ resolve() {
   fi
   [ -n "$TARGETS" ] || die "no $(host_arch) target in the $kind"
   for t in $TARGETS; do
-    [[ "$t" == "$(host_arch)".* ]] || die "$t cannot be built on this $(host_arch) host"
+    [[ "$t" == "$(host_arch)".* || -n "${ALLOW_EMULATION:-}" ]] ||
+      die "$t cannot be built on this $(host_arch) host; set ALLOW_EMULATION=1 to build it under qemu"
     [ -f "$S/release/$t.images.txt" ] || die "the $kind has no $t.images.txt"
     d=$(grep -E '^([a-z0-9._-]+/)+eve@sha256:[0-9a-f]{64}$' "$S/release/$t.images.txt") ||
       die "$t.images.txt has no eve digest"
@@ -130,12 +135,17 @@ start() {
   log "launch $VM ($VM_CPUS CPUs, $VM_MEM, $VM_DISK)"
   multipass launch -n "$VM" -c "$VM_CPUS" -m "$VM_MEM" -d "$VM_DISK" noble >> "$S/log" 2>&1 || die "launch failed; see $S/log"
   # Over stdin: the multipass snap cannot read hidden directories.
-  local f
+  local f cross=
   for f in vm-provision.sh vm-build.sh; do
     vm_ssh tee "/home/ubuntu/$f" < "$SCRIPTS/$f" > /dev/null || die "cannot copy $f into $VM"
   done
-  log "provision"
-  vm_ssh bash /home/ubuntu/vm-provision.sh "$GO_VERSION" >> "$S/log" 2>&1 || die "provisioning failed; see $S/log"
+  # From this checkout, not the tag: the policy the cross-compilers are checked against.
+  vm_ssh tee /home/ubuntu/eve-cosign.sh < "$SCRIPTS/../../eve-cosign.sh" > /dev/null ||
+    die "cannot copy eve-cosign.sh into $VM"
+  read -ra want < "$S/targets"
+  for t in "${want[@]}"; do [[ "$t" == "$(host_arch)".* ]] || cross=cross; done
+  log "provision${cross:+ (cross)}"
+  vm_ssh bash /home/ubuntu/vm-provision.sh "$GO_VERSION" $cross >> "$S/log" 2>&1 || die "provisioning failed; see $S/log"
   # The docker group applies from the next login; restart rather than sg or
   # newgrp, which would change the build's primary group.
   multipass restart "$VM" || die "restart failed"

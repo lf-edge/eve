@@ -57,7 +57,12 @@ The tool needs `unsquashfs` and Python 3.11 or later. It does not need root.
   known. A run compares only `TARGETS` (default `amd64.kvm.generic`), so a
   release is verified only when every variant has such a line: one run per
   `<arch>.<hv>.<platform>`, each with its own `VM` and `STATE_ROOT`, on a host
-  of that architecture. A run that leaves targets out prints `RESULT: PARTIAL`
+  of that architecture. With `ALLOW_EMULATION=1` a target of another
+  architecture builds under qemu-user emulation. The build then pulls the
+  `eve-cross-compilers` image the tag names instead of rebuilding it, after
+  `eve-cosign.sh` verifies its signatures. The release runners build natively,
+  so an emulated rebuild may differ from the release in ways no known rule
+  covers. A run that leaves targets out prints `RESULT: PARTIAL`
   and names them. The script cannot cover a variant the draft has no
   `images.txt` for, because `publish.yml` can build more `eve` images than
   `assets.yml` releases; their digests are in the Publish run's
