@@ -801,7 +801,7 @@ func (p *ProxmoxProvider) removeFailedVM(ctx context.Context, log *logrus.Entry,
 	removed, err := retryProxmoxCall(ctx, log,
 		fmt.Sprintf("remove VM %d of failed setup", vmID), proxmoxCleanupRetryWindow,
 		func(ctx context.Context) (bool, error) {
-			return p.removeVM(ctx, log, node, dev, vmID)
+			return p.removeVM(ctx, log, node, dev, vmID, "")
 		})
 	switch {
 	case err != nil:
@@ -1310,6 +1310,38 @@ type proxmoxNodeResource struct {
 	CPU  float64 `json:"cpu"`
 }
 
+// proxmoxVMResource is a VM in /cluster/resources.
+type proxmoxVMResource struct {
+	VMID   int    `json:"vmid"`
+	Name   string `json:"name"`
+	Type   string `json:"type"`
+	Node   string `json:"node"`
+	Status string `json:"status"`
+	Lock   string `json:"lock"`
+	MaxMem uint64 `json:"maxmem"`
+}
+
+// listNodeVMs lists the QEMU VMs of the node from /cluster/resources. Unlike
+// /nodes/<node>/qemu, which reads /proc/<pid>/smaps_rollup of every running
+// VM (up to a few seconds per large VM, so tens of seconds on a busy host),
+// it takes most fields from what pvestatd last collected. Which VMs exist and
+// their lock are current, but their name, status and memory are as of the
+// last pass of pvestatd (normally under a minute, longer if it stalls): a
+// VMID allocated again may still show the name of the VM that had it before.
+func (p *ProxmoxProvider) listNodeVMs(ctx context.Context) ([]proxmoxVMResource, error) {
+	var all []proxmoxVMResource
+	if err := p.client.Get(ctx, "/cluster/resources?type=vm", &all); err != nil {
+		return nil, fmt.Errorf("failed to list VMs of node %s: %w", p.conf.Node, err)
+	}
+	var vms []proxmoxVMResource
+	for _, vm := range all {
+		if vm.Type == "qemu" && vm.Node == p.conf.Node {
+			vms = append(vms, vm)
+		}
+	}
+	return vms, nil
+}
+
 // HostStatus describes the Proxmox node the devices run on, all its VMs,
 // and the storages for device disks and image uploads. The VM counts and the
 // memory of the running VMs are as of the last pass of pvestatd, so they can
@@ -1351,22 +1383,11 @@ func (p *ProxmoxProvider) HostStatus(ctx context.Context) (*api.HostStatus, erro
 		st.Description = "Proxmox VE " + version.Version
 	}
 
-	// /cluster/resources serves what pvestatd last collected, while
-	// /nodes/<node>/qemu reads /proc/<pid>/smaps_rollup of every running VM,
-	// which takes up to a few seconds per large VM.
-	var vms []struct {
-		Type   string `json:"type"`
-		Node   string `json:"node"`
-		Status string `json:"status"`
-		MaxMem uint64 `json:"maxmem"`
-	}
-	if err := p.client.Get(ctx, "/cluster/resources?type=vm", &vms); err != nil {
-		return nil, fmt.Errorf("failed to list VMs of node %s: %w", node, err)
+	vms, err := p.listNodeVMs(ctx)
+	if err != nil {
+		return nil, err
 	}
 	for _, vm := range vms {
-		if vm.Type != "qemu" || vm.Node != node {
-			continue
-		}
 		st.Vms++
 		if vm.Status == "running" {
 			st.VmsRunning++
@@ -1474,18 +1495,22 @@ func (p *ProxmoxProvider) removeOrphans(ctx context.Context) error {
 // provider is in use: the VMs of devices, set up or being set up, are spared.
 func (p *ProxmoxProvider) removeOrphanedVMs(
 	ctx context.Context, log *logrus.Entry, node *proxmox.Node) error {
-	vms, owned, err := p.listVMsAndOwnedIDs(ctx, node)
+	vms, owned, err := p.listVMsAndOwnedIDs(ctx)
 	if err != nil {
 		return err
 	}
 	var errs []error
 	for _, vm := range vms {
-		vmID := int(vm.VMID)
+		vmID := vm.VMID
 		if owned[vmID] {
 			continue
 		}
+		// The listed name is the one pvestatd last saw for this VMID (see
+		// listNodeVMs): removeVM removes the VM only if it still has it.
+		expectedName := ""
 		switch {
 		case strings.HasPrefix(vm.Name, namePrefix):
+			expectedName = vm.Name
 		case vm.Lock == "create":
 			isPlaceholder, err := p.isAbandonedPlaceholderVM(ctx, node, vmID)
 			if err != nil {
@@ -1498,36 +1523,40 @@ func (p *ProxmoxProvider) removeOrphanedVMs(
 		default:
 			continue
 		}
-		_, err := retryProxmoxCall(ctx, log,
+		removed, err := retryProxmoxCall(ctx, log,
 			fmt.Sprintf("remove orphaned VM %d", vmID), proxmoxCleanupRetryWindow,
 			func(ctx context.Context) (bool, error) {
-				return p.removeVM(ctx, log, node, nil, vmID)
+				return p.removeVM(ctx, log, node, nil, vmID, expectedName)
 			})
 		if err != nil {
 			errs = append(errs, fmt.Errorf("failed to remove orphaned VM %d (%q): %w",
 				vmID, vm.Name, err))
 			continue
 		}
-		log.Infof("Removed orphaned Proxmox VM %d (%q)", vmID, vm.Name)
+		if removed {
+			log.Infof("Removed orphaned Proxmox VM %d (%q)", vmID, vm.Name)
+		}
 	}
 	return errors.Join(errs...)
 }
 
 // listVMsAndOwnedIDs lists the VMs of the node and returns them together with
 // the VMIDs of the devices, set up or being set up. A VM missing from the
-// latter is owned by no device, and never will be: the listing is made under
-// vmIDMutex, which every create holds while it allocates the VMID, records
-// it in its pending device and creates the VM, and the VMID of an existing VM
-// is never allocated again.
-func (p *ProxmoxProvider) listVMsAndOwnedIDs(ctx context.Context, node *proxmox.Node) (
-	proxmox.VirtualMachines, map[int]bool, error) {
+// latter is owned by no device, and never will be: the VMIDs are collected
+// under vmIDMutex, which every create holds while it allocates the VMID,
+// records it in its pending device and creates the VM, and the VMID of an
+// existing VM is never allocated again. A VM may still be listed under the
+// name of the VM that had its VMID before (see listNodeVMs), so its current
+// name is checked before it is removed.
+func (p *ProxmoxProvider) listVMsAndOwnedIDs(ctx context.Context) (
+	[]proxmoxVMResource, map[int]bool, error) {
 	p.vmIDMutex.Lock()
 	defer p.vmIDMutex.Unlock()
 	listCtx, cancel := context.WithTimeout(ctx, proxmoxVMIDLockedCallTimeout)
 	defer cancel()
-	vms, err := node.VirtualMachines(listCtx)
+	vms, err := p.listNodeVMs(listCtx)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to list VMs: %w", err)
+		return nil, nil, err
 	}
 	owned := make(map[int]bool)
 	p.devMutex.Lock()
@@ -1814,7 +1843,7 @@ func (p *ProxmoxProvider) destroyDevice(
 	if err != nil {
 		return fmt.Errorf("failed to get Proxmox node %q: %w", p.conf.Node, err)
 	}
-	removed, err := p.removeVM(ctx, log, node, dev, dev.vmID)
+	removed, err := p.removeVM(ctx, log, node, dev, dev.vmID, "")
 	if err != nil {
 		return fmt.Errorf("failed to remove VM %d for device %q: %w", dev.vmID, dev.name, err)
 	}
@@ -1843,24 +1872,43 @@ func isVMNotFoundErr(err error) bool {
 	return strings.Contains(msg, "qemu-server/") && strings.Contains(msg, "does not exist")
 }
 
+// errVMRenamed tells removeVM that the VM no longer has the expected name.
+var errVMRenamed = errors.New("VM no longer has the expected name")
+
 // removeVM stops VM vmID of owner if it is running, then deletes it together
-// with its disks. It returns false, and no error, if the VM does not exist, or
-// if its VMID was allocated again to another device (see callOwnedVM). A nil
-// owner stands for a VM that no device owns. Any lock left on the VM is
-// overridden. In particular, a create that PVE accepted but failed to start a
-// worker for leaves behind a placeholder config holding "lock: create", which
-// a plain delete refuses to touch. The caller handles retries.
+// with its disks. It returns false, and no error, if the VM does not exist, if
+// its VMID was allocated again to another device (see callOwnedVM), or if
+// expectedName is set and the VM no longer has that name: the VMID then
+// belongs to a VM created since, by someone else. The name is checked on the
+// lookup that precedes the stop and the delete, under vmIDMutex. A nil owner
+// stands for a VM that no device owns. Any lock left on the VM is overridden.
+// In particular, a create that PVE accepted but failed to start a worker for
+// leaves behind a placeholder config holding "lock: create", which a plain
+// delete refuses to touch. The caller handles retries.
 func (p *ProxmoxProvider) removeVM(ctx context.Context, log *logrus.Entry,
-	node *proxmox.Node, owner *proxmoxDevice, vmID int) (bool, error) {
+	node *proxmox.Node, owner *proxmoxDevice, vmID int, expectedName string) (bool, error) {
+	checkName := func(vm *proxmox.VirtualMachine) error {
+		if expectedName == "" || (vm.VirtualMachineConfig != nil &&
+			vm.VirtualMachineConfig.Name == expectedName) {
+			return nil
+		}
+		return errVMRenamed
+	}
 	// Stop on PVE status, not mapProxmoxStatus: a paused VM is "running" too,
 	// and PVE refuses to delete it.
 	task, found, err := p.callOwnedVM(ctx, node, owner, vmID,
 		func(ctx context.Context, vm *proxmox.VirtualMachine) (*proxmox.Task, error) {
+			if err := checkName(vm); err != nil {
+				return nil, err
+			}
 			if vm.Status != "running" {
 				return nil, nil
 			}
 			return vm.Stop(ctx)
 		})
+	if errors.Is(err, errVMRenamed) {
+		return false, nil
+	}
 	if err != nil {
 		return false, fmt.Errorf("failed to stop VM %d: %w", vmID, err)
 	}
@@ -1874,12 +1922,18 @@ func (p *ProxmoxProvider) removeVM(ctx context.Context, log *logrus.Entry,
 	}
 	task, found, err = p.callOwnedVM(ctx, node, owner, vmID,
 		func(ctx context.Context, vm *proxmox.VirtualMachine) (*proxmox.Task, error) {
+			if err := checkName(vm); err != nil {
+				return nil, err
+			}
 			return vm.Delete(ctx, &proxmox.VirtualMachineDeleteOptions{
 				Purge:                    true,
 				DestroyUnreferencedDisks: true,
 				SkipLock:                 vm.Lock != "",
 			})
 		})
+	if errors.Is(err, errVMRenamed) {
+		return false, nil
+	}
 	if err != nil {
 		return false, fmt.Errorf("failed to delete VM %d: %w", vmID, err)
 	}

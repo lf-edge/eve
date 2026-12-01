@@ -799,7 +799,7 @@ func TestRemoveVMSparesVMIDOfAnotherDevice(t *testing.T) {
 	ctx := context.Background()
 
 	for _, owner := range []*proxmoxDevice{nil, {name: "previous", vmID: 120}} {
-		removed, err := p.removeVM(ctx, log, node, owner, 120)
+		removed, err := p.removeVM(ctx, log, node, owner, 120, "")
 		if removed || err != nil {
 			t.Errorf("removeVM for owner %v: got removed=%t err=%v, want neither",
 				owner, removed, err)
@@ -808,7 +808,7 @@ func TestRemoveVMSparesVMIDOfAnotherDevice(t *testing.T) {
 	if len(api.lookups) != 0 {
 		t.Fatalf("looked up VMs %v of another device", api.lookups)
 	}
-	if _, err := p.removeVM(ctx, log, node, holder, 120); err != nil {
+	if _, err := p.removeVM(ctx, log, node, holder, 120, ""); err != nil {
 		t.Fatalf("removeVM for the holder: %v", err)
 	}
 	if !reflect.DeepEqual(api.lookups, []string{"120"}) {
@@ -818,15 +818,22 @@ func TestRemoveVMSparesVMIDOfAnotherDevice(t *testing.T) {
 
 // fakeSweepAPI serves the listing and removal of the VMs in vms (VMID ->
 // name; an empty name is a placeholder holding "lock: create"), recording the
-// VMIDs it is asked to delete.
+// VMIDs it is asked to stop and delete. The listing reports listed instead, if
+// set, like a /cluster/resources that pvestatd has not refreshed yet. The VMs
+// in running are running; stopping one renames it to renameOnStop[VMID], if
+// set, like a VMID given to a new VM of someone else while the stop ran.
 type fakeSweepAPI struct {
-	mu      sync.Mutex
-	vms     map[int]string
-	deleted []int
+	mu           sync.Mutex
+	vms          map[int]string
+	listed       map[int]string
+	running      map[int]bool
+	renameOnStop map[int]string
+	stopped      []int
+	deleted      []int
 }
 
-func (f *fakeSweepAPI) vmJSON(vmID int) string {
-	if name := f.vms[vmID]; name != "" {
+func vmJSON(vmID int, name string) string {
+	if name != "" {
 		return fmt.Sprintf(`{"vmid":%d,"name":%q,"status":"stopped"}`, vmID, name)
 	}
 	return fmt.Sprintf(`{"vmid":%d,"status":"stopped","lock":"create"}`, vmID)
@@ -835,15 +842,23 @@ func (f *fakeSweepAPI) vmJSON(vmID int) string {
 func (f *fakeSweepAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if r.URL.Path == "/api2/json/cluster/resources" && r.URL.Query().Get("type") == "vm" {
+		listed := f.listed
+		if listed == nil {
+			listed = f.vms
+		}
+		// A VM of another node must be left alone even if named like ours.
+		list := []string{`{"vmid":900,"name":"ev-eve-other-node","type":"qemu","node":"other"}`}
+		for id, name := range listed {
+			list = append(list, strings.Replace(vmJSON(id, name), "{",
+				`{"type":"qemu","node":"pve",`, 1))
+		}
+		_, _ = fmt.Fprintf(w, `{"data":[%s]}`, strings.Join(list, ","))
+		return
+	}
 	path := strings.TrimPrefix(r.URL.Path, "/api2/json/nodes/pve/")
 	var vmID int
 	switch {
-	case path == "qemu":
-		var list []string
-		for id := range f.vms {
-			list = append(list, f.vmJSON(id))
-		}
-		_, _ = fmt.Fprintf(w, `{"data":[%s]}`, strings.Join(list, ","))
 	case path == "tasks":
 		_, _ = io.WriteString(w, `{"data":[]}`)
 	case strings.HasPrefix(path, "tasks/"):
@@ -856,7 +871,34 @@ func (f *fakeSweepAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			vmID)
 	case strings.HasSuffix(path, "/status/current"):
 		_, _ = fmt.Sscanf(path, "qemu/%d/status/current", &vmID)
-		_, _ = fmt.Fprintf(w, `{"data":%s}`, f.vmJSON(vmID))
+		name, ok := f.vms[vmID]
+		if !ok {
+			// PVE reports it in the status line, which go-proxmox returns.
+			conn, buf, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			_, _ = fmt.Fprintf(buf, "HTTP/1.1 500 Configuration file "+
+				"'nodes/pve/qemu-server/%d.conf' does not exist\r\n"+
+				"Content-Length: 0\r\nConnection: close\r\n\r\n", vmID)
+			_ = buf.Flush()
+			return
+		}
+		vm := vmJSON(vmID, name)
+		if f.running[vmID] {
+			vm = strings.Replace(vm, `"status":"stopped"`, `"status":"running"`, 1)
+		}
+		_, _ = fmt.Fprintf(w, `{"data":%s}`, vm)
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/status/stop"):
+		_, _ = fmt.Sscanf(path, "qemu/%d/status/stop", &vmID)
+		f.stopped = append(f.stopped, vmID)
+		f.running[vmID] = false
+		if name, ok := f.renameOnStop[vmID]; ok {
+			f.vms[vmID] = name
+		}
+		_, _ = fmt.Fprintf(w,
+			`{"data":"UPID:pve:00000001:00000002:00000003:qmstop:%d:root@pam:"}`, vmID)
 	case strings.HasSuffix(path, "/config"):
 		_, _ = fmt.Sscanf(path, "qemu/%d/config", &vmID)
 		_, _ = fmt.Fprintf(w, `{"data":{"name":%q}}`, f.vms[vmID])
@@ -901,6 +943,76 @@ func TestRemoveOrphanedVMsSparesOwnedVMs(t *testing.T) {
 	sort.Ints(api.deleted)
 	if !reflect.DeepEqual(api.deleted, []int{113, 115}) {
 		t.Errorf("deleted VMs %v, want [113 115]", api.deleted)
+	}
+}
+
+// The listed names are the ones pvestatd last saw, so a VMID allocated again
+// to a VM of someone else may still be listed under the name of a VM of the
+// broker; and a listed VM may be gone by the time the sweep gets to it. The
+// sweep removes neither.
+func TestRemoveOrphanedVMsSparesVMsChangedSinceListing(t *testing.T) {
+	saved := proxmoxTaskPollInterval
+	proxmoxTaskPollInterval = time.Millisecond
+	t.Cleanup(func() { proxmoxTaskPollInterval = saved })
+	api := &fakeSweepAPI{
+		vms: map[int]string{
+			113: "ev-eve-orphan",
+			118: "kratos-runner-01",
+		},
+		listed: map[int]string{
+			113: "ev-eve-orphan",
+			117: "ev-eve-removed",
+			118: "ev-eve-removed-vmid-reused",
+		},
+	}
+	srv := httptest.NewServer(api)
+	t.Cleanup(srv.Close)
+	client := proxmox.NewClient(srv.URL+"/api2/json", proxmox.WithHTTPClient(srv.Client()))
+	p := &ProxmoxProvider{
+		conf:    ProxmoxProviderConf{Node: "pve"},
+		client:  client,
+		devices: map[string]*proxmoxDevice{},
+		pending: map[string]*proxmoxDevice{},
+	}
+	node := (&proxmox.Node{}).New(client, "pve")
+	err := p.removeOrphanedVMs(context.Background(), logrus.NewEntry(logrus.New()), node)
+	if err != nil {
+		t.Fatalf("removeOrphanedVMs: %v", err)
+	}
+	if !reflect.DeepEqual(api.deleted, []int{113}) {
+		t.Errorf("deleted VMs %v, want [113]", api.deleted)
+	}
+}
+
+// The name is checked again right before the delete: an orphan that is gone
+// once stopped, its VMID given to a VM of someone else meanwhile, is stopped
+// but the VM that has its VMID now is not deleted.
+func TestRemoveOrphanedVMsRechecksNameBeforeDelete(t *testing.T) {
+	saved := proxmoxTaskPollInterval
+	proxmoxTaskPollInterval = time.Millisecond
+	t.Cleanup(func() { proxmoxTaskPollInterval = saved })
+	api := &fakeSweepAPI{
+		vms:          map[int]string{119: "ev-eve-orphan"},
+		running:      map[int]bool{119: true},
+		renameOnStop: map[int]string{119: "kratos-runner-02"},
+	}
+	srv := httptest.NewServer(api)
+	t.Cleanup(srv.Close)
+	client := proxmox.NewClient(srv.URL+"/api2/json", proxmox.WithHTTPClient(srv.Client()))
+	p := &ProxmoxProvider{
+		conf:    ProxmoxProviderConf{Node: "pve"},
+		client:  client,
+		devices: map[string]*proxmoxDevice{},
+		pending: map[string]*proxmoxDevice{},
+	}
+	node := (&proxmox.Node{}).New(client, "pve")
+	err := p.removeOrphanedVMs(context.Background(), logrus.NewEntry(logrus.New()), node)
+	if err != nil {
+		t.Fatalf("removeOrphanedVMs: %v", err)
+	}
+	if !reflect.DeepEqual(api.stopped, []int{119}) || len(api.deleted) != 0 {
+		t.Errorf("stopped %v and deleted %v, want stopped [119] and none deleted",
+			api.stopped, api.deleted)
 	}
 }
 
