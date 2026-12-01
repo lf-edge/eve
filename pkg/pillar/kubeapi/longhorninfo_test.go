@@ -1139,3 +1139,76 @@ func TestLhVolSurvivingReplicas(t *testing.T) {
 		})
 	}
 }
+
+// TestUnschedulableLonghornDisk pins which unschedulable disks degrade the
+// cluster's storage health: a disk meant to take replicas, not one whose
+// scheduling is disabled on the disk or its node, as on the tie-breaker.
+func TestUnschedulableLonghornDisk(t *testing.T) {
+	lhNode := func(name string, nodeSched, diskSched bool,
+		status lhv1beta2.ConditionStatus, reason string) lhv1beta2.Node {
+		return lhv1beta2.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: lhv1beta2.NodeSpec{
+				AllowScheduling: nodeSched,
+				Disks: map[string]lhv1beta2.DiskSpec{
+					"default-disk": {AllowScheduling: diskSched},
+				},
+			},
+			Status: lhv1beta2.NodeStatus{
+				DiskStatus: map[string]*lhv1beta2.DiskStatus{
+					"default-disk": {Conditions: []lhv1beta2.Condition{{
+						Type:   lhv1beta2.DiskConditionTypeSchedulable,
+						Status: status,
+						Reason: reason,
+					}}},
+				},
+			},
+		}
+	}
+	healthy := lhNode("node-1", true, true, lhv1beta2.ConditionStatusTrue, "")
+	cases := []struct {
+		name       string
+		nodes      []lhv1beta2.Node
+		want       bool
+		wantReason string
+	}{
+		{
+			name:  "all disks schedulable",
+			nodes: []lhv1beta2.Node{healthy},
+		},
+		{
+			name: "disk under pressure",
+			nodes: []lhv1beta2.Node{healthy,
+				lhNode("node-2", true, true, lhv1beta2.ConditionStatusFalse, "DiskPressure")},
+			want:       true,
+			wantReason: "node node-2 disk default-disk unschedulable: DiskPressure",
+		},
+		{
+			name: "tie-breaker without a manager",
+			nodes: []lhv1beta2.Node{healthy,
+				lhNode("node-3", false, false, lhv1beta2.ConditionStatusFalse, "NodeNotReady")},
+		},
+		{
+			name: "disk disabled on a schedulable node",
+			nodes: []lhv1beta2.Node{healthy,
+				lhNode("node-2", true, false, lhv1beta2.ConditionStatusFalse, "DiskPressure")},
+		},
+		{
+			name: "status of a disk no longer in the spec",
+			nodes: func() []lhv1beta2.Node {
+				n := lhNode("node-2", true, true, lhv1beta2.ConditionStatusFalse, "NodeNotReady")
+				n.Spec.Disks = nil
+				return []lhv1beta2.Node{healthy, n}
+			}(),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, reason := unschedulableLonghornDisk(tc.nodes)
+			if got != tc.want || reason != tc.wantReason {
+				t.Errorf("unschedulableLonghornDisk = (%v, %q), want (%v, %q)",
+					got, reason, tc.want, tc.wantReason)
+			}
+		})
+	}
+}

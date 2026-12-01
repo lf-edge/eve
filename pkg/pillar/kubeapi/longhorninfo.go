@@ -484,9 +484,25 @@ func longhornStorageUnschedulable(ctx context.Context) (bool, string) {
 	if err != nil {
 		return false, ""
 	}
-	for _, node := range nodes.Items {
+	return unschedulableLonghornDisk(nodes.Items)
+}
+
+// unschedulableLonghornDisk is longhornStorageUnschedulable for a list of
+// Longhorn nodes. A disk whose scheduling is disabled, or on a node whose
+// scheduling is disabled, is skipped: no replica is meant to land there, so
+// its condition says nothing about the cluster's storage. That is the
+// tie-breaker, whose disk Longhorn marks unschedulable since it runs no
+// longhorn-manager.
+func unschedulableLonghornDisk(nodes []lhv1beta2.Node) (bool, string) {
+	for _, node := range nodes {
+		if !node.Spec.AllowScheduling {
+			continue
+		}
 		for diskName, ds := range node.Status.DiskStatus {
 			if ds == nil {
+				continue
+			}
+			if disk, ok := node.Spec.Disks[diskName]; !ok || !disk.AllowScheduling {
 				continue
 			}
 			for _, cond := range ds.Conditions {

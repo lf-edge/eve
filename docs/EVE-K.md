@@ -246,7 +246,8 @@ the rollout. That pillar was never built or tested against them. In one
 instance Longhorn from v1.11 on marks every disk of a node that runs no
 longhorn-manager, such as the tie-breaker, not ready and unschedulable
 ([longhorn/longhorn#12406](https://github.com/longhorn/longhorn/issues/12406)).
-The older pillar counts such a disk as degraded storage, so while a
+The newer pillar leaves a disk whose scheduling is disabled out of the
+storage health, but the older one counts it as degraded storage, so while a
 node on the older image led the cluster report, the storage health stayed
 degraded until the last node was upgraded. Running the pass once, after
 every node has committed the new image, avoids both.
