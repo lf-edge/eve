@@ -85,8 +85,12 @@ type Runner interface {
 type Outcome int
 
 const (
+	// OutcomeFailed means the step failed before reaching an outcome; the caller
+	// must not continue the install. It is the zero value so that a Result
+	// returned with an error never reads as OutcomeProceed.
+	OutcomeFailed Outcome = iota
 	// OutcomeProceed means the geometry is (now) correct; continue the A/B install.
-	OutcomeProceed Outcome = iota
+	OutcomeProceed
 	// OutcomeRebootForRepartition means the flag file is written (and, on the
 	// shrink path, the backup); reboot so storage-init runs the offline resize
 	// (shrink+grow, or grow-only), then re-evaluate on the next boot. The
@@ -99,6 +103,8 @@ const (
 
 func (o Outcome) String() string {
 	switch o {
+	case OutcomeFailed:
+		return "failed"
 	case OutcomeProceed:
 		return "proceed"
 	case OutcomeRebootForRepartition:
@@ -130,6 +136,8 @@ type Converter struct {
 //	grow         -> arm grow-only flag, OutcomeRebootForRepartition (caller reboots)
 //	shrink       -> backup + flag file, OutcomeRebootForRepartition (caller reboots)
 //	insufficient -> OutcomeInsufficient + error
+//
+// Any other error returns OutcomeFailed.
 func (c *Converter) Run(bootDisk string) (Result, error) {
 	label := c.PersistLabel
 	if label == "" {

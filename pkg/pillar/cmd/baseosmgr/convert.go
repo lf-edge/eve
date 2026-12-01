@@ -285,6 +285,14 @@ func maybeConvert(ctx *baseOsMgrContext, status *types.BaseOsStatus) bool {
 	log.Functionf("maybeConvert(%s): decision=%s outcome=%s reason=%q target=%q err=%v",
 		bootDisk, res.Decision, res.Outcome, res.Reason, res.ShrinkTarget, runErr)
 
+	if res.Outcome == diskconvert.OutcomeInsufficient {
+		return declineConversion(ctx, status,
+			fmt.Sprintf("conversion not possible: %s", res.Reason))
+	}
+	if runErr != nil {
+		return declineConversion(ctx, status,
+			fmt.Sprintf("conversion failed: %v", runErr))
+	}
 	switch res.Outcome {
 	case diskconvert.OutcomeProceed:
 		// Geometry is (now) EVE-k. A cross-flavor conversion is still in
@@ -312,13 +320,9 @@ func maybeConvert(ctx *baseOsMgrContext, status *types.BaseOsStatus) bool {
 		publishBaseOsStatus(ctx, status)
 		return false
 
-	case diskconvert.OutcomeInsufficient:
-		return declineConversion(ctx, status,
-			fmt.Sprintf("conversion not possible: %s", res.Reason))
-
 	default:
 		return declineConversion(ctx, status,
-			fmt.Sprintf("conversion failed: %v", runErr))
+			fmt.Sprintf("conversion failed: unexpected outcome %s", res.Outcome))
 	}
 }
 

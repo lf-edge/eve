@@ -101,11 +101,18 @@ func TestRunDecisionMatrix(t *testing.T) {
 	})
 }
 
+// A Run that fails must report OutcomeFailed: the caller continues the A/B
+// install on OutcomeProceed, so an error that left the outcome at its zero
+// value would install onto a boot disk that was never converted.
 func TestRunCheckErrorPropagates(t *testing.T) {
 	f := &fakeRunner{checkErr: errors.New("disk gone")}
 	c := &Converter{Runner: f}
-	if _, err := c.Run("/dev/sda"); err == nil {
+	r, err := c.Run("/dev/sda")
+	if err == nil {
 		t.Fatal("expected check error to propagate")
+	}
+	if r.Outcome != OutcomeFailed {
+		t.Errorf("got outcome=%v, want failed", r.Outcome)
 	}
 }
 
@@ -116,8 +123,8 @@ func TestRunGrowArmFailureSurfaces(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected arm-grow failure to surface (must not reboot without the flag)")
 	}
-	if r.Outcome == OutcomeRebootForRepartition {
-		t.Error("must not signal reboot when arming the grow flag failed")
+	if r.Outcome != OutcomeFailed {
+		t.Errorf("got outcome=%v, want failed when arming the grow flag failed", r.Outcome)
 	}
 }
 
@@ -128,8 +135,8 @@ func TestRunShrinkBackupFailureSurfaces(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected backup failure to surface (must not reboot without a backup)")
 	}
-	if r.Outcome == OutcomeRebootForRepartition {
-		t.Error("must not signal reboot when the backup failed")
+	if r.Outcome != OutcomeFailed {
+		t.Errorf("got outcome=%v, want failed when the backup failed", r.Outcome)
 	}
 }
 
@@ -137,8 +144,24 @@ func TestShrinkTargetMissingPersist(t *testing.T) {
 	// shrink decided but no P3 in the partition list -> cannot compute target
 	f := &fakeRunner{check: CheckResult{Decision: DecisionShrink}}
 	c := &Converter{Runner: f}
-	if _, err := c.Run("/dev/sda"); err == nil {
+	r, err := c.Run("/dev/sda")
+	if err == nil {
 		t.Fatal("expected an error when the persist partition size is unknown")
+	}
+	if r.Outcome != OutcomeFailed {
+		t.Errorf("got outcome=%v, want failed", r.Outcome)
+	}
+}
+
+func TestRunUnexpectedDecisionFails(t *testing.T) {
+	f := &fakeRunner{check: CheckResult{Decision: "bogus"}}
+	c := &Converter{Runner: f}
+	r, err := c.Run("/dev/sda")
+	if err == nil {
+		t.Fatal("expected an error for an unrecognized check decision")
+	}
+	if r.Outcome != OutcomeFailed {
+		t.Errorf("got outcome=%v, want failed", r.Outcome)
 	}
 }
 
