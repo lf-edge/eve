@@ -26,6 +26,10 @@ const configPartitionBytes = 5 << 20
 // when no EVE version is requested.
 const liveImageCurrent = "current"
 
+// installerImageFile is a local build's installer image in qcow2 form, e.g.
+// `qemu-img convert -O qcow2` of a (signed) installer.raw.
+const installerImageFile = "installer.qcow2"
+
 // eveVersionDir matches a dist version directory, which is what `make live`
 // names after the EVE version. Used only to decide whether a directory name is
 // worth reporting as the version.
@@ -34,10 +38,15 @@ var eveVersionDir = regexp.MustCompile(`^\d+\.\d+\.\d+-`)
 // localLiveImage is a locally built EVE live image and the files that go with
 // it. Every path field exists by the time this is returned.
 type localLiveImage struct {
-	DiskPath      string
-	DiskBytes     int64
-	ConfigImgPath string
-	FirmwareDir   string
+	// DiskPath is live.qcow2; empty for a build that has only an installer.
+	DiskPath  string
+	DiskBytes int64
+	// InstallerPath is installer.qcow2, the installer disk for a device created
+	// with CreateFromScratchWithInstaller. Empty when the build has none.
+	InstallerPath  string
+	InstallerBytes int64
+	ConfigImgPath  string
+	FirmwareDir    string
 	// Version is the build directory's name, i.e. the EVE version without the
 	// hypervisor/arch suffix a container tag carries.
 	Version string
@@ -98,6 +107,14 @@ func resolveLocalLiveImageIn(distRoot, zarch, eveVersion, firmwareOverride strin
 	}
 	diskPath := filepath.Join(distRoot, zarch, verDirName, "live.qcow2")
 	resolved, err := filepath.EvalSymlinks(diskPath)
+	installerOnly := false
+	if err != nil {
+		// A build may carry only an installer image (a signed installer, say).
+		if inst, instErr := filepath.EvalSymlinks(filepath.Join(
+			filepath.Dir(diskPath), installerImageFile)); instErr == nil {
+			resolved, err, installerOnly = inst, nil, true
+		}
+	}
 	if err != nil {
 		if eveVersion == "" {
 			return nil, fmt.Errorf(
@@ -128,6 +145,14 @@ func resolveLocalLiveImageIn(distRoot, zarch, eveVersion, firmwareOverride strin
 		DiskBytes:     diskInfo.Size(),
 		ConfigImgPath: filepath.Join(verDir, "installer", "config.img"),
 		FirmwareDir:   filepath.Join(verDir, "installer", "firmware"),
+	}
+	if installerOnly {
+		img.DiskPath, img.DiskBytes = "", 0
+	}
+	if info, err := os.Stat(filepath.Join(verDir, installerImageFile)); err == nil &&
+		info.Mode().IsRegular() {
+		img.InstallerPath = filepath.Join(verDir, installerImageFile)
+		img.InstallerBytes = info.Size()
 	}
 	if firmwareOverride != "" {
 		img.FirmwareDir = firmwareOverride
@@ -264,6 +289,9 @@ func liveImageSHA256(path string) (string, error) {
 		return "", fmt.Errorf("failed to stat %q: %w", path, err)
 	}
 	cachePath := filepath.Join(filepath.Dir(path), liveImageShaSidecar)
+	if filepath.Base(path) == installerImageFile {
+		cachePath = filepath.Join(filepath.Dir(path), "installer-"+liveImageShaSidecar)
+	}
 
 	if data, err := os.ReadFile(cachePath); err == nil {
 		if sum, size, ok := parseLiveImageShaSidecar(data); ok && size == info.Size() {

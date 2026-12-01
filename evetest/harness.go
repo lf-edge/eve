@@ -298,6 +298,12 @@ type TestHarness struct {
 	// reset on every Setup() call so it never leaks into the next test).
 	skipRegistryMirrors bool
 
+	// expectSetupFailure makes setupEVEDevices record the broker's
+	// SetupDevices error in setupFailure instead of failing the test.
+	// Set only for the duration of SetupExpectingFailure.
+	expectSetupFailure bool
+	setupFailure       error
+
 	// Go routines management
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -1194,6 +1200,7 @@ func Setup(requirements ...Requirement) {
 	var requiredCaps []api.Capability
 	th.ipv6OnlyRegistryMirrors = false
 	th.skipRegistryMirrors = false
+	th.setupFailure = nil
 
 	for _, requirement := range requirements {
 		switch req := requirement.(type) {
@@ -1352,6 +1359,9 @@ func Setup(requirements ...Requirement) {
 		}
 	}
 	sdnUplinkIPs := th.setupEVEDevices(devices, netModel)
+	if th.setupFailure != nil {
+		return
+	}
 	th.devicesM.Lock()
 	th.devices = devices
 	th.devicesM.Unlock()
@@ -1389,6 +1399,22 @@ func Setup(requirements ...Requirement) {
 
 	// Configure K3s registry mirror on kubevirt devices if a mirror is specified.
 	th.applyK3sRegistryMirrorIfConfigured()
+}
+
+// SetupExpectingFailure is Setup for a test whose device provisioning must
+// fail, such as an installer the firmware refuses to boot. It returns the
+// broker's SetupDevices error, and fails the test if provisioning succeeds.
+// No devices are available to the test afterwards.
+func SetupExpectingFailure(requirements ...Requirement) error {
+	th := getTestHarness()
+	th.expectSetupFailure = true
+	th.setupFailure = nil
+	defer func() { th.expectSetupFailure = false }()
+	Setup(requirements...)
+	if th.setupFailure == nil {
+		th.t.Fatalf("Device setup succeeded, but the test expects it to fail")
+	}
+	return th.setupFailure
 }
 
 // RunParallel runs workerFunc concurrently in numOfWorkers goroutines.
