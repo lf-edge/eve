@@ -118,9 +118,10 @@ func ComponentPassPending() bool {
 // detects version drift via the update-component binary, and runs
 // the upgrade-then-wait-ready cycle for any out-of-date component.
 //
-// Only one node in an HA cluster should drive this — the FSM is
-// responsible for that election. This function does no leader
-// election of its own.
+// Only one node in an HA cluster drives this: PassGate, called
+// before it, lets through the node that holds the pass claim, and
+// otherwise a node only once every component is at target, which
+// then just records the version.
 func CheckClusterComponents(ctx context.Context) error {
 	appliedVersion := VersionGet()
 	kubeVersionStr := strconv.Itoa(KubeVersion)
@@ -157,6 +158,11 @@ func CheckClusterComponents(ctx context.Context) error {
 		}
 	}
 
+	// Released before the version is recorded: a node that stops in
+	// between finds no claim, every component at target, and records.
+	if err := releasePassClaim(ctx); err != nil {
+		return err
+	}
 	if err := VersionSet(); err != nil {
 		return fmt.Errorf("persist applied kube version: %w", err)
 	}
@@ -275,11 +281,24 @@ func upgradeComponent(ctx context.Context, comp string) error {
 }
 
 // PassCanStart reports whether a pending pass would now get past the
-// checks that defer it: the cluster answers, every component still
+// checks that defer it: PassGate lets this node through or has a
+// claim for it to make, the cluster answers, every component still
 // to update is ready to be, Longhorn's on a schedulable node, and
-// every component already updated has converged. It waits for nothing
-// and does not log; the pass itself says why it stops.
+// every component already updated has converged. It waits for nothing.
+// When PassGate holds this node back, it logs the reason once per change.
 func PassCanStart(ctx context.Context) bool {
+	action, reason, err := passStep(ctx, false)
+	wait := ""
+	if err == nil && action == passWait {
+		wait = reason
+	}
+	if wait != "" && wait != lastPassWait {
+		log.Printf("update: component pass waits: %s", wait)
+	}
+	lastPassWait = wait
+	if err != nil || action == passWait {
+		return false
+	}
 	if checkClusterReady(ctx) != nil {
 		return false
 	}
@@ -312,6 +331,10 @@ func PassCanStart(ctx context.Context) bool {
 	}
 	return true
 }
+
+// lastPassWait is the PassGate reason PassCanStart last logged. Only
+// the health worker calls it, one run at a time.
+var lastPassWait string
 
 // failUpdate ends the update of comp, which may have changed it, in
 // failure: published, latched, and not retried for this KubeVersion.
@@ -403,6 +426,14 @@ func waitComponentReady(ctx context.Context, comp string) error {
 	var notReady string
 	for {
 		ready, detail, err := compCheckReady(ctx, comp)
+		if comp == CompLonghorn {
+			// After the check, so a volume is restored before the
+			// component is reported ready.
+			expired := !ready && time.Now().After(deadline)
+			if err := longhornReplicaStep(ctx, expired); err != nil {
+				log.Printf("update: longhorn replica counts: %v", err)
+			}
+		}
 		if err != nil {
 			// Probe could not execute — distinct from "ran and
 			// reported not-ready". Log and continue polling: a

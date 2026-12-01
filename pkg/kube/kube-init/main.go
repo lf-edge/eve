@@ -1225,6 +1225,9 @@ func (d *daemon) workUpgrade(workCtx context.Context) error {
 		<-workCtx.Done()
 		return workCtx.Err()
 	}
+	if err := update.PassGate(workCtx); err != nil {
+		return err
+	}
 	return update.CheckClusterComponents(workCtx)
 }
 

@@ -34,6 +34,16 @@ const (
 	// instanceManagerTimeout bounds the wait for a node's Longhorn
 	// instance manager, long enough to repair a stuck one by hand.
 	instanceManagerTimeout = 30 * time.Minute
+	// clusterPassTimeout bounds the wait for the components to converge
+	// after the last node's upgrade: the pass starts up to kube-init's
+	// 10-minute retry after that node's commit and waits up to 60
+	// minutes for the live engine upgrade of every attached Longhorn
+	// volume.
+	clusterPassTimeout = 80 * time.Minute
+	// clusterRecordTimeout bounds the wait for a node upgraded earlier
+	// to record the applied kube version, on its next retry after the
+	// pass.
+	clusterRecordTimeout = 20 * time.Minute
 )
 
 // expectInstanceManagerRunning waits until the node's Longhorn instance
@@ -89,15 +99,40 @@ func expectInstanceManagerRunning(t *WithT, device *evetest.EdgeDevice,
 	log.Infof("Longhorn instance manager on %s is running", device.Name())
 }
 
+// expectKubeComponentsDeferred checks, through a node that runs the new
+// build while another node still runs the initial one, that the component
+// pass has not run: every component runs the version it ran before the
+// upgrade and the node's applied kube version is unchanged.
+func expectKubeComponentsDeferred(t *WithT, device *evetest.EdgeDevice,
+	appliedBefore int, initial map[string]string) {
+	var installed map[string]string
+	var applied int
+	t.Eventually(func(g Gomega) {
+		var err error
+		installed, err = installedKubeVersions(device)
+		g.Expect(err).ToNot(HaveOccurred())
+		applied, err = appliedKubeVersion(device)
+		g.Expect(err).ToNot(HaveOccurred())
+	}, 5*time.Minute, 10*time.Second).Should(Succeed())
+	t.Expect(installed).To(Equal(initial),
+		"kube components changed before the last node ran the new build")
+	t.Expect(applied).To(Equal(appliedBefore),
+		"applied kube version changed before the last node ran the new build")
+	evetest.Logger().Infof("Component pass deferred on %s: components %v, "+
+		"applied kube version %d", device.Name(), installed, applied)
+}
+
 // TestKubeComponentsUpgradeCluster forms a three-node EVE-k cluster on the
 // most recent EVE release, runs an app with a data volume, and upgrades the
-// nodes one at a time to the build under test. The first node to boot the
-// new build runs the cluster-wide component upgrade pass while the other
-// two still run the initial build. The nodes upgraded after it must find
-// every component already at its target and leave it there. After every
-// node's upgrade each kube component the pass covers (Multus, KubeVirt, CDI,
+// nodes one at a time to the build under test. Only the last node to boot
+// the new build runs the cluster-wide component upgrade pass, after its
+// commit, so no node runs the initial build against new components. The
+// nodes upgraded before it must keep the initial components and their
+// applied kube version, with cluster storage healthy. After the last
+// upgrade each kube component the pass covers (Multus, KubeVirt, CDI,
 // Longhorn) must run the version the new build targets, with every Longhorn
-// volume on the target engine image, and at the end the data written before
+// volume on the target engine image, every node must record the new applied
+// kube version, cluster storage must be healthy, and the data written before
 // the upgrade must still be there.
 //
 // kube-init runs the pass only when its build carries a higher kube version
@@ -113,8 +148,8 @@ func expectInstanceManagerRunning(t *WithT, device *evetest.EdgeDevice,
 // --------------------
 //   - The devices and cluster config of TestThreeNodesUpgrade, installed
 //     from scratch with the initial EVE version. With TIE_BREAKER, node 3
-//     is the tie-breaker: it holds no Longhorn replica and, upgraded first,
-//     runs the Longhorn upgrade.
+//     is the tie-breaker: it holds no Longhorn replica and runs no
+//     longhorn-manager.
 //   - The container app of TestThreeNodesUpgrade (port-fwd 2222->22),
 //     preferring node 1, plus a blank, clear-text data volume with the same
 //     designated node, written to as a raw disk. Clear-text keeps vault
@@ -150,12 +185,17 @@ func expectInstanceManagerRunning(t *WithT, device *evetest.EdgeDevice,
 //  6. node-<name>-upgraded, once per node, bootstrap node last: UpgradeEVE
 //     waits up to kubeUpgradeTimeout for the node's new partition to be
 //     marked active, then a fresh cluster report must show all three nodes
-//     Ready.
-//  7. node-<name>-kube-components-converged, once per node: read through
-//     the node just upgraded, every component runs its target version and
-//     every Longhorn volume the target engine image, with no failed
-//     component update and the node's applied kube version not lowered.
-//  8. app-verified-post-upgrade: the app answers and the marker is intact.
+//     Ready with healthy storage. For the first two nodes, the components
+//     still run the initial versions and the node's applied kube version
+//     is unchanged: the pass waits for the last node.
+//  7. kube-components-converged: read through each node, every component
+//     runs its target version and every Longhorn volume the target engine
+//     image, with no failed component update and the node's applied kube
+//     version raised; clusterPassTimeout for the bootstrap node, which
+//     runs the pass, clusterRecordTimeout for the others.
+//  8. cluster-storage-healthy: the cluster reports all nodes Ready with
+//     healthy storage on the new components. Then
+//     app-verified-post-upgrade: the app answers and the marker is intact.
 //
 // Suite placement
 // ---------------
@@ -321,8 +361,12 @@ func TestKubeComponentsUpgradeCluster(test *testing.T) {
 	writeDataMarker(t, cluster, appUUID, appAuth)
 	evetest.Checkpoint("app-deployed")
 
-	// The bootstrap node goes last, so the first node to run the new build,
-	// and with it the component upgrade pass, is one that joined through it.
+	initialComponents, err := installedKubeVersions(evetest.GetEdgeDevice(devName[0]))
+	t.Expect(err).ToNot(HaveOccurred())
+	log.Infof("Kube components on %s: %v", initialVersion, initialComponents)
+
+	// The bootstrap node goes last, so the node that runs the component
+	// upgrade pass is one that joined through it.
 	for i := len(devName) - 1; i >= 0; i-- {
 		device := evetest.GetEdgeDevice(devName[i])
 		log.Infof("Upgrading %s to %q", devName[i], targetVersion)
@@ -330,12 +374,28 @@ func TestKubeComponentsUpgradeCluster(test *testing.T) {
 			evetest.BaseOSDatastoreHTTP, true, false, kubeUpgradeTimeout)
 		cluster.WaitForFreshNodesReady(clusterNodesReadyTimeout)
 		evetest.Checkpoint(fmt.Sprintf("node-%s-upgraded", devName[i]))
-
-		expectKubeComponentsConverged(t, device, appliedBefore[i],
-			kubeConvergeTimeout)
-		evetest.Checkpoint(fmt.Sprintf("node-%s-kube-components-converged",
-			devName[i]))
+		if i > 0 {
+			expectKubeComponentsDeferred(t, device, appliedBefore[i],
+				initialComponents)
+		}
 	}
+
+	for i := range devName {
+		timeout := clusterRecordTimeout
+		if i == 0 {
+			timeout = clusterPassTimeout
+		}
+		applied := expectKubeComponentsConverged(t,
+			evetest.GetEdgeDevice(devName[i]), appliedBefore[i], timeout)
+		log.Infof("Applied kube version on %s: %d -> %d",
+			devName[i], appliedBefore[i], applied)
+	}
+	evetest.Checkpoint("kube-components-converged")
+
+	// Longhorn v1.13 marks the tie-breaker's disk unschedulable, since it
+	// runs no longhorn-manager; storage must be reported healthy anyway.
+	cluster.WaitUntilNodesAreReady(clusterNodesReadyTimeout)
+	evetest.Checkpoint("cluster-storage-healthy")
 
 	// Budget above pillar's 600 s timer.boot.retry, which a VMIRS create
 	// refused while kubevirt's webhook is still starting has to wait out.

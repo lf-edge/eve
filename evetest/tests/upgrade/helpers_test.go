@@ -20,13 +20,16 @@ import (
 )
 
 const (
-	// kubeUpgradeTimeout bounds one UpgradeEVE call when the target runs
-	// the kube component upgrade pass, including live engine upgrades of
-	// attached Longhorn volumes, before the new partition is marked active.
+	// kubeUpgradeTimeout bounds one UpgradeEVE call to an EVE-k build,
+	// until the new partition is marked active.
 	kubeUpgradeTimeout = 60 * time.Minute
 	// kubeConvergeTimeout bounds the wait for the kube components to settle
-	// on the target versions after UpgradeEVE has returned.
-	kubeConvergeTimeout = 30 * time.Minute
+	// on the target versions after UpgradeEVE has returned. The pass starts
+	// after the commit, up to kube-init's 10-minute retry later, and waits
+	// up to 60 minutes for the live engine upgrades of attached Longhorn
+	// volumes. The timeout is above the two, so a pass that fails is
+	// reported as failed, not as a timeout here.
+	kubeConvergeTimeout = 80 * time.Minute
 
 	longhornNamespace = "longhorn-system"
 	kubectlTimeout    = time.Minute
@@ -43,6 +46,10 @@ const (
 	dataMountDir   = "/mnt/data"
 	dataVolumeSize = 512 * evetest.MiB
 	dataMarker     = "kube-upgrade-marker"
+
+	// replicasSavedAnnotation is on a Longhorn volume while kube-init has
+	// its replica count lowered for the engine upgrade.
+	replicasSavedAnnotation = "eve.lfedge.org/replicas-before-engine-upgrade"
 )
 
 // kubeComponents are the components the upgrade pass covers, by their key
@@ -245,7 +252,8 @@ func installedKubeVersions(device *evetest.EdgeDevice) (map[string]string, error
 // convergence check reads.
 type longhornVolume struct {
 	Metadata struct {
-		Name string `json:"name"`
+		Name        string            `json:"name"`
+		Annotations map[string]string `json:"annotations"`
 	} `json:"metadata"`
 	Spec struct {
 		Image string `json:"image"`
@@ -258,15 +266,17 @@ type longhornVolume struct {
 // expectKubeComponentsConverged waits until the cluster the device belongs
 // to runs the component versions the device's EVE image targets: every
 // component the upgrade pass covers is at its target version, every
-// Longhorn volume runs the target engine image, and the device reports no
+// Longhorn volume runs the target engine image with its replica count
+// restored, and the device reports no
 // failed or unfinished kube component update. It also requires that the
-// device's applied kube version did not go below appliedBefore, and returns
-// the value found.
+// device's applied kube version rose above appliedBefore, and returns the
+// value found. A node records it only once the pass is done, which the
+// update status alone does not show: a deferred pass publishes nothing.
 //
-// Whether an upgrade pass ran depends on the two builds: it runs only when
-// the target carries a higher kube version than the node has applied. A
-// target that changes a component version without raising its kube version
-// leaves the component behind, and this check fails.
+// An upgrade pass runs only when the target carries a higher kube version
+// than the node has applied, so the initial release must apply a lower one.
+// A target that changes a component version without raising its kube
+// version leaves the component behind, and this check fails.
 func expectKubeComponentsConverged(t *WithT, device *evetest.EdgeDevice,
 	appliedBefore int, timeout time.Duration) int {
 	log := evetest.Logger()
@@ -302,6 +312,8 @@ func expectKubeComponentsConverged(t *WithT, device *evetest.EdgeDevice,
 				"volume %s engine image", vol.Metadata.Name)
 			g.Expect(vol.Status.CurrentImage).To(Equal(vol.Spec.Image),
 				"volume %s running engine image", vol.Metadata.Name)
+			g.Expect(vol.Metadata.Annotations).ToNot(HaveKey(replicasSavedAnnotation),
+				"volume %s replica count not restored", vol.Metadata.Name)
 		}
 
 		// A nil report means no component needed an update.
@@ -312,8 +324,8 @@ func expectKubeComponentsConverged(t *WithT, device *evetest.EdgeDevice,
 
 		applied, err = appliedKubeVersion(device)
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(applied).To(BeNumerically(">=", appliedBefore),
-			"applied kube version went down")
+		g.Expect(applied).To(BeNumerically(">", appliedBefore),
+			"applied kube version not raised: the component pass is not done")
 		log.Infof("Kube components converged on %v across %d Longhorn volumes, "+
 			"applied kube version %d -> %d",
 			target, len(volumes.Items), appliedBefore, applied)

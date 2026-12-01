@@ -67,7 +67,7 @@ import (
 //     new partition to be marked active.
 //  4. kube-components-converged: every component runs its target version
 //     and every Longhorn volume the target engine image, with no failed
-//     component update and the applied kube version not lowered.
+//     component update and the applied kube version raised.
 //  5. post-upgrade-verified: the app answers and the marker is intact.
 //
 // Suite placement

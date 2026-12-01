@@ -85,6 +85,14 @@ func UpdateAllowed() bool {
 	return have && (!cached.UpdateInprogress || cached.ControllerReached)
 }
 
+// ImageUnderTest reports whether this node runs an EVE image whose
+// partition is not committed yet, true until nodeagent has published.
+func ImageUnderTest() bool {
+	mu.RLock()
+	defer mu.RUnlock()
+	return !have || cached.UpdateInprogress
+}
+
 // SetForTest seeds the cache. Pair with ResetForTest in t.Cleanup.
 func SetForTest(v NodeAgentStatus) {
 	set(v, true)
