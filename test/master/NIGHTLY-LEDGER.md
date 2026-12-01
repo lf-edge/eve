@@ -2,6 +2,180 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-01 -- 0.0.0-master-73495934 (run #82)](https://github.com/lf-edge/eve/actions/runs/46522537059)
+
+[Full report](https://lf-edge.github.io/eve/test/master/runs/82/)
+
+### TestAppRoutingSuite: failure analysis
+
+#### TestApplicationGateway
+
+##### Failure
+
+```
+
+Timed out after 180.001s.
+Expected to satisfy: ni-eth0 is ONLINE
+networkID:"d7cf8759-e656-48d0-8ec9-221b53d8cbf1"  networkVersion:"1"  instType:2  displayname:"ni-eth0"  state:ZNETINST_STATE_INIT
+```
+
+##### Claude's conclusion
+
+This is a known, well-documented recurring bug — first seen 2026-11-05 and recurring on 2026-11-08, 2026-11-20, and 2026-11-25, previously hitting `TestManyAppInterfaces`, `TestFirstBootEVEKAppVolume`, and `TestKvmToKZFSVaultMigration`. Tonight is the first time it has hit `TestApplicationGateway`.
+
+**Root cause:** `zedbox` panicked at 00:29:15.481 with `panic: send on closed channel` in goroutine 10737, at `pkg/pillar/cmd/downloader/download.go:469` inside the `objectMetadata` helper goroutine (`receiveChan <- nil`, spawned from line 464) — confirmed live via `evetest eve logs` on `edge-dev`, and matching the nodeagent/reboot-reason record (`"Current partition RebootReason: panic: send on closed channel..."`). This is the long-known close-vs-send race in `pkg/pillar/cmd/downloader/handlers.go`: the per-download-object `receiveChan` is closed in `downloadHandler.delete()` with no synchronization against an in-flight `objectMetadata` goroutine still trying to write to it. The panic crashed the whole `zedbox` monolith (which hosts `zedrouter`/`zedagent`/`nim`), triggering a hard watchdog reboot — the kernel re-booted at 00:32:08 and services only came back online and re-applied the `ni-eth0` network-instance config at 00:32:59 (re-publishing the identical NetworkInstanceConfig that had already been successfully activated once, at 00:29:15, right before the crash). That ~3.5-minute reboot window blew through the test's 180s wait for `ni-eth0` to report `ONLINE`, exactly matching the observed timeout and the device still showing `ZNETINST_STATE_INIT`. This failure does not share a root cause with anything else investigated in this run (no other failures investigated yet), and since no PR diff was supplied for this task, I can't assess code-relatedness beyond noting this is a long-standing pillar concurrency bug, not something specific to this particular test or SDN setup.
+
+### TestAppsSuite: failure analysis
+
+#### TestMemoryPressureEvents
+
+##### Failure
+
+```
+
+Timed out after 300.000s.
+the watcher did not force a GC on pillar's memory pressure
+Expected
+    <int>: 1
+to be >
+    <int>: 1
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence: the watcher goroutine itself is alive and healthy (`InternalMemoryMonitor` keeps logging heap/rss every 5s right through and after the test's timeout window), so this is not a crash or hang. The real problem is `handleMemoryPressureEvents`'s own rate-limit gate (`pkg/pillar/cmd/watcher/watcher.go:200-226`): after any forced GC it sets `expected = after.Alloc + max(minGrowthMemAbs=50MiB, 20% of reclaimed)`, and silently skips (no log, no GC) every subsequent pressure wakeup until pillar's heap `Alloc` grows past that threshold. The only "Received memory pressure event" log in the *entire* run is from `23:48:57` (during the earlier `TestAppUserDataRuncmdSpaces`), which set `expected=70941KB` (~69MB). Across every test since then (`TestAppLogs`, `TestCgroupTree`, `TestAppOOMKillReported`, and now `TestMemoryPressureEvents`), pillar's own Go heap never exceeded ~46MB (confirmed via the watcher's own periodic heap samples spanning the whole squeeze/wait window), so the gate kept swallowing every pressure wakeup — including the one the test deliberately produced via the `memory.high` squeeze (which did generate real PSI stall, `avg10=94.66`, confirmed in the squeeze output). The watcher was woken correctly but never logged or GC'd because its heap simply hadn't grown enough since the last, unrelated GC — a genuine interaction bug between the gate's cross-test persistent state and the test's assumption that any pressure event always yields a fresh log line.
+
+This doesn't match the suite's known/recurring `TestMemoryPressureEvents` failure in the ledger (the `COVER=y`/SIGUSR2/port-6543 issue, last seen repeatedly from 2026-10-28 through 2026-11-09) — this build isn't a coverage build and the failure signature is entirely different (no `/persist/coverage` activity relevant here, and the test never got far enough to hit the memory-monitor/handler phase). Both the watcher's forced-GC logic and this test were introduced together on 2026-10-12 (`fc7ae2343`/`4af2d05db`), with no prior ledger entries for this exact signature, so this looks like a newly-exposed, genuine bug rather than environment flakiness or a known issue.
+#### TestCPUPlacementNeedsRepack
+
+##### Failure
+
+```
+
+Timed out after 180.002s.
+The function passed to Eventually failed at /evetest/tests/apps/helpers_test.go:132 with:
+Unexpected error:
+    <*fmt.wrapError | 0xfb628e0b260>: 
+    unable to reach app "7378d3b8-10d6-45d3-bbb1-77eaa5fe6996" SSH on device "edge-dev": no reachable endpoint among [172.20.20.123:2222]
+    {
+        msg: "unable to reach app \"7378d3b8-10d6-45d3-bbb1-77eaa5fe6996\" SSH on device \"edge-dev\": no reachable endpoint among [172.20.20.123:2222]",
+        err: <*errors.errorString | 0xfb62b6f6950>{
+            s: "no reachable endpoint among [172.20.20.123:2222]",
+        },
+    }
+occurred
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence shows the device itself is healthy: `cpu-frag-app-1`'s QEMU domain is running (QMP `query-status` → `running: true`), its sshd is reachable directly over the network-instance's internal IP (`10.11.12.3:22` opens fine), and the zedrouter-installed DNAT rule for the forwarded port correctly targets that same IP (`iptables -t nat -S` and `AppNetworkStatus` agree). Right now, from the SDN side (the same path the harness uses), `172.20.20.123:2222` is also reachable — so the port forward is not broken, just wasn't up in time for the test. The EVE log shows why: at 01:37:52, immediately before this test started, the previous test (`TestCPUPlacementParkedSiblings`, reusing the same device/NI) was still tearing down its last app — deleting iptables rules, restarting dnsmasq on `bn1`, rebuilding zedrouter's NI-reconciler state — right as `TestCPUPlacementNeedsRepack` began configuring its own three fragmenter apps on that same bridge/NI (config applied 01:38:02). The harness's first SSH attempt to the new app's forwarded port came at 01:39:39 and alternated "i/o timeout" / "no route to host" for the full 3-minute window, consistent with the network stack (DNAT rules, ARP/DHCP state on the shared `bn1` bridge) still converging from the overlapping teardown/setup rather than a persistent misconfiguration — and it has since settled, since the same port now answers from SDN.
+
+I don't see this exact signature (SSH-unreachable due to NI/DNAT convergence racing with the prior test's teardown on a reused device) elsewhere in `live-ledger.md`, so it isn't a previously documented recurring issue, and it's unrelated to the `TestMemoryPressureEvents` root cause already recorded for this run in `live-investigation.md` (an unrelated watcher rate-limit gate bug). The benign device reboot at 01:18–01:19 (triggered deliberately by the earlier `TestCPUPlacementStability` test, per its own log line "...and rebooting") is also not the cause — two full tests (`TestCPUPlacementStability`, `TestCPUPlacementParkedSiblings`) ran and passed cleanly on the device afterward. The broker host is quite loaded (127% of host memory assigned to running VMs, 15/18 VMs running), which plausibly extended how long this teardown/setup race took to converge, but I can't confirm that as the sole contributing factor from what's available.
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestPNACWithoutProxy
+
+##### Failure
+
+```
+
+Timed out after 600.000s.
+Expected to satisfy: Device has enrolled NEW certificate for 802.1x AND deleted the obsolete certificate
+machineArch:"x86_64"  cpuArch:"x86_64"  platform:"x86_64"  ncpu:4  memory:7917  powerCycleCounter:-1  minfo:{manufacturer:"QEMU"  productName:"Standard PC (Q35 + ICH9, 2009)"  version:"pc-q35-11.0"  serialNumber:"PSVAOFWP"  UUID:"Not Settable"  biosVendor:"EDK II"  biosVersion:"unknown"  biosReleaseDate:"02/02/2022"}  assignableAdapters:{type:PhyIoNetEth  name:"ethernet0"  members:"ethernet0"  usedByBaseOS:true  ioAddressList:{macAddress:"da:39:78:d0:19:f2"}  usage:PhyIoUsageMgmtAndApps}  dns:{DNSservers:"127.0.0.1:53"  DNSsearch:"test."}  bootTime:{seconds:1796079378}  swList:{activated:true  partitionLabel:"IMGA"  partitionDevice:"/dev/vda2"  partitionState:"active"  status:INSTALLED  shortVersion:"0.0.0-master-73495934-kvm-amd64"  downloadProgress:100  userStatus:UPDATED}  swList:{partitionLabel:"IMGB"  partitionDevice:"/dev/vda3"  partitionState:"unused"  status:INITIAL}  HostName:"9a8c27a6-19ad-4cae-8952-4daf5cef4162"  lastRebootReason:"NORMAL: controller reboot at EVE version 0.0.0-master-73495934-kvm-amd64 at 2026-11-30T22:55:36.399378792Z\n"  lastRebootTime:{seconds:1796079336  nanos:392516633}  systemAdapter:{status:{version:1  key:"zedagent"  timePriority:{seconds:1796079261  nanos:109371608}  lastSucceeded:{seconds:1796079400  nanos:682509111}  ports:{ifname:"eth0"  name:"ethernet0"  isMgmt:true  free:true  dhcpType:4  subnet:"172.20.20.0/24"  domainname:"test."  proxy:{}  macAddr:"da:39:78:d0:19:f2"  IPAddrs:"172.20.20.123"  defaultRouters:"172.20.20.1"  dns:{DNSservers:"10.16.16.25"  DNSdomain:"test."}  up:true  err:{timestamp:{seconds:1796079400  nanos:682438611}}  usage:PhyIoUsageMgmtAndApps  networkUUID:"4d5e8eea-0bad-4380-a20b-94c70b4f742f"  mtu:1500  config_source:{origin:NETWORK_CONFIG_ORIGIN_CONTROLLER  submitted_at:{seconds:1796079261  nanos:109371608}}  pnac_status:{enabled:true  state:SUPPLICANT_STATE_CONNECTING}}}}  restartCounter:1  HSMStatus:NOTFOUND  dataSecAtRestInfo:{status:DATASEC_AT_REST_DISABLED  info:"TPM is either absent or not in use"  vaultList:{name:"Application Data Store"  status:DATASEC_AT_REST_DISABLED  vaultErr:{description:"TPM is either absent or not in use"  timestamp:{seconds:1796079398  nanos:552830905}  severity:SEVERITY_ERROR}  pcrStatus:PCR_DISABLED  unlock_method:VAULT_UNLOCK_METHOD_NO_TPM}}  sec_info:{sha_root_ca:"\x18\xba\xf8\xc2VʰbO\xd4\xc4_?\xa0\xe9\x80l\xc6faz\xab\xb4I\xa5\x07\xa9\x01\x9b\xe0\xd8\xc7"}  configItemStatus:{configItems:{key:"app.allow.vnc"  value:{value:"true"}}  configItems:{key:"debug.default.loglevel"  value:{value:"debug"}}  configItems:{key:"debug.default.remote.loglevel"  value:{value:"debug"}}  configItems:{key:"debug.enable.console"  value:{value:"true"}}  configItems:{key:"debug.enable.ssh"  value:{value:"ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC+H1RQUqHjFBJgGpslC73XsLz8Fg5WpNPble9naKyWz1Um8D2bOtQK/yguCImPeBYcH7/73z8dtC6d+dT0UF26+o7Vh6RN/U2X/5nkaZr7oM5QwwZTsD7Nd2Szww9wrRhXvpV0aFgUBDM9BIF1qBQxLNd+Jp8uttrgF3zj/cm7+SXllG54sv8WFBMfTX7J8cQ1jxLyp/Sc6PXK0zBaVzZwhmCCmI6CIzJK6ahMRgXm2vSP6doYibkB3ETSskaCXSHxDiZoaQK2ZY+GqNZkUusbau43MXVPTiJknXqUcmXhQmwyMSltQ3G54jcgn4TDObSQnW7vGdLI7zIEAHnk5D1BmKzQUBh5aRLdhBtb6T3uvVtAqGgnXWKD+d2GjMiy4G31zfIlArvC3G8LxwsDoxQL0XKaFjnEmXIptVXC68zq+laIM8YGDDOCEc6RfczP7lA4p6rv0gQUfTNqy0P3a4ulvIDb4hET1Gkh+Azkuw1do9NIhXPxDBmPdkTnKwJv6XelpdCPCw1QT5o7WdOkUgorf/e03jGDnnn1QBWpSPB9gLB/oDmT/Gzm8tCYaq7ggwYUq1fSMBvnbFaclH1KVcC2Gwn8UPLt9HHa/mGywuISZYl3gy7ztlKyAjHEZH053U7I8OaMvv/CFo9aR4Teeb5848REZYAes+yJIz3lJV1K5Q=="}}  configItems:{key:"newlog.allow.fastupload"  value:{value:"true"}}  configItems:{key:"scep.retry.interval"  value:{value:"60"}}  configItems:{key:"timer.config.interval"  value:{value:"5"}}  configItems:{key:"timer.deviceinfo.interval"  value:{value:"30"}}  configItems:{key:"timer.download.retry"  value:{value:"60"}}  configItems:{key:"timer.location.app.interval"  value:{value:"20"}}  configItems:{key:"timer.location.cloud.interval"  value:{value:"300"}}  configItems:{key:"timer.metric.interval"  value:{value:"20"}}  configItems:{key:"timer.port.testbetterinterval"  value:{value:"60"}}  configItems:{key:"timer.port.testfailinterval"  value:{value:"60"}}  configItems:{key:"timer.test.baseimage.update"  value:{value:"60"}}}  rebootConfigCounter:1  last_boot_reason:BOOT_REASON_REBOOT_CMD  hardware_watchdog_present:true  capabilities:{HWAssistedVirtualization:true  IOVirtualization:true}  state:ZDEVICE_STATE_ONLINE  storage_info:{pool_name:"/persist"  storage_type:STORAGE_TYPE_INFO_EXT4  storage_state:STORAGE_STATUS_ONLINE  disks:{disk_name:{name:"/dev/vda9"  serial:"unknown"}  status:STORAGE_STATUS_ONLINE  smart_status:"failed"}}  attestation_info:{state:ATTESTATION_STATE_NONCE_WAIT  error:{description:"[ATTEST] Error All attempts to connect to adam.evetest:443/api/v2/edgedevice/id/9a8c27a6-19ad-4cae-8952-4daf5cef4162/attest failed: interface eth0: no suitable IP address available, senderStatus SenderStatusNone"  timestamp:{seconds:1796079410  nanos:653542589}  severity:SEVERITY_ERROR}}  api_capability:API_CAPABILITY_DEFERRED_QUEUE_METRICS  optional_capabilities:{hw_inventory_support:true  cpu_placement:true}  device_name:"edge-dev"  enrolled_certs:{cert_enrollment_profile_name:"scep-test"  subject:{common_name:"edge-dev"  organization:"lf-edge"  country:"US"}  issuer:{common_name:"SCEP CA"  organization:"Example"  organizational_unit:"Lab"  country:"US"}  san_uri:"urn:Name:edge-dev"  issue_timestamp:{seconds:1796078696}  expiration_timestamp:{seconds:1827615296}  renew_period_percent:50  sha256_fingerprint:"c07a61a23bd39ea653ec14e18262720a2c7c2d1c6022e628dae8ab77c99a074e"  status:CERT_STATUS_AVAILABLE}  cpu_pools:{kind:CPU_POOL_KIND_HOUSEKEEPING  cpu_ids:0  cpu_ids:1  cpu_ids:2  cpu_ids:3  free_cpu_ids:3  total_threads:4  allocated_threads:3  free_threads:1  total_cores:4  free_whole_cores:1}  cpu_pools:{kind:CPU_POOL_KIND_DEDICATED}  cpu_pools:{kind:CPU_POOL_KIND_ISOLATED}
+```
+
+##### Claude's conclusion
+
+Host load is moderate (11% CPU, no significant swap pressure), so infra overload isn't a likely contributing factor here — consistent with this being a deterministic code-level bug rather than environment flakiness.
+
+**Likely root cause:** `TestPNACWithoutProxy` waits for the device to enroll a new 802.1X cert and drop the old one, which requires the device to be reachable post-auth. Live hostapd log on `br-bridge0` shows the device (`da:39:78:d0:19:f2`) completes a successful EAP-TLS handshake (`CTRL-EVENT-EAP-SUCCESS` → `AP-STA-CONNECTED`, port authorized), but then immediately sends an `EAPOL-Logoff`, gets unauthorized, and the subsequent re-authentication permanently stalls (`IEEE 802.1X: Scheduled disconnection ... after EAP-Failure`), after which the log goes quiet. Consistent with this, `evetest status` shows the device stuck in `EVE_DEVICE_STATE_SUSPECT`, reachable only on the pre-auth VLAN IP (`172.20.20.123`), with `pnac_status.state:SUPPLICANT_STATE_CONNECTING` and attestation failing with "no suitable IP address available" — the device never regains post-auth connectivity needed to report the new cert enrollment.
+
+This is a known, long-recurring issue: per `live-ledger.md`, this exact 802.1X re-auth-stall-after-EAP-Failure signature on `TestPNACWithoutProxy`/`TestPNACWithProxy` has been recorded repeatedly since at least 2026-11-09 (run #12), recurring on numerous nights since (2026-11-13, 2026-11-16, 2026-11-18, 2026-11-20, 2026-11-23, 2026-11-24, and others). Tonight's failure is simply another instance of that same unresolved bug in the SCEP/PNAC cert-rotation re-auth path, not a new regression. No PR diff was supplied for this investigation, so no relatedness verdict is given.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.001s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+**Likely root cause:** This is the same long-standing `TestVMAppPurgeDuringFailover` designated-node deadlock in `zedkube`. Live evidence matches exactly: `edge-dev1` (the app's designated node) is `EVE_DEVICE_STATE_SUSPECT`, deliberately taken offline by the test; `kubectl get vmirs,vmi,vm,pod -A` on `edge-dev2` returns zero VMIRS/VMI/VM cluster-wide (only infra pods in `cdi`/`kube-system`/`kubevirt`/`longhorn-system`), exactly matching the test's `found []`; and `edge-dev2`'s live `/run/zedkube/ENClusterAppStatus/208a989d-....json` shows `IsDNidNode:false, ScheduledOnThisNode:false, AppKubeStatus:2 (NotInCluster)` — no surviving node is the designated node, so none ever re-requests a VMIRS after the purge tears down the old one. Broker host is healthy (14% CPU, load 3.83/32, 0.6 GiB swap, 86% RAM assigned to VMs), ruling out infra contention. Per `live-ledger.md`, this is a known, recurring issue first seen 2026-10-29 (introduced by commit `98acf1411`), and this exact test/failure signature has recurred in the large majority of nightly runs since, including identically on 2026-11-29 and 2026-11-30 — tonight's occurrence is the same unresolved deadlock, not a new regression.
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNIPortConfigRace
+
+##### Failure
+
+```
+
+Told to stop trying after 0.021s.
+vlan-switch-ni: Network instance is in error state
+networkID:"44b5ba08-68aa-4f2a-9d18-225d2e8a4434"  networkVersion:"1"  instType:1  displayname:"vlan-switch-ni"  activated:true  CurrentUplinkIntf:"vlan100"  ports:"vlan100"  bridgeNum:1  bridgeName:"vlan100"  ipAssignments:{macAddress:"02:16:3e:00:00:02"  ipAddress:"10.53.100.181"}  vifs:{vifName:"nbu2x1"  macAddress:"02:16:3e:00:00:02"  appID:"106c5b8b-adbe-40f1-9a30-a6808ffd2941"}  networkErr:{description:"failed items: TCIngress/kvlan100 (failed to delete tc-ingress qdisc from interface vlan100: Error: Cannot find specified qdisc on specified device.\n (exit status 2))"  timestamp:{seconds:1796084257  nanos:529958367}  severity:SEVERITY_ERROR}  state:ZNETINST_STATE_ERROR  mtu:1500
+```
+
+##### Claude's conclusion
+
+Broker load is moderate, not a strong contributor here — the evidence points cleanly to a code-level timing race rather than infra contention.
+
+###### Root cause
+
+This is a genuine, live-reproduced race between NIM's interface rename and zedrouter's NI-reconciler item teardown, during Phase B of this test (vlan100 static→DHCP, which makes NIM recreate the `kvlan100`/`vlan100` bridge-rename pair). Live `zedrouter` logs show NIM doing `IfRename kvlan100 to vlan100` at `00:17:37.461` immediately followed by `IfRename vlan100 to kvlan100` at `00:17:37.507` (46ms apart), and right in between, at `00:17:37.522`, the NI reconciler's delete of `TCIngress/kvlan100` fails with `Cannot find specified qdisc on specified device` — the qdisc it expected under that ifname was transiently gone because of the rename dance, flipping `vlan-switch-ni` to `ERROR`. The reconciler recreated the `BridgePort`/`TCMirror`/qdisc items for `kvlan100` less than a second later (`00:17:38.032`) and the NI info report confirmed `ERROR -> ONLINE` by `00:17:47`, i.e. it self-healed within ~10s — but the test's `checkNINotInError` helper treats any observed `ERROR` state as an immediate hard failure (`Told to stop trying after 0.021s`) rather than tolerating a transient reconcile blip.
+
+This is exactly the class of bug `TestSwitchNIPortConfigRace` was written to catch (its own doc comment calls out "leave a stale tc-ingress qdisc behind after a rename... (Exclusivity flag on, cannot modify)"), just manifesting as a failed-delete rather than a stale-leftover variant of the same NIM-rename/zedrouter-TCIngress race. I found no prior ledger entry with this `tc-ingress qdisc`/`Cannot find specified qdisc` signature — this specific manifestation is new. `TestSwitchNIPortConfigRace` itself has failed twice before in the ledger, but from unrelated mechanisms (a host-iowait-induced zedagent deferred-queue stall, and a cascading SDN/device-agent outage from a separate qemu hang), so this is not a repeat of either. No PR diff was supplied for this investigation, so no relatedness assessment is given.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestEVEUpgradeKubevirtToKubevirt
+
+##### Failure
+
+```
+
+Timed out after 1200.001s.
+Expected to satisfy: K3s node is ready
+nodes:{name:"edge-dev"  conditions:{type:KUBE_NODE_CONDITION_TYPE_READY  set:true  last_transition_time:{seconds:1796085302}}  role_server:true  creation_timestamp:{seconds:1796085302}  api_server_sersion:"v1.34.2+k3s1"  internal_ip:"172.20.20.123"  schedulable:true  admission_status:NODE_ADMISSION_JOINING  node_id:"f1ff6645-5adc-4bc2-af6d-73758a1f1ac1"}  storage:{health:SERVICE_STATUS_FAILED  transition_time:{seconds:1796086058}}  cluster_id:"00000000-0000-0000-0000-000000000000"
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The paused device is in the middle of K3s/Longhorn/CDI bootstrap and simply hasn't finished settling within the test's 20‑minute timeout. `evetest eve kubectl get pods -A` shows the node itself `Ready` after 16–17m, but most `longhorn-system` CSI sidecars (`csi-attacher`, `csi-provisioner`, `csi-resizer`, `csi-snapshotter`, `longhorn-csi-plugin`) are still `ContainerCreating`, having only started pulling their images ~2.5 minutes before I looked (one image pull, `longhorn-engine:v1.9.1` at 158MB, took 1m26s — roughly 1.8MB/s). Since the test's `isK3sReady` check (`evetest/tests/upgrade/upgrade_test.go:182-195`) requires `Storage.Health == SERVICE_STATUS_HEALTHY`, and `PopulateKSI` (`pkg/pillar/kubeapi/longhorninfo.go:502-528`) derives that health from the `longhorn-system` DaemonSets' `NumberReady` (0 ready → `Failed`), the still-starting `longhorn-csi-plugin` DaemonSet with `NumberReady:0` directly produces the `SERVICE_STATUS_FAILED` seen in the failure output — this isn't a real storage fault, just the CSI plugin not up yet. `top`/`vmstat` on the device confirm why bring-up is so slow: 24-48% iowait and a 6.0 load average on a 4‑vCPU VM with only 174MB free RAM 24 minutes after boot — the VM is I/O-bound trying to bring up K3s+Longhorn+CDI+containerd pulls concurrently. The broker host itself is not overloaded (3% CPU, 70% RAM assigned, no painful swap), so this is contention inside the guest VM, not the broker.
+
+This is the same mechanism — not a new one. `live-ledger.md`'s latest entry (run #77, same date, but a different/earlier CI run: `46315237423` vs. this run's `46522537059`) already diagnosed `TestEVEUpgradeKubevirtToKubevirt` failing from exactly this "shared host storage/iowait contention stalling K3s/Longhorn/CDI bring-up past the fixed timeout" pattern, tracing it back to 2026-10-29 and recurring in runs #7, #8, #10, #14, #17, and again in #77. Here it manifests one step earlier in the test (the `isK3sReady`/storage-health gate rather than the app-RUNNING gate), but it's the identical underlying bottleneck — a known, long-recurring (over a month old) infrastructure-class flake for this test, not a new regression.
+#### TestThreeNodesUpgrade
+
+##### Failure
+
+```
+Timed out waiting for cluster nodes [edge-dev1 edge-dev2 edge-dev3] to become ready in cluster "test-cluster" (device "edge-dev1")
+```
+
+##### Claude's conclusion
+
+This confirms the pinned pre-upgrade image is `0.0.0-master-66475696` (installer), same as the ledger's known-issue image. The root cause here is deterministic (install-path bug), not primarily an infra/resource issue, though host is overcommitted (127% RAM assigned).
+
+###### Root cause
+
+All three devices independently bootstrapped standalone single-node k3s clusters instead of joining one another: `ps aux` on edge-dev1/2/3 each shows `/usr/bin/k3s init` + `k3s server` running without a `--server https://<leader>` join argument, and `evetest cluster info` confirms each node only ever reports itself (never the other two) under the shared `cluster_id:"10472a05-..."`, stuck permanently in `admission_status:NODE_ADMISSION_JOINING`. This exactly matches the "kube-init bootstraps each node standalone despite correct zedkube cluster config" bug in `live-ledger.md`, previously diagnosed against this identical pinned pre-upgrade image `0.0.0-master-66475696` (confirmed live via `evetest broker status`, which shows all three VMs still on `lfedge/eve:0.0.0-master-66475696-k-amd64 (installer)`) — first seen 2026-11-16 (run #20) and recurring 2026-11-17, 2026-11-18, 2026-11-21, 2026-11-26, and now again tonight with the same signature. This is unrelated to the earlier `TestEVEUpgradeKubevirtToKubevirt` failure already investigated in this run (a genuine Longhorn/CDI iowait-contention stall), since here all nodes come up cleanly but never attempt the join handshake at all — a deterministic install-path bug, not a timing/resource symptom. This is a known, long-recurring (6+ weeks) issue tied to the stale pinned base image, not a new regression.
+
 ## [2026-11-30 -- 0.0.0-master-09bb8d6b (run #77)](https://github.com/lf-edge/eve/actions/runs/46315237423)
 
 [Full report](https://lf-edge.github.io/eve/test/master/runs/77/)
