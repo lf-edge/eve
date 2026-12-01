@@ -216,6 +216,32 @@ image. No replica is placed on the tie-breaker either way: that is a setting
 on its Longhorn node, which an upgrade keeps. A failure to set them again is
 logged and does not fail the upgrade.
 
+#### KubeVirt
+
+KubeVirt supports upgrading from the latest patch of one minor version to the
+latest patch of the next. A device cannot know which patch is the latest, so
+kube-init allows patch upgrades within a minor version, and a minor version
+upgrade only for an exact pair of versions listed in
+`pkg/kube/update-component/kubevirt_upgrade.go`.
+
+This build ships KubeVirt v1.8.4 and upgrades to it from v1.7.3 as a
+validated pair. A node running any other v1.7 version is refused, and its
+pass fails with the reason in its error.
+
+kube-init upgrades KubeVirt by applying the virt-operator manifest of the new
+version. The KubeVirt CR sets no image tag, so the new operator rolls every
+KubeVirt component out to its own version. The upgrade is complete when the
+KubeVirt CR reports the new version as observed and its Available,
+Progressing and Degraded conditions are True, False and False. During the
+rollout Degraded is True with reason `UpdateInProgress`, which is expected.
+Every node pulls the new images, so the step can take up to about 60
+minutes: the upgrade waits up to 20 minutes for the new version to be
+observed, and the ready check then gets 40 minutes.
+
+Running VMs keep the virt-launcher of the old version until they restart.
+On an EVE update every node reboots, so each VM gets the new virt-launcher
+when its node does.
+
 ### Carrying app volumes from EVE-kvm
 
 Every volume except container volumes becomes a Longhorn PVC on `HV=k`. When

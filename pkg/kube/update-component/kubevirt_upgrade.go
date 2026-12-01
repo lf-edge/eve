@@ -19,7 +19,9 @@ type kubevirtUpgradeStep struct {
 // patch of the previous minor version, which a device cannot know. So
 // each pair needs its own validation, recorded in the commit that adds it.
 // Source and destination are exact versions, never ranges.
-var validatedKubevirtSteps = []kubevirtUpgradeStep{}
+var validatedKubevirtSteps = []kubevirtUpgradeStep{
+	{from: "v1.7.3", to: "v1.8.4"},
+}
 
 // kubevirtUpgradeAllowed decides whether KubeVirt may be upgraded from
 // sourceVer to destVer: a patch upgrade within the same minor version, or

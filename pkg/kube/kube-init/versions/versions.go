@@ -25,7 +25,7 @@ package versions
 // these consts are the only declaration kube-init reads.
 const (
 	K3s      = "v1.34.2+k3s1"
-	KubeVirt = "v1.7.3"
+	KubeVirt = "v1.8.4"
 	CDI      = "v1.66.1"
 	Longhorn = "v1.13.0"
 	Multus   = "v3.9.3"
