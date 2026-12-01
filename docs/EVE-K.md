@@ -387,7 +387,7 @@ Tie Breaker Config applies config for the following kubernetes components:
 2. Kubevirt
 3. Longhorn
 
-Each of the above components defines control plane components in kubernetes deployment or daemonset form.  In a cluster containing a tie breaker node all of those objects are patched with a nodeSelector to only schedule workloads onto non tie breaker nodes using the previously mentioned node labels.
+Each of the above components defines control plane components in kubernetes deployment or daemonset form.  In a cluster containing a tie breaker node all of those objects are patched with a nodeSelector to only schedule workloads onto non tie breaker nodes using the previously mentioned node labels. For KubeVirt and the CDI deployments that the CDI operator manages, the nodeSelector is set in the KubeVirt CR (`spec.workloads.nodePlacement`) and the CDI CR (`spec.infra`) instead, because their operators rewrite those objects. kube-init restores both before each component pass and on every health tick, so they persist across component upgrades.
 
 ### Volume replica scheduling
 

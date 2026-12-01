@@ -149,6 +149,12 @@ func CheckClusterComponents(ctx context.Context) error {
 		return fmt.Errorf("cluster not ready: %w", err)
 	}
 
+	// The pass can run before any RUNNING tick has set the tie-breaker
+	// nodeSelectors in the CRs that the upgraded operators deploy from.
+	if err := tiebreaker.WorkloadConfigReconcile(ctx); err != nil {
+		log.Printf("WARNING: tie-breaker workload config before the pass: %v", err)
+	}
+
 	for _, comp := range passComponents {
 		if err := ctx.Err(); err != nil {
 			return err
