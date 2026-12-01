@@ -1311,7 +1311,10 @@ type proxmoxNodeResource struct {
 }
 
 // HostStatus describes the Proxmox node the devices run on, all its VMs,
-// and the storages for device disks and image uploads.
+// and the storages for device disks and image uploads. The VM counts and the
+// memory of the running VMs are as of the last pass of pvestatd, so they can
+// be up to about a minute old: they are for display, not for capacity or
+// admission decisions.
 func (p *ProxmoxProvider) HostStatus(ctx context.Context) (*api.HostStatus, error) {
 	node := p.conf.Node
 	var ns proxmoxNodeStatus
@@ -1348,14 +1351,22 @@ func (p *ProxmoxProvider) HostStatus(ctx context.Context) (*api.HostStatus, erro
 		st.Description = "Proxmox VE " + version.Version
 	}
 
+	// /cluster/resources serves what pvestatd last collected, while
+	// /nodes/<node>/qemu reads /proc/<pid>/smaps_rollup of every running VM,
+	// which takes up to a few seconds per large VM.
 	var vms []struct {
+		Type   string `json:"type"`
+		Node   string `json:"node"`
 		Status string `json:"status"`
 		MaxMem uint64 `json:"maxmem"`
 	}
-	if err := p.client.Get(ctx, fmt.Sprintf("/nodes/%s/qemu", node), &vms); err != nil {
+	if err := p.client.Get(ctx, "/cluster/resources?type=vm", &vms); err != nil {
 		return nil, fmt.Errorf("failed to list VMs of node %s: %w", node, err)
 	}
 	for _, vm := range vms {
+		if vm.Type != "qemu" || vm.Node != node {
+			continue
+		}
 		st.Vms++
 		if vm.Status == "running" {
 			st.VmsRunning++

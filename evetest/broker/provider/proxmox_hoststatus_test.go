@@ -34,19 +34,23 @@ func (f *fakeHostAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			`"memory":{"available":20046630912,"free":18615631872,"total":67414343680,"used":47367712768},`+
 			`"swap":{"free":6409371648,"total":8589930496,"used":2180558848}}}`)
 	case "/api2/json/cluster/resources":
-		if r.URL.Query().Get("type") != "node" {
+		switch r.URL.Query().Get("type") {
+		case "node":
+			_, _ = io.WriteString(w, `{"data":[{"id":"node/other","node":"other","type":"node","cpu":0.9},`+
+				`{"id":"node/pve","node":"pve","type":"node","cpu":0.25}]}`)
+		case "vm":
+			// The VM on node "other" and the container must not be counted.
+			_, _ = io.WriteString(w, `{"data":[`+
+				`{"id":"qemu/100","vmid":100,"node":"pve","type":"qemu","status":"running","maxmem":8589934592},`+
+				`{"id":"qemu/105","vmid":105,"node":"pve","type":"qemu","status":"running","maxmem":17179869184},`+
+				`{"id":"qemu/107","vmid":107,"node":"pve","type":"qemu","status":"stopped","maxmem":17179869184},`+
+				`{"id":"qemu/200","vmid":200,"node":"other","type":"qemu","status":"running","maxmem":4294967296},`+
+				`{"id":"lxc/300","vmid":300,"node":"pve","type":"lxc","status":"running","maxmem":1073741824}]}`)
+		default:
 			http.NotFound(w, r)
-			return
 		}
-		_, _ = io.WriteString(w, `{"data":[{"id":"node/other","node":"other","type":"node","cpu":0.9},`+
-			`{"id":"node/pve","node":"pve","type":"node","cpu":0.25}]}`)
 	case "/api2/json/version":
 		_, _ = io.WriteString(w, `{"data":{"release":"9.1","repoid":"42db4a6cf33dac83","version":"9.1.1"}}`)
-	case "/api2/json/nodes/pve/qemu":
-		_, _ = io.WriteString(w, `{"data":[`+
-			`{"vmid":100,"name":"evetest-broker","status":"running","maxmem":8589934592},`+
-			`{"vmid":105,"name":"ev-eve-1a2b3c4d-edge-dev","status":"running","maxmem":17179869184},`+
-			`{"vmid":107,"name":"ev-eve-1a2b3c4d-edge-dev2","status":"stopped","maxmem":17179869184}]}`)
 	case "/api2/json/nodes/pve/storage/local-lvm/status":
 		_, _ = io.WriteString(w, `{"data":{"total":373553102848,"used":266903691984,"avail":106649410864}}`)
 	case "/api2/json/nodes/pve/storage/local/status":
