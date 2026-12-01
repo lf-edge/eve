@@ -42,7 +42,11 @@ $ echo $?
 Check if component is ready at its expected version, the one listed for it in
 --versions-file (rc 0 for success). During an upgrade this only passes once the
 component has fully converged on the new version. When it is not ready, the
-reason is printed on stderr.
+reason is printed on stderr. KubeVirt is ready when its CR reports the version
+as observed, the observed and target deployment IDs match, and the Available,
+Progressing and Degraded conditions are True, False and False. While the
+operator rolls out a new version, Degraded is True with reason
+`UpdateInProgress`.
 eg.
 `$ /usr/bin/update-component --versions-file /etc/expected_versions.yaml --component longhorn --check-comp-ready
 $ echo $?
