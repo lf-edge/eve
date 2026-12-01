@@ -256,6 +256,13 @@ func PciLongToIfname(log *base.LogObject, long string) (bool, string) {
 // This can handle aliases like Ifname.
 func IoBundleToPci(log *base.LogObject, ib *IoBundle) (string, error) { //nolint:gocyclo
 	var long string
+	// An "other" adapter can give a container a device node, named by its
+	// path in Ifname (e.g. /dev/video0). A path is not a network interface
+	// and has no PCI device to look up. An Ifname that is an interface name
+	// is still resolved below.
+	if ib.Type == IoOther && ib.PciLong == "" && strings.HasPrefix(ib.Ifname, "/") {
+		return "", nil
+	}
 	if ib.PciLong != "" {
 		long = ib.PciLong
 		// Check if model matches
