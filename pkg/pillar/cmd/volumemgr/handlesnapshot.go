@@ -15,6 +15,7 @@ import (
 	"github.com/lf-edge/eve/pkg/pillar/worker"
 	uuid "github.com/satori/go.uuid"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -100,12 +101,16 @@ var (
 	}
 	saveVolumesSnapshotStatus   = serializeVolumesSnapshotStatus
 	loadVolumesSnapshotStatus   = deserializeVolumesSnapshotStatus
+	snapshotRecordDir           = types.GetSnapshotDir
 	removeVolumesSnapshotStatus = func(snapshotID string) error {
-		err := os.Remove(types.GetVolumesSnapshotStatusFile(snapshotID))
-		if os.IsNotExist(err) {
-			return nil
+		dir := snapshotRecordDir(snapshotID)
+		for _, name := range []string{types.SnapshotVolumesSnapshotStatusFilename,
+			types.SnapshotVolumesSnapshotCreatingFilename} {
+			if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
 		}
-		return err
+		return nil
 	}
 	listSnapshotRecords = func() []string {
 		var snapshotIDs []string
@@ -187,7 +192,7 @@ func snapshotError(status *types.VolumesSnapshotStatus, format string, args ...i
 
 func serializeVolumesSnapshotStatus(snapshotID string, status *types.VolumesSnapshotStatus) error {
 	// check if the snapshot directory exists
-	snapshotDir := types.GetSnapshotDir(snapshotID)
+	snapshotDir := snapshotRecordDir(snapshotID)
 	if _, err := os.Stat(snapshotDir); os.IsNotExist(err) {
 		// Create the directory
 		err = os.MkdirAll(snapshotDir, 0755)
@@ -202,23 +207,35 @@ func serializeVolumesSnapshotStatus(snapshotID string, status *types.VolumesSnap
 		log.Errorf("serializeVolumesSnapshotStatus: failed to marshal snapshot status for %s, %s", snapshotID, err.Error())
 		return err
 	}
-	// Get the filename for the snapshot status
-	volumesSnapshotStatusFile := types.GetVolumesSnapshotStatusFile(snapshotID)
-	// Write the status to the file
-	err = fileutils.WriteRename(volumesSnapshotStatusFile, statusAsBytes)
+	// A version that keeps no state takes the status file for a snapshot
+	// that exists, so one that is not created has its record elsewhere.
+	name, unused := types.SnapshotVolumesSnapshotStatusFilename, types.SnapshotVolumesSnapshotCreatingFilename
+	if status.State == types.VolumesSnapshotStateCreating {
+		name, unused = unused, name
+	}
+	err = fileutils.WriteRename(filepath.Join(snapshotDir, name), statusAsBytes)
 	if err != nil {
 		log.Errorf("serializeVolumesSnapshotStatus: failed to write snapshot status for %s, %s", snapshotID, err.Error())
 		return err
+	}
+	// Only now that the record is written: zedmanager has to find one of
+	// the two files at any time, see its loadVolumesSnapshot.
+	if err := os.Remove(filepath.Join(snapshotDir, unused)); err != nil && !os.IsNotExist(err) {
+		log.Warnf("serializeVolumesSnapshotStatus: %s of snapshot %s stays: %s", unused, snapshotID, err)
 	}
 	return nil
 }
 
 func deserializeVolumesSnapshotStatus(snapshotID string) (*types.VolumesSnapshotStatus, error) {
-	// Get the filename for the snapshot status
-	volumesSnapshotStatusFilename := types.GetVolumesSnapshotStatusFile(snapshotID)
+	snapshotDir := snapshotRecordDir(snapshotID)
+	created := filepath.Join(snapshotDir, types.SnapshotVolumesSnapshotStatusFilename)
+	creating := filepath.Join(snapshotDir, types.SnapshotVolumesSnapshotCreatingFilename)
 
 	volumesSnapshotStatus := new(types.VolumesSnapshotStatus)
-	err := utils.DeserializeToStruct(volumesSnapshotStatusFilename, volumesSnapshotStatus)
+	err := utils.DeserializeToStruct(created, volumesSnapshotStatus)
+	if errors.Is(err, os.ErrNotExist) {
+		err = utils.DeserializeToStruct(creating, volumesSnapshotStatus)
+	}
 	if err != nil {
 		log.Errorf("deserializeVolumesSnapshotStatus: failed to deserialize snapshot status for %s, %s", snapshotID, err.Error())
 		return nil, fmt.Errorf("failed to deserialize snapshot status for %s, %s", snapshotID, err.Error())

@@ -4,8 +4,10 @@
 package zedmanager
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"time"
 
@@ -33,7 +35,22 @@ var (
 	saveSnapshotRecord  = serializeSnapshotInstanceStatus
 	loadVolumesSnapshot = func(snapshotID string) (*types.VolumesSnapshotStatus, error) {
 		var st types.VolumesSnapshotStatus
-		err := utils.DeserializeToStruct(types.GetVolumesSnapshotStatusFile(snapshotID), &st)
+		dir := types.GetSnapshotDir(snapshotID)
+		created := filepath.Join(dir, types.SnapshotVolumesSnapshotStatusFilename)
+		creating := filepath.Join(dir, types.SnapshotVolumesSnapshotCreatingFilename)
+		err := utils.DeserializeToStruct(created, &st)
+		if errors.Is(err, os.ErrNotExist) {
+			err = utils.DeserializeToStruct(creating, &st)
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			// Volumemgr can move the record while it is read. When a
+			// snapshot gets created, it writes the first file and then
+			// removes the second. So one of them is always there, but both
+			// can be missed: the first is looked for before it is written,
+			// and the second after it is removed. The first is there by
+			// then, and it stays.
+			err = utils.DeserializeToStruct(created, &st)
+		}
 		return &st, err
 	}
 	listSnapshotRecords = func() []string {
