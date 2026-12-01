@@ -437,9 +437,9 @@ func (r *Runner) StepApplyRegistration(_ context.Context) error {
 //     single node uninstalls K3sBase-conversion components on its
 //     own.
 //  3. Mark ConvertToSingleNode so the next boot triggers
-//     RestoreVarLib. THIS marker is load-bearing — without it the
-//     restored /var/lib stays in cluster-mode state and the single
-//     node will keep behaving as if it were a cluster member.
+//     ResetVarLib. THIS marker is load-bearing — without it
+//     /var/lib stays in cluster-mode state and the single node
+//     will keep behaving as if it were a cluster member.
 //     A failure here aborts before the reboot.
 //  4. Reboot.
 //
@@ -459,7 +459,7 @@ func RunClusterToSingle() error {
 	}
 	if err := state.Mark(state.ConvertToSingleNode); err != nil {
 		// Load-bearing marker: without it the post-reboot
-		// RestoreVarLib never runs and the cluster→single
+		// ResetVarLib never runs and the cluster→single
 		// transition silently fails. Abort before reboot.
 		return fmt.Errorf("mark convert-to-single-node: %w", err)
 	}
