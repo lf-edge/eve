@@ -114,8 +114,12 @@ chmod +x evetest-broker-proxmox-installer.sh
 
 The installer (idempotent) installs the hookscript and cloud-init snippet, pre-provisions
 the `evetest` SDN zone + `evu` uplink VNet/subnet (DHCP + SNAT), and creates & starts the
-broker VM. Rerunning it reuses the existing `evetest-broker` VM by name instead of creating
-a new one, and if a run fails partway through creating a brand-new VM, that VM is
+broker VM. Rerunning it reuses the existing broker VM by name (`evetest-broker`, or the name
+given with `--broker-vm-name`; pass the same name on every run and with `--destroy`) instead
+of creating a new one, and refuses to create a second broker VM on the host. It reuses (or,
+with `--destroy`, destroys) a VM of that name only if it is tagged `evetest-broker`, so a name
+that clashes with an unrelated VM fails instead of taking that VM over. If a run fails
+partway through creating a brand-new VM, that VM is
 automatically destroyed again so failed/interrupted runs don't leave stray VMs behind. Run
 with `--help` to see all flags; common overrides:
 
@@ -233,7 +237,7 @@ installer's output. If you need to look it up again later (e.g. after a host reb
 ```sh
 # On the proxmox host (once the guest agent is up):
 apt-get install -y jq
-VMID=$(qm list | awk '$2=="evetest-broker" {print $1}')
+VMID=$(qm list | awk '$2=="evetest-broker" {print $1}')   # or your --broker-vm-name
 qm guest cmd "$VMID" network-get-interfaces | jq '.[] | select(.name=="eth0") | ."ip-addresses"' # LAN-facing NIC IPs
 
 # On the test runner:
@@ -282,7 +286,7 @@ with `--gh-label evetest-runner,evetest-runner-light` and a weak host's with
 full-size ones, consider registering the full-size runners with
 `--gh-label evetest-runner` only, so they are kept for heavy suites and never take
 light work. The runner process picks up `EVETEST_BROKER_ADDRESS` (defaulting to the
-LAN IP of the `evetest-broker` VM installed above, if one is found
+LAN IP of the broker VM installed above, found by its `evetest-broker` tag, if one is
 running on this host), `EVETEST_COLLECT_ARTIFACTS=/home/<gh-username>/artifacts`,
 `EVETEST_SUITE_MAX_FAILURES=-1` and `EVETEST_LOG_LEVEL=debug`. Run with `--help` to
 see all flags, including VM shape (`--vm-memory`, `--vm-disk`, `--vm-cores`,

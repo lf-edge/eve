@@ -30,7 +30,10 @@ set -eu
 
 # ----- defaults -------------------------------------------------------------
 DESTROY=false
+# The broker VM is found by this name on reruns and --destroy, and by its tag
+# BROKER_TAG by gh-runner-installer.sh.
 VM_NAME="evetest-broker"
+BROKER_TAG="evetest-broker"
 DEFAULT_UPLINK_SUBNET="192.168.170.0/24"
 API_URL=""
 NODE=""
@@ -129,6 +132,12 @@ Broker -> Proxmox API (written into the broker VM's /etc/evetest/broker.env):
                               rule). Pass explicitly to force it on. Empty to skip IPv6.
 
 Broker VM shape:
+  --broker-vm-name NAME         Name of the broker VM. Pass the same name when
+                                rerunning the installer and with --destroy. Must not
+                                start with "ev-", which marks the test VMs. An
+                                existing VM of that name is reused (or destroyed)
+                                only if it is tagged evetest-broker.
+                                Default: evetest-broker
   --lan-bridge NAME             External LAN bridge for the broker VM net0. Default: vmbr0
   --broker-lan-mac MAC          Pin net0's MAC address (e.g. combined with a static
                                 DHCP reservation, keeps the broker's LAN IP stable
@@ -233,6 +242,7 @@ while [ $# -gt 0 ]; do
         --no-auto-upgrade)             AUTO_UPGRADE=false; shift ;;
         --auto-upgrade-repo)           AUTO_UPGRADE_REPO="$2"; shift 2 ;;
         --auto-upgrade-branch)         AUTO_UPGRADE_BRANCH="$2"; shift 2 ;;
+        --broker-vm-name)              VM_NAME="$2"; shift 2 ;;
         --destroy)                     DESTROY=true; shift ;;
         -h|--help)                     usage; exit 0 ;;
         *) echo "error: unknown flag: $1" >&2; usage >&2; exit 2 ;;
@@ -253,6 +263,11 @@ read_password() {   # $1 = prompt
 }
 
 [ "$(id -u)" -eq 0 ] || die "must run as root on the Proxmox host"
+# The broker and --destroy treat every "ev-*" VM as a test VM to remove.
+case "$VM_NAME" in
+    "") die "--broker-vm-name must not be empty" ;;
+    ev-*) die "--broker-vm-name must not start with \"ev-\", which marks the test VMs" ;;
+esac
 if [ -n "$DOCKER_USERNAME" ] || [ -n "$DOCKER_PASSWORD" ]; then
     [ -n "$DOCKER_USERNAME" ] && [ -n "$DOCKER_PASSWORD" ] \
         || die "--docker-username and --docker-password must be used together"
@@ -274,15 +289,59 @@ delete_vnet() {   # $1 = vnet
     pvesh delete "/cluster/sdn/vnets/$1" >/dev/null 2>&1 || true
 }
 
+# is_broker_vm succeeds if VM $1 is tagged $BROKER_TAG, reading only its
+# current config, not its snapshots.
+is_broker_vm() {   # $1 = vmid
+    awk -v tag="$BROKER_TAG" '
+        /^\[/ { exit }
+        /^tags:/ { sub(/^tags:[ \t]*/, ""); n = split($0, t, /[;, ]/)
+                   for (i = 1; i <= n; i++) if (t[i] == tag) found = 1 }
+        END { exit !found }' "/etc/pve/qemu-server/$1.conf" 2>/dev/null
+}
+
+# broker_vmids prints the VMIDs of this node's VMs tagged $BROKER_TAG.
+broker_vmids() {
+    for conf in /etc/pve/qemu-server/*.conf; do
+        [ -e "$conf" ] || continue
+        conf_vmid="$(basename "$conf" .conf)"
+        if is_broker_vm "$conf_vmid"; then echo "$conf_vmid"; fi
+    done
+}
+
+vm_name() {   # $1 = vmid
+    awk '/^\[/ { exit } /^name:/ { print $2; exit }' "/etc/pve/qemu-server/$1.conf"
+}
+
+# named_vmid prints the VMID of the VM named $VM_NAME, if there is one.
+named_vmid() {
+    qm list 2>/dev/null | awk -v n="$VM_NAME" '$2==n {print $1; exit}'
+}
+
+# refuse_untagged dies if VM $1, named $VM_NAME, is not a broker VM: the name
+# is the operator's choice and may clash with an unrelated VM, which must be
+# neither taken over nor destroyed.
+refuse_untagged() {   # $1 = vmid
+    is_broker_vm "$1" && return 0
+    die "VM $1 is named $VM_NAME but is not tagged $BROKER_TAG, so it is not an" \
+        "evetest broker VM; pick another --broker-vm-name. If it is a broker VM" \
+        "installed before brokers were tagged, tag it first:" \
+        "qm set $1 --tags $BROKER_TAG"
+}
+
 # destroy_all tears down the broker VM, the evetest SDN objects, and the snippets.
 destroy_all() {
-    vmid="$(qm list 2>/dev/null | awk -v n="$VM_NAME" '$2==n {print $1; exit}')"
+    vmid="$(named_vmid)"
+    [ -z "$vmid" ] || refuse_untagged "$vmid"
     if [ -n "$vmid" ]; then
         qm stop "$vmid" >/dev/null 2>&1 || true
         qm destroy "$vmid" --purge --destroy-unreferenced-disks 1 >/dev/null 2>&1 || true
         echo "Destroyed broker VM $vmid ($VM_NAME)"
     else
         echo "No broker VM named $VM_NAME found"
+        for other in $(broker_vmids); do
+            echo "warning: VM $other ($(vm_name "$other")) is a broker VM; pass" \
+                "--broker-vm-name $(vm_name "$other") to destroy it" >&2
+        done
     fi
     # Destroy any per-test EVE/SDN device VMs left behind by an interrupted or
     # crashed broker (named "ev-*", see provider/common.go's namePrefix) --
@@ -322,6 +381,17 @@ if [ "$DESTROY" = "true" ]; then
     destroy_all
     exit 0
 fi
+
+# Reuse the VM named $VM_NAME only if it is the broker VM. A second broker VM
+# would take the same uplink address (and LAN MAC, if pinned) as the first.
+EXISTING_VMID="$(named_vmid)"
+[ -z "$EXISTING_VMID" ] || refuse_untagged "$EXISTING_VMID"
+for other in $(broker_vmids); do
+    [ "$other" != "$EXISTING_VMID" ] || continue
+    die "VM $other ($(vm_name "$other")) is already the evetest broker of this host;" \
+        "pass --broker-vm-name $(vm_name "$other") to update it, or remove it first" \
+        "with --destroy --broker-vm-name $(vm_name "$other")"
+done
 
 need pvesm   # only needed for the install path (enabling snippets content)
 need dnsmasq # PVE SDN's DHCP backend for the uplink VNet; not installed by default
@@ -533,7 +603,7 @@ if [ ! -f "$IMG" ]; then
     wget -q -O "$IMG" "$BROKER_VM_IMAGE_URL"
 fi
 
-VMID="$(qm list 2>/dev/null | awk -v n="$VM_NAME" '$2==n {print $1; exit}')"
+VMID="$EXISTING_VMID"
 if [ -n "$VMID" ]; then
     echo "Reusing existing broker VM ${VMID} (${VM_NAME}) ..."
 else
@@ -568,7 +638,7 @@ qm set "$VMID" \
 qm set "$VMID" --cicustom "user=${CLOUDINIT_VOLID}"
 # The OOM hookscript sets the broker VM's OOM-killer priority (tag evetest-broker:
 # the best protected of all evetest VMs) each time it starts.
-qm set "$VMID" --tags evetest-broker --hookscript "${OOM_HOOK_VOLID}"
+qm set "$VMID" --tags "$BROKER_TAG" --hookscript "${OOM_HOOK_VOLID}"
 [ "$(qm status "$VMID" | awk '{print $2}')" = "running" ] || qm start "$VMID"
 trap - EXIT
 
