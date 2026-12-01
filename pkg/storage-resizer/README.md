@@ -85,9 +85,11 @@ All of these write under `/config`, which **must be the CONFIG partition mounted
 read-write by the caller**, not the runtime `/config` (a read-only tmpfs RAM copy
 whose writes are lost on reboot — see the note below).
 
-`backup` (online, before the shrink reboot) copies the connectivity-, ssh-, and
-device-identity-critical files to `<config-partition>/backup-persist/` and writes
-the `<config-partition>/repartition-inprogress` flag file (the target size) **last**.
+`backup` (online, before the shrink reboot) first removes the
+`<config-partition>/repartition-inprogress` flag file and the
+`<config-partition>/backup-persist/` dir left by any earlier attempt, then copies
+the connectivity-, ssh-, and device-identity-critical files to `backup-persist/`
+and writes the flag file (the target size) **last**.
 With `--grow-only` it writes **only** the flag, with the literal value `grow-only`
 and no backup: the grow path is non-destructive, so there is no `/persist` to
 protect; storage-init reads that value, skips the shrink, and runs only the grow.
@@ -130,11 +132,13 @@ Backed-up set:
 certs/keys in `/persist/certs/` (`certs/ecdh.*.pem` to decrypt
 controller-supplied credentials, and `certs/attest.*.pem` + `certs/ek.*.pem`,
 the attestation/endorsement identity the device needs to re-attest and recover
-its vault key from the controller), `status/nim/DevicePortConfigList`,
-`status/zedclient/OnboardingStatus*` (the saved device UUID, so `cmd/client` can
-take its already-onboarded shortcut with no controller reachable),
-`status/vaultmgr/VaultConfig`, and the vault's wrapped keys in
-`.fscrypt/policies` and `.fscrypt/protectors`. The `/persist/certs/` keys cannot be re-derived
+its vault key from the controller), the persistent pubsub topics
+`status/nim/DevicePortConfigList`, `status/zedclient/OnboardingStatus` (the
+saved device UUID, so `cmd/client` can take its already-onboarded shortcut with
+no controller reachable) and `status/vaultmgr/VaultConfig`, and the vault's
+wrapped keys in `.fscrypt/policies` and `.fscrypt/protectors`. Each pubsub key
+is backed up as `<key>.json` plus the `<key>.json.bak` pubsub keeps for
+recovery; the writer's `tmpNNN` files in the same directory are skipped. The `/persist/certs/` keys cannot be re-derived
 once the filesystem is wiped — only the controller-trust anchor in `/config`
 survives the shrink on its own — so losing them would cost the device its
 attestation identity, hence the backup.

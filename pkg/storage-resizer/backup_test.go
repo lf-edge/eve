@@ -137,6 +137,70 @@ func TestBackupSelectsTheRightFiles(t *testing.T) {
 	}
 }
 
+// A pubsub writer's tmpNNN file sits next to <key>.json while it is written, then
+// is renamed away. The backup takes <key>.json and <key>.json.bak only, so a temp
+// file is never copied, and one that vanishes mid-backup (a dangling symlink
+// stands in for it) cannot fail the backup and leave the shrink unarmed.
+func TestBackupTakesPubsubFilesNotTempFiles(t *testing.T) {
+	persist := t.TempDir()
+	backup := filepath.Join(t.TempDir(), "backup-persist")
+	writePersist(t, persist, persistFixture)
+	dirs := []string{
+		"status/nim/DevicePortConfigList",
+		"status/zedclient/OnboardingStatus",
+		"status/vaultmgr/VaultConfig",
+	}
+	extra := map[string]string{"status/zedclient/OnboardingStatus/global.json": `{"DeviceUUID":"x"}`}
+	var temps, baks []string
+	for _, d := range dirs {
+		extra[d+"/global.json.bak"] = `{"bak":true}`
+		extra[d+"/tmp1234567890"] = `{"half-writ`
+		baks = append(baks, d+"/global.json.bak")
+		temps = append(temps, d+"/tmp1234567890", d+"/tmp2754452382")
+	}
+	writePersist(t, persist, extra)
+	for _, d := range dirs {
+		if err := os.Symlink(filepath.Join(persist, "no-such-file"),
+			filepath.Join(persist, d, "tmp2754452382")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	n, err := backupPersistFiles(persist, backup, defaultBackupPatterns)
+	if err != nil {
+		t.Fatalf("backup: %v", err)
+	}
+	if want := len(backedUpRels) + 1 + len(baks); n != want {
+		t.Errorf("backed up %d files, want %d", n, want)
+	}
+	for _, rel := range baks {
+		if _, err := os.Stat(filepath.Join(backup, rel)); err != nil {
+			t.Errorf("missing from backup: %s (%v)", rel, err)
+		}
+	}
+	for _, rel := range temps {
+		if _, err := os.Lstat(filepath.Join(backup, rel)); err == nil {
+			t.Errorf("%s should not be in the backup", rel)
+		}
+	}
+}
+
+// A file under a backed-up directory going missing mid-copy is a real loss: the
+// backup must fail rather than arm a shrink with an incomplete copy.
+func TestBackupFailsWhenFileVanishes(t *testing.T) {
+	persist := t.TempDir()
+	backup := filepath.Join(t.TempDir(), "backup-persist")
+	writePersist(t, persist, persistFixture)
+	if err := os.Symlink(filepath.Join(persist, "no-such-file"),
+		filepath.Join(persist, ".fscrypt/policies/fedcba9876543210fedcba9876543210")); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := backupPersistFiles(persist, backup, defaultBackupPatterns); err == nil {
+		t.Fatal("expected the backup to fail when a listed file cannot be read")
+	}
+}
+
 func TestRestoreIntoWipedPersist(t *testing.T) {
 	persist := t.TempDir()
 	backup := filepath.Join(t.TempDir(), "backup-persist")
@@ -694,6 +758,50 @@ func TestCmdBackupThenRestoreVerifiesAndCleansUp(t *testing.T) {
 	}
 	if _, err := os.Stat(flagFile); !os.IsNotExist(err) {
 		t.Error("--cleanup must remove the flag file")
+	}
+}
+
+// A retry in the same boot must not carry over copies from an earlier attempt:
+// a file deleted from /persist since then would otherwise be restored.
+func TestCmdBackupDropsEarlierAttempt(t *testing.T) {
+	persist := t.TempDir()
+	backup := filepath.Join(t.TempDir(), "backup-persist")
+	flagFile := filepath.Join(t.TempDir(), "repartition-inprogress")
+	writePersist(t, persist, persistFixture)
+	stale := "status/nim/DevicePortConfigList/old.json"
+	mustWrite(t, filepath.Join(backup, stale), "{}")
+
+	if rc := cmdBackup([]string{"--persist", persist, "--backup-dir", backup,
+		"--flag-file", flagFile, "--target", "40G"}); rc != 0 {
+		t.Fatalf("cmdBackup rc=%d", rc)
+	}
+	if _, err := os.Stat(filepath.Join(backup, stale)); !os.IsNotExist(err) {
+		t.Errorf("%s from an earlier attempt must not be in the backup", stale)
+	}
+}
+
+// A failed retry must leave the shrink disarmed, even when an earlier attempt
+// in the same boot had armed it.
+func TestCmdBackupFailedRetryDisarms(t *testing.T) {
+	persist := t.TempDir()
+	backup := filepath.Join(t.TempDir(), "backup-persist")
+	flagFile := filepath.Join(t.TempDir(), "repartition-inprogress")
+	writePersist(t, persist, persistFixture)
+	args := []string{"--persist", persist, "--backup-dir", backup,
+		"--flag-file", flagFile, "--target", "40G"}
+	if rc := cmdBackup(args); rc != 0 {
+		t.Fatalf("first cmdBackup rc=%d", rc)
+	}
+	if err := os.Symlink(filepath.Join(persist, "no-such-file"),
+		filepath.Join(persist, ".fscrypt/policies/fedcba9876543210fedcba9876543210")); err != nil {
+		t.Fatal(err)
+	}
+
+	if rc := cmdBackup(args); rc == 0 {
+		t.Fatal("expected the retry to fail on an unreadable file")
+	}
+	if _, err := os.Stat(flagFile); !os.IsNotExist(err) {
+		t.Error("a failed retry must leave no flag file")
 	}
 }
 

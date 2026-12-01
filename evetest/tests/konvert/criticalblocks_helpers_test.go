@@ -165,14 +165,11 @@ cap_one() {
 }
 for pat in checkpoint/lastconfig* checkpoint/controllercerts* \
            certs/ecdh.*.pem certs/attest.*.pem certs/ek.*.pem \
-           status/nim/DevicePortConfigList status/zedclient/OnboardingStatus* \
-           status/vaultmgr/VaultConfig .fscrypt/policies .fscrypt/protectors; do
-  [ -e "$pat" ] || continue
-  if [ -f "$pat" ]; then
-    cap_one "$pat"
-  elif [ -d "$pat" ]; then
-    find "$pat" -type f 2>/dev/null | while IFS= read -r ff; do cap_one "$ff"; done
-  fi
+           status/nim/DevicePortConfigList/*.json status/nim/DevicePortConfigList/*.json.bak \
+           status/zedclient/OnboardingStatus/*.json status/zedclient/OnboardingStatus/*.json.bak \
+           status/vaultmgr/VaultConfig/*.json status/vaultmgr/VaultConfig/*.json.bak \
+           .fscrypt/policies/* .fscrypt/protectors/*; do
+  if [ -f "$pat" ]; then cap_one "$pat"; fi
 done
 echo "CRITBLK-SUMMARY label=$LABEL src=${SRC:-?} tot4k=${tot4k:-0} dfb4k=${dfb4k:-0} dev=${PDEV:-?} ff=$HAVEFF"`
 
@@ -354,11 +351,11 @@ cd /persist || exit 0
 targets=""
 for pat in checkpoint/lastconfig* checkpoint/controllercerts* \
            certs/ecdh.*.pem certs/attest.*.pem certs/ek.*.pem \
-           status/nim/DevicePortConfigList status/zedclient/OnboardingStatus* \
-           status/vaultmgr/VaultConfig .fscrypt/policies .fscrypt/protectors; do
-  [ -e "$pat" ] || continue
-  if [ -f "$pat" ]; then targets="$targets $pat"
-  elif [ -d "$pat" ]; then targets="$targets $(find "$pat" -type f 2>/dev/null)"; fi
+           status/nim/DevicePortConfigList/*.json status/nim/DevicePortConfigList/*.json.bak \
+           status/zedclient/OnboardingStatus/*.json status/zedclient/OnboardingStatus/*.json.bak \
+           status/vaultmgr/VaultConfig/*.json status/vaultmgr/VaultConfig/*.json.bak \
+           .fscrypt/policies/* .fscrypt/protectors/*; do
+  if [ -f "$pat" ]; then targets="$targets $pat"; fi
 done
 total=0; already=0; pending=""
 for ff in $targets; do
