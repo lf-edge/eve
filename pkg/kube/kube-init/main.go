@@ -761,7 +761,7 @@ func (d *daemon) run(ctx context.Context) {
 	// the cluster's etcd, not the cluster itself: it has no Kubernetes
 	// Node object, never transitions between single and cluster mode,
 	// and must never run the cluster-mode runner, which converts a node
-	// by restoring /var/lib and rebooting.
+	// by resetting /var/lib and rebooting.
 	if !role.IsWitness() {
 		// A join left in flight by the previous boot has to be picked
 		// back up here: if it stays stuck the FSM never reaches
@@ -1934,35 +1934,25 @@ func (d *daemon) workInit(workCtx context.Context) error {
 		return fmt.Errorf("check convert-to-single-node marker: %w", err)
 	}
 	if pendingConvert {
-		log.Printf("convert-to-single-node flag found — restoring /var/lib backup")
-		// RestoreVarLib failure must abort: proceeding with the
-		// cluster-mode /var/lib still on disk would start k3s
-		// against mismatched certs/node-name and crash-loop in
-		// BACKOFF with no breadcrumb pointing at the restore.
-		if err := state.RestoreVarLib(); err != nil {
-			return fmt.Errorf("convert-to-single: restore /var/lib (cannot proceed with mixed state): %w", err)
+		log.Printf("convert-to-single-node flag found — resetting /var/lib for a first boot")
+		// The node comes back the way a new device starts: first
+		// boot installs this build's components. A failed reset must
+		// abort, since k3s started on what is left would mix the
+		// cluster's state into the single node.
+		if err := state.ResetVarLib(); err != nil {
+			return fmt.Errorf("convert-to-single: reset /var/lib: %w", err)
 		}
-		// Replicas written while this node was a cluster member are
-		// unreferenced by the /var/lib we just restored. Non-fatal:
-		// leaving them wastes persist space but does not stop the
-		// node from coming up single.
+		// Replicas written while this node was a cluster member belong
+		// to no volume now. Non-fatal: leaving them wastes persist
+		// space but does not stop the node from coming up single.
 		if err := state.WipeOrphanedReplicas(); err != nil {
 			log.Printf("WARNING: convert-to-single: wipe orphaned replicas: %v", err)
 		}
-		// Unmark failure must abort too: if the marker persists,
-		// the next boot will again try to restore, this time over
-		// the freshly-written single-node state — a self-
-		// amplifying loop the marker pattern is meant to prevent.
+		// Unmark failure must abort too: if the marker persists, the
+		// next boot resets /var/lib again, this time over the
+		// single node's own first-boot state.
 		if err := state.Unmark(state.ConvertToSingleNode); err != nil {
-			return fmt.Errorf("convert-to-single: unmark would cause restore loop on next boot: %w", err)
-		}
-		// MarkInitialized failure is recoverable: the worst case
-		// is the daemon redoes first-boot deploy, which is
-		// idempotent.
-		if err := state.MarkInitialized(); err != nil {
-			log.Printf("WARNING: mark initialized after restore: %v (first-boot deploy will re-run)", err)
-		} else {
-			publishInitialized()
+			return fmt.Errorf("convert-to-single: unmark would reset /var/lib again on next boot: %w", err)
 		}
 	}
 
