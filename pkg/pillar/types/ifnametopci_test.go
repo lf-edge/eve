@@ -89,3 +89,41 @@ func TestPCILongToShort(t *testing.T) {
 		assert.Equal(t, "", PCILongToShort(""))
 	})
 }
+
+// TestIoBundleToPciOtherDevicePath covers an "other" adapter that gives a
+// container a device node (docs/HARDWARE-MODEL.md): its Ifname is a path,
+// not a network interface, so it must not be reported as a missing device.
+// An "other" adapter named by an interface, or with a PCI address, is still
+// resolved to its PCI device as before.
+func TestIoBundleToPciOtherDevicePath(t *testing.T) {
+	tmp := t.TempDir()
+	origBase, origPci := basePath, pciPath
+	basePath = filepath.Join(tmp, "net")
+	pciPath = filepath.Join(tmp, "pci")
+	defer func() { basePath, pciPath = origBase, origPci }()
+	log := base.NewSourceLogObject(logrus.StandardLogger(), t.Name(), 0)
+
+	const pci = "0000:00:0a.0"
+	// eth7 is backed by a PCI device; nothing exists for eth8
+	require.NoError(t, os.MkdirAll(filepath.Join(pciPath, pci), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(basePath, "eth7"), 0o755))
+	require.NoError(t, os.Symlink(filepath.Join("..", "..", "pci", pci),
+		filepath.Join(basePath, "eth7", "device")))
+
+	// a device path: not PCI, not missing
+	long, err := IoBundleToPci(log, &IoBundle{Type: IoOther, Ifname: "/dev/video0"})
+	assert.NoError(t, err)
+	assert.Empty(t, long)
+
+	// an interface name: resolved to its PCI device, or missing
+	long, err = IoBundleToPci(log, &IoBundle{Type: IoOther, Ifname: "eth7"})
+	assert.NoError(t, err)
+	assert.Equal(t, pci, long)
+	_, err = IoBundleToPci(log, &IoBundle{Type: IoOther, Ifname: "eth8"})
+	assert.Error(t, err, "a missing interface must still be reported")
+
+	// a PCI address: looked up by it, also with a device path
+	_, err = IoBundleToPci(log, &IoBundle{Type: IoOther, Ifname: "/dev/video0",
+		PciLong: "0000:00:0b.0"})
+	assert.Error(t, err, "a missing PCI device must still be reported")
+}
