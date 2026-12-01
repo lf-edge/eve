@@ -10,10 +10,10 @@
 //   - Kubernetes nodes: label the tie-breaker, cordon it, set the
 //     opposite label on the two worker nodes.
 //   - KubeVirt: scale virt-operator + KubeVirt CR to 2 replicas;
-//     patch every kubevirt-namespace DaemonSet with a nodeSelector
-//     keeping pods off the tie-breaker.
-//   - CDI: same nodeSelector patch on every cdi-namespace
-//     Deployment.
+//     set the KubeVirt CR workloads nodeSelector, which keeps
+//     virt-handler and so every VM off the tie-breaker.
+//   - CDI: set the nodeSelector in the CDI CR spec.infra and on
+//     every cdi-namespace Deployment.
 //   - Longhorn: disable scheduling on the tie-breaker's Longhorn
 //     node + its disks; scale CSI sidecars to 2 replicas; patch
 //     longhorn-system DaemonSets with the nodeSelector.
@@ -247,12 +247,31 @@ func kubevirtConfig(ctx context.Context, replicas int) error {
 	return nil
 }
 
-// kubevirtTieBreakerConfigApply patches every DaemonSet in the
-// kubevirt namespace with a nodeSelector that keeps pods off the
-// tie-breaker (tie-breaker-node=false).
-func kubevirtTieBreakerConfigApply(ctx context.Context) error {
-	log.Printf("tiebreaker: patching kubevirt daemonsets with nodeSelector")
-	return patchDaemonSetsInNamespace(ctx, kubectlx.KubeVirtNamespace, 1, nil)
+// kubevirtWorkloadsConfig sets the tie-breaker nodeSelector in the
+// KubeVirt CR's spec.workloads.nodePlacement. virt-operator applies it to
+// virt-handler on every sync, also across upgrades, and VMs run only where
+// virt-handler runs. A missing CR means KubeVirt is not installed.
+func kubevirtWorkloadsConfig(ctx context.Context) error {
+	kvs := kubeclient.Default().Dynamic.Resource(kubectlx.KubeVirtGVR).
+		Namespace(kubectlx.KubeVirtNamespace)
+	cr, err := kvs.Get(ctx, "kubevirt", metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get kubevirt: %w", err)
+	}
+	if tieBreakerUnset(cr.Object, "spec", "workloads", "nodePlacement", "nodeSelector") {
+		return nil
+	}
+	patch := fmt.Sprintf(`{"spec":{"workloads":{"nodePlacement":{"nodeSelector":{"%s":"%s"}}}}}`,
+		tieBreakerNodeLabel, tieBreakerLabelUnset)
+	if _, err := kvs.Patch(ctx, "kubevirt", types.MergePatchType,
+		[]byte(patch), metav1.PatchOptions{}); err != nil {
+		return fmt.Errorf("patch kubevirt workloads nodeSelector: %w", err)
+	}
+	log.Printf("tiebreaker: set the kubevirt workloads nodeSelector")
+	return nil
 }
 
 // cdiConfig patches every Deployment in the cdi namespace with the
@@ -327,10 +346,10 @@ func cdiOperatorConfig(ctx context.Context) error {
 	return nil
 }
 
-// WorkloadConfigReconcile restores the CDI tie-breaker nodeSelectors
-// that a component upgrade can drop. It writes only what is missing
-// and does nothing until ConfigApply has completed, or on a node
-// without a kube client.
+// WorkloadConfigReconcile restores the CDI and KubeVirt tie-breaker
+// nodeSelectors that a component upgrade can drop. It writes only what
+// is missing and does nothing until ConfigApply has completed, or on a
+// node without a kube client.
 func WorkloadConfigReconcile(ctx context.Context) error {
 	if !kubeclient.HasDefault() || !ConfigIsSet() || !StatusGet(ctx) {
 		return nil
@@ -338,7 +357,10 @@ func WorkloadConfigReconcile(ctx context.Context) error {
 	if err := cdiInfraConfig(ctx); err != nil {
 		return err
 	}
-	return cdiOperatorConfig(ctx)
+	if err := cdiOperatorConfig(ctx); err != nil {
+		return err
+	}
+	return kubevirtWorkloadsConfig(ctx)
 }
 
 // tieBreakerUnset reports whether the string map at fields in obj
@@ -583,7 +605,7 @@ func ConfigApply(ctx context.Context, selfUUID string) error {
 	}{
 		{"nodesConfigApply", func() error { return nodesConfigApply(ctx, tieUUID) }},
 		{"kubevirtConfig", func() error { return kubevirtConfig(ctx, 2) }},
-		{"kubevirtTieBreakerConfigApply", func() error { return kubevirtTieBreakerConfigApply(ctx) }},
+		{"kubevirtWorkloadsConfig", func() error { return kubevirtWorkloadsConfig(ctx) }},
 		{"cdiConfig", func() error { return cdiConfig(ctx) }},
 		{"cdiInfraConfig", func() error { return cdiInfraConfig(ctx) }},
 		{"longhornNodeSetSched", func() error { return longhornNodeSetSched(ctx, tieName, false) }},
