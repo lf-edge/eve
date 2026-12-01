@@ -53,6 +53,11 @@ var readyPollTimeout = 15 * time.Minute
 // volume, one volume per node at a time.
 var longhornReadyPollTimeout = 60 * time.Minute
 
+// kubevirtReadyPollTimeout is readyPollTimeout for KubeVirt, whose
+// rollout pulls the new virt-* images on every node and replaces
+// virt-handler one node at a time. It matches the install ceiling.
+var kubevirtReadyPollTimeout = 40 * time.Minute
+
 // compUpdateTimeout bounds one update-component --upgrade run. The
 // helper bounds its own waits (ready before applying, version after
 // applying, uptime); this covers them with some slack so a hung
@@ -417,8 +422,11 @@ func nodeUncordoned(ctx context.Context) (bool, error) {
 // compReadyTimeout returns how long comp may take to report ready
 // after an upgrade.
 func compReadyTimeout(comp string) time.Duration {
-	if comp == CompLonghorn {
+	switch comp {
+	case CompLonghorn:
 		return longhornReadyPollTimeout
+	case CompKubevirt:
+		return kubevirtReadyPollTimeout
 	}
 	return readyPollTimeout
 }

@@ -531,7 +531,7 @@ func RolloutDiskToPVC(ctx context.Context, log *base.LogObject, exists bool,
 		uploadTry++
 
 		startTimeThisUpload := time.Now()
-		// Only stderr is read: virtctl v1.7.3 draws its progress bar and status
+		// Only stderr is read: virtctl v1.8.4 draws its progress bar and status
 		// lines on stdout and prints the error Execute() returns, including
 		// "already successfully imported", on stderr. Both the success check
 		// below and the failure text depend on that split, so a VIRTCTL_VERSION
