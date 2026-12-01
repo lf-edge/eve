@@ -2,6 +2,174 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-01 -- 0.0.0-17.0-stable-9e0f84ca (run #83)](https://github.com/lf-edge/eve/actions/runs/46549777270)
+
+[Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/83/)
+
+### TestAppsSuite: failure analysis
+
+#### TestPurgeNeverActivatedApp
+
+##### Failure
+
+```
+
+Timed out after 300.000s.
+Expected to satisfy: app reaches RUNNING after purge
+AppID:"36aba7a0-6729-4e8e-bb58-ffe62468a7ac"  appVersion:"1"  AppName:"bad-image-app"  state:INSTALLED  volumeRefs:"351de690-619a-4ebd-b3e0-343ea0711a31"
+```
+
+##### Claude's conclusion
+
+This is a single-test run (not a multi-test suite batch), so there's no sibling failure in this run to correlate with.
+
+###### Root cause
+
+The purge logic itself worked correctly — this is not a recurrence of the zedmanager bug the test guards against. Live device state shows the content tree resolved/pulled by 01:29:08, the volume finished creating (`CREATED_VOLUME`) at 01:29:47, and the app actually reached `RUNNING` (`BootTime: 2026-12-01T01:31:45`), all stemming from `PurgeStartedAt: 2026-12-01T01:26:40`. That's a total of **5 min 5 sec** from purge to RUNNING — the app finished booting only ~5 seconds after the test's fixed 300s timeout expired, so `evetest` had already declared failure and frozen its last-seen status (`state:INSTALLED`) moments before the app actually came up.
+
+`evetest broker status` shows the `farfalle` Proxmox host at the time of this run heavily overcommitted: 15/18 VMs running, 80.0 GiB assigned to running VMs (127% of the host's 62.8 GiB RAM), with 1.9 GiB of swap in use — consistent with the host-side resource contention that plausibly slowed the OCI image pull and/or VM boot just enough to blow the fixed 5-minute budget by a hair.
+
+This specific failure signature ("Timed out after 300.000s... app reaches RUNNING after purge") does not appear anywhere in the ledger — it's a new manifestation, not a previously-logged recurrence. However, it fits the same broader chronic theme already extensively documented in the ledger since 2026-11-17: repeated `farfalle` host capacity/contention issues (ZFS storage-lock timeouts on 2026-11-17, -20, -22, and multiple times earlier in this same `TestAppsSuite` run's history) causing EVE/evetest operations to run slower than their fixed timeouts allow. Given the near-miss timing (5s over budget) and the overcommitted host at the moment of failure, the most likely cause is host-side resource contention slowing this test's image pull/boot path, rather than an EVE/pillar regression — though a 5-second margin is tight enough that a mild test-timeout tightness could also be a contributing factor.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.001s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+**Root cause:** This is the same recurring `zedkube`/`zedmanager` failover-detection deadlock documented extensively in the ledger for this exact test. Live inspection confirms it: `edge-dev1` is `EVE_DEVICE_STATE_SUSPECT` (powered off by the test to force failover), `kubectl get vmirs,vmi,pods -n eve-kube-app` returns zero resources on both `edge-dev2` and `edge-dev3`, and `edge-dev3`'s zedbox logs are still looping right now (well past the 900s timeout) with the signature `zedkube.checkAppsStatus: IsDNidNode:false ScheduledOnThisNode:false AppKubeStatus:NotInCluster` / `zedmanager.getKubeAppActivateStatus: ... onTheDevice false, statusRunning false` / `publishAppInstanceStatus(...) suppressed` alongside the kubevirt backend repeatedly logging `failover-purge-app-1a51a-1 confirmed absent`. So the purge issued after `edge-dev1`'s failover never gets recognized as scheduled on the surviving node, no new-generation domain config is ever handed to `domainmgr`, and no VMIRS of any generation is ever created — exactly matching the test's assertion failure.
+
+Per `live-ledger.md`, this exact "zero VMIRS found" variant of this bug was first identified 2026-11-19 (run #26), with a related "stale generation-0 survives" variant dating back to 2026-11-15 (run #19), and it has recurred on nearly every nightly run since (11-17, 11-18, 11-20 through 11-30) — tonight is simply the latest occurrence of this long-standing, unfixed issue, not a new regression. `evetest broker status` shows the host at only 10% CPU with no swap, ruling out an infra/resource-driven flake. It does not share a root cause with the other failing suites in this run (`TestDNIDandBackupDNID`, `TestVMIRSStrandedReplicasRecovery`).
+
+### TestSecuritySuite: failure analysis
+
+#### TestAppVTPMIdentitySurvivesReboots
+
+##### Failure
+
+```
+
+Timed out after 300.000s.
+The function passed to Eventually failed at /evetest/tests/security/vtpm_helpers_test.go:127 with:
+read guest TPM NV marker: ERROR:tcti:src/tss2-tcti/tcti-device.c:451:Tss2_Tcti_Device_Init() Failed to open specified TCTI device file /dev/tpmrm0: No such file or directory 
+ERROR:tcti:src/tss2-tcti/tctildr-dl.c:169:tcti_from_file() Could not initialize TCTI file: libtss2-tcti-device.so.0 
+ERROR:tcti:src/tss2-tcti/tcti-device.c:451:Tss2_Tcti_Device_Init() Failed to open specified TCTI device file /dev/tpm0: No such file or directory 
+ERROR:tcti:src/tss2-tcti/tctildr-dl.c:169:tcti_from_file() Could not initialize TCTI file: libtss2-tcti-device.so.0 
+WARNING:tcti:src/util/io.c:262:socket_connect() Failed to connect to host 127.0.0.1, port 2321: errno 111: Connection refused 
+ERROR:tcti:src/tss2-tcti/tcti-swtpm.c:613:Tss2_Tcti_Swtpm_Init() Cannot connect to swtpm TPM socket 
+ERROR:tcti:src/tss2-tcti/tctildr-dl.c:169:tcti_from_file() Could not initialize TCTI file: libtss2-tcti-swtpm.so.0 
+WARNING:tcti:src/util/io.c:262:socket_connect() Failed to connect to host 127.0.0.1, port 2321: errno 111: Connection refused 
+ERROR:tcti:src/tss2-tcti/tctildr-dl.c:169:tcti_from_file() Could not initialize TCTI file: libtss2-tcti-mssim.so.0 
+ERROR:tcti:src/tss2-tcti/tctildr-dl.c:269:tctildr_get_default() No standard TCTI could be loaded 
+ERROR:tcti:src/tss2-tcti/tctildr.c:430:Tss2_TctiLdr_Initialize_Ex() Failed to instantiate TCTI 
+ERROR: Could not load tcti, got: "(null)"
+
+Unexpected error:
+    <*fmt.wrapError | 0x375e23b5a2c0>: 
+    failed to execute script over SSH for app 67242de7-c97d-4a25-88f6-fe13e0add869: Process exited with status 1 (stderr: ERROR:tcti:src/tss2-tcti/tcti-device.c:451:Tss2_Tcti_Device_Init() Failed to open specified TCTI device file /dev/tpmrm0: No such file or directory 
+    ERROR:tcti:src/tss2-tcti/tctildr-dl.c:169:tcti_from_file() Could not initialize TCTI file: libtss2-tcti-device.so.0 
+    ERROR:tcti:src/tss2-tcti/tcti-device.c:451:Tss2_Tcti_Device_Init() Failed to open specified TCTI device file /dev/tpm0: No such file or directory 
+    ERROR:tcti:src/tss2-tcti/tctildr-dl.c:169:tcti_from_file() Could not initialize TCTI file: libtss2-tcti-device.so.0 
+    WARNING:tcti:src/util/io.c:262:socket_connect() Failed to connect to host 127.0.0.1, port 2321: errno 111: Connection refused 
+    ERROR:tcti:src/tss2-tcti/tcti-swtpm.c:613:Tss2_Tcti_Swtpm_Init() Cannot connect to swtpm TPM socket 
+    ERROR:tcti:src/tss2-tcti/tctildr-dl.c:169:tcti_from_file() Could not initialize TCTI file: libtss2-tcti-swtpm.so.0 
+    WARNING:tcti:src/util/io.c:262:socket_connect() Failed to connect to host 127.0.0.1, port 2321: errno 111: Connection refused 
+    ERROR:tcti:src/tss2-tcti/tctildr-dl.c:169:tcti_from_file() Could not initialize TCTI file: libtss2-tcti-mssim.so.0 
+    ERROR:tcti:src/tss2-tcti/tctildr-dl.c:269:tctildr_get_default() No standard TCTI could be loaded 
+    ERROR:tcti:src/tss2-tcti/tctildr.c:430:Tss2_TctiLdr_Initialize_Ex() Failed to instantiate TCTI 
+    ERROR: Could not load tcti, got: "(null)"
+    )
+    {
+        msg: "failed to execute script over SSH for app 67242de7-c97d-4a25-88f6-fe13e0add869: Process exited with status 1 (stderr: ERROR:tcti:src/tss2-tcti/tcti-device.c:451:Tss2_Tcti_Device_Init() Failed to open specified TCTI device file /dev/tpmrm0: No such file or directory \nERROR:tcti:src/tss2-tcti/tctildr-dl.c:169:tcti_from_file() Could not initialize TCTI file: libtss2-tcti-device.so.0 \nERROR:tcti:src/tss2-tcti/tcti-device.c:451:Tss2_Tcti_Device_Init() Failed to open specified TCTI device file /dev/tpm0: No such file or directory \nERROR:tcti:src/tss2-tcti/tctildr-dl.c:169:tcti_from_file() Could not initialize TCTI file: libtss2-tcti-device.so.0 \nWARNING:tcti:src/util/io.c:262:socket_connect() Failed to connect to host 127.0.0.1, port 2321: errno 111: Connection refused \nERROR:tcti:src/tss2-tcti/tcti-swtpm.c:613:Tss2_Tcti_Swtpm_Init() Cannot connect to swtpm TPM socket \nERROR:tcti:src/tss2-tcti/tctildr-dl.c:169:tcti_from_file() Could not initialize TCTI file: libtss2-tcti-swtpm.so.0 \nWARNING:tcti:src/util/io.c:262:socket_connect() Failed to connect to host 127.0.0.1, port 2321: errno 111: Connection refused \nERROR:tcti:src/tss2-tcti/tctildr-dl.c:169:tcti_from_file() Could not initialize TCTI file: libtss2-tcti-mssim.so.0 \nERROR:tcti:src/tss2-tcti/tctildr-dl.c:269:tctildr_get_default() No standard TCTI could be loaded \nERROR:tcti:src/tss2-tcti/tctildr.c:430:Tss2_TctiLdr_Initialize_Ex() Failed to instantiate TCTI \nERROR: Could not load tcti, got: \"(null)\"\n)",
+        err: <*ssh.ExitError | 0x375e23c15040>{
+            Waitmsg: {status: 1, signal: "", msg: "", lang: ""},
+        },
+    }
+occurred
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live diagnostics show `domainmgr` logged `Failed to setup vTPM for 67242de7-...1.1: failed to launch vTPM instance: ... context deadline exceeded (Client.Timeout exceeded while awaiting headers)` at 02:32:21, right during the post-`SoftReboot` app activation (`BootTime` 02:32:28) — the RPC to the local vtpm-manager unix socket timed out, so `domainmgr` activated the domain without a TPM device (`DomainStatus` shows `VirtualTPM:false` despite `DisableVirtualTPM:false`). That's exactly why the guest has no `/dev/tpmrm0`/`/dev/tpm0` and `tpm2_nvread` fails — the swtpm process for this app (`67242de7-...`) is running on the host, but QEMU was never given the device at boot. `evetest broker status` currently shows the `farfalle` host at **111% of host memory assigned to running VMs with 1.9 GiB of swap in use** and a load average of ~14 on 40 CPUs, which is a plausible trigger for the vtpm-manager RPC stalling past its timeout under scheduling/swap pressure.
+
+This is not the ledger's previously-documented recurring failure for this test (`zedmanager.checkLowPriorityApps`/`waitForAppsToStartTimeout` SSH-unreachable deadlock, seen 2026-11-18/20/23/24/25) — that one fails with "no reachable endpoint," whereas this one fails with a TCTI/TPM-device error after SSH succeeds. Instead, it matches the distinct vTPM-launch-timeout root cause recorded for `TestAppVTPMIsolation` on 2026-11-26, which was likewise attributed to `farfalle` memory overcommit (111% assigned, swap in use) — the same condition observed live right now. So this is a recurrence of that broader "vtpm-manager RPC timeout under host overcommit" pattern, just surfacing in a different test, rather than a new or previously-unseen bug.
+#### TestAppVTPMCorruptStateRetention
+
+##### Failure
+
+```
+
+Timed out after 300.001s.
+The function passed to Eventually failed at /evetest/tests/security/vtpm_helpers_test.go:94 with:
+Unexpected error:
+    <*fmt.wrapError | 0x375e26c22f80>: 
+    failed to execute script over SSH for app d9b3a5ad-e2fd-432a-b7fb-a26e0efa1ceb: Process exited with status 1 (stderr: )
+    {
+        msg: "failed to execute script over SSH for app d9b3a5ad-e2fd-432a-b7fb-a26e0efa1ceb: Process exited with status 1 (stderr: )",
+        err: <*ssh.ExitError | 0x375e24961500>{
+            Waitmsg: {status: 1, signal: "", msg: "", lang: ""},
+        },
+    }
+occurred
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live diagnostics show `domainmgr` explicitly logged `Failed to setup vTPM for d9b3a5ad-...1.1: failed to launch vTPM instance: ... context deadline exceeded (Client.Timeout exceeded while awaiting headers)` at 03:01:39, right before this app's domain was created/activated at 03:02:48 — the RPC to the local vtpm-manager unix socket (`http://unix/launch?id=...`) timed out, so `domainmgr` activated the domain anyway with no TPM device. This is confirmed by the live `DomainStatus` (`DisableVirtualTPM:false` but `VirtualTPM:false`) and by `/run/domainmgr/xen/xen1.cfg`, which contains no `tpm-tis`/`tpmdev` device at all — exactly why `test -c /dev/tpmrm0 -o -c /dev/tpm0` inside the guest kept failing (exit status 1, empty stderr) for the full 5-minute `Eventually` window at vtpm_helpers_test.go:94.
+
+`evetest broker status` shows the `farfalle` host currently at **102% of host memory assigned to running VMs with 1.9 GiB of swap in use** and load ~6-9 across 40 CPUs — a plausible trigger for the vtpm-manager RPC stalling under scheduling/swap pressure.
+
+This shares the exact same root cause as this run's earlier `TestAppVTPMIsolation` investigation (recorded in `live-investigation.md`'s predecessor and the ledger), not a new/distinct bug. Per the ledger, this specific "vtpm-manager launch RPC timeout under host overcommit" signature (`failed to launch vTPM instance: ... context deadline exceeded`) has one prior recorded occurrence, on `TestAppVTPMIsolation` on 2026-11-26 — so this is a recurring, known environmental/product interaction, now confirmed for a second time on a different test (`TestAppVTPMCorruptStateRetention`), rather than a brand-new issue.
+#### TestControllerSigningCertChange
+
+##### Failure
+
+```
+timed out after 10m0.029320745s (excluding download) waiting for app "ff627af9-9c5a-48c3-97e9-de6a670b90e4" (signing-cert-app1) on device "edge-dev" to reach RUNNING state (last state: INITIAL)
+```
+
+##### Claude's conclusion
+
+I have enough live evidence now to explain what's going on.
+
+###### Root cause
+
+The device rebooted as scheduled by the test's phase‑6 `SoftReboot`, but the reboot itself was already abnormal — the recorded reason is `fatal: agent zedbox[2887]: user containerd stopped: <nil>` rather than a clean shutdown, which left the TPM PCR state inconsistent: vaultmgr's post‑boot local unseal fails with `TPM_RC_POLICY_FAIL`/"no valid PCR index combination found" (mismatching PCR 14), so `vault` stays `locked, awaiting controller key`. Recovery then depends on remote attestation, but attestation itself fails every ~15s in an endless loop with `VerifyAuthContainerHeader: local server cert hash does not match in authen (32 bytes), senderStatus SenderStatusCertMiss`. The device logs show `parsePublishControllerCerts` repeatedly flip-flopping between the two cert SHAs produced by the test's two back-to-back `RotateControllerSigningCert()` calls instead of converging on the latest one — it never resolves which signing cert to trust, so the attestation AuthContainer never verifies, the vault never unseals, volumemgr stays blocked (`Waiting for VaultStatus initialized`), zedmanager's app install never proceeds past `doInstallVolumeRef`/INITIAL, and `signing-cert-app1` never reaches RUNNING — exactly matching the 10‑minute timeout and `last state: INITIAL`.
+
+This looks like a genuine, reproducible bug in the controller-signing-cert / vault-unseal recovery path when two rapid cert rotations are followed immediately by a reboot — exactly the scenario this test is designed to exercise (its own doc comment anticipates "a stale cached serverSigningCertHash" showing up around a second rotation). It does not match the earlier vTPM-launch-timeout root cause already recorded in `live-investigation.md` for this run (that one is an RPC timeout under host memory overcommit; `evetest broker status` here shows a healthy, non-overcommitted host at 54% memory/load ~6-9). I found no prior occurrence of `TestControllerSigningCertChange`, `SenderStatusCertMiss`, or this cert-flip-flop/PCR14 pattern in `live-ledger.md`, so this appears to be a new, previously unrecorded failure rather than a known recurring issue.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestThreeNodesUpgrade
+
+##### Failure
+
+```
+Timed out waiting for app "1fd3a3be-6333-4f08-8847-7d9ddfc7ec98" to be scheduled in cluster "test-cluster"
+```
+
+##### Claude's conclusion
+
+**Root cause:** The cluster formed correctly this run (all three nodes joined, `nodes.longhorn.io` shows edge-dev1/2/3 all `Ready`/`Schedulable`), ruling out the test's usual k3s single-node-bootstrap race and the Proxmox `qmcreate` ZFS-lock timeout. The actual block is storage: app `upgrade-app`'s (`1fd3a3be-…`) CDI-upload pod has sat `ContainerCreating` on `edge-dev3` for ~10 minutes, with `kubectl describe pod` showing repeated `FailedAttachVolume`/`DeadlineExceeded` for its two Longhorn PVCs. Both `Engine` CRs (`pvc-25f184b0…-e-0`, `pvc-ca0fed5a…-e-0`) are stuck `state: stopped` with no node assigned, even though 2 of 3 replicas are healthy and `running` on edge-dev2/edge-dev3 (the edge-dev1 replica is `stopped`). The longhorn-manager log pinpoints why: since 02:24:58 it has been stuck in a perpetual once-per-minute retry loop — `failed to update instance map for instance manager instance-manager-1bd9b2528895d5758d8d542f68fae9c2: ... the object has been modified; please apply your changes and try again` — a resource-version conflict in the instance-manager controller on edge-dev1 that never resolves, so the engine process on that node's instance manager is never actually started and the attach/CDI-upload never completes.
+
+This is the exact same signature (Longhorn `Engine` CR permanently stuck `stopped`/no-node, 2-of-3 replicas healthy, blocking `upgrade-app`'s CDI-upload attach) recorded once before in the ledger for this same test, first seen on 2026-11-28 (run #68), where it was flagged as a new, not-previously-tracked mechanism distinct from this test's other known failure modes. Tonight's run adds the missing piece — the longhorn-manager's unresolvable `instance-manager` resource-version conflict loop — so this looks like a recurrence of that 2026-11-28 issue rather than a brand-new one. Broker status shows the host at 105% memory overcommit but low CPU (13%) and minimal swap (0.8 GiB), similar to the 2026-11-28 occurrence's "not resource-starvation" conclusion, so this looks like a genuine Longhorn/k3s controller bug rather than host contention.
+
 ## [2026-11-30 -- 0.0.0-17.0-stable-dda4c4c7 (run #78)](https://github.com/lf-edge/eve/actions/runs/46332207829)
 
 [Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/78/)
