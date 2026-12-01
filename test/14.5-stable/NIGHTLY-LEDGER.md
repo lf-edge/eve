@@ -2,6 +2,58 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-01 -- 0.0.0-14.5-stable-6dd93fea (run #85)](https://github.com/lf-edge/eve/actions/runs/46572552395)
+
+[Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/85/)
+
+### TestDatastoreSuite: failure analysis
+
+#### TestContainerRegistry
+
+##### Failure
+
+```
+
+Timed out after 600.001s.
+Expected to satisfy: volume is delivered from the container registry
+uuid:"a5f7f797-a2e4-4a30-a436-487031eb9b9f" displayName:"container-registry-test" usage:{createTime:{seconds:-62135596800} refCount:1 lastRefcountChangeTime:{seconds:1796100563 nanos:374891012}} state:CREATING_VOLUME progressPercentage:100
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is the same recurring CAS/containerd layer-unpack stall seen in prior nightlies. Live evidence: `gotest.json` shows the volume entered `CREATING_VOLUME` at 04:50:08, so the 600s `Eventually` timeout expired ~04:59:21(current status) — but the device's own logs show `containerd.go:736 PrepareContainerRootDir` only logged "written image config..." at **04:59:52.849**, and `VolumeStatus` for `a5f7f797-...` now shows `State:110` (CREATED_VOLUME) with `CreateTime: 04:59:52.86` — the volume finished roughly **30s after** evetest gave up, for an image that's only ~150MB (`MaxVolSize` 157188096) with a 56MB/5-layer download that itself completed quickly. `evetest broker status` shows the shared host `farfalle` at 127% of host RAM committed to running VMs (13/16 VMs) with 1.9GiB swap in use and load 10.28 on 40 CPUs — a heavily overcommitted host, plausibly slowing the guest's containerd CAS unpack.
+
+This matches the ledger's known, recurring issue first documented on 2026-11-26 (run #59, identical test/mechanism: same `PrepareContainerRootDir` call finishing just seconds-to-minutes past the 600s deadline under host contention), and recurring again on 2026-11-30 (run #80) under even heavier overcommit. It is not a new failure mode — it's the same infrastructure-timing/host-contention issue, not a code regression.
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+
+Timed out after 180.000s.
+EVE should get device metrics through to the controller via the app-routed management path (mgmt path migrated to the gateway app)
+Expected
+    <<-chan *metrics.DeviceMetric | len:0, cap:100>: 0x13c61b188310
+to receive something.
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is the same recurring **nim DPC/DNS reconciler stall** documented in the ledger — live evidence confirms it's a textbook instance, and this time it's not even self-healing within the pause window.
+
+**Live evidence:** Phase 4 of the test (log at 05:26:13) submits a new DPC migrating `eth1` from DHCP to a static config (`10.60.20.5/24`, gateway `10.60.20.150` — the gateway app's LAN IP — DNS `10.16.16.25`). The device's `/persist/status/nim/DevicePortConfigList/global.json` shows this DPC's per-port status for eth1 still carrying `"LastError":"interface eth1: no DNS server available"` as of **05:34:11** (8 minutes after being computed, well past the test's 180s budget — confirmed failed at 05:29:14), even though the DPC's own `DNSServers` field correctly lists `10.16.16.25`. Live `ssh` confirms `/etc/resolv.conf` has **no `nameserver` line at all**, and `eth1` is currently still running `dhcpcd: eth1 [ip4]` bound to a **DHCP lease** (`10.60.20.127/24`, `scope dynamic`) rather than the configured static `10.60.20.5`. The device's own pubsub diff logs show nim actively flip-flopping between the migrated DPC (`TimePriority 05:26:13`) and the prior working DPC (`TimePriority 05:25:37`) every retry cycle, neither ever reaching `DPC_SUCCESS` — i.e. the reconciler never actually tears down/recreates the `DHCP-Client/eth1` item to apply the static config and its DNS server.
+
+Controller-side logs (`evetest eve logs`) also abruptly stop at **05:25:55** — right as Phase 4 begins — since the migration breaks the only path logs/metrics could reach the controller through, consistent with the failure.
+
+This is the **known, recurring `TestMgmtTrafficRoutedViaApp` issue**, first seen **2026-11-20 (run #29)** and recurring again on **2026-11-30 (run #80)** per `live-ledger.md` — both prior instances were the same nim DPC-reconciler-stall symptom and both eventually self-healed a few minutes after the test's timeout. Today's occurrence is the same root cause but notably **worse**: at investigation time (~8 minutes in) it is still actively failing/flip-flopping rather than having already self-healed, so this may be a more persistent variant of the same bug. No earlier failure in this suite run shares this cause (this is the first subtest in this instance), and no PR diff was provided for a relatedness check.
+
 ## [2026-11-30 -- 0.0.0-14.5-stable-7864d18e (run #80)](https://github.com/lf-edge/eve/actions/runs/46350461119)
 
 [Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/80/)
