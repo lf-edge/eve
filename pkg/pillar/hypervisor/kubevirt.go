@@ -514,7 +514,7 @@ func (ctx kubevirtContext) CreateReplicaVMIConfig(domainName string, config type
 	vmi.Spec.Domain.Devices.Interfaces = intfs
 
 	// Set video device for better VNC resolution.
-	// Note: Requires VideoConfig feature gate enabled in KubeVirt cluster configuration for kubevirt.io v1.6.0
+	// Note: Requires the VideoConfig feature gate in the KubeVirt configuration.
 	vmi.Spec.Domain.Devices.Video = &v1.VideoDevice{
 		Type: "virtio",
 	}

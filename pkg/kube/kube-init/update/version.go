@@ -24,7 +24,7 @@ import (
 //
 // Raising it also means revisiting initialEVEVersionForKubeUpgrade in
 // evetest/tests/upgrade/testsuite_test.go.
-const KubeVersion = 5
+const KubeVersion = 6
 
 // VersionGet returns the last applied KubeVersion as a string, or
 // "0" if the marker file is missing or unreadable.
