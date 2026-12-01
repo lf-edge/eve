@@ -4,8 +4,11 @@
 package volumemgr
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -1266,4 +1269,124 @@ func TestSnapshotRecordFollowsTheStatus(t *testing.T) {
 	same("being deleted")
 	finishSnapshotWork(t, ctx)
 	assert.Empty(t, fake.records)
+}
+
+// oldSnapshotRecord is what a version that kept no state saved, once, for a
+// snapshot that it had created.
+const oldSnapshotRecord = `{"SnapshotID":"s1",` +
+	`"VolumeSnapshotMeta":{"22222222-2222-2222-2222-222222222222":"s1"},` +
+	`"TimeCreated":"2025-03-04T10:11:12.5Z","AppUUID":"11111111-1111-1111-1111-111111111111",` +
+	`"RefCount":0,"ResultOfAction":0,"ErrorSourceType":"","Error":"",` +
+	`"ErrorTime":"0001-01-01T00:00:00Z","ErrorSeverity":0,"ErrorRetryCondition":"","ErrorEntities":null}`
+
+func TestSnapshotRecordFiles(t *testing.T) {
+	logger = logrus.StandardLogger()
+	log = base.NewSourceLogObject(logger, agentName, 0)
+	const (
+		created  = types.SnapshotVolumesSnapshotStatusFilename
+		creating = types.SnapshotVolumesSnapshotCreatingFilename
+	)
+	// setup returns the directory of snapshot s1 and what it has in it.
+	setup := func(t *testing.T) (string, func() []string) {
+		savedDir := snapshotRecordDir
+		t.Cleanup(func() { snapshotRecordDir = savedDir })
+		root := t.TempDir()
+		snapshotRecordDir = func(snapshotID string) string { return filepath.Join(root, snapshotID) }
+		dir := filepath.Join(root, "s1")
+		return dir, func() []string {
+			var names []string
+			entries, err := os.ReadDir(dir)
+			assert.NoError(t, err)
+			for _, entry := range entries {
+				names = append(names, entry.Name())
+			}
+			return names
+		}
+	}
+	record := func(state types.VolumesSnapshotState) *types.VolumesSnapshotStatus {
+		return &types.VolumesSnapshotStatus{
+			SnapshotID:         "s1",
+			AppUUID:            snapshotTestApp,
+			VolumeSnapshotMeta: map[string]interface{}{},
+			State:              state,
+		}
+	}
+	loaded := func(t *testing.T) *types.VolumesSnapshotStatus {
+		t.Helper()
+		status, err := deserializeVolumesSnapshotStatus("s1")
+		if !assert.NoError(t, err) {
+			t.FailNow()
+		}
+		return status
+	}
+
+	t.Run("an older version finds no record of a snapshot that is not created", func(t *testing.T) {
+		_, files := setup(t)
+		status := record(types.VolumesSnapshotStateCreating)
+		assert.NoError(t, serializeVolumesSnapshotStatus("s1", status))
+		assert.Equal(t, []string{creating}, files())
+		snapshotError(status, "qemu-img failed")
+		assert.NoError(t, serializeVolumesSnapshotStatus("s1", status))
+		assert.Equal(t, []string{creating}, files(), "nor of one whose creation failed")
+		assert.Equal(t, types.VolumesSnapshotStateCreating, loaded(t).State)
+		assert.True(t, loaded(t).HasError())
+	})
+	t.Run("the record of a snapshot that was created keeps its name", func(t *testing.T) {
+		_, files := setup(t)
+		assert.NoError(t, serializeVolumesSnapshotStatus("s1", record(types.VolumesSnapshotStateCreating)))
+		for _, state := range []types.VolumesSnapshotState{types.VolumesSnapshotStateCreated,
+			types.VolumesSnapshotStateRollingBack, types.VolumesSnapshotStateDeleting} {
+			assert.NoError(t, serializeVolumesSnapshotStatus("s1", record(state)))
+			assert.Equal(t, []string{created}, files(), state.String())
+			assert.Equal(t, state, loaded(t).State)
+		}
+		assert.NoError(t, removeVolumesSnapshotStatus("s1"))
+		assert.Empty(t, files())
+	})
+	t.Run("a creation that a version saved under the name of a snapshot that exists", func(t *testing.T) {
+		dir, files := setup(t)
+		data, err := json.Marshal(record(types.VolumesSnapshotStateCreating))
+		assert.NoError(t, err)
+		assert.NoError(t, os.MkdirAll(dir, 0755))
+		assert.NoError(t, os.WriteFile(filepath.Join(dir, created), data, 0644))
+		status := loaded(t)
+		restoreSnapshotState(status)
+		assert.Equal(t, types.VolumesSnapshotStateCreating, status.State)
+		assert.NoError(t, serializeVolumesSnapshotStatus("s1", status))
+		assert.Equal(t, []string{creating}, files())
+	})
+	t.Run("the record of an older version", func(t *testing.T) {
+		dir, files := setup(t)
+		assert.NoError(t, os.MkdirAll(dir, 0755))
+		assert.NoError(t, os.WriteFile(filepath.Join(dir, created), []byte(oldSnapshotRecord), 0644))
+		// What a creation left that failed before the older version ran.
+		failed := record(types.VolumesSnapshotStateCreating)
+		snapshotError(failed, "qemu-img failed")
+		failedRecord, err := json.Marshal(failed)
+		assert.NoError(t, err)
+		assert.NoError(t, os.WriteFile(filepath.Join(dir, creating), failedRecord, 0644))
+
+		status := loaded(t)
+		restoreSnapshotState(status)
+		assert.Equal(t, types.VolumesSnapshotStateCreated, status.State)
+		assert.False(t, status.HasError())
+		assert.False(t, status.RollbackCountKnown)
+		assert.Equal(t, snapshotTestApp, status.AppUUID)
+		assert.Equal(t, map[string]interface{}{"22222222-2222-2222-2222-222222222222": "s1"},
+			status.VolumeSnapshotMeta)
+		assert.WithinDuration(t, time.Date(2025, 3, 4, 10, 11, 12, 500000000, time.UTC), status.TimeCreated, 0)
+
+		assert.NoError(t, serializeVolumesSnapshotStatus("s1", status))
+		assert.Equal(t, []string{created}, files())
+		// The older version reads these from the record, and nothing else.
+		var saved map[string]interface{}
+		data, err := os.ReadFile(filepath.Join(dir, created))
+		assert.NoError(t, err)
+		assert.NoError(t, json.Unmarshal(data, &saved))
+		assert.Equal(t, "s1", saved["SnapshotID"])
+		assert.Equal(t, snapshotTestApp.String(), saved["AppUUID"])
+		assert.Equal(t, "2025-03-04T10:11:12.5Z", saved["TimeCreated"])
+		assert.Equal(t, map[string]interface{}{"22222222-2222-2222-2222-222222222222": "s1"},
+			saved["VolumeSnapshotMeta"])
+	})
 }
