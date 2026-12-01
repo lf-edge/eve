@@ -93,7 +93,7 @@ func DeserializeToStruct(filename string, pointerToStructInstance any) error {
 
 	data, err := readFile(filename)
 	if err != nil {
-		return fmt.Errorf("failed to read file: %s", err.Error())
+		return fmt.Errorf("failed to read file: %w", err)
 	}
 
 	var dataMap map[string]interface{}
