@@ -2,10 +2,10 @@ kernel:
   image: KERNEL_TAG
   cmdline: "rootdelay=3"
 init:
-  - linuxkit/init:24f9f554ed98f452fd940f5cff7f2ae1887e9974
+  - linuxkit/init:f5f0c42b30c1b022fa4aa18cb4b980a8db43380d
   - RUNC_TAG # runc v1.3.3 built from source, stripped
   # pillar's logic rely on existence of getty and /etc/init.d/001-getty inside
-  - linuxkit/getty:acf4c09396ac91c060abe0ccfe35122decb45121
+  - linuxkit/getty:ce23d93b10967e5edf61ed40d34bb9054e2cd532
   - linuxkit/memlogd:4c2755160e29a7d0efad2a58f2f3eaec5bd22c49
   - GRUB_TAG
   - DOM0ZTOOLS_TAG
