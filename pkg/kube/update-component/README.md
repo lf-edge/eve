@@ -100,6 +100,12 @@ large step in `longhorn_upgrade.go`, or any forward step within its major
 version with `-f`. A large step applies the manifest with
 `--upgrade-version-check` removed from longhorn-manager.
 
+KubeVirt may move up by patch versions within its minor version. A minor
+version upgrade is allowed only along an exact pair of versions listed in
+`validatedKubevirtSteps` in `kubevirt_upgrade.go`. KubeVirt tests a minor
+upgrade only from the latest patch of the previous minor version, so each
+pair needs its own validation.
+
 ### Finish Component Upgrade "--finalize"
 
 Run the component's post-upgrade step, if it has one. For Longhorn it restores

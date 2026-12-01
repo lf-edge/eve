@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/Masterminds/semver"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"kubevirt.io/client-go/kubecli"
 )
@@ -40,18 +39,7 @@ func (ctx *kubevirtComponent) GetVersion() (string, error) {
 }
 
 func (ctx *kubevirtComponent) UpgradeSupported(sourceVer string, destVer string) error {
-	destV, err := semver.NewVersion(destVer)
-	if err != nil {
-		return err
-	}
-	c, err := semver.NewConstraint(">=" + sourceVer)
-	if err != nil {
-		return err
-	}
-	if !c.Check(destV) {
-		return fmt.Errorf("version constraints deny %s->%s", sourceVer, destVer)
-	}
-	return nil
+	return kubevirtUpgradeAllowed(sourceVer, destVer, validatedKubevirtSteps)
 }
 
 func (ctx *kubevirtComponent) Uptime(version string) (time.Time, error) {
