@@ -2,6 +2,137 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-01 -- 0.0.0-13.4-stable-2fb4f665 (run #86)](https://github.com/lf-edge/eve/actions/runs/46579761235)
+
+[Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/86/)
+
+### TestAppRoutingSuite: failure analysis
+
+#### TestLocalNIWithMultiplePorts
+
+##### Failure
+
+```
+
+Told to stop trying after 26.135s.
+Stop waiting for: NI ONLINE with both static routes via ethernet0 and all connected routes present
+Network instance is in error state
+networkID:"7d11974c-be94-4e6d-b0e4-7499e70ed811" networkVersion:"1" instType:2 displayname:"multi-port-ni" activated:true CurrentUplinkIntf:"ethernet0" ports:"ethernet0" ports:"ethernet1" ports:"ethernet2" ports:"ethernet3" bridgeNum:1 bridgeName:"bn1" bridgeIPAddr:"10.50.0.1" ipAssignments:{macAddress:"00:16:3e:06:00:01" ipAddress:"10.50.0.1"} assignedAdapters:{type:PhyIoNetEth name:"ethernet0" members:"ethernet0" usedByAppUUID:"4ed4b259-71ca-4335-bf79-966a87584c45" ioAddressList:{macAddress:"da:39:78:d0:19:f2"}} assignedAdapters:{type:PhyIoNetEth name:"ethernet1" members:"ethernet1" usedByAppUUID:"4ed4b259-71ca-4335-bf79-966a87584c45" ioAddressList:{macAddress:"1e:68:56:62:e1:30"}} assignedAdapters:{type:PhyIoNetEth name:"ethernet2" members:"ethernet2" usedByAppUUID:"4ed4b259-71ca-4335-bf79-966a87584c45" ioAddressList:{macAddress:"ce:30:0f:9c:43:d9"}} assignedAdapters:{type:PhyIoNetEth name:"ethernet3" members:"ethernet3" usedByAppUUID:"4ed4b259-71ca-4335-bf79-966a87584c45" ioAddressList:{macAddress:"d6:42:ef:26:d8:c8"}} networkErr:{description:"IP Route: {dst=0.0.0.0/0, gw=<nil>, port=internet, probe={enabledGwPing=true, gwPingMaxCost=5, userProbe=<none>}, preferLowerCost=true, preferStrongerWwanSignal=false} is not matching any port\nIP Route: {dst=10.88.88.0/24, gw=<nil>, port=httpserver, probe={enabledGwPing=true, gwPingMaxCost=0, userProbe=tcp://10.88.88.70:80}, preferLowerCost=true, preferStrongerWwanSignal=false} is not matching any port" timestamp:{seconds:1796103725 nanos:557668407} severity:SEVERITY_ERROR} state:ZNETINST_STATE_ERROR mtu:1500 ip_routes:{destination_network:"0.0.0.0/0" gateway:"10.40.40.1" port:"ethernet3"} ip_routes:{destination_network:"0.0.0.0/0" gateway:"192.168.30.1" port:"ethernet2"} ip_routes:{destination_network:"0.0.0.0/0" gateway:"172.28.20.1" port:"ethernet1"} ip_routes:{destination_network:"0.0.0.0/0" gateway:"172.22.10.1" port:"ethernet0"} ip_routes:{destination_network:"10.40.40.0/24" port:"ethernet3"} ip_routes:{destination_network:"172.22.10.0/24" port:"ethernet0"} ip_routes:{destination_network:"172.28.20.0/24" port:"ethernet1"} ip_routes:{destination_network:"192.168.30.0/24" port:"ethernet2"}
+```
+
+##### Claude's conclusion
+
+Live evidence confirms this is the identical, well-known transient NI-error race already documented repeatedly in the ledger for this same test. `gotest.json` shows `multi-port-ni` going `UNSPECIFIED → ERROR` at 05:42:08.687 (static routes for `internet`/`httpserver` not yet resolved to a port), and then self-healing `ERROR → ONLINE` just ~4s later at 05:42:12.649. Live `evetest eve ni-info multi-port-ni` right now confirms the NI is currently `ZNETINST_STATE_ONLINE` with both static routes (`internet`→default route, `httpserver`→`10.88.88.0/24`) correctly pinned to `ethernet0` and all connected-subnet routes present — exactly the condition the test was waiting for.
+
+This is the same test-harness bug flagged repeatedly in the ledger: `TestLocalNIWithMultiplePorts` uses `.StopIf(niHasError)`, which fails fast on this harmless, self-healing zedrouter/NIM port-settling race instead of tolerating it the way `netinst_test.go`'s analogous checks deliberately do. It's a known/recurring issue going back to at least 2026-11-21 (run #35), recurring again on 2026-11-24 (run #50) and 2026-11-30 (run #81) — this is at least the fourth recorded occurrence of the identical signature, not a new product regression. No other failure is reported in this run's `gotest.json` to share a root cause with.
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestIntermittentConnectivity
+
+##### Failure
+
+```
+timed out after 5m0.000180264s (excluding download) waiting for app "6eaa114a-d11c-4d74-aeac-faf4ab871b88" (intermittent-test-app) on device "edge-dev" to reach RUNNING state (last state: CREATING_VOLUME)
+```
+
+##### Claude's conclusion
+
+This confirms it: `UnpackClientImage`/`CreateVolume` began at 06:28:10, never progressed (`FileLocation is empty` logged continuously through now, live, confirmed at 06:33:29 — well past the 06:32:33 timeout), with zero containerd snapshots ever created, matching this run's `broker status` showing `farfalle` at 102% host-memory oversubscription and the device's `nproc=1`/`vmstat` I/O-blocked signature seen identically in every other `CREATING_VOLUME` failure this run.
+
+**Root cause:** `intermittent-test-app`'s volume (`c2eee840-805c-4091-91e1-219d8fb3d4a8`) entered `CreateVolume`/unpack at 06:28:10 and never progressed — `ctr -n eve-user-apps snapshots ls`/`tasks ls` are both completely empty (zero snapshot activity, not even a partial unpack), and `zedagent` is still logging `FileLocation is empty` every ~15s live, well past the 06:32:33 failure. This is the identical signature documented dozens of times in `live-ledger.md`: `edge-dev` shows `nproc=1` against its configured 4 vCPUs, `vmstat` shows a process perpetually blocked on I/O (`b=1-4`, `wa`≈21-25%), and `evetest broker status` shows the host `farfalle` running 13/16 VMs at 102% of host RAM assigned with 1.9 GiB swap in use — the same CPU/memory oversubscription signature seen in essentially every other `CREATING_VOLUME` timeout this run (`TestDHCPIPv4Only`, `TestDNSFunctionality`, etc., all passed, so this is isolated to this one test, not a shared in-run issue). This is a **known, heavily recurring issue** per the ledger — the `CREATING_VOLUME`/containerd-unpack-stall-under-host-oversubscription class has appeared dozens of times going back to at least 2026-11-20 (run #30), including a zero-snapshot-progress variant (same as here) seen before in run #76. This is an infrastructure/environment contention issue, not a product regression — no PR diff was supplied for this investigation, so no relatedness judgment applies.
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+timed out after 5m0.000229726s (excluding download) waiting for app "1123ef1d-44c2-49ed-8ea4-aa6144f361e7" (mgmt-gw-app) on device "edge-dev" to reach RUNNING state (last state: CREATING_VOLUME)
+```
+
+##### Claude's conclusion
+
+This confirms the pattern: `ActiveFileLocation is empty`/`FileLocation is empty` for volume `09a542e0-...#0` of `mgmt-gw-app` (1123ef1d-...), logged continuously and still live at 06:45:41 — well past the 06:30-ish deadline — with zero containerd snapshots/tasks ever created (`ctr -n eve-user-apps snapshots ls`/`tasks ls` both completely empty). The device's `nproc` reports only 1 usable CPU against its configured 4 vCPUs, with `vmstat` showing a process perpetually blocked on I/O (`b=1`, `wa`≈19-26%, load average 3.55) — the same CPU-starvation signature as every other `CREATING_VOLUME` failure.
+
+**Root cause:** `mgmt-gw-app`'s volume unpack never produced a single containerd snapshot and `zedagent` is still logging `FileLocation is empty` live, well past the test's 5-minute deadline, while the device is CPU-starved (`nproc=1` vs. 4 configured) and I/O-blocked. This is the identical `CREATING_VOLUME`/containerd-unpack-stall-under-host-oversubscription class already recorded multiple times in this run's `live-investigation.md` (`TestDNSFunctionality`, `TestPortFailover`, etc.) — same guest-starvation signature, though the broker (`farfalle`, 86% host RAM assigned, 11/14 VMs, 1.9 GiB swap, load 6.4-7.2) is somewhat less oversubscribed than in the most severe prior instances, so contention is more likely concentrated at this VM's own CPU scheduling rather than pure broker-wide memory pressure. This is a **known, heavily recurring issue**: `live-ledger.md` shows `TestMgmtTrafficRoutedViaApp`/`mgmt-gw-app` failing with this exact `CREATING_VOLUME` timeout signature as recently as last night's run #81 (2026-11-30), and the broader class has recurred across nearly every nightly run since at least 2026-11-20 (run #30). This is an infrastructure/environment contention issue, not a product regression.
+#### TestVLANSubinterfaces
+
+##### Failure
+
+```
+timed out after 5m0.000135849s (excluding download) waiting for app "49193121-fff5-4ef6-be2b-905f9bf29433" (vlan20-app) on device "edge-dev" to reach RUNNING state (last state: CREATING_VOLUME)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+`vlan20-app`'s volume (`8127a918-c37d-4876-9396-14842c292f53#0`, image `evetest-ubuntu-ctr@sha256:333e5cba...`) entered `CreateVolume`/`UnpackClientImage` at 06:51:48 and has still made zero unpack progress at my live check (06:56:50+) — `zedagent` is still logging `FileLocation is empty` every ~15-20s, and `ctr -n eve-user-apps snapshots ls`/`tasks ls` on the device are both completely empty (no snapshot, no unpack task ever started). The device itself shows `nproc=1` despite being provisioned for 4 vCPUs, with `vmstat` showing a process perpetually blocked on I/O (`b=1-2`, `wa`≈23-29%) — guest-level CPU/IO starvation, even though the broker (`farfalle`) is only moderately loaded this time (9/12 VMs, 70% RAM assigned, load 4.2-5.6 across 40 CPUs, 3% CPU used), so the contention appears concentrated on this VM's own scheduling rather than broker-wide pressure.
+
+This is the identical `CREATING_VOLUME`/containerd-unpack-stall-under-CPU-starvation class already recorded twice in this run's `live-investigation.md` (`TestIntermittentConnectivity`, `TestMgmtTrafficRoutedViaApp`), so it shares the same root cause. Per the ledger, this is a known, heavily recurring issue — the broader class has appeared in nearly every nightly run since at least 2026-11-20 (run #30), and `TestVLANSubinterfaces` specifically has failed with this exact `CREATING_VOLUME`-under-oversubscription signature twice before, in run #76 (2026-11-29) and run #71 (2026-11-28) — it also failed once earlier (run #55, 2026-11-25) but with a different mechanism (a DHCP-offer/SDN-model-switch race). This is an infrastructure/environment contention issue, not a product regression.
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestMoveAppBetweenNIs
+
+##### Failure
+
+```
+timed out after 5m0.001102877s (excluding download) waiting for app "d87d3671-c23e-47a2-8460-dae514c0d7c7" (ping1) on device "edge-dev" to reach RUNNING state (last state: CREATING_VOLUME)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live inspection on `edge-dev` confirms `ping1`'s volume creation is genuinely stuck, not just slow to report: `volumemgr` logged `CreateVolume(d6fa4d6d-6825-4d3c-9295-23f9b18f77c9#0)` for `ping1-root` at 06:20:20.898 (immediately alongside two sibling volume creations for `pong`/`ping2` at 06:20:20.429 and 06:20:21.488, all from the same base image `sha256:333e5cba9272...`), and there has been **zero** forward progress on it since — no further `doUpdateVol`/unpack/completion log lines through my live check at 06:26, just periodic unrelated disk-metric housekeeping. Unusually, the user-apps containerd namespace (`ctr -n eve-user-apps snapshots/content/tasks ls`) is completely empty, meaning the unpack hasn't even reached containerd yet, consistent with the volume-creation worker being starved rather than merely slow. The guest shows the classic oversubscription signature live: `nproc=1` despite 4 configured vCPUs, load average 5.99–6.91, and `vmstat` showing a process blocked on I/O (`wa`≈24-25%). `evetest broker status` corroborates environmental contention: host `farfalle` is running 12/16 VMs at 89% of host RAM assigned with 1.9 GiB swap in use.
+
+This is a **known, heavily recurring issue** per `live-ledger.md`: this exact test (`TestMoveAppBetweenNIs`, `ping1` stuck in `CREATING_VOLUME` due to concurrent same-image volume creations under host CPU/IO oversubscription) has appeared repeatedly going back to at least 2026-11-20 (run #30), and the broader `CREATING_VOLUME`-timeout class has hit many other suites (`TestLocalNI`, `TestLimitedIPSpace`, `TestFlowLog`, etc.) nearly every nightly run since — an infrastructure/environment contention issue, not a product regression. No PR diff was supplied for this investigation, so no relatedness judgment applies.
+#### TestLimitedIPSpace
+
+##### Failure
+
+```
+timed out after 5m0.000718681s (excluding download) waiting for app "2b6b7e65-1b96-487e-9eff-9cff92675532" (app1) on device "edge-dev" to reach RUNNING state (last state: CREATING_VOLUME)
+```
+
+##### Claude's conclusion
+
+Live inspection confirms `app1` (`2b6b7e65-...`) was not truly hung — it was still slow-moving through `CREATING_VOLUME`→`INSTALLED`→`RUNNING` live while I watched, reaching `RUNNING` with `bootTime` 06:47:11Z, i.e. shortly after the 5-minute (download-excluded) deadline had already fired. `evetest eve ssh "uptime; nproc; vmstat"` shows the device guest exposing only `nproc=1` despite being configured for 4 vCPUs, load average ~2.3–2.6, and `vmstat` with a process perpetually blocked on I/O (`b=1`, `wa`≈23-25%) — the identical CPU-oversubscription signature seen in every other failure this run. `evetest broker status` corroborates environmental contention: host `farfalle` is running 11/14 VMs at 86% of host RAM assigned with 1.9 GiB swap in use.
+
+This shares the exact same root cause as the earlier `TestMoveAppBetweenNIs` failure already recorded in `live-investigation.md` for this run (containerd image unpack stalling under host CPU/IO contention, not a true hang, just finishing past the fixed 5-minute timeout). It is also a known, heavily recurring issue per `live-ledger.md`: this exact test, `TestLimitedIPSpace`, has failed with this identical `CREATING_VOLUME`-timeout signature going back to at least the 2026-11-20 nightly (run #30), and again in last night's run (2026-11-30, run #81) — an established, long-standing infrastructure/environment contention issue, not a product regression.
+#### TestFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000853596s (excluding download) waiting for app "0a549579-810a-4553-aa8f-291fad620abc" (flowlog-test-app) on device "edge-dev" to reach RUNNING state (last state: CREATING_VOLUME)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live inspection confirms `flowlog-test-app` (`0a549579-...`) is genuinely stuck in `CREATING_VOLUME` right now, not just slow-to-report: its `VolumeStatus` shows `State:109` (`CREATING_VOLUME`) with download `Progress:100` (fully downloaded, `CurrentSize==TotalSize`) but zero unpack progress — `zedagent` is still logging `FileLocation is empty`/`ActiveFileLocation is empty` for this volume every ~10s with no completion ever recorded, and the device only just spun up a containerd-shim for this app's namespace in `eve-user-apps` moments before I checked (a `ctr -n eve-user-apps tasks/snapshots ls` run seconds earlier showed nothing at all). The device entered `CREATING_VOLUME` at 06:56:16Z and the test's 5-minute timeout fired at 07:01:00Z, i.e. the unpack has now been stalled for ~7 minutes total. The guest shows the same oversubscription signature seen throughout this run: `nproc` reports only `1` despite `/proc/cpuinfo` listing 4 configured vCPUs, with `vmstat` showing a process briefly blocked on I/O (`wa`≈20%).
+
+This shares the exact same root cause as the two earlier failures already recorded in `live-investigation.md` for this run (`TestMoveAppBetweenNIs`'s `ping1` and `TestLimitedIPSpace`'s `app1`): a containerd image-unpack stall under host/guest CPU-I/O contention during `CREATING_VOLUME`, not a true hang or product bug — all three happened back-to-back on the same `edge-dev` device within this single suite run. It is also a long-standing, heavily recurring issue specifically for `TestFlowLog` per `live-ledger.md`, with this identical `CREATING_VOLUME`-timeout/`FileLocation is empty` signature appearing in nearly every nightly run checked going back to at least 2026-11-20 (run #30), including runs #35, #55, and #76.
+
+No PR diff was supplied for this investigation, so no relatedness judgment applies.
+#### TestPortForwarding
+
+##### Failure
+
+```
+timed out after 5m0.000283389s (excluding download) waiting for app "1ad24445-c812-4fad-902b-52a5ccfcc4d4" (app1) on device "edge-dev" to reach RUNNING state (last state: CREATING_VOLUME)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live inspection confirms `app1` (`1ad24445-...`) is genuinely stuck in `CREATING_VOLUME`, not just slow to report: its `VolumeStatus` for `05f13733-f084-4f6a-ab74-e7771b5d8d6d#0` shows `Progress:100` (download fully complete) but `FileLocation:""` and `SubState:2`, meaning the containerd image unpack never finished. `ctr -n eve-user-apps snapshots ls` shows three concurrent `extract-*` snapshots still `Active` on the same base layer (`sha256:6078cde5...`), consistent with multiple apps' volumes unpacking the same shared image (`sha256:333e5cba9272...`) simultaneously and starving each other. The guest exhibits the identical oversubscription signature seen throughout this run: `nproc` reports `1` despite 4 configured vCPUs, load average ~5.15, and `vmstat` shows a process perpetually blocked on I/O (`wa`≈23-25%). `evetest broker status` shows the host (`farfalle`) currently at 54% RAM assigned across 7/10 VMs with 1.9 GiB swap still in use — lighter than during the earlier failures this run but still showing swap pressure, consistent with residual contention from the concurrent VM/test load.
+
+This shares the exact same root cause as every other failure already recorded in `live-investigation.md` for this run (`TestMoveAppBetweenNIs`, `TestLimitedIPSpace`, `TestFlowLog`): concurrent containerd image-unpack operations stalling under device/host CPU-I/O contention during `CREATING_VOLUME`, not a true hang or product bug. It is also a known, long-recurring issue specifically for `TestPortForwarding` per `live-ledger.md`, which shows this exact `CREATING_VOLUME` timeout signature for this test going back to at least the 2026-11-20 nightly (run #30), recurring in multiple runs since — an established infrastructure/environment contention issue, not a regression from recent code changes.
+
 ## [2026-11-30 -- 0.0.0-13.4-stable-b96891fd (run #81)](https://github.com/lf-edge/eve/actions/runs/46356708431)
 
 [Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/81/)
