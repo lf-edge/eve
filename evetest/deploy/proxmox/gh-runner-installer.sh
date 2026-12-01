@@ -85,10 +85,11 @@ Required:
                              unregistered from GitHub; remove it there manually.
   --broker-address ADDR     evetest broker address, written into the VM as
                              EVETEST_BROKER_ADDRESS. Not required with
-                             --destroy. If omitted, auto-detected from a
-                             running "evetest-broker" VM on this same host
-                             (see evetest-broker-proxmox-installer.sh) --
-                             fails if none is found.
+                             --destroy. If omitted, auto-detected from the
+                             running broker VM (tagged "evetest-broker") on
+                             this same host (see
+                             evetest-broker-proxmox-installer.sh) -- fails if
+                             none is found.
 
   --vm-name VM_NAME         Proxmox VM name. Default: NAME. Pass the same
                              value with --destroy.
@@ -176,6 +177,27 @@ find_ipv4_by_mac() {   # $1=vmid $2=mac
     '
 }
 
+# broker_vmid prints the VMID of this node's evetest broker VM, i.e. the VM
+# tagged evetest-broker by evetest-broker-proxmox-installer.sh, whatever its
+# name (see its --broker-vm-name), or nothing if there is none.
+broker_vmid() {
+    for conf in /etc/pve/qemu-server/*.conf; do
+        [ -e "$conf" ] || continue
+        if awk '
+            /^\[/ { exit }
+            /^tags:/ { sub(/^tags:[ \t]*/, ""); n = split($0, t, /[;, ]/)
+                       for (i = 1; i <= n; i++) if (t[i] == "evetest-broker") found = 1 }
+            END { exit !found }' "$conf"; then
+            basename "$conf" .conf
+            return
+        fi
+    done
+}
+
+vm_name() {   # $1 = vmid
+    awk '/^\[/ { exit } /^name:/ { print $2; exit }' "/etc/pve/qemu-server/$1.conf"
+}
+
 [ "$(id -u)" -eq 0 ] || die "must run as root on the Proxmox host"
 [ -n "$RUNNER_NAME" ] || die "--name is required"
 [ -n "$GH_USERNAME" ] || die "--gh-username is required"
@@ -183,15 +205,15 @@ if [ "$DESTROY" != "true" ] && [ -z "$GH_PAT" ] && [ -z "$GH_REGISTRATION_TOKEN"
     die "either --gh-pat or --registration-token is required"
 fi
 if [ "$DESTROY" != "true" ] && [ -z "$BROKER_ADDRESS" ]; then
-    # Auto-detect from the evetest-broker VM installed by
+    # Auto-detect from the broker VM installed by
     # evetest-broker-proxmox-installer.sh on this same host, if any.
-    BROKER_VMID="$(qm list 2>/dev/null | awk '$2=="evetest-broker" {print $1; exit}')"
+    BROKER_VMID="$(broker_vmid)"
     if [ -n "$BROKER_VMID" ]; then
         BROKER_MAC="$(qm config "$BROKER_VMID" 2>/dev/null | awk -F'[=,]' '/^net0:/{print $2}' | tr '[:upper:]' '[:lower:]')"
         BROKER_ADDRESS="$(find_ipv4_by_mac "$BROKER_VMID" "$BROKER_MAC")"
-        [ -z "$BROKER_ADDRESS" ] || echo "Auto-detected broker address: $BROKER_ADDRESS (VM $BROKER_VMID, evetest-broker)"
+        [ -z "$BROKER_ADDRESS" ] || echo "Auto-detected broker address: $BROKER_ADDRESS (VM $BROKER_VMID, $(vm_name "$BROKER_VMID"))"
     fi
-    [ -n "$BROKER_ADDRESS" ] || die "--broker-address is required (no running 'evetest-broker' VM found on this host to auto-detect it from -- see evetest-broker-proxmox-installer.sh, or its guest agent/LAN IP isn't up yet)"
+    [ -n "$BROKER_ADDRESS" ] || die "--broker-address is required (no running broker VM, tagged 'evetest-broker', found on this host to auto-detect it from -- see evetest-broker-proxmox-installer.sh, or its guest agent/LAN IP isn't up yet)"
 fi
 if [ -n "$DOCKER_USERNAME" ] || [ -n "$DOCKER_PASSWORD" ]; then
     if ! { [ -n "$DOCKER_USERNAME" ] && [ -n "$DOCKER_PASSWORD" ]; }; then
@@ -203,6 +225,10 @@ fi
 case "$VM_NAME" in
     evetest-broker|ev-*) die "VM name '$VM_NAME' is reserved for the evetest broker and its test VMs" ;;
 esac
+BROKER_VMID="$(broker_vmid)"
+if [ -n "$BROKER_VMID" ] && [ "$(vm_name "$BROKER_VMID")" = "$VM_NAME" ]; then
+    die "VM name '$VM_NAME' is the name of the evetest broker VM $BROKER_VMID"
+fi
 [ -n "$GH_LABEL" ] || GH_LABEL="$RUNNER_NAME"
 GH_REPO="${GH_USERNAME}/eve"
 CLOUDINIT_VOLID="${IMPORT_STORAGE}:snippets/gh-runner-${RUNNER_NAME}-cloudinit.yaml"
