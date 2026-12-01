@@ -9,7 +9,7 @@ RUN eve-alpine-deploy.sh
 # execs it for the offline shrink/grow and the post-mount restore/cleanup. The
 # filesystem/partition tools it shells out to (resize2fs, e2fsck, fsck.fat,
 # sgdisk, partx) are in the PKGS above.
-FROM lfedge/eve-storage-resizer:c8cea94108e0c748b512661035fa9ffed6599965 AS storage-resizer
+FROM lfedge/eve-storage-resizer:8a0279d26ed3fc71fd667be00e4b319c2d9a1581 AS storage-resizer
 
 FROM scratch
 COPY --from=build /out/ /

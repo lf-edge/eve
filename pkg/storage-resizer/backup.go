@@ -23,8 +23,9 @@ package main
 // Timing is also owned by the caller, because the files can only be read/written
 // when /persist is mounted:
 //   - `backup`  runs ONLINE (baseosmgr), /persist mounted, before the reboot.
-//              It writes the backups first and the repartition-inprogress flag
-//              file last. With --grow-only it writes only the flag (the grow is
+//              It removes any flag file and backup dir an earlier attempt
+//              left, writes the backups, and writes the repartition-inprogress
+//              flag file last. With --grow-only it writes only the flag (the grow is
 //              non-destructive, so no /persist backup is needed).
 //   - `shrink`  runs with /persist UNMOUNTED (storage-init), does the shrink.
 //   - `restore` runs after /persist is mounted again. If the flag file is gone
@@ -77,17 +78,24 @@ import (
 // .fscrypt directories hold the only copy of the wrapped key material, so losing
 // those destroys /persist/vault rather than locking it -- a replacement policy is
 // necessarily a new, empty one.
+//
+// The status/ entries are persistent pubsub topics. Each key is <key>.json plus
+// the <key>.json.bak pubsub keeps for recovery; the writer's tmpNNN files in the
+// same directory are renamed away mid-write and are never part of the state.
 var defaultBackupPatterns = []string{
-	"checkpoint/lastconfig*",             // saved EdgeDevConfig: ConfigItemValueMap (ssh keys) + network
-	"checkpoint/controllercerts*",        // controller signing certs
-	"certs/ecdh.*.pem",                   // ecdh key+cert: decrypt credentials
-	"certs/attest.*.pem",                 // attestation key+cert
-	"certs/ek.*.pem",                     // endorsement cert
-	"status/nim/DevicePortConfigList",    // persisted DPC list: lastresort/cellular fallback
-	"status/zedclient/OnboardingStatus*", // saved device UUID: cmd/client offline shortcut
-	"status/vaultmgr/VaultConfig",        // vault key-derivation mode: TPM-only vs merged
-	".fscrypt/policies*",                 // wrapped vault master key
-	".fscrypt/protectors*",               // wrapped protector key
+	"checkpoint/lastconfig*",                 // saved EdgeDevConfig: ConfigItemValueMap (ssh keys) + network
+	"checkpoint/controllercerts*",            // controller signing certs
+	"certs/ecdh.*.pem",                       // ecdh key+cert: decrypt credentials
+	"certs/attest.*.pem",                     // attestation key+cert
+	"certs/ek.*.pem",                         // endorsement cert
+	"status/nim/DevicePortConfigList/*.json", // persisted DPC list: lastresort/cellular fallback
+	"status/nim/DevicePortConfigList/*.json.bak",
+	"status/zedclient/OnboardingStatus/*.json", // saved device UUID: cmd/client offline shortcut
+	"status/zedclient/OnboardingStatus/*.json.bak",
+	"status/vaultmgr/VaultConfig/*.json", // vault key-derivation mode: TPM-only vs merged
+	"status/vaultmgr/VaultConfig/*.json.bak",
+	".fscrypt/policies*",   // wrapped vault master key
+	".fscrypt/protectors*", // wrapped protector key
 }
 
 // repartitionGrowOnly is the sentinel written to the repartition-inprogress flag
@@ -145,6 +153,17 @@ func cmdBackup(args []string) int {
 		return 2
 	}
 
+	// Start from an empty backup dir so nothing from an earlier attempt in this
+	// boot is restored. Disarm first: a flag armed by an earlier successful
+	// attempt must not cover the dir while it is being rebuilt.
+	if err := os.Remove(*flagFile); err != nil && !os.IsNotExist(err) {
+		fmt.Fprintln(os.Stderr, "backup: remove flag file:", err)
+		return 1
+	}
+	if err := os.RemoveAll(*backupDir); err != nil {
+		fmt.Fprintln(os.Stderr, "backup: clear backup dir:", err)
+		return 1
+	}
 	n, err := backupPersistFiles(*persist, *backupDir, defaultBackupPatterns)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "backup failed:", err)
