@@ -19,7 +19,7 @@
 #   eve-alpine-deploy.sh 3.17
 set -e
 
-ALPINE_VERSION=${1:-3.22}
+ALPINE_VERSION=${1:-3.24}
 
 bail() {
    echo "$@"
