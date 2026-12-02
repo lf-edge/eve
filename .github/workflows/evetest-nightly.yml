@@ -447,6 +447,10 @@ jobs:
           rsync -a --delete --exclude=runs --exclude=NIGHTLY-LEDGER.md --exclude=coverage \
             allure-report/ "gh-pages/$TEST_DIR/"
           cd gh-pages
+          # Serve the files as they are: Jekyll would parse the ledgers as
+          # Liquid templates and fail the whole Pages build on any "{{" in
+          # a quoted failure message.
+          touch .nojekyll
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add -A
