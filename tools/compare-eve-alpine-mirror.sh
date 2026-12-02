@@ -87,7 +87,7 @@ extract_pkgs() {
     local dtag="$2"      # docker arch suffix: amd64, arm64
     local apkarch="$3"   # apk arch dir: x86_64, aarch64
     docker run --rm "${image}-${dtag}" sh -c \
-        "tar -xzf /mirror/3.22/${apkarch}/APKINDEX.tar.gz -O APKINDEX 2>/dev/null" \
+        "tar -xzf /mirror/*/${apkarch}/APKINDEX.tar.gz -O APKINDEX 2>/dev/null" \
         2>/dev/null \
     | awk '/^P:/{p=substr($0,3)} /^V:/{if(p){print p" "substr($0,3)}; p=""}' \
     | sort
