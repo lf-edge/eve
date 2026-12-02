@@ -14,7 +14,7 @@ on:  # yamllint disable-line rule:truthy
         description: 'Alpine base image version'
         type: string
         required: true
-        default: '3.22'
+        default: '3.24'
 
 permissions: {}
 

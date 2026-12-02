@@ -15,7 +15,7 @@
 #   arm64:   aarch64, x86_64, riscv64, armhf
 #   riscv64: not supported (native builds only)
 
-ARG ALPINE_VERSION=3.22
+ARG ALPINE_VERSION=3.24
 
 # Pinned toolchain versions (must be supported by musl-cross-make hashes/)
 ARG MUSL_CROSS_MAKE_TAG=e5147dde912478dd32ad42a25003e82d4f5733aa
