@@ -1,0 +1,22 @@
+Subject: [PATCH 5/5] disasm: include <cstdint>
+
+disasm.h uses uint64_t and got its definition through <memory> and
+<string>. The libstdc++ of GCC 15 no longer provides it that way:
+
+  src/disasm.h:19:33: error: unknown type name 'uint64_t'
+
+---
+ src/disasm.h | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/disasm.h b/src/disasm.h
+index a5777a5..cba057e 100644
+--- a/src/disasm.h
++++ b/src/disasm.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <cstdint>
+ #include <memory>
+ #include <string>
+ 

@@ -10,7 +10,7 @@ FROM lfedge/eve-bpftrace:cdfef9f4e1a34cc1967c877fda220e1d2a7ecb7a AS eve-bpftrac
 FROM lfedge/eve-alpine:313e46f544cbd964fe6f01fb297ec340023ea3ad AS bpftrace
 
 # hadolint ignore=DL3018
-RUN apk add --no-cache --initdb binutils make gcc g++ git perl musl-dev cmake zlib-dev bcc-dev libbpf-dev cereal flex bison llvm17-libs llvm17-dev llvm17-static clang17-dev clang17-static pahole gtest-dev bash
+RUN apk add --no-cache --initdb binutils make gcc g++ git perl musl-dev cmake zlib-dev bcc-dev libbpf-dev cereal flex bison llvm18-libs llvm18-dev llvm18-static clang18-dev clang18-static pahole gtest-dev bash
 WORKDIR /
 COPY copy-out.sh /
 RUN mkdir /out
