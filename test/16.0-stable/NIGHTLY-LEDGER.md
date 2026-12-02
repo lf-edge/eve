@@ -2,6 +2,513 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-02 -- 0.0.0-16.0-stable-e2e8fca2 (run #89)](https://github.com/lf-edge/eve/actions/runs/46799267187)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/89/)
+
+### TestAppsSuite: failure analysis
+
+#### TestPurgeNeverActivatedApp
+
+##### Failure
+
+```
+
+Timed out after 300.000s.
+Expected to satisfy: app reaches RUNNING after purge
+AppID:"13e44938-6c15-4176-a576-da666a64e2b3"  appVersion:"1"  AppName:"bad-image-app"  appErr:{description:"Found error in content tree bad-image-app-image attached to volume bad-image-app-root: \nSyncer Download Status of image name: library/nginx:stable, location:  - error error getting manifest: Get \"https://192.168.170.2:5000/v2/\": dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout; Get \"http://192.168.170.2:5000/v2/\": dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout"  timestamp:{seconds:1796181222  nanos:906723778}  severity:SEVERITY_NOTICE  entities:{entity:ENTITY_VOLUME  entity_id:"7045577b-0063-4281-941b-32c5d63d13e9"}  retry_condition:"Will retry in 1m0s; have retried 2 times"}  state:RESOLVING_TAG  volumeRefs:"7045577b-0063-4281-941b-32c5d63d13e9"
+```
+
+##### Claude's conclusion
+
+Root cause: this is an environment/network-forwarding problem, not an EVE or test-logic bug. After the purge+image-fix step, `bad-image-app`'s new ContentTree correctly retried resolving `library/nginx:stable` against the broker's docker.io pull-through mirror at `192.168.170.2:5000`, but every attempt hit `i/o timeout`. Live checks confirm the mirror host itself is fine and reachable — `evetest sdn ssh` pings and `nc`'s `192.168.170.2:5000` successfully every time (0% loss, port open) — but the exact same destination is **100% unreachable from the EVE device** (`evetest eve ssh ping/nc` → 100% packet loss / timeout, reproduced 5/5 times). A live tcpdump on the SDN's uplink (`eth1`) shows the device's SYN/ICMP packets are correctly NAT'd (src rewritten `172.20.20.123`→`192.168.170.10`) and sent out, but no reply ever comes back on that interface for forwarded traffic, while traffic the SDN VM itself originates from the same IP gets instant replies — i.e. the forwarding/NAT path from the guest device to the broker's shared registry-mirror network is broken for this session, even though the SDN uplink's own direct connectivity is healthy. This is a distinct signature from anything in `live-ledger.md` (which has recorded registry-mirror flakes before — a TCP black-hole on 2026-11-23/26/27 and a broken manifest store on 2026-11-23 — but never a case where the SDN-direct path works while the device-forwarded path is completely dead), so this is a new failure mode, not a previously known/recurring one. The broker host itself looks healthy (13% CPU, 78% memory assigned, no swap pressure), so host overcommit is not implicated here.
+#### TestAppInstanceMetadata
+
+##### Failure
+
+```
+timed out after 10m0.002316166s (excluding download) waiting for app "0bbb2859-51c2-42fc-b0e9-a4491333896a" (metadata-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This failure shares the exact same root cause as the `TestPurgeNeverActivatedApp` failure already investigated earlier in this run. Both apps (`metadata-app` here, `bad-image-app` there) got stuck in `RESOLVING_TAG` with the identical error: `error getting manifest: ... dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` against the broker's registry-mirror at `192.168.170.2:5000`.
+
+Live checks right now reproduce the same asymmetry documented in the prior investigation: `evetest eve ssh "nc -vz 192.168.170.2 5000"` times out (device→mirror forwarded path is dead), while `evetest sdn ssh "nc -vz 192.168.170.2 5000"` connects instantly (the SDN's own direct path to the mirror is healthy). `evetest eve app-info metadata-app` shows the app still retrying every 60s with the identical timeout, confirming this is an ongoing, persistent forwarding break for this specific client session (`dc3e8d30`), not a transient blip. `evetest broker status` shows the Proxmox host healthy (33% CPU, 74% memory assigned, no swap), ruling out host overcommit as the cause.
+
+This is a recurrence of the same new failure mode identified in `live-investigation.md` for this run (NAT/forwarding from the guest device to the broker's shared registry-mirror network broken for this session, while the SDN uplink itself is fine) — not a previously-known/recurring issue per `live-ledger.md` (which has seen registry-mirror TCP black-holes before, but never this specific device-forwarded-vs-SDN-direct asymmetry).
+#### TestAppUserData
+
+##### Failure
+
+```
+timed out after 10m0.000360005s (excluding download) waiting for app "b8fb910e-797e-4ab5-b1ec-ba67e8f592e3" (userdata-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+This is this run's own confirmed signature already — no need to dig further back since `live-investigation.md` already concluded this specific device-forwarded-vs-SDN-direct asymmetry is new (distinct from the ledger's known TCP black-hole / host-overcommit flakes). I have enough to answer.
+
+###### Root cause
+
+`userdata-app` is stuck in `RESOLVING_TAG` with the identical error seen twice already in this run: `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` while resolving its image against the broker's registry mirror. Live checks on this same client session (`dc3e8d30`) reproduce the exact asymmetry documented earlier: `evetest eve ssh "nc -vz 192.168.170.2 5000"` times out from the device, while `evetest sdn ssh` to the same destination connects instantly — the forwarding/NAT path from the guest device to the shared registry-mirror network is broken for this session, even though the SDN's own direct path and the broker host (20% CPU, no swap) are healthy. This is the same root cause as the `TestPurgeNeverActivatedApp` and `TestAppInstanceMetadata` failures already investigated earlier in this run (all three hang on this identical NAT/forwarding break for client session `dc3e8d30`), not three independent bugs. Per `live-investigation.md`, this specific device-forwarded-vs-SDN-direct asymmetry is a new failure signature this run — distinct from the known/recurring TCP black-hole flake (`tx_queue=0x10F`, ~10-11 retransmits on ESTABLISHED connections) last seen 2026-11-23/26/27, and from the host-overcommit-induced jitter pattern seen on other nights — so it is not a previously-known/recurring issue per the ledger.
+#### TestAppUserDataEscapedQuotes
+
+##### Failure
+
+```
+timed out after 10m0.001143811s (excluding download) waiting for app "c6075096-dc64-461e-b51d-b08ba6d6037d" (escaped-quotes-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+This matches the same persistent signature already identified three times in this run. No need to dig further.
+
+**Root cause:** `escaped-quotes-app` hangs in `RESOLVING_TAG` with the identical `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` error resolving its image against the broker's registry mirror. Live checks reproduce the exact same asymmetry documented earlier in this run: `evetest eve ssh "nc -vz 192.168.170.2 5000"` times out from the device, while `evetest sdn ssh` to the same destination connects instantly — the NAT/forwarding path from the guest device to the broker's shared registry-mirror network is broken for this client session. This is the same root cause as `TestPurgeNeverActivatedApp`, `TestAppInstanceMetadata`, and `TestAppUserData`, already investigated earlier in this run — all four failures share this one underlying session-level forwarding break, not independent bugs. Per `live-investigation.md`, this specific device-forwarded-vs-SDN-direct asymmetry is a new failure signature for this run, distinct from the ledger's previously-known registry-mirror TCP black-hole and host-overcommit flakes, so this is not a previously-known/recurring issue per the ledger.
+#### TestAppUserDataRuncmdExpansion
+
+##### Failure
+
+```
+timed out after 10m0.000289345s (excluding download) waiting for app "d62f2a42-3ea5-4ee7-96d6-9c087ce4b04d" (runcmd-expansion-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Confirms this is still client session `dc3e8d30`, the same one as all four prior failures in this run. Broker host is healthy (11% CPU, 76% memory assigned, no swap), ruling out host overcommit.
+
+**Root cause:** `runcmd-expansion-app` is stuck in `RESOLVING_TAG` with the identical `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` error resolving its image against the broker's registry mirror. Live checks just now reproduce the exact same asymmetry documented throughout this run: `evetest eve ssh "nc -vz 192.168.170.2 5000"` times out from the device, while `evetest sdn ssh` to the same destination connects instantly — the forwarding/NAT path from the guest device to the broker's shared registry-mirror network remains broken for client session `dc3e8d30`. This is the same root cause as `TestPurgeNeverActivatedApp`, `TestAppInstanceMetadata`, `TestAppUserData`, and `TestAppUserDataEscapedQuotes`, already investigated earlier in this same run — all five failures share this one underlying session-level forwarding break, not independent bugs. Per `live-investigation.md`, this device-forwarded-vs-SDN-direct asymmetry is a new failure signature for this run, distinct from the ledger's previously-known registry-mirror TCP black-hole and host-overcommit flakes, so it is not a previously-known/recurring issue per the ledger.
+#### TestAppUserDataRuncmdSpaces
+
+##### Failure
+
+```
+timed out after 10m0.000228539s (excluding download) waiting for app "ad6b689a-2529-44ef-ab0a-c1faa22fe687" (runcmd-spaces-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Confirmed: this is client session `dc3e8d30` — the same session as all five prior failures in this run. Host (`pve-kratos`) shows 9% CPU and no swap, so overcommit is ruled out as a contributing factor.
+
+**Root cause:** `runcmd-spaces-app` hangs in `RESOLVING_TAG` with the identical `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` error seen in every prior failure this run while resolving its image against the broker's registry mirror. Live checks just now reproduce the exact same asymmetry: `evetest eve ssh "nc -vz 192.168.170.2 5000"` times out from the device, while the identical check via `evetest sdn ssh` connects instantly — confirming the NAT/forwarding path from the guest device to the broker's shared registry-mirror network remains broken for this client session (`dc3e8d30`). This is the same root cause as the five prior failures already investigated in this run (`TestPurgeNeverActivatedApp`, `TestAppInstanceMetadata`, `TestAppUserData`, `TestAppUserDataEscapedQuotes`, `TestAppUserDataRuncmdExpansion`) — all six share this one session-level forwarding break, not independent bugs. Per `live-investigation.md`, this device-forwarded-vs-SDN-direct asymmetry is a new failure signature for this run, distinct from the ledger's previously-known registry-mirror TCP black-hole (`tx_queue=0x10F` signature, last seen 2026-11-23/26/27) and host-overcommit flakes, so it is not a previously-known/recurring issue per the ledger.
+#### TestAppLogs
+
+##### Failure
+
+```
+timed out after 10m0.001757021s (excluding download) waiting for app "2a35007f-c4d0-4952-980f-868e8ac094fe" (logger-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Confirmed: identical signature live.
+
+**Root cause:** `logger-app` is stuck in `RESOLVING_TAG` with the same `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` error while resolving `lfedge/evetest-logger-ctr:1.0` against the broker's registry mirror. Live checks just now reproduce the identical asymmetry seen throughout this run: `evetest eve ssh "nc -vz 192.168.170.2 5000"` times out from the device, while `evetest sdn ssh` to the same destination connects instantly. This is the same root cause as the six prior failures already investigated in this run (`TestPurgeNeverActivatedApp`, `TestAppInstanceMetadata`, `TestAppUserData`, `TestAppUserDataEscapedQuotes`, `TestAppUserDataRuncmdExpansion`, `TestAppUserDataRuncmdSpaces`) — all seven share this one session-level NAT/forwarding break between the guest device and the broker's shared registry-mirror network, not independent bugs. Per `live-investigation.md`, this device-forwarded-vs-SDN-direct asymmetry is a new failure signature for this run, distinct from the ledger's previously-known registry-mirror TCP black-hole and host-overcommit flakes, so it is not a previously-known/recurring issue per the ledger.
+#### TestAppRestart
+
+##### Failure
+
+```
+timed out after 5m0.000383209s (excluding download) waiting for app "80c4bda1-7092-478c-9beb-54f38ee6127e" (restarted-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Confirmed same client session `dc3e8d30`, broker host healthy. This is the eighth consecutive failure in this run with the identical signature.
+
+**Root cause:** `restarted-app` is stuck in `RESOLVING_TAG` with the identical `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` error seen in every prior failure this run while resolving `lfedge/evetest-ubuntu-ctr:1.0` against the broker's registry mirror. Live checks just now reproduce the exact same asymmetry documented throughout this run: `evetest eve ssh "nc -vz 192.168.170.2 5000"` times out from the device, while `evetest sdn ssh` to the same destination connects instantly, and `evetest broker status` confirms this is still client session `dc3e8d30` with a healthy host (8% CPU, no swap). This is the same root cause as the seven prior failures already investigated earlier in this run (`TestPurgeNeverActivatedApp`, `TestAppInstanceMetadata`, `TestAppUserData`, `TestAppUserDataEscapedQuotes`, `TestAppUserDataRuncmdExpansion`, `TestAppUserDataRuncmdSpaces`, `TestAppLogs`) — all eight share this one session-level NAT/forwarding break between the guest device and the broker's shared registry-mirror network, not independent bugs. Per `live-investigation.md`, this device-forwarded-vs-SDN-direct asymmetry is a new failure signature for this run, distinct from the ledger's previously-known registry-mirror TCP black-hole (last seen 2026-11-23/26/27) and host-overcommit flakes, so it is not a previously-known/recurring issue per the ledger.
+#### TestAppTeardownWithRemovedAdapter
+
+##### Failure
+
+```
+timed out after 10m0.00066188s (excluding download) waiting for app "e82184c1-b79d-48d8-949f-727b591665ea" (app-with-adapter) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Confirmed: same client session `dc3e8d30` as all eight prior failures, identical device-vs-SDN asymmetry reproduced again, and broker host healthy (10% CPU, no swap).
+
+**Root cause:** This is the ninth consecutive failure in this run with the identical signature already documented in `live-investigation.md`. `app-with-adapter` is stuck in `RESOLVING_TAG` with the same `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` error resolving `lfedge/evetest-ubuntu-ctr:1.0` against the broker's registry mirror. Live checks just now reproduce the exact same asymmetry: `evetest eve ssh "nc -vz 192.168.170.2 5000"` times out from the device, while the identical check via `evetest sdn ssh` connects instantly — confirming the NAT/forwarding path from the guest device to the broker's shared registry-mirror network is still broken for client session `dc3e8d30`, with `evetest broker status` showing the host healthy (10% CPU, no swap). This shares the exact same root cause as all eight prior failures already investigated in this run — one session-level NAT/forwarding break, not independent bugs. Per `live-investigation.md`, this device-forwarded-vs-SDN-direct asymmetry is a new failure signature for this run, distinct from the ledger's previously-known registry-mirror TCP black-hole and host-overcommit flakes, so this is not a previously-known/recurring issue per the ledger.
+#### TestHaltAfterImmediateDeactivate
+
+##### Failure
+
+```
+timed out after 5m0.000726421s (excluding download) waiting for app "2b872e7c-1e4b-42cb-a289-def58482be66" (halted-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+This is the tenth consecutive failure in this run reproducing the exact same signature already documented in `live-investigation.md`.
+
+**Root cause:** `halted-app` is stuck in `RESOLVING_TAG`, retrying with the identical `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` error while resolving `lfedge/evetest-ubuntu-ctr:1.0` against the broker's registry mirror. A live check just now reproduces the exact same asymmetry documented throughout this run: `evetest eve ssh "nc -vz 192.168.170.2 5000"` times out from the device, while the identical check via `evetest sdn ssh` connects instantly — confirming the NAT/forwarding path from the guest device to the broker's shared registry-mirror network is still broken for client session `dc3e8d30`. This is the same root cause as all nine prior failures already investigated earlier in this run (`TestPurgeNeverActivatedApp`, `TestAppInstanceMetadata`, `TestAppUserData`, `TestAppUserDataEscapedQuotes`, `TestAppUserDataRuncmdExpansion`, `TestAppUserDataRuncmdSpaces`, `TestAppLogs`, `TestAppRestart`, `TestAppTeardownWithRemovedAdapter`) — one session-level NAT/forwarding break, not an independent bug. Per `live-investigation.md`, this device-forwarded-vs-SDN-direct asymmetry is a new failure signature for this run, distinct from the ledger's previously-known registry-mirror TCP black-hole and host-overcommit flakes, so it is not a previously-known/recurring issue per the ledger.
+#### TestHaltUnresponsiveGuest
+
+##### Failure
+
+```
+app "a8484c7c-0174-48c1-b3c4-e0607b358bd6" (unresponsive-app) on device "edge-dev" download stalled at 0% for more than 5m0s
+```
+
+##### Claude's conclusion
+
+No prior ledger match for this exact failure. I have enough evidence now.
+
+###### Root cause
+
+`unresponsive-app` (the only app in this test that downloads a real external image, Alpine's cloud qcow2 from `dl-cdn.alpinelinux.org`, rather than from the broker's local registry mirror) never gets past a DNS lookup: `evetest eve app-info` shows repeated `dial tcp: lookup dl-cdn.alpinelinux.org on 10.16.16.25:53: i/o timeout`. Live checks confirm the device correctly reaches its DNS server (SDN's `endpoint-dns-server` netns at `10.16.16.25`, TCP port 53 open, ICMP fine), and that server's own dnsmasq log shows it *forwarding* the query upstream to `8.8.8.8`/`1.1.1.1` every ~5s with no reply ever recorded. Pinging `8.8.8.8` directly from the SDN VM itself (both from its main netns and from inside the DNS-server netns) shows 100% packet loss — i.e. the SDN VM/broker has no working internet egress right now, so no external DNS server can ever answer, independent of EVE or the device.
+
+This is a different failure signature from the ten other failures already logged in this run's `live-investigation.md` (all of which were a NAT/forwarding break between the device and the broker's *local* registry mirror at `192.168.170.2:5000`, with the SDN's own direct path to that mirror working fine) — here the SDN itself has no path to the public internet at all, a broader/different connectivity gap, not the same session-level forwarding asymmetry. It also doesn't match any entry in `live-ledger.md`, so this is not a previously-known/recurring issue — it's new for this run.
+#### TestWorkerPoolSaturation
+
+##### Failure
+
+```
+timed out after 15m0.001043731s (excluding download) waiting for app "8b5f4e36-172f-4710-b08d-a1e7e87cab37" (pool-app-0) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Confirmed — identical asymmetry, same client session `dc3e8d30`, broker host healthy (16% CPU, no swap). This is the eleventh consecutive failure in this run with the exact same signature.
+
+**Root cause:** `pool-app-0` is stuck in `RESOLVING_TAG` with the identical `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` error resolving `lfedge/evetest-ubuntu-ctr:1.0` against the broker's registry mirror. A live check just now reproduces the exact same asymmetry documented throughout this run: `evetest eve ssh "nc -vz 192.168.170.2 5000"` times out from the device (`Operation timed out`), while the identical check via `evetest sdn ssh` connects instantly (`192.168.170.2 (192.168.170.2:5000) open`) — confirming the NAT/forwarding path from the guest device to the broker's shared registry-mirror network is still broken for client session `dc3e8d30`. `evetest broker status` shows the host (`pve-kratos`) healthy (16% CPU, no swap used), ruling out host overcommit. This is the same root cause as all ten prior failures already investigated in this run (`TestPurgeNeverActivatedApp`, `TestAppInstanceMetadata`, `TestAppUserData`, `TestAppUserDataEscapedQuotes`, `TestAppUserDataRuncmdExpansion`, `TestAppUserDataRuncmdSpaces`, `TestAppLogs`, `TestAppRestart`, `TestAppTeardownWithRemovedAdapter`, `TestHaltAfterImmediateDeactivate`) — one session-level NAT/forwarding break between the guest device and the broker's shared registry-mirror network, not an independent bug. Per `live-investigation.md`, this device-forwarded-vs-SDN-direct asymmetry is a new failure signature for this run, distinct from the ledger's previously-known registry-mirror TCP black-hole and host-overcommit flakes, so it is not a previously-known/recurring issue per the ledger.
+#### TestVMAppPurgeAfterPowerCycle
+
+##### Failure
+
+```
+timed out after 10m0.000116184s (excluding download) waiting for app "374672cf-89ba-4bc0-8aa9-365162e49c23" (purge-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Confirmed: this is the twelfth consecutive failure in this run with the identical signature.
+
+**Root cause:** `purge-app` is stuck in `RESOLVING_TAG`, retrying every ~60s (now at attempt 5+) with the identical `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` error while resolving `lfedge/evetest-ubuntu-ctr:1.0` against the broker's registry mirror. A live check just now reproduces the exact same asymmetry documented throughout this run: `evetest eve ssh "nc -vz 192.168.170.2 5000"` times out from the device, while the identical check via `evetest sdn ssh` connects instantly — confirming the NAT/forwarding path from the guest device to the broker's shared registry-mirror network is still broken for client session `dc3e8d30`. `evetest broker status` shows the host (`pve-kratos`) at a healthy 19% CPU and 0 swap, ruling out host overcommit. This shares the exact same root cause as all eleven prior failures already investigated in this run (`TestPurgeNeverActivatedApp`, `TestAppInstanceMetadata`, `TestAppUserData`, `TestAppUserDataEscapedQuotes`, `TestAppUserDataRuncmdExpansion`, `TestAppUserDataRuncmdSpaces`, `TestAppLogs`, `TestAppRestart`, `TestAppTeardownWithRemovedAdapter`, `TestHaltAfterImmediateDeactivate`, `TestWorkerPoolSaturation`) — one session-level NAT/forwarding break between the guest device and the broker's shared registry-mirror network, not an independent bug. Per `live-investigation.md`, this device-forwarded-vs-SDN-direct asymmetry is a new failure signature for this run, distinct from the ledger's previously-known registry-mirror TCP black-hole (last seen 2026-11-23/26/27) and host-overcommit flakes, so this is not a previously-known/recurring issue per the ledger.
+#### TestLotsOfApps
+
+##### Failure
+
+```
+timed out after 15m0.001141962s (excluding download) waiting for app "4ca4f39e-e1a7-4796-934b-df519cba42fa" (restarted-app-0) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Confirmed: same client session `dc3e8d30`, same broker, identical asymmetry (device-side `nc` to the mirror times out, SDN-side connects instantly), and the broker host (`pve-kratos`) is healthy (12% CPU, no swap), ruling out overcommit.
+
+###### Root cause
+
+`restarted-app-0` is stuck in `RESOLVING_TAG` with the identical `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` error seen in every prior failure this run while resolving `lfedge/evetest-ubuntu-ctr:1.0` against the broker's registry mirror. A live check just now reproduces the exact same asymmetry documented throughout this run: `evetest eve ssh "nc -vz 192.168.170.2 5000"` times out from the device, while the identical check via `evetest sdn ssh` connects instantly — confirming the NAT/forwarding path from the guest device to the broker's shared registry-mirror network is still broken for client session `dc3e8d30`. `evetest broker status` shows the host (`pve-kratos`) healthy (12% CPU, no swap), ruling out overcommit.
+
+This shares the exact same root cause as all twelve prior failures already investigated in this run (`TestPurgeNeverActivatedApp` through `TestVMAppPurgeAfterPowerCycle`) — one persistent session-level NAT/forwarding break between the guest device and the broker's shared registry-mirror network, not an independent bug. This is not a previously-known/recurring issue per `live-ledger.md`: the ledger has recorded registry-mirror TCP black-holes and manifest-store issues before (2026-11-23/26/27), but never this specific device-forwarded-vs-SDN-direct asymmetry, which `live-investigation.md` already identified as a new failure signature for this run.
+#### TestVGAPassthroughNoHostAccess
+
+##### Failure
+
+```
+timed out after 5m0.002038249s (excluding download) waiting for app "c152c89f-8d39-4db5-8ad1-b90133ad9a1e" (vga-passthrough-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+**Root cause:** `vga-passthrough-app` is stuck in `RESOLVING_TAG` with the identical `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` error while resolving `lfedge/evetest-ubuntu-ctr:1.0` against the broker's registry mirror. A live check just now reproduces the exact same asymmetry documented throughout this run: `evetest eve ssh "nc -vz 192.168.170.2 5000"` times out from the device, while the identical check via `evetest sdn ssh` connects instantly — confirming the NAT/forwarding path from the guest device to the broker's shared registry-mirror network is still broken for client session `dc3e8d30`. `evetest broker status` shows the host (`pve-kratos`) at 9% CPU and no swap used, ruling out host overcommit. This shares the exact same root cause as all thirteen prior failures already investigated in this run (`TestPurgeNeverActivatedApp` through `TestLotsOfApps`) — one persistent session-level NAT/forwarding break between the guest device and the broker's shared registry-mirror network, not an independent bug. Per `live-investigation.md`, this device-forwarded-vs-SDN-direct asymmetry is a new failure signature for this run, and it is not a previously-known/recurring issue per `live-ledger.md` (which has recorded registry-mirror TCP black-holes and manifest-store issues before, but never this specific asymmetry).
+
+### TestDatastoreSuite: failure analysis
+
+#### TestLocalDatastore
+
+##### Failure
+
+```
+timed out after 10m0.000687803s (excluding download) waiting for app "a7cd4954-833d-45f0-8351-d21c3e1f0aab" (local-datastore-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+No matches — this exact signature is new to the ledger.
+
+**Root cause:** The app never got past `RESOLVING_TAG` because the device genuinely cannot reach the local registry at `192.168.170.2:5000` — this is a full connectivity loss, not a single stuck connection. Live from `edge-dev`: `ping`/`nc` to `192.168.170.2` both return 100% loss / "Operation timed out," confirmed repeatedly across the whole 10-minute window (device logs show 5 retries over ~10 min, all with the identical `dial tcp ... i/o timeout` error). `traceroute` from the device shows the packet traverses the SDN cleanly (172.20.20.1 → 240.0.0.2 → 192.168.170.1, the SDN's own uplink gateway) and then gets no response at all beyond that point. Yet pinging and `nc`-ing `192.168.170.2:5000` directly from the SDN VM itself (both its main namespace and the `network-network0` namespace that `edge-dev`'s traffic is NAT'd through) succeeds instantly with 0% loss. So the registry service itself is up and the SDN's own forwarding/firewall config (FORWARD/NAT rules all look correct, no drops) isn't the blocker — the packets specifically from the NAT'd/masqueraded device traffic are being dropped somewhere beyond the SDN's uplink onto the broker host's own network, while traffic sourced directly from the SDN VM on the same subnet goes through fine. `evetest broker status` shows the host (`pve-kratos`) is not under heavy load (9% CPU, no swap, 74% memory assigned), so this doesn't look like host resource contention — it points instead to an asymmetric-routing/firewall anomaly on the broker's own network path for this specific SDN session's forwarded traffic, external to both EVE/pillar and the SDN's internal config.
+
+This is a different, more severe signature than the earlier `RESOLVING_TAG`/registry entries in the ledger (those showed TCP connections stuck `ESTABLISHED` with retransmits — a black-holed-but-connected flow against the *tunnel-based* test registry at `244.244.244.244`); this one shows connections never even completing their handshake (`i/o timeout`) against a different, host-local registry address (`192.168.170.2:5000`) that other datastore tests in this very run don't use (`TestContainerRegistry`, which passed moments earlier at 03:12, uses `244.244.244.244:80` instead). No prior ledger entry mentions this test, this address, or this failure mode, so this is a new failure, and it doesn't share a root cause with the previously logged registry black-hole flakes.
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+
+Expected
+    <[]string | len:1, cap:1>: [
+        "fe80::16:3eff:fe02:1",
+    ]
+to contain element matching
+    <string>: 10.60.20.150
+```
+
+##### Claude's conclusion
+
+Broker host is healthy (2% CPU, 41% memory assigned, no swap pressure) — environment contention isn't the cause here.
+
+**Root cause:** This is a test synchronization bug, not an EVE product defect. Live `evetest eve app-info` for `mgmt-gw-app` shows the exact sequence: vif0 got its static IPv4 (`10.60.10.150`) immediately, then one update later vif1 reported only its IPv6 link-local address (`fe80::16:3eff:fe02:1`, derived from its MAC `02:16:3e:02:00:01`) with no IPv4 yet — and the very next update, moments later, shows vif1 finally getting its real static IP `10.60.20.150` alongside the link-local address. The test's `Eventually` predicate at `routing_test.go:1634-1638` only checks `len(vif.IPAddrs) != 0` for each of the two VIFs, so it incorrectly matched on that transient update where vif1 had only the IPv6 link-local address, causing the subsequent hard assertion (`Network[1].IPAddrs` should contain `10.60.20.150`) at line 1644 to fail against stale `appInfo`. The correct IP arrived in the very next pubsub update, so the device/network stack itself behaved correctly — the predicate should check for the expected IPv4 address rather than just non-empty `IPAddrs`.
+
+This exact signature (`fe80::...` not matching an expected IPv4) does not appear anywhere in `live-ledger.md`, so this is a new failure, not a previously known/recurring issue. It also doesn't share a root cause with any other failure in this run — the `TestIntermittentConnectivity`/orphaned-SDN-VM cascade recorded in the ledger is from a much older run (2026-11-23) and unrelated here.
+
+### TestHardwareSuite: failure analysis
+
+#### TestUSBFlashDriveHotplug
+
+##### Failure
+
+```
+timed out after 10m0.000296432s (excluding download) waiting for app "ac2ab9ae-9022-4dba-b84e-4d6b9383fdee" (usb-flash) on device "hardware-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live inspection shows this is a registry-connectivity failure on the device, not an app/pillar issue. `evetest eve app-info` shows `usb-flash`'s content tree permanently stuck in `RESOLVING_TAG` because every manifest-fetch attempt against the test registry `192.168.170.2:5000` fails with `dial tcp 172.20.20.22:0->192.168.170.2:5000: i/o timeout`, retried every ~1 minute (0 through 5+ retries) for the full 10-minute window. Packet capture on the SDN confirms the device's SYNs do leave the device, get correctly NAT'd to the SDN's `192.168.170.7`, and reach `eth1` toward the registry — but no SYN-ACK ever comes back (5 retransmits, 5s timeout). Yet a connection sourced directly from the SDN VM's own IP to the same registry+port completes instantly (TCP connects in ~5-7ms). So the registry is up and reachable in general, but specifically unreachable via this session's forwarded/masqueraded path — a broker-side/network-path issue beyond the SDN VM, not a routing or NAT misconfiguration inside the SDN (conntrack shows correct SNAT state entries, TTL is a normal 62, IP forwarding/MASQUERADE rules are all in place).
+
+This does not match the host-overcommit explanation seen in several other ledger entries — `evetest broker status` shows the Proxmox host at only 76% RAM assigned and load 12 on 96 CPUs, well within normal range. It also does not share a root cause with the recurring "TCP black-hole" signature logged for `TestSwitchNIDeletedWithAppsAttached`/`TestFlowLog` (2026-11-23, 2026-11-26, 2026-11-27) — those showed connections reaching **ESTABLISHED** with stuck unacked data; here the handshake never completes at all. A grep of `live-ledger.md` for `dial tcp`/`i/o timeout` found no prior occurrences, so this is a new failure signature, not a previously known/recurring one. No other failure occurred earlier in this run to share a cause with (this is the suite's only test). I can't inspect the registry/broker-host network beyond the SDN VM, so the exact trigger of the dropped return traffic (registry-side filtering, a transient switch/overlay glitch, or contention from the 9 concurrently-running evetest sessions sharing that same registry/subnet) can't be confirmed further from here.
+
+### TestSecuritySuite: failure analysis
+
+#### TestVCom
+
+##### Failure
+
+```
+app "c133801b-9d18-4c19-a766-bbd158600db9" (vcom-test-vm) on device "edge-dev" download stalled at 0% for more than 5m0s
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The `vcom-test-vm` app never got past `DOWNLOAD_STARTED (0%)` because its image (`generic_alpine-3.24.1-x86_64-bios-cloudinit-r0.qcow2` from `dl-cdn.alpinelinux.org`) couldn't be resolved: pillar's logs show repeated `dial tcp: lookup dl-cdn.alpinelinux.org on 10.16.16.25:53: ... i/o timeout` (attempts 0–6) starting right after download began at 03:09:23 and continuing until the test gave up at 03:14:23.
+
+Live inspection confirms this is still happening and traced it to the SDN emulator's DNS endpoint, not EVE/pillar: `10.16.16.25` (the emulated `dns-server` namespace that EVE is configured to use) answers ICMP pings fine, but DNS queries through it time out. Digging into the SDN VM itself: its `endpoint-dns-server` network namespace (which forwards to the configured upstream resolvers `8.8.8.8`/`1.1.1.1`) has **100% packet loss to `8.8.8.8`**, and the same 100% loss exists even from the SDN VM's own main namespace (default route via `eth1`→`192.168.170.1`) — i.e. the SDN VM currently has no working egress to the public internet at all, so its emulated DNS server can never reach upstream resolvers to answer the EVE device's query. Interestingly, the SDN VM's *own* resolver (`192.168.170.1`, the Proxmox host's local DNS) answers `dl-cdn.alpinelinux.org` instantly — so only outbound internet connectivity from the SDN VM is broken, not local/host-level DNS.
+
+The broker host (`pve-kratos`) itself looks healthy (13% CPU, 78% RAM assigned, no swap use), ruling out host overcommit as a contributing factor this time — this looks like an infrastructure/network-egress problem specific to this SDN VM instance (or its host's network path to the internet), not EVE/pillar code and not host resource contention. I found no prior ledger entry for this test (`TestVCom`) or for this DNS/egress-timeout signature (checked for `dl-cdn`, `8.8.8.8`, `download stalled`, `dns-server`), so this is a new failure signature, not a previously known/recurring one. It also does not share a root cause with any other failure in this run (this is the only failure present in `gotest.json`).
+#### TestVComContainer
+
+##### Failure
+
+```
+timed out after 10m0.001157365s (excluding download) waiting for app "2768fe47-b084-4dbc-89f8-07303914504b" (vcom-test-ctr) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+I have enough live evidence now to write up the finding.
+
+###### Root cause
+
+The container app `vcom-test-ctr` is stuck in `RESOLVING_TAG` because its OCI tag resolve against the shared test registry (`192.168.170.2:5000`) cannot complete a TCP connection at all. The device's own error log confirms this: `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` on both HTTP and HTTPS attempts, retried every ~1 minute (0 through 5+ retries observed) for the full 10-minute window with no success. Live diagnostics confirm this is still ongoing right now and is a real network-reachability problem, not a stalled/black-holed connection: `curl` to the registry from the device times out, `ping` from the device to `192.168.170.2` is 100% packet loss, and a traceroute shows the request reaching as far as the SDN's upstream gateway (`192.168.170.1`, hop 3) with no reply from the registry itself beyond that. Crucially, the device *can* reach other hosts through the identical SDN NAT path (`172.20.20.1`, `192.168.170.11`, `192.168.170.1` all ping fine), and the SDN VM itself can ping `192.168.170.2` directly and instantly (0 hops) — so this isn't a general SDN/NAT breakdown, it's specifically forwarded/NAT'd traffic from the device failing to reach that one registry host.
+
+This does **not** share the same root cause as the earlier `TestVCom` failure already investigated in this run: that one was a total loss of the SDN VM's own internet egress (even locally-sourced traffic to `8.8.8.8`/`1.1.1.1` failed), whereas here the SDN VM reaches the local registry host fine on its own — only the device's forwarded path to that specific host is broken. This does, however, match the broader "registry at 192.168.170.2:5000 unreachable → apps stuck in `RESOLVING_TAG`" failure category the ledger has recorded as recurring since **2026-11-23** (also seen 2026-11-24, 2026-11-26) in `TestSwitchNIDeletedWithAppsAttached`, `TestFlowLog`, and similar — but all of those prior entries showed a distinctly different signature (TCP connection reaching `ESTABLISHED` and then black-holing mid-stream, with the same `tx_queue=0x10F`/~10-11-retransmit fingerprint), while this failure never gets a TCP handshake at all. So this looks like a variant of the same known registry-connectivity flake class, not an exact repeat of a previously logged signature — and `TestVComContainer` itself has one prior ledger entry (2026-11-24), but for a completely unrelated cause (a silent exit-code-120 from the in-container privilege-drop step), so this is not a repeat of that specific test's known issue either.
+#### TestAppVTPM
+
+##### Failure
+
+```
+timed out after 10m0.000294897s (excluding download) waiting for app "9817956b-3196-42d9-94cd-06e78d95d2ec" (vtpm-test-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+**Root cause:** `vtpm-test-app`'s container image resolve got stuck in `RESOLVING_TAG` because the device couldn't reach the test registry: device logs show `error getting manifest: Get "https://192.168.170.2:5000/v2/": dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` (both HTTP and HTTPS) starting right after `RESOLVING_TAG` began at 03:40:40 and persisting for the full 10-minute window. Live checks right now confirm this is ongoing and has the exact same signature as the earlier `TestVComContainer` failure already investigated in this run: the device's general SDN connectivity is fine (`192.168.170.1` and `172.20.20.1` ping with 0% loss), but a `curl` from the device to `192.168.170.2:5000` times out (exit 28), while the SDN VM itself reaches `192.168.170.2` instantly with 0% packet loss — i.e. only the device's forwarded/NAT'd path to that one registry host is broken, not the registry or the SDN VM itself. `evetest broker status` shows the host (`pve-kratos`) healthy (22% CPU, 72% RAM assigned, no swap), ruling out host overcommit. This shares the same root cause as the `TestVComContainer` failure already analyzed in this run, and matches the broader "registry at 192.168.170.2:5000 unreachable → apps stuck in `RESOLVING_TAG`" failure class the ledger records as known/recurring since 2026-11-23 (seen again 2026-11-24, 2026-11-26) — though like the `TestVComContainer` case, this instance never completes a TCP handshake at all (vs. the ledger's ESTABLISHED-then-black-holed `tx_queue=0x10F` fingerprint), so it's a variant of the same known registry-connectivity flake class rather than an exact repeat of a previously logged signature.
+#### TestControllerSigningCertChange
+
+##### Failure
+
+```
+timed out after 10m0.000349012s (excluding download) waiting for app "377022fc-b55f-482a-a456-f377baaba360" (signing-cert-app1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+`signing-cert-app1` is stuck in `RESOLVING_TAG` because its OCI tag resolve against the test registry (`192.168.170.2:5000`) cannot complete a TCP connection at all: pillar's device logs show `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` on both HTTP and HTTPS attempts, retried every ~1 minute (0 through 5+ retries) for the full 10-minute window. Live diagnostics confirm this is still happening right now and is identical to the two earlier failures already investigated in this same run (`TestVComContainer`, `TestAppVTPM`): the device's general SDN connectivity is fine (`192.168.170.1` and `172.20.20.1` ping with 0% loss), but a `curl` from the device to `192.168.170.2:5000` times out, while the SDN VM itself reaches `192.168.170.2:5000` instantly (`200 OK`) — i.e. only the device's forwarded/NAT'd path to that one registry host is broken, not the registry or the SDN VM itself. `evetest broker status` shows the host healthy (15% CPU, 74% RAM assigned, no swap), ruling out host overcommit.
+
+This shares the same root cause as the `TestVComContainer` and `TestAppVTPM` failures earlier in this run — all three are the device-to-registry forwarding breakage, not independent bugs. It also matches the broader "registry at 192.168.170.2:5000 unreachable → apps stuck in `RESOLVING_TAG`" failure class the ledger records as known/recurring since **2026-11-23** (seen again 2026-11-24, 2026-11-26), though those ledger entries show connections reaching `ESTABLISHED` and then black-holing mid-stream (`tx_queue=0x10F`/~10-11 retransmits), whereas this instance (like the other two in this run) never completes a TCP handshake at all — so it's the same known registry-connectivity flake class, but this run's specific variant (no-handshake failure) rather than an exact repeat of the previously logged black-hole signature.
+#### TestControllerEncryptCertChange
+
+##### Failure
+
+```
+timed out after 10m0.000331578s (excluding download) waiting for app "5d52e16f-aa9e-4fed-9bd1-6979103eac36" (encrypt-cert-app1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+This confirms it — identical live signature to the other three.
+
+**Root cause:** `encrypt-cert-app1` is stuck in `RESOLVING_TAG` because its container image resolve against the test registry (`192.168.170.2:5000`) cannot complete a TCP connection: device logs show repeated `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` for both HTTP and HTTPS, retried every ~1 minute for the full 10-minute window. Live checks right now reproduce this exactly: the device's general SDN connectivity is fine (`192.168.170.1` and `172.20.20.1` ping with 0% loss), but `curl` from the device to `192.168.170.2:5000` times out (exit 28), while the SDN VM itself reaches that same registry instantly (`200 OK`) — i.e. only the device's forwarded/NAT'd path to the registry host is broken.
+
+This is the same root cause as the three earlier failures already investigated in this run (`TestVComContainer`, `TestAppVTPM`, `TestControllerSigningCertChange`) — all four share the identical "device can't complete a handshake to the registry's forwarded NAT path" signature. It also matches the broader "registry at 192.168.170.2:5000 unreachable → apps stuck in `RESOLVING_TAG`" class the ledger records as known/recurring since 2026-11-23 (also seen 2026-11-24, 2026-11-26), though as with the other three in this run, this instance never completes a TCP handshake at all, differing from the ledger's previously logged `ESTABLISHED`-then-black-holed (`tx_queue=0x10F`) fingerprint — so it's the same known flake class, just this run's no-handshake variant rather than an exact repeat.
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNI
+
+##### Failure
+
+```
+timed out after 5m0.000324818s (excluding download) waiting for app "8e244e58-3ea1-4be0-a457-dd9be7294f46" (container-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Host is well within capacity (13% CPU, 78% RAM assigned, no swap), so broker contention doesn't explain this — the registry black-hole is the cause, confirmed live with packet capture.
+
+###### Root cause
+
+Live packet capture on the SDN router confirms a true network black-hole: the device (`172.20.20.123`) repeatedly sends SYN packets to the registry at `192.168.170.2:5000` and gets **zero** replies (no SYN-ACK, no RST) over many retries, while a `curl` issued directly from the SDN host itself to the same registry succeeds instantly with `200 OK`. `evetest eve app-info` confirms `container-app` has been stuck in `RESOLVING_TAG` the whole 5-minute window with repeated `dial tcp ...: i/o timeout` errors trying to fetch the image manifest for `lfedge/evetest-ubuntu-ctr:1.0`. Routing/NAT/firewall config on the SDN (iptables FORWARD/MASQUERADE chains, netns routes) all look correct, so this is a registry-reachability flake on the path from the device's network namespace, not a config or routing bug, and not caused by broker host contention (host is at only 13% CPU, 78% RAM assigned, no swap in use).
+
+This is the same signature already recorded repeatedly in the ledger for `TestSwitchNetworkInstanceSuite`/`TestFlowLog` tests hitting this same registry (`192.168.170.2:5000`) and getting stuck in `RESOLVING_TAG` — first seen 2026-11-21/22 (`TestFlowLog`) and recurring 2026-11-23, 2026-11-26, and 2026-11-27 (`TestSwitchNIDeletedWithAppsAttached`), each time attributed to a TCP black-hole against this registry with no end-to-end timeout in the OCI resolve path. While today's exact symptom is a pure SYN black-hole (no SYN-ACK at all) rather than the earlier pattern of established-but-stalled connections with retransmits, it's the same underlying registry/network flake against the same host/port, so this is a **known, recurring issue, first logged 2026-11-21/22, recurring again tonight** — not a new product or test-logic bug. No PR diff was provided for this investigation.
+#### TestAirGapSwitchNI
+
+##### Failure
+
+```
+timed out after 5m0.000761202s (excluding download) waiting for app "10495ab0-9998-44b6-956e-5805b8b0d02f" (app1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Confirmed live: `app1`'s content-tree download is stuck because of a registry-reachability black-hole, not a product bug. `evetest eve app-info` shows `app1` permanently stuck in `RESOLVING_TAG` with repeated `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` errors trying to resolve `lfedge/evetest-ubuntu-ctr:1.0`. Live SSH checks confirm this: a `curl` to `192.168.170.2:5000` from the EVE device itself hangs and has to be killed after 30s, device `/proc/net/tcp` shows three connections to `192.168.170.2:5000` stuck in `SYN_SENT` (state `02`, pure handshake black-hole, no replies at all), while the exact same `curl` issued from the SDN host succeeds instantly (`HTTP 200` in 5ms) — so the registry is up and the SDN routes fine, but SYNs from the device's netns are being silently dropped. `evetest broker status` shows the Proxmox host at only 9% CPU and 74% memory assigned with no swap, ruling out broker/host overcommit as a cause.
+
+This is the same root cause as the earlier `container-app` failure already investigated in this same suite run (recorded in `live-investigation.md`) — identical registry (`192.168.170.2:5000`), identical pure-SYN-black-hole signature confirmed via packet capture there and via `SYN_SENT` TCP state here. It is also the same known, recurring registry-black-hole/`RESOLVING_TAG` issue the ledger has logged repeatedly, first appearing 2026-11-21/22 (`TestFlowLog`) and recurring 2026-11-23, 2026-11-26, and 2026-11-27 — so this is a known, recurring environment/network flake against the test registry, not a new product or test-logic bug.
+#### TestSwitchNetInstanceACLs
+
+##### Failure
+
+```
+timed out after 5m0.00006151s (excluding download) waiting for app "4f8e2934-a788-4dd3-b72f-00de8782c14e" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Host is at 32% CPU, 74% memory assigned, no swap — not overcommitted, so this isn't a broker-host resource problem.
+
+###### Root cause
+
+This failure is the same registry black-hole already identified twice in this suite run. Live `app-info` for `acl-app-1` shows it stuck in `RESOLVING_TAG` the whole 5 minutes with repeated `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` errors trying to fetch the `lfedge/evetest-ubuntu-ctr:1.0` manifest. Reproducing live: a `curl` to `192.168.170.2:5000` from the EVE device itself times out after 5s with zero response, while the identical `curl` from the SDN host gets an instant reply — confirming SYNs from the device's netns to the registry are being silently dropped, exactly the signature recorded for the earlier `container-app` (TestSwitchNI) and `app1` (TestAirGapSwitchNI) failures in `live-investigation.md`. The broker host (`pve-kratos`) is at only 32% CPU and 74% memory assigned with no swap, ruling out host overcommit as a cause.
+
+This is the same root cause as the two earlier failures already investigated in this suite run, and matches the known, recurring registry-reachability/`RESOLVING_TAG` black-hole issue logged in the ledger, first seen 2026-11-21/22 (`TestFlowLog`) and recurring 2026-11-23, 2026-11-26, 2026-11-27, and now three times tonight (2026-12-02) — a persistent, known environment/network flake against the test registry rather than a new product or test-logic bug.
+#### TestSwitchNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.001082052s (excluding download) waiting for app "c1903d88-795b-431e-95d7-4d808964c60a" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Confirmed: same exact black-hole signature as the earlier three failures in this run — registry reachable and instant `200 OK` from the SDN host, but a `curl` from the EVE device itself to the same `192.168.170.2:5000` times out completely (connection never establishes). Broker host (`pve-kratos`) is healthy (10% CPU, 72% mem assigned, no swap), ruling out host overcommit.
+
+###### Root cause
+
+`acl-app-1` is stuck in `RESOLVING_TAG` the entire 5-minute window with repeated `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` errors trying to fetch the manifest for `lfedge/evetest-ubuntu-ctr:1.0`. Live reproduction confirms the registry itself is healthy — `curl` from the SDN host gets an instant `200 OK` — but the identical `curl` run from the EVE device times out completely after 8s with no connection established, confirming SYNs from the device's netns to the registry are being silently dropped.
+
+This is the same root cause as all three earlier failures already investigated in this suite run (`TestSwitchNI`/container-app, `TestAirGapSwitchNI`/app1, `TestSwitchNetInstanceACLs`/acl-app-1) — identical registry, identical `RESOLVING_TAG`/black-hole signature, now happening a fourth time tonight. It's also the same known, recurring registry-reachability flake logged in the ledger, first seen 2026-11-21/22 (`TestFlowLog`) and recurring 2026-11-23, 2026-11-26, and 2026-11-27 — so this is a well-established, known environment/network flake against the test registry, not a new product or test-logic bug.
+#### TestSwitchNIWithMultiplePorts
+
+##### Failure
+
+```
+timed out after 5m0.000332322s (excluding download) waiting for app "a91477be-28bf-44bd-bc74-04c814c7f9aa" (container-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Both connections to `192.168.170.2:5000` are in state `02` (`SYN_SENT`) — a pure handshake black-hole, no SYN-ACK/RST ever received from the device's side. This matches `TestAirGapSwitchNI`'s and `TestSwitchNetInstanceACLs`'s earlier SYN_SENT signature exactly (and the broker host is healthy at 9% CPU, 72% memory assigned, no swap, ruling out host overcommit).
+
+**Root cause:** This is the same registry black-hole already confirmed four times earlier tonight in this same suite run. `container-app` is stuck in `RESOLVING_TAG` with `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` errors resolving `lfedge/evetest-ubuntu-ctr:1.0`. Live checks confirm it: `/proc/net/tcp` on the device shows its connections to `192.168.170.2:5000` stuck in `SYN_SENT` (state `02`), a `curl` from the device itself times out after 8s with no connection ever established, while the identical `curl` from the SDN host gets an instant `200 OK` — SYNs from the device's netns are being silently dropped even though the registry and SDN routing are healthy. `evetest broker status` shows the host at only 9% CPU and 72% memory assigned with no swap, ruling out broker overcommit.
+
+This is the same root cause shared by all four earlier failures investigated in this suite run (`TestSwitchNI`/container-app, `TestAirGapSwitchNI`/app1, `TestSwitchNetInstanceACLs`/acl-app-1, `TestSwitchNetInstanceACLsWithFlowLog`/acl-app-1), and it's the same known, recurring registry-reachability/`RESOLVING_TAG` black-hole logged in the ledger, first seen 2026-11-21/22 (`TestFlowLog`) and recurring 2026-11-23, 2026-11-26, and 2026-11-27 — so this is a well-established environment/network flake against the test registry, not a new product or test-logic bug (now happening a fifth time tonight).
+#### TestAccessVLANs
+
+##### Failure
+
+```
+timed out after 5m0.000684123s (excluding download) waiting for app "d244ab95-0b45-4cf7-9983-12cc894f7428" (vlan100-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Confirmed: identical black-hole signature — `curl` from the EVE device to the registry times out completely after 5s, while the identical `curl` from the SDN host gets an instant `200 OK` in 8ms.
+
+**Root cause:** `vlan100-app` is stuck in `RESOLVING_TAG` with repeated `dial tcp 172.22.12.15:0->192.168.170.2:5000: i/o timeout` errors resolving `lfedge/evetest-ubuntu-ctr:1.0`, and live reproduction confirms the registry/SDN are healthy (`curl` from SDN host: instant `200 OK`) while the same `curl` from the device itself times out completely — SYNs from the device's netns to the registry are being silently dropped, exactly as seen in all five earlier failures investigated in this same suite run (`TestSwitchNI`, `TestAirGapSwitchNI`, `TestSwitchNetInstanceACLs`, `TestSwitchNetInstanceACLsWithFlowLog`, `TestSwitchNIWithMultiplePorts`). The broker host (`pve-kratos`) is healthy (12% CPU, 75% memory assigned, no swap), ruling out host overcommit. This is the same root cause shared by all five prior failures tonight, and it's the same known, recurring registry-reachability/`RESOLVING_TAG` black-hole logged in the ledger, first seen 2026-11-21/22 (`TestFlowLog`) and recurring repeatedly since (2026-11-23, 2026-11-26, 2026-11-27, 2026-11-29, 2026-11-30) — a well-established environment/network flake against the test registry, not a new product or test-logic bug (now a sixth occurrence tonight).
+#### TestSwitchNIPortConfigRace
+
+##### Failure
+
+```
+timed out after 5m0.000277451s (excluding download) waiting for app "0b36cb04-a027-44a5-a45e-f7fbd873f532" (container-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Confirmed: identical signature to all six prior failures in this run. `container-app` on `TestSwitchNIPortConfigRace` is stuck in `RESOLVING_TAG` the whole window with `dial tcp 10.53.10.123:0->192.168.170.2:5000: i/o timeout` fetching `lfedge/evetest-ubuntu-ctr:1.0`'s manifest. Live reproduction confirms the same registry black-hole: a `curl` to `192.168.170.2:5000` from the EVE device itself times out completely after 5s, while the identical `curl` from the SDN host gets an instant `200 OK` — SYNs from the device's netns are being silently dropped even though the registry and SDN routing are healthy. The broker host (`pve-kratos`) is healthy (10% CPU, 76% memory assigned, no swap), ruling out host overcommit.
+
+This shares the exact same root cause as all six earlier failures already investigated in this suite run tonight (`TestSwitchNI`, `TestAirGapSwitchNI`, `TestSwitchNetInstanceACLs`, `TestSwitchNetInstanceACLsWithFlowLog`, `TestSwitchNIWithMultiplePorts`, `TestAccessVLANs`), and it matches the known, recurring registry-reachability/`RESOLVING_TAG` black-hole logged in the ledger, first seen 2026-11-21/22 (`TestFlowLog`) and recurring repeatedly since (2026-11-23, 2026-11-26, 2026-11-27, 2026-11-29, 2026-11-30) — a well-established environment/network flake against the test registry, not a new product or test-logic bug (now a seventh occurrence tonight).
+#### TestSwitchNIDeletedWithAppsAttached
+
+##### Failure
+
+```
+timed out after 5m0.000582765s (excluding download) waiting for app "54cea32a-b0f5-4c3d-b9e8-b295b3eee431" (app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Confirmed live: two connections from the device to `192.168.170.2:5000` (`02AAA8C0:1388`) are stuck in `st=02` (`SYN_SENT`) — a pure SYN black-hole, no SYN-ACK/RST ever received — while the identical registry request from the SDN host itself returns `HTTP 200` in 4.5ms. `app-1`'s own status confirms it's been retrying `RESOLVING_TAG` for `lfedge/evetest-ubuntu-ctr:1.2` with repeated `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` errors the whole window. The broker host (`pve-kratos`) is healthy (8% CPU, 76% memory assigned, no swap), ruling out host overcommit.
+
+This is the exact same test (`TestSwitchNIDeletedWithAppsAttached`) and identical registry/`RESOLVING_TAG` black-hole signature already investigated as the very first failure in this same suite run (recorded in `live-investigation.md`), so it shares that root cause directly — not a new, independent bug. It's also a well-established, known recurring issue per the ledger: first logged 2026-11-21/22 (`TestFlowLog`) and recurring repeatedly since (2026-11-23, 2026-11-26, 2026-11-27, 2026-11-29, 2026-11-30), with `TestSwitchNIDeletedWithAppsAttached` specifically affected on 2026-11-26 and 2026-11-27 — so this is a long-standing environment/network flake against the test registry, not a new product or test-logic defect.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestEVEUpgradeKVMtoKVM
+
+##### Failure
+
+```
+timed out after 10m0.000716372s (excluding download) waiting for app "0fd01cdf-582e-4912-873a-8bce44afa162" (upgrade-test-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live inspection confirms the app is genuinely stuck, not a reporting glitch: `evetest eve app-info` shows `upgrade-test-app` still in `RESOLVING_TAG` with a repeating error — `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` — retrying every 60s since 03:10:47 with no progress. Tracing it further on the live SDN (`sdn-3ad4e949`), the device's masqueraded SYNs to the registry (`192.168.170.2:5000`) do leave the SDN's `eth1` (confirmed via `tcpdump`, source `192.168.170.8`, retransmitted 7× over 10s with standard backoff) but never get a SYN-ACK back, while a `curl` issued directly from the SDN VM itself to the same registry/port succeeds instantly (200 OK, ~4ms) every time. ARP for the registry resolves fine, conntrack is nowhere near its limit (26/65536 entries), and the broker host (`pve-kratos`) is healthy — 11% CPU, no swap, only 75% of RAM assigned to running VMs — ruling out host overcommit as the cause here (unlike several other ledger entries). This points to the shared registry/network path on the broker's `192.168.170.0/24` side selectively black-holing forwarded (masqueraded) connections while answering locally-originated ones, i.e. an environment/network-fabric issue reaching the shared test registry, not an EVE product defect.
+
+This is thematically the same "registry black hole" issue the ledger has recorded repeatedly (`TestSwitchNIDeletedWithAppsAttached`, first seen 2026-11-23, recurring 2026-11-26/27) and the disk/registry-related `TestUpgradeSuite` timeouts seen 2026-11-22/23/30 — but those were connections that reached `ESTABLISHED` and then stalled mid-transfer; this occurrence is more severe (the TCP handshake itself never completes), so it's a new variant of a known, recurring family of issues rather than an exact repeat. No other test failed earlier in this run to share a cause with.
+#### TestEVEUpgradeKVMtoKVMWithOCIDatastore
+
+##### Failure
+
+```
+timed out after 10m0.001105712s (excluding download) waiting for app "8a169bd4-35f7-49be-91ed-e2cf8a236095" (upgrade-test-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live inspection shows this is the identical failure mode to the earlier `TestEVEUpgradeKVMtoKVM` failure in this same run, on the exact same SDN/device pair (`sdn-3ad4e949`, `edge-dev`, evetest instance `TestUpgradeSuite`). `evetest eve app-info` shows `upgrade-test-app` stuck in `RESOLVING_TAG` since 03:33:17 with a repeating error — `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` — retrying every ~60s with no progress, same registry/port as before. A fresh `tcpdump` on the SDN's `eth1` confirms the device's masqueraded SYNs to `192.168.170.2:5000` go out and retransmit with standard backoff but never get a SYN-ACK, while a `curl` issued directly from the SDN VM to the same registry succeeds instantly (HTTP 200 in ~4ms). This is the same selective black-holing of forwarded/masqueraded connections to the shared test registry (vs. locally-originated ones succeeding) documented in the prior conclusion for this run.
+
+This clearly shares the same root cause as the earlier `TestEVEUpgradeKVMtoKVM` failure in this run (same SDN instance, same symptom, same registry endpoint) and is the same known/recurring "registry black hole" family of issues recorded in the ledger (first seen 2026-11-22/23, recurring 2026-11-26/27/30), not a new or EVE-product bug.
+
 ## [2026-11-30 -- 16.0.4-rc3 (run #79)](https://github.com/lf-edge/eve/actions/runs/46344268419)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/79/)
