@@ -9,6 +9,7 @@ hwinfo
 hwinfo-libs
 i2c-tools
 i2c-tools-dev
+isa-l
 json-glib
 json-glib-dev
 libgudev
@@ -17,8 +18,6 @@ libnbd
 librados19
 librbd19
 libslirp
-libtraceevent
-libtraceevent-plugins
 libtss2-tcti-armbd
 libvirt
 libvirt-client
@@ -31,21 +30,17 @@ libvncserver
 libvncserver-dev
 ossp-uuid
 ossp-uuid-libs
-perf
 py3-cachecontrol
 py3-colorama
-py3-cryptography
 py3-distro
 py3-lockfile
 py3-msgpack
-py3-pip
 py3-progress
 py3-pycryptodome
-py3-pytoml
 py3-retrying
 py3-toml
-py3-tomli
 qemu
+qemu-edk2-i386-vars
 qemu-img
 qemu-system-x86_64
 sudo
@@ -68,4 +63,7 @@ tpm2-tss-tcti-spi-helper
 tpm2-tss-tcti-swtpm
 tpm2-tss-tctildr
 vde2-libs
+vim
+vim-common
+xxd
 yq-go
