@@ -2,6 +2,873 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-02 -- 0.0.0-master-19dfbb77 (run #87)](https://github.com/lf-edge/eve/actions/runs/46755011244)
+
+[Full report](https://lf-edge.github.io/eve/test/master/runs/87/)
+
+### TestAppNICsSuite: failure analysis
+
+#### TestNetworkAdapterPassthrough
+
+##### Failure
+
+```
+timed out after 5m0.00056774s (excluding download) waiting for app "26620243-2407-4100-ba34-fdf494c33581" (passthrough-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The app `passthrough-app` is stuck in `RESOLVING_TAG` because the device genuinely cannot reach the SDN's local registry at `192.168.170.2:5000` — confirmed live: `curl`/tcpdump on `edge-dev`'s `eth0` show SYNs to `192.168.170.2:5000` going out repeatedly and getting no SYN-ACK at all, and the app's own error log shows real, repeated `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` errors with retries incrementing (attempt 0→4) over several minutes. Oddly, the exact same egress path is healthy for me right now: a manual `curl`/`ping` to `192.168.170.2:5000` from the SDN's main netns and from its `network-network0` netns (the device's actual gateway hop) both succeed instantly with HTTP 200, and the broker host itself is not under load (14% CPU, no swap, plenty of free memory) — so this isn't a resource-starved or down registry, it's something that selectively blackholes the device's own connection attempts specifically.
+
+This shares the *symptom* of a long-recurring, ledger-documented issue (`RESOLVING_TAG` timeouts pulling `lfedge/evetest-ubuntu-ctr` from this same `192.168.170.2:5000` registry, recurring nightly since 2026-10-29/11-02), but not the same *mechanism*: every prior ledger entry for this signature describes a silently-hung downloader/containerd goroutine where the registry tests healthy and no actual network error is ever logged. Tonight's failure is the opposite — a genuine, live-reproducible network non-response confirmed via packet capture, with real timeout errors surfacing and retry logic firing normally. So while it's the same recurring failure class, the underlying cause looks different from (or at least not fully explained by) the previously-catalogued hung-goroutine bug, and no PR diff was given to judge relatedness.
+#### TestNetworkAdapterPassthroughChange
+
+##### Failure
+
+```
+timed out after 5m0.000346058s (excluding download) waiting for app "e4e557d2-bcfb-4620-ae93-56506c36af6a" (passthrough-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+This exactly reproduces the prior investigation's exact pattern: registry healthy from the SDN side, but the device's own connection attempts to `192.168.170.2:5000` are selectively blackholed.
+
+Root cause: `passthrough-app` is stuck in `RESOLVING_TAG` on `edge-dev` for the identical reason documented minutes earlier in this same run for `TestNetworkAdapterPassthrough`: the device cannot reach the SDN's local registry at `192.168.170.2:5000` — `evetest eve app-info` shows repeated `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` errors with retries (attempt 0→2) while trying to pull `lfedge/evetest-ubuntu-ctr:1.0`, and a live `curl` from the device itself reproduces the same 5s connection timeout. Meanwhile the registry is confirmed healthy right now from both the SDN's main netns and its `network-network0` netns, each returning an instant HTTP 200 — so the egress path from device to registry is selectively broken, not the registry itself or the broker host. This is the same root cause already identified for the earlier `TestNetworkAdapterPassthrough` failure in this same run (both tests use the same image/registry and show byte-identical symptoms), and matches the broader `RESOLVING_TAG`/registry-pull signature that has recurred nightly in this suite since 2026-10-29, though as before the previously-catalogued ledger cause (a silently-hung downloader goroutine with no real network error) doesn't match tonight's live-reproducible, genuinely-timing-out network path.
+#### TestStagedNICChange
+
+##### Failure
+
+```
+timed out after 5m0.001182332s (excluding download) waiting for app "e4acd408-c93b-43f9-bf4b-07ec2678ab28" (staged-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+That's fine, no local cleanup needed since the earlier command was backgrounded via `&` in a disallowed combo and didn't actually execute. I have sufficient evidence to conclude.
+
+**Root cause:** `staged-app`'s content tree is stuck in `RESOLVING_TAG` because `edge-dev` (172.20.20.123) cannot reach the SDN's local registry at `192.168.170.2:5000` — confirmed live via `app-info` (`dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout`, retries incrementing 0→2) and a live tcpdump on the device's `eth0` showing repeated unanswered SYNs to `192.168.170.2:5000`. The registry itself is healthy right now — `curl` from both the SDN's main netns and its `network-network0` netns return instant HTTP 200 — and the broker host is not under load (19% CPU, no swap), so this is a selective blackhole of the device's own connection attempts, not a down registry or resource-starved environment.
+
+This is the identical root cause already recorded twice earlier in this same run (`TestNetworkAdapterPassthrough` and `TestNetworkAdapterPassthroughChange` in `live-investigation.md`) — same device IP, same registry endpoint, byte-identical SYN-retransmit-with-no-SYNACK signature. It also matches the broader `RESOLVING_TAG`/registry-pull timeout signature that recurs frequently in the nightly ledger since at least 2026-11-02, though as noted for the earlier two failures, every ledger-catalogued instance of that signature is a silently-hung downloader goroutine with the registry answering fine and no real network error ever logged — whereas tonight's failure (across all three occurrences) is a genuinely reproducible network-layer non-response with real, escalating timeout errors. So this is the same underlying new incident propagating through the suite tonight, not a fresh independent bug, and only loosely related to (not an exact match for) the long-standing hung-goroutine class in the ledger.
+#### TestNICCountChange
+
+##### Failure
+
+```
+timed out after 5m0.001033692s (excluding download) waiting for app "e9750b86-1e8d-44d0-b63c-ce8dc9f457e8" (container-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Confirmed: the registry is reachable with HTTP 200 from the SDN's own netns (the device's gateway hop), but the device's SYN packets to that same address simply get no response. This is byte-for-byte the same failure already diagnosed three times earlier in this run.
+
+**Root cause:** `container-app` is stuck in `RESOLVING_TAG` because `edge-dev` cannot reach the SDN's local registry at `192.168.170.2:5000` — live `app-info` shows repeated `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` errors with retries incrementing (0→2), and a live tcpdump on the device's `eth0` captured a SYN to `192.168.170.2:5000` that never got a SYN-ACK. The registry itself is healthy right now: `curl` from both the SDN's main netns and its `network-network0` netns (the device's actual gateway) return instant HTTP 200, and the broker host isn't overloaded (37% CPU, no swap). This is the identical, fourth occurrence of the same selective-blackhole-of-the-device's-own-connections incident already recorded in `live-investigation.md` for `TestNetworkAdapterPassthrough`, `TestNetworkAdapterPassthroughChange`, and `TestStagedNICChange` earlier in this same run — same device IP, same registry endpoint, same SYN-with-no-SYNACK signature — so this is the same ongoing incident propagating through the suite, not an independent bug. It superficially resembles the long-recurring `RESOLVING_TAG`/registry-pull signature in the nightly ledger (dating back to 2026-10-29), but every ledger-catalogued instance of that is a silently-hung downloader/resolve goroutine with the registry answering fine and no network error logged — whereas tonight's failure (all four occurrences) shows genuine, live-reproducible, escalating network-layer timeouts, so the underlying mechanism appears new/different from the previously-catalogued bug, though both ultimately manifest as `RESOLVING_TAG` timeouts.
+#### TestNICCountChangeOrderedInterface
+
+##### Failure
+
+```
+timed out after 3m0.00053583s (excluding download) waiting for app "da8e694d-aa9b-4247-8ad1-7888afbf8d18" (container-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Confirmed, byte-for-byte: repeated unanswered SYNs from the device to 192.168.170.2:5000, with the registry responding fine when queried from the SDN itself. This is the same live signature as all four prior failures in this run.
+
+**Root cause:** `container-app` is stuck in `RESOLVING_TAG` because `edge-dev` (172.20.20.123) cannot reach the SDN's local registry at `192.168.170.2:5000` — live `app-info` shows repeated `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` errors (retries 0→1), and a live tcpdump on the device's `eth0` captured SYNs to `192.168.170.2:5000` going unanswered every second for 6+ seconds. The registry itself is healthy right now (`curl` from the SDN returns HTTP 200), and the device has a valid route to it via `eth0`/`172.20.20.1` — so this is a selective blackhole of the device's own connections, not a down registry or a routing misconfiguration. This is the fifth occurrence of the identical incident already recorded in this run's `live-investigation.md` for `TestNetworkAdapterPassthrough`, `TestNetworkAdapterPassthroughChange`, `TestStagedNICChange`, and `TestNICCountChange` — same device IP, same registry endpoint, same unanswered-SYN signature — so this is the same ongoing incident, not an independent bug. It superficially resembles the long-recurring `RESOLVING_TAG`/registry-pull signature documented in the nightly ledger since 2026-10-29, but every ledger-catalogued instance of that class is a silently-hung downloader goroutine with the registry answering fine and no network-level error ever logged, whereas this (and the other four tonight) show a genuine, live-reproducible network-layer non-response with real, escalating timeout errors — suggesting a distinct, new mechanism tonight rather than the previously-catalogued bug.
+#### TestSRIOVInterfaceOrder
+
+##### Failure
+
+```
+timed out after 5m0.000096153s (excluding download) waiting for app "2f63778b-0c17-4dfe-84bf-247100ae304a" (sriov-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+**Root cause:** `sriov-app` is stuck in `RESOLVING_TAG` because `edge-dev` (172.20.20.123) cannot reach the SDN's local registry at `192.168.170.2:5000` — confirmed live via `app-info` (`dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout`, retries incrementing 0→2) and a live `curl` from the device itself that hung and had to be killed after its 5s timeout. The registry is healthy right now from both the SDN's main netns and its `network-network0` netns (both return instant HTTP 200), and the broker host isn't overloaded (52% CPU, no swap, 53/60 VMs running) — so this is a selective failure of the device's own outbound connection, not a down registry or resource-starved environment.
+
+This is the identical root cause already recorded five times earlier in this same run (`TestNetworkAdapterPassthrough`, `TestNetworkAdapterPassthroughChange`, `TestStagedNICChange`, `TestNICCountChange`, `TestNICCountChangeOrderedInterface` in `live-investigation.md`) — same device IP, same registry endpoint, same error signature — so this is the sixth occurrence of the same ongoing incident propagating through the suite tonight, not an independent bug. I found no prior occurrence of this exact SRIOV test or this "selective blackhole with real i/o timeout errors" signature in the nightly ledger, so while it superficially resembles the long-recurring `RESOLVING_TAG`/registry-pull class documented since 2026-10-29, every ledger-catalogued instance of that class is a silently-hung downloader goroutine with no real network error ever logged — tonight's mechanism (genuine, repeatable connection timeouts with escalating retries) looks new/distinct rather than a repeat of that specific known bug.
+
+### TestAppRoutingSuite: failure analysis
+
+#### TestPropagatedRoutes
+
+##### Failure
+
+```
+timed out after 5m0.001649135s (excluding download) waiting for app "300445bd-0a83-45cf-8754-e62997a21394" (multi-ni-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+**Root cause:** `multi-ni-app`'s content-tree download is failing with a genuine I/O timeout (not the silent-hang pattern seen elsewhere in the ledger): `evetest eve app-info` shows repeated errors `dial tcp 172.22.12.15:0->192.168.170.2:5000: i/o timeout` trying to reach the registry mirror, and this is still reproducible live right now. Tracing the path: the device's eth0 traffic is correctly SNAT'd by the SDN VM (`192.168.170.11`) and the resulting SYN packets are seen leaving via `eth3` in a live tcpdump, but no SYN-ACK ever returns from `192.168.170.2:5000` — yet a `curl` issued directly from the SDN host itself to the exact same address succeeds instantly and reliably every time. So the registry mirror is up and reachable, but packets *forwarded/NAT'd* from the device through the SDN emulator are being silently dropped somewhere between the SDN VM and the registry mirror, while locally-originated traffic from the same source IP is not — this points to a network-path/infra problem in the SDN/broker virtual network rather than an EVE/pillar bug or NI-route-propagation defect in the device's own iptables/routing tables (which I checked and look correct: no blocking INPUT/OUTPUT/FORWARD rules, correct MASQUERADE/DNAT config). The broker host is fairly loaded (70/75 VMs running, 79% of host RAM committed to VMs, load avg ~13-14 on 96 CPUs), which is a plausible contributor to intermittent virtual-switch packet loss for forwarded traffic specifically. I found no prior ledger entry with this exact signature (forwarded-traffic-only timeout to the registry mirror, with host-local traffic to the same IP succeeding) — the ledger's other `RESOLVING_TAG` timeouts are a different, already well-documented mechanism (a silently-hung resolve goroutine with no error logged at all), whereas here an explicit, repeating connection-timeout error is logged. So this looks like a new, distinct infra-level network flakiness, not the known recurring hung-tag-resolution bug and not previously recorded in the ledger.
+#### TestLocalNIWithMultiplePorts
+
+##### Failure
+
+```
+timed out after 5m0.000293464s (excluding download) waiting for app "202f1c49-270a-4e6d-9d19-566afadd4ecf" (multi-port-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Broker host is moderately loaded (79% RAM committed to VMs, load 13.6/96 CPUs) — similar to, though not quite as high as, what was seen during the earlier `TestPropagatedRoutes` failure (which cited 79%/load ~13-14 too), consistent with the same contributing environment pressure.
+
+**Root cause:** This failure has the same signature as `TestPropagatedRoutes` earlier in this same run: `multi-port-app`'s content-tree resolve fails with explicit `dial tcp 172.22.10.15:0->192.168.170.2:5000: i/o timeout` errors (confirmed live via `app-info`), and I just reproduced it live — `curl` from the device (`edge-dev`) to the registry mirror hangs/times out (`000`), while `curl` from the SDN host to the same `192.168.170.2:5000` succeeds instantly with `200`. So packets forwarded/NAT'd from the device through the SDN emulator to the registry are being dropped somewhere in the virtual network path, not a registry outage or an EVE/pillar bug — the same mechanism already diagnosed for `TestPropagatedRoutes` in this run. The broker host remains at 79% RAM committed to VMs with load ~13-14/96 CPUs, matching the conditions noted as a plausible contributor during that earlier investigation. This is a different mechanism from the ledger's well-documented "hung-tag-resolve-goroutine-no-error" `RESOLVING_TAG` pattern (which logs no error at all) and doesn't match that known recurring issue; it also doesn't match any prior ledger entry, so this looks like the same new infra-level SDN forwarding flakiness seen once already tonight, not a separate new bug.
+#### TestApplicationGateway
+
+##### Failure
+
+```
+timed out after 5m0.000443392s (excluding download) waiting for app "d4b6c7f6-d484-4f34-a88a-498d5852c2fe" (app-gw) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+79% of host memory assigned to VMs, load ~28/96 CPUs — consistent with the same broker pressure levels noted in the two earlier failures tonight (also 79% RAM, load 13-14). This corroborates the shared root cause.
+
+**Root cause:** This failure is the same mechanism already diagnosed twice earlier in this run (`TestPropagatedRoutes`, `TestLocalNIWithMultiplePorts`). Live `app-info` for `app-gw` shows the identical signature: `error getting manifest: ... dial tcp 172.22.12.127:0->192.168.170.2:5000: i/o timeout` repeating across retries. I reproduced it live just now — `curl` from the device (`edge-dev`) to the registry mirror `192.168.170.2:5000` times out after 10s (`000`), while the identical `curl` from the SDN host to the same address succeeds instantly (`200`, 3ms) — so NAT'd/forwarded traffic from the device through the SDN emulator to the registry mirror is being silently dropped, not an EVE/pillar bug or a registry outage. The broker host (`pve-kratos`) is again at 79% of host memory committed to running VMs with elevated load (28/96 CPUs), matching the resource pressure cited as a plausible contributor in both earlier investigations tonight. This is the same new infra-level SDN-forwarding flakiness seen twice already in this run, not the ledger's well-documented "hung-tag-resolve-goroutine-no-error" `RESOLVING_TAG` pattern (which logs no error at all), and it doesn't match any prior ledger entry for `TestApplicationGateway` (whose three logged occurrences were a downloader panic, an in-guest NAT SSH-curl failure, and an iowait/storage-contention stall) — so while this specific *test* hasn't shown this symptom before, the underlying mechanism is the same recurring issue already identified twice tonight.
+
+### TestAppsSuite: failure analysis
+
+#### TestMemoryPressureEvents
+
+##### Failure
+
+```
+
+Timed out after 300.629s.
+the watcher did not force a GC on pillar's memory pressure
+Expected
+    <int>: 1
+to be >
+    <int>: 1
+```
+
+##### Claude's conclusion
+
+Host is moderately loaded (16% CPU, 72% RAM assigned, minor swap), not a contributing factor here. This confirms a code-level bug, consistent with the identical mechanism diagnosed the prior night.
+
+Root cause: `handleMemoryPressureEvents`'s own rate-limit gate (`pkg/pillar/cmd/watcher/watcher.go`) is the culprit, not an infra or watcher-hang issue — live evidence confirms the watcher goroutine was alive and sampling heap every 5s throughout and after the test's 300s window (`heap: 30-49 MB` samples 232→311, 22:26:48–22:33:52), yet the only "Received memory pressure event" log in the whole session was at **22:19:51** (during an earlier test), which set `expected ≈ 73201KB` (`after.Alloc=22001KB + max(50MiB, 20% reclaimed)`). Pillar's heap never exceeded ~49MB for the rest of the run, including during `TestMemoryPressureEvents`'s own `memory.high` squeeze, so every subsequent pressure wakeup was silently swallowed by the gate — exactly the same signature, same root cause, and almost the same timestamp pattern as the identical failure recorded in `live-ledger.md`'s **run #82 (2026-12-01)** entry for this same test. This is a known, recurring issue (first documented last night under this exact mechanism — introduced alongside the watcher's forced-GC logic and this test on 2026-10-12), not a new regression; the broker host is only moderately loaded (16% CPU, 72% RAM assigned, 0.6 GiB swap), ruling out environment contention.
+
+### TestDiagSuite: failure analysis
+
+#### TestDiagOutput
+
+##### Failure
+
+```
+timed out after 5m0.000886938s (excluding download) waiting for app "b978c793-651a-4cf3-898d-e1a5894dcd92" (diag-reader) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Confirmed: still actively retrying (9 retries so far), still consistently hitting `i/o timeout` on the TCP connect itself (never getting past the handshake), matching exactly what I captured live.
+
+I have enough evidence now to write the conclusion.
+
+###### Root cause
+
+This is **not** the known "hung resolve goroutine" family documented repeatedly in `live-ledger.md` for `192.168.170.2:5000` (those all show a healthy `ESTABLISHED` TCP connection with a stalled application-layer response, and the registry answering `curl .../v2/` normally). Here the failure is one layer lower: the TCP handshake itself never completes. Live packet captures on `edge-dev` and across the SDN's forwarding path (bridge → `network0` netns → main namespace → `eth1` uplink) show the device's SYN packets reliably reaching the SDN VM, getting correctly MASQUERADE'd to `192.168.170.9`, and egressing physically on `eth1` toward the registry mirror at `192.168.170.2:5000` — retransmitted repeatedly over many minutes with no SYN-ACK ever returned (9 retries and counting, each one a fresh `i/o timeout`). Yet ad hoc connections to that exact same address/port, issued directly from the SDN VM itself (`ip netns exec network-network0 curl ...`, 5/5 succeeding in ~5ms each), work perfectly throughout the same window. So the SDN's own networking/NAT path is healthy and the registry mirror is up and answering — the failure is specific to this one forwarded flow from `edge-dev` never getting a handshake reply, which points to something external to EVE (most likely the shared broker-host registry-mirror service or a stateful element in front of it on the Proxmox host intermittently failing to accept this particular connection, e.g. due to backlog/SYN-queue pressure from many concurrent evetest clients sharing that same mirror) rather than an EVE/pillar bug.
+
+This doesn't match any prior `live-ledger.md` entry for this signature — all previous `192.168.170.2:5000` incidents there are the "established-connection-but-hung-request" variant, not a handshake that never completes. The broker host itself is not overloaded (15% CPU, load ~15/96, no swap), so this isn't simple host contention, though the registry mirror is shared across all 12 concurrent clients on this broker tonight, which remains a plausible contributing factor I can't confirm without access to the broker host/registry process itself. No PR diff was supplied for this investigation.
+
+### TestHardwareSuite: failure analysis
+
+#### TestUSBFlashDriveHotplug
+
+##### Failure
+
+```
+timed out after 10m0.002632896s (excluding download) waiting for app "686e4104-531f-43cf-8eb1-b2761f214ac4" (usb-flash) on device "hardware-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+**Root cause:** The app `usb-flash` never leaves `RESOLVING_TAG` because pillar's own image-manifest fetch genuinely times out dialing the SDN's local registry: device logs on `hardware-dev` show the exact same `dial tcp 172.20.20.22:0->192.168.170.2:5000: i/o timeout` on every one of 7+ retries, one minute apart, spanning the whole 10-minute window. I reproduced this live: pings/SYNs from the device do leave its netns and get correctly MASQUERADE'd by the SDN VM out `eth1` to `192.168.170.2:5000` (confirmed via tcpdump at each hop — device→gateway netns→main netns→`eth1`), but zero replies ever come back for *any* forwarded/NAT'd traffic (0% of several ping/SYN attempts), while pings/curls sourced directly from the SDN VM's own stack (`192.168.170.6`) to the same `192.168.170.2:5000` succeed instantly and reliably (0.3–0.6ms, 100% success, registry returns `200` on `/v2/`). So this is a real, currently-reproducible network-path break specific to forwarded/NAT-translated traffic reaching the broker's shared registry service, not an application hang. The ledger has several "hung tag-resolve" entries for other tests (`TestFlowLog`, `TestSwitchNIDeletedWithAppsAttached`, etc.) since 2026-11-02, but those show the downloader's `manifestsDescImg` call silently hanging forever with *no* error or retry logged while the registry itself answers fine — the opposite signature from tonight's, which shows an actively erroring, retrying client hitting a real, repeated dial timeout. I found no prior ledger entry matching this specific "NAT'd/forwarded traffic to the registry gets no replies while direct traffic works" signature, so this looks like a new, infrastructure-level networking issue on this broker/SDN rather than a recurrence of the known pillar hung-goroutine bug. This run (`TestHardwareSuite/TestUSBFlashDriveHotplug` only) has no other failures to compare against for a shared cause.
+#### TestUSBHubChain
+
+##### Failure
+
+```
+timed out after 10m0.000917044s (excluding download) waiting for app "50856982-46a6-460b-a09c-2a0d7806d425" (usb-claim-1.*) on device "hardware-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+**Root cause:** Confirmed live and identical to the earlier `TestUSBFlashDriveHotplug` failure in this same run: the app `usb-claim-1.*` is stuck in `RESOLVING_TAG` because `volumemgr`'s manifest fetch to the SDN's registry repeatedly times out — `dial tcp 172.20.20.22:0->192.168.170.2:5000: i/o timeout` on every retry (checked at 1m intervals) for the full 10-minute window. I reproduced this live right now: `evetest sdn ssh` doing `curl http://192.168.170.2:5000/v2/` from the SDN VM's own stack succeeds instantly (HTTP 200, 9ms), while the identical request run via `evetest eve ssh -d hardware-dev` (i.e. sourced from/forwarded through the device) times out completely (`curl: (28) Connection timed out`) — the exact same asymmetry (direct traffic to the registry works, NAT'd/forwarded traffic from the device doesn't) documented in this run's `TestUSBFlashDriveHotplug` investigation. This is the same root cause as that earlier failure in this run: a broken forwarding/NAT path on this specific SDN instance between the device and the broker's shared registry, not an application-level hang. The broker itself looks healthy (19% CPU, no swap, 79% of host RAM assigned but not thrashing), so this doesn't look like host overcommit causing the timeout. This specific "NAT'd traffic to registry gets no reply while direct SDN traffic works" signature does not appear in the ledger's prior entries (which show a different, silently-hanging-goroutine symptom instead), so this is a recurrence within tonight's run of a new, not-previously-ledgered infrastructure-level networking issue on this broker/SDN, rather than an EVE pillar bug.
+
+### TestKubeRegistrationSuite: failure analysis
+
+#### TestKubeRegistrationClusterSetup
+
+##### Failure
+
+```
+Timed out waiting for cluster nodes [edge-dev1 edge-dev2 edge-dev3] to become ready in cluster "native-k8s-cluster" (device "edge-dev3")
+```
+
+##### Claude's conclusion
+
+That grep matched generic "network" text too broadly and isn't useful. I have enough live evidence to draw a conclusion.
+
+###### Root cause
+
+`edge-dev3` (and `edge-dev1`) are both still stuck, 30+ minutes after boot, retrying `curl -sfL -o /tmp/k3s.hash https://github.com/k3s-io/k3s/releases/download/v1.34.2%2Bk3s1/sha256sum-amd64.txt` — the k3s install script can't download its binary, so k3s never comes up and the cluster never reaches "ready," exactly matching the reported timeout. Tracing the network path live: the device's local `dnsmasq` is running but DNS queries time out ("no servers could be reached"), and even raw-IP HTTPS to `1.1.1.1`/`github.com`'s IP time out. Going one layer further, the **SDN VM itself** (which provides WAN egress for this cluster's devices) can reach its own gateway (`192.168.170.1`, the Proxmox bridge) fine but gets 100% packet loss pinging both `1.1.1.1` and `8.8.8.8` — i.e., the broker host's upstream internet egress is down, not an EVE/pillar bug. `evetest broker status` shows the host itself isn't resource-starved (18% CPU, no swap in use), so this looks like a pure network/egress outage at the infrastructure layer rather than contention.
+
+This is a different mechanism from the ledger's well-documented "host storage/iowait contention stalling K3s/Longhorn bring-up" recurring flake (disk-bound, not network-egress-bound), and I found no prior ledger entry matching this specific "no outbound internet from the SDN VM blocking k3s binary download" signature, so this appears to be a **new** failure mode, not a previously known/recurring one. It does not share a root cause with any other failure investigated so far in this run.
+#### TestKubeRegistrationAddNode
+
+##### Failure
+
+```
+No cluster was set up: TestKubeRegistrationSuite/TestKubeRegistrationAddNode builds on the cluster that TestKubeRegistrationClusterSetup forms, so it only runs as part of TestKubeRegistrationSuite
+```
+
+##### Claude's conclusion
+
+This confirms it directly: the status message is exactly the failure reported — `TestKubeRegistrationAddNode` is skipped/failed because no cluster was set up by its prerequisite, `TestKubeRegistrationClusterSetup`.
+
+**Root cause:** This failure is a direct downstream consequence of the earlier failure in this same run. `TestKubeRegistrationAddNode` requires the cluster formed by `TestKubeRegistrationClusterSetup`, which failed because the SDN VM lost upstream internet egress (100% packet loss to `1.1.1.1`/`8.8.8.8` even though the Proxmox bridge gateway was reachable), preventing the k3s binary download and leaving `edge-dev1`/`edge-dev3` stuck in `EVE_DEVICE_STATE_BOOTING` — the same state those devices are still in now. Since no cluster ever formed, `TestKubeRegistrationAddNode` has nothing to build on and fails immediately with "No cluster was set up," which is not a new bug but the mechanical fallout of the prior failure. This specific "SDN VM has no outbound internet" signature doesn't match any entry in the ledger, so it's a new infrastructure-level issue tonight rather than a previously known/recurring one (distinct from the ledger's documented disk-iowait-based K3s stall pattern).
+#### TestKubeRegistrationLonghornDisks
+
+##### Failure
+
+```
+No cluster was set up: TestKubeRegistrationSuite/TestKubeRegistrationLonghornDisks builds on the cluster that TestKubeRegistrationClusterSetup forms, so it only runs as part of TestKubeRegistrationSuite
+```
+
+##### Claude's conclusion
+
+This confirms the same pattern: all 4 devices booted fine (BOOTING state, onboarded, with IPs), but the test fails purely because `requireKubeRegCluster`'s run-level flag was never set — a fresh cascade symptom, not a new device issue. This matches exactly what's already documented.
+
+Root cause: This is a direct cascade of the earlier `TestKubeRegistrationClusterSetup` failure in this same run, not an independent bug. `requireKubeRegCluster` (helpers_test.go:151) only checks a run-level "was a cluster ever formed" flag; since `TestKubeRegistrationClusterSetup` failed (per `live-investigation.md`, because the SDN VM lost upstream internet egress — 100% packet loss to 1.1.1.1/8.8.8.8 from the SDN VM despite reaching its Proxmox gateway fine — blocking the k3s binary download), no cluster was ever formed, so every subsequent sub-test in the suite (`TestKubeRegistrationAddNode`, and now `TestKubeRegistrationLonghornDisks`) fails immediately on this guard regardless of its own setup succeeding. Live `evetest status` confirms this: all 4 devices for this sub-test booted and onboarded fine (`EVE_DEVICE_STATE_BOOTING`, valid IPs) — there's no new device/network problem here, it's purely the missing-cluster guard. This exact "No cluster was set up" cascade pattern for `TestKubeRegistrationLonghornDisks` is a known, recurring cascade mechanism per `live-ledger.md` (seen e.g. in earlier runs at lines ~1482-1496 and ~5686-5698), though the underlying upstream cause tonight (SDN VM egress outage) itself is new, not previously documented.
+#### TestKubeRegistrationManifestUpdate
+
+##### Failure
+
+```
+No cluster was set up: TestKubeRegistrationSuite/TestKubeRegistrationManifestUpdate builds on the cluster that TestKubeRegistrationClusterSetup forms, so it only runs as part of TestKubeRegistrationSuite
+```
+
+##### Claude's conclusion
+
+All four devices are still in `EVE_DEVICE_STATE_BOOTING`, confirming the cluster never formed, and the broker shows the host is reasonably healthy (41% CPU, no swap used) — consistent with the prior findings that this was a network-egress outage, not host resource contention.
+
+###### Root cause
+
+This is the fourth and final cascade failure in this same run, sharing the exact same root cause already documented in `live-investigation.md`: `TestKubeRegistrationClusterSetup` failed because the SDN VM lost upstream internet egress (100% packet loss to `1.1.1.1`/`8.8.8.8` despite reaching its Proxmox gateway fine), which blocked the k3s binary download and left the cluster devices stuck in `EVE_DEVICE_STATE_BOOTING` — confirmed still true live right now. Since `TestKubeRegistrationManifestUpdate` depends on `requireKubeRegCluster`'s run-level "cluster was formed" flag, and that flag was never set, it fails immediately with the identical "No cluster was set up" message, exactly like `TestKubeRegistrationAddNode` and `TestKubeRegistrationLonghornDisks` before it in this same run. Per the ledger, this "No cluster was set up" cascade mechanism itself is a known/recurring pattern in prior runs, but the underlying trigger tonight (SDN VM losing outbound internet egress) is new and not previously documented in the ledger.
+
+### TestLimitsSuite: failure analysis
+
+#### TestManyAppInterfaces
+
+##### Failure
+
+```
+
+Timed out after 1800.000s.
+The function passed to Eventually failed at /evetest/tests/limits/helpers_test.go:128 with:
+all 15 applications are reported running has not happened yet
+Expected
+    <bool>: false
+to be true
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The device (`edge-dev`) itself is healthy — zedbox has been up 32 minutes with no panic/reboot (`/persist/reboot-reason` is empty, matching the 32‑min uptime) — so this is not the previously-seen downloader `panic: send on closed channel` reboot bug. Instead, all 15 `many-vifs-app-*` instances are stuck in `State:101` (ERROR, `Activated:false`) because their content trees can't download: `volumemgr` reports repeated `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` against the broker-provided registry mirror (`192.168.170.2:5000`, applied for `docker.io` at suite start per `gotest.json`). I reproduced this live: a `curl` from the device to that registry times out after 8s, while the *same* registry answers instantly (HTTP 200, same endpoint) when queried directly from the SDN VM. A packet capture on the SDN VM's uplink (`eth1`) during the device's attempt shows several concurrent SYNs to `192.168.170.2:5000` going completely unanswered (repeated retransmits, no SYN-ACK), even though the registry responds fine to connections the SDN VM originates itself moments later — i.e. the registry mirror is reachable and up, but is failing to accept new connections under the concurrent load this test (and the immediately preceding `TestManyVolumesPerApp`, which started hitting the identical `i/o timeout` signature against the same IP at 22:19, ~495 occurrences total this suite) is placing on it. The broker host is moderately loaded (37% CPU, 75% of RAM committed to 59/69 running VMs, 8 concurrent evetest sessions sharing this host), a plausible contributor to the shared registry mirror's capacity being exhausted.
+
+This shares an underlying component (the shared `192.168.170.2:5000` registry mirror) with many entries already in `live-ledger.md`, but not the exact mechanism: the ledger's recurring pattern for this registry is a *hung downloader goroutine* (registry answers `curl` fine, connection stays `ESTABLISHED` with a stuck send queue, documented repeatedly e.g. lines 1342, 3376, 4172, 5137, 5375) rather than genuinely unanswered SYNs/connection-level timeouts as seen tonight. I found no prior ledger entry matching this specific "registry accepts direct/SDN-sourced connections but drops device-sourced SYNs under concurrent load" signature, so this looks like a new manifestation of the same known registry-mirror flakiness rather than a documented recurring issue in its own right.
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestLocalNI
+
+##### Failure
+
+```
+timed out after 5m0.000251111s (excluding download) waiting for app "73facd07-66dd-422c-9722-9231a6ef60de" (container-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The app is stuck in `RESOLVING_TAG` because `zedbox`'s image-manifest fetch to the SDN's local registry mirror (`192.168.170.2:5000`) is timing out — confirmed live via `evetest eve app-info`, which shows repeated retries all failing with `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` for both `http://` and `https://`. This is a real network-path problem, not a registry outage: `curl` to that same endpoint succeeds immediately from the SDN VM's own root network namespace, but fails identically whether run from the EVE device itself or from inside the SDN's `network-network0` namespace when the source address is forced to the device's own subnet (`--interface 172.20.20.1`). `conntrack` on the SDN shows multiple `172.20.20.123→192.168.170.2:5000` SYN attempts tracked with `packets=0 bytes=0`, i.e. silently black-holed rather than rejected — consistent with a routing/NAT gap for device-subnet-sourced traffic transiting the SDN's `net-rt-in`/Host-Port uplink to the shared registry mirror, while traffic from other SDN-local source addresses reaches it fine. The broker host itself is not overloaded (15% CPU, 79% RAM assigned to VMs), ruling out general resource contention.
+
+This is a different failure *mechanism* than the `RESOLVING_TAG`-hang pattern recorded repeatedly in `live-ledger.md` since 2026-11-02 (`TestLocalNIWithMultiplePorts`, `TestSwitchNIDeletedWithAppsAttached`, `TestFlowLog`, and others) — those showed a silently-hung downloader goroutine with *no* error ever logged while the registry was directly reachable; here pillar is correctly logging explicit, repeated connection-timeout errors, pointing to an actual (and currently reproducible) SDN network-path fault for this session rather than a downloader concurrency bug. I did not find this exact "device-subnet traffic to the registry mirror black-holed while other SDN-sourced traffic succeeds" signature anywhere else in the ledger, so as a distinct symptom this looks new to tonight, though it falls into the same broad "image resolve against the SDN registry mirror stalls" problem class that has recurred for over a month.
+
+No PR diff was supplied for this investigation, so no relatedness verdict is given.
+#### TestMoveAppBetweenNIs
+
+##### Failure
+
+```
+timed out after 5m0.000254524s (excluding download) waiting for app "1c6d8893-bbb5-46fa-9ade-e77d570a07d8" (ping1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+This reproduces the identical signature live, exactly matching the earlier investigation in this same run.
+
+**Root cause:** `ping1`'s content tree is stuck in `RESOLVING_TAG` because the manifest fetch to the SDN's local registry mirror (`192.168.170.2:5000`) is timing out — confirmed live via `evetest eve app-info`, which shows repeated retries failing with `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` for both `http://` and `https://`. I reproduced this directly: `curl` from inside the EVE device to that same URL times out after 5s, while the identical `curl` run from the SDN VM itself succeeds instantly with `200`. The broker host is not overloaded in a way that would explain this (13% CPU, swap unused, though 80% of host memory is assigned to VMs), so this looks like an SDN/network-path fault rather than resource contention or registry outage.
+
+This shares the exact same root cause as the earlier `TestLocalNI` failure already investigated in this run (app `73facd07`, container-app) — same error string, same black-holed device→registry-mirror path, same SDN session. Per the ledger, this falls into the broader "image resolve against the SDN registry mirror stalls in RESOLVING_TAG" problem class that has recurred since 2026-11-02, though the specific "explicit i/o timeout logged repeatedly" signature (as opposed to the silently-hung-goroutine variant seen in most ledger entries) appears new to tonight's run rather than a previously-logged exact match.
+
+No PR diff was supplied for this investigation, so no relatedness verdict is given.
+#### TestLimitedIPSpace
+
+##### Failure
+
+```
+timed out after 5m0.002364246s (excluding download) waiting for app "90d43946-9f63-431c-bbaf-d0244c4741b2" (app1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Confirmed: curl from the EVE device to the registry mirror times out identically, reproducing the same black-holed network path. Host is not overloaded (15% CPU, no swap used). This is the same root cause as the two earlier failures in this run.
+
+**Root cause:** `app1`'s content tree is stuck in `RESOLVING_TAG` because the manifest fetch to the SDN's local registry mirror (`192.168.170.2:5000`) times out — confirmed live via `evetest eve app-info` (repeated `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` for both schemes) and reproduced directly with `curl` from inside the EVE device, which also times out after 5s against that endpoint. The broker host is healthy (15% CPU, no swap used), ruling out resource contention.
+
+This is the same root cause as the two earlier failures already investigated in this run (`TestLocalNI` and `TestMoveAppBetweenNIs`) — identical error signature, identical SDN registry-mirror session, same black-holed device→mirror path. Per the ledger, this falls into the broader "image resolve against the SDN registry mirror stalls in `RESOLVING_TAG`" problem class recurring since 2026-11-02, though as with the other two failures tonight, the specific "explicit repeated i/o-timeout logged" variant (vs. the silent-hang variant more common in the ledger) appears new to this run rather than a prior exact match.
+#### TestFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000289708s (excluding download) waiting for app "49bca4b6-a492-4400-9110-3ebd26e13b5c" (flowlog-test-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Reproduced live: curl from the edge-dev device to `192.168.170.2:5000` times out after 5s, matching pillar's logged `i/o timeout` errors exactly. Broker host is not overloaded in a way that would explain this (34% CPU, no swap used), though 75% of host RAM is assigned to VMs across 59 concurrent runs — not itself causal here since the symptom is a network black-hole, not slowness.
+
+###### Root cause
+
+`flowlog-test-app`'s content tree is stuck in `RESOLVING_TAG` because the manifest fetch to the SDN's local registry mirror (`192.168.170.2:5000`) is timing out — confirmed via `evetest eve app-info`, which shows repeated retries failing with `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` for both `http://` and `https://`. I reproduced this directly: a `curl` from inside the edge-dev device to that same endpoint times out after 5s, the identical symptom already captured for this exact SDN session.
+
+This shares the exact same root cause as the three earlier failures already investigated in this run (`TestLocalNI`, `TestMoveAppBetweenNIs`, `TestLimitedIPSpace`) — identical error signature (`172.20.20.123:0->192.168.170.2:5000: i/o timeout`), same SDN session, same black-holed device→registry-mirror path, now reproduced a fourth time within this single suite run. Per the ledger, this falls into the broader "image resolve against the SDN registry mirror stalls in RESOLVING_TAG" problem class recurring since 2026-11-02, though (as noted in the prior three write-ups) the specific "explicit repeated i/o-timeout logged" variant seen tonight differs from the silent-hang variant more commonly recorded in the ledger — this looks like a persistent SDN network-path fault specific to this session rather than a new distinct bug.
+#### TestLocalNetInstanceACLs
+
+##### Failure
+
+```
+timed out after 5m0.000880183s (excluding download) waiting for app "74581b71-b299-4087-979d-27fd1eae82a8" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Host is reasonably healthy (43% CPU, no swap used), ruling out broker overload as the cause.
+
+###### Root cause
+
+`acl-app-1`'s content tree is stuck in `RESOLVING_TAG` because the manifest/tag resolve against the SDN's local registry mirror (`192.168.170.2:5000`) is timing out, exactly matching the signature already investigated earlier in this same run. Live `evetest eve app-info` shows repeated retries failing with `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` for both `http://` and `https://`. I reproduced it directly: a `curl` from inside the `edge-dev` device to that endpoint times out after 5s, while the identical `curl` from the SDN VM itself succeeds instantly with `200` — the device→registry-mirror path is black-holed for this session while the mirror itself is healthy. The broker host is not overloaded (43% CPU, no swap used), ruling out resource contention as the cause.
+
+This shares the exact same root cause as the four earlier failures already investigated in this run (`TestLocalNI`, `TestMoveAppBetweenNIs`, `TestLimitedIPSpace`, `TestFlowLog`) — identical error string, identical SDN session, same black-holed device→mirror path, now reproduced a fifth time. Per the ledger, this falls into the broader "image resolve against the SDN registry mirror stalls in `RESOLVING_TAG`" problem class recurring since 2026-11-02, though as with the other failures tonight, the "explicit repeated i/o-timeout logged" variant differs from the more commonly-recorded silent-hang variant — this looks like a persistent SDN network-path fault specific to this session rather than a distinct new bug.
+#### TestLocalNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000422675s (excluding download) waiting for app "69b60a3a-6e30-48aa-ae88-7fc57b4b7e15" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Same pattern as the prior five: the mirror itself is healthy from the SDN side, but black-holed from the device.
+
+**Root cause:** `acl-app-1`'s content tree is stuck in `RESOLVING_TAG` because the manifest fetch to the SDN's local registry mirror (`192.168.170.2:5000`) is timing out — `evetest eve app-info` shows repeated retries failing with `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` for both `http://` and `https://`. I reproduced this live: a `curl` from inside `edge-dev` to that endpoint times out after 5s (exit 28), while the identical `curl` from the SDN VM itself succeeds instantly (`200`, 3ms) — confirming the device→registry-mirror path is black-holed for this session while the mirror is healthy. The broker host is heavily loaded (55% CPU, 73% of memory assigned across 55 running VMs) but not swapping, so general overload doesn't look causal.
+
+This is the sixth failure in this run showing the identical signature already investigated in `live-investigation.md` (`TestLocalNI`, `TestMoveAppBetweenNIs`, `TestLimitedIPSpace`, `TestFlowLog`, `TestLocalNetInstanceACLs`) — same exact error string, same SDN session, same black-holed device→mirror path, confirming it's the same root cause rather than a new bug. Per the ledger, this falls into the broader "image resolve against the SDN registry mirror stalls in `RESOLVING_TAG`" problem class that has recurred since 2026-11-02, though tonight's specific "explicit repeated i/o-timeout logged" variant differs from the silent-hang-goroutine variant more commonly recorded there — this looks like a persistent SDN network-path fault specific to this session.
+#### TestPortForwarding
+
+##### Failure
+
+```
+timed out after 5m0.000585698s (excluding download) waiting for app "d6e34cee-1d77-45a6-91c9-3013dfe6d192" (app1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Reproduced live: the same `curl` to `192.168.170.2:5000` times out from the device right now, matching pillar's logged errors exactly.
+
+###### Root cause
+
+`app1`'s content tree is stuck in `RESOLVING_TAG` because the manifest fetch to the SDN's local registry mirror (`192.168.170.2:5000`) is timing out — confirmed live via `evetest eve app-info`, which shows repeated retries failing with `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` (and `172.20.21.42` on a retry) for both `http://` and `https://`. I reproduced this directly: a `curl` from inside the `edge-dev` device to that endpoint times out after 5s right now, confirming the device→registry-mirror path is currently black-holed.
+
+This is the same root cause as every other failure already investigated in this run (`TestLocalNI`, `TestMoveAppBetweenNIs`, `TestLimitedIPSpace`, `TestFlowLog`, `TestLocalNetInstanceACLs`, `TestLocalNetInstanceACLsWithFlowLog`) — identical error signature, same SDN session, same black-holed device→mirror path, now the seventh occurrence tonight. There is a prior `TestPortForwarding` entry in the ledger (2026-11-24), but that one had a different mechanism (slow guest-DHCP racing a fixed timeout), so this is not a recurrence of that specific prior failure — it instead falls into the broader "image resolve against the SDN registry mirror stalls in `RESOLVING_TAG`" problem class that has recurred since 2026-11-02, with tonight's specific "explicit repeated i/o-timeout logged" variant being new to this run rather than previously logged for this exact test.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestDNIDandBackupDNID
+
+##### Failure
+
+```
+timed out after 30m0.000739889s (excluding download) waiting for app "4ca7272c-90f9-4bf2-916f-b717ddd73d79" (vm1) on device "edge-dev1" to reach RUNNING state (last state: BOOTING)
+```
+
+##### Claude's conclusion
+
+This confirms it exactly matches the well-known recurring pattern, so no need to dig further into broker status.
+
+**Likely root cause:** This is the long-known `TestDNIDandBackupDNID` DNID-scheduling/status-reporting gap. Live evidence on `edge-dev1` (the designated node, DNID): the VMIRS for app `vm1` (`4ca7272c-...`) only expresses a *preferred* node affinity, so KubeVirt's scheduler placed the VMI (`vm1-4ca72-0n48sf`) on `edge-dev3` instead (`kubectl get vmi` shows `Running`/`Ready` there), and `/run/zedkube/ENClusterAppStatus/` on `edge-dev1` shows `IsDNidNode:true, ScheduledOnThisNode:false, AppKubeStatus:4(RunningState)` — the guest is healthy, just not on the DNID node. `edge-dev1`'s pillar logs repeat `vmiScheduledOnMeFromVmirs(...): scheduled on "edge-dev3" onMe:false elsewhereReady:true` → `Info(): "vm1-4ca72-0 scheduled on a different node"` every ~20-30s continuously, still firing right up to now, so `zedmanager`'s `AppInstanceStatus` on `edge-dev1` stays permanently wedged at `BOOTING` even though the app is genuinely running — exactly matching the reported timeout waiting for RUNNING.
+
+Per `live-ledger.md`, this is a well-documented, long-recurring issue: first introduced with commit `98acf1411` and first seen 2026-10-29, it has recurred in the large majority of nightly runs since, with this exact `TestDNIDandBackupDNID` soft-affinity VMIRS/zedmanager-status-propagation signature logged repeatedly (e.g. 2026-10-31, 2026-11-14, and many more recent occurrences) — tonight's failure is the same unresolved architectural gap, not a new regression. No PR diff was supplied for this task, so no relatedness verdict is given.
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.001s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+Broker is healthy (3% CPU, load 1.46, 56% RAM assigned to VMs, minimal swap) — infra contention isn't a factor here.
+
+**Root cause:** This is the same long-standing `zedkube` designated-node deadlock in `TestVMAppPurgeDuringFailover`. Live evidence confirms it exactly: `edge-dev1` (the app's designated node) is `EVE_DEVICE_STATE_SUSPECT`, deliberately taken offline by the test, and its k3s node status stays `3` (NotReady) continuously; on the surviving node `edge-dev2`, `/run/zedkube/ENClusterAppStatus/4eb73ae3-....json` is permanently stuck at `IsDNidNode:false, ScheduledOnThisNode:false, AppKubeStatus:2 (NotInCluster)`, and `zedkube`/`zedmanager` logs repeat `checkAppsStatus: ... NotInCluster` and `getKubeAppActivateStatus(...): not designated` every ~10-20s for the full window with no recovery — no surviving node ever claims designated status to re-request a VMIRS after the purge tore down the old one, matching the test's `found []`. This is identical to the failure already investigated earlier tonight in this same run (also `TestVMAppPurgeDuringFailover`, same `edge-dev1`-SUSPECT/`NotInCluster`/zero-VMIRS signature), and per `live-ledger.md` it's a known, recurring issue first introduced by commit `98acf1411` on 2026-10-29, having since recurred in the large majority of nightly runs (including repeatedly this same run, plus 2026-11-27, 2026-11-28, 2026-11-29, 2026-11-30) — tonight's occurrence is the same unresolved month-old architectural gap, not a new regression.
+#### TestClusterPVCRedownload
+
+##### Failure
+
+```
+
+vm1's content tree is in state LOADED, not REMOTELOADED -- it was re-downloaded despite the PVC already being complete
+Expected
+    <types.SwState>: 108
+to equal
+    <types.SwState>: 125
+```
+
+##### Claude's conclusion
+
+Broker looks healthy (5% CPU, 61% RAM assigned, negligible swap) — no infra contention here, consistent with the code-level race.
+
+**Root cause:** Live `volumemgr` logs on `edge-dev1` (vm1's designated node) show the exact signature at 00:29:45.763: `contentTreeSatisfiedByPVCs(2b1d8748-...)` logs "no local volumes reference this content tree" for `vm1-image`, because the matching PVC/`VolumeStatus` hadn't been published to volumemgr yet when the content tree was recreated for the redownload. `doUpdateContentTree` therefore falls through the ordinary non-PVC path — `INITIAL → VERIFIED → LOADING` at 00:29:45.779, then "image ... exists in CAS, Content Tree load is completely LOADED" at 00:29:45.935 — landing on `LOADED` (108) rather than `REMOTELOADED` (125), exactly matching the live on-disk `ContentTreeStatus` (`"State":108`) and the failing assertion. The broker host is healthy (5% CPU, 61% RAM assigned to VMs, negligible swap), ruling out infra contention. This is the identical, well-known `contentTreeSatisfiedByPVCs`/`doUpdateContentTree` PVC-adoption-timing race in `pkg/pillar/cmd/volumemgr` already investigated multiple times earlier in this very run (per `live-investigation.md`) and documented in `live-ledger.md` as a long-standing recurring issue specific to `TestClusterPVCRedownload`, first seen 2026-10-30 (run #2) and recurring in the large majority of nightly runs since (20+ prior occurrences) — tonight's failure is simply the next instance of that unbroken, still-unfixed streak, not a new bug. It does not share a root cause with this run's `TestVMAppPurgeDuringFailover`/`TestDNIDandBackupDNID` failures, which are separate `zedkube` designated-node issues.
+
+### TestNodeClusterSuite: failure analysis
+
+#### TestSingleNodeCluster
+
+##### Failure
+
+```
+Timed out waiting for cluster node "edge-dev" to become ready
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence on `edge-dev` shows `kube-init` has been stuck in `INSTALLING`, retrying every 15s since early boot, because it can never download the k3s binary: `WARNING: k3s version check failed: ... download k3s hash: curl https://github.com/k3s-io/k3s/releases/download/v1.34.2%2Bk3s1/sha256sum-amd64.txt: exit status 22` followed by `k3s binary missing at /var/lib/k3s/bin/k3s`. Tracing this live: DNS lookups for the device's own test domain (`adam.evetest`) succeed fine via the SDN's dnsmasq (`10.16.16.25`), but a `tcpdump` on `eth0` shows queries for `github.com` go out and get **no response at all**. On the SDN VM itself, pinging the real-world address `8.8.8.8` over its uplink (`eth1` → `192.168.170.1`) gets 100% packet loss, and its own dnsmasq (configured to forward to `8.8.8.8`/`1.1.1.1` for anything outside the test zone) times out the same way — so the SDN emulator's uplink to the real internet is down, which is why `kube-init`'s hard-coded `github.com/k3s-io/k3s/releases` download (`pkg/kube/kube-init/update/k3s_update.go:26`) can never succeed and `WaitForClusterNodeIsReady` times out waiting for a k3s binary that will never arrive.
+
+This is a distinct mechanism from everything in `live-ledger.md` for `TestSingleNodeCluster`/"Timed out waiting for cluster node … to become ready" (prior entries were a kubelet mount-wedge race, a stale-etcd-peer crash loop, host-iowait contention, and a kube-init phase-reset bug that skipped KubeVirt/Longhorn install) — none mention outbound-internet/DNS loss to GitHub, so this is a new failure signature, not a previously-recorded recurring one, though it fits the ledger's broader (and long-standing) theme of broker/SDN network-infrastructure flakiness rather than a pillar/EVE code defect. `evetest broker status` shows the shared host moderately loaded (15% CPU, 78% of memory assigned to running VMs, ~10% storage free) but not obviously overloaded, so I can't pin the lost uplink connectivity on resource contention — it looks like a straightforward loss of outbound internet from this SDN VM's network path.
+#### TestNativeKubeAppNetworking
+
+##### Failure
+
+```
+Timed out waiting for cluster node "edge-dev" to become ready
+```
+
+##### Claude's conclusion
+
+Confirmed: same device (`edge-dev`), same live symptom — `mgmtproxy: CONNECT github.com:443 ... FAILED ... lookup github.com: i/o timeout` recurring every few seconds, and `/var/lib/k3s/bin/` doesn't exist, so the k3s binary was never downloaded and no node is ready (`k3s.yaml` missing everywhere in `zedkube` logs).
+
+This is the exact same signature already diagnosed for `TestSingleNodeCluster`'s failure earlier in this same run, recorded in `live-investigation.md`: the SDN emulator's outbound internet path is down, so `kube-init`'s hard-coded GitHub download of the k3s release (`pkg/kube/kube-init/update/k3s_update.go:26`) can never complete, and any test in this suite that waits for the node to become `Ready` times out identically. `TestNativeKubeAppNetworking` failed for the same reason, on the same device, in the same run — it did not independently re-diagnose a new cause.
+
+Per `live-ledger.md`, this exact failure message has recurred under several distinct root causes before (kubelet mount-wedge race, stale-etcd-peer crash loop, host-iowait, kube-init phase-reset bug), but none of those match tonight's signature of lost outbound internet/DNS to GitHub — so this specific cause is new tonight, not a previously-recorded recurring issue, though it fits the ledger's broader recurring theme of SDN/broker network-infrastructure flakiness rather than a pillar/EVE code defect.
+
+**Root cause:** Shared with the earlier `TestSingleNodeCluster` failure in this run — the SDN VM's uplink to the real internet is down, so `kube-init` can never fetch the k3s binary from `github.com` (confirmed live: `lookup github.com: i/o timeout` repeating, `/var/lib/k3s/bin/` absent, every `zedkube` kube-client call failing on a missing `k3s.yaml`). This is environmental SDN/broker network infrastructure flakiness, not an EVE/pillar code bug, and this specific signature is new tonight (not matching any prior ledger entry for this failure message).
+#### TestAppInstancePurge
+
+##### Failure
+
+```
+Timed out waiting for cluster node "edge-dev" to become ready
+```
+
+##### Claude's conclusion
+
+Confirmed: the SDN VM's own uplink (eth1, 192.168.170.8) has 100% packet loss to the real internet, identical to the earlier two failures in this run.
+
+###### Root cause
+
+This failure shares the exact same root cause as the two earlier failures in this run (`TestSingleNodeCluster`, `TestNativeKubeAppNetworking`), already diagnosed in `live-investigation.md`. Live evidence confirms it: `/var/lib/k3s/bin/` doesn't exist on `edge-dev`, `mgmtproxy` logs show repeated `CONNECT github.com:443 ... FAILED ... dial tcp: lookup github.com: i/o timeout`, and `zedkube` fails continuously with `stat /run/.kube/k3s/k3s.yaml: no such file or directory` because k3s was never installed. Tracing to the SDN VM directly, its uplink (`eth1`, `192.168.170.8`) has 100% packet loss pinging `8.8.8.8`, meaning the SDN emulator's path to the real internet is down for this whole client session — so `kube-init`'s hard-coded download of the k3s release from `github.com` (`pkg/kube/kube-init/update/k3s_update.go:26`) can never succeed, and any test in this suite waiting for the node to become `Ready` times out the same way. `evetest broker status` shows the host only 32% CPU/no swap used, ruling out resource contention as the cause. This is not a new issue tonight — it's the third occurrence of the identical SDN-uplink-outage signature in this same run, and per the ledger none of `TestAppInstancePurge`'s many prior documented failures (datastore-ID loss, stale etcd peer, self-cordon/CoreDNS/stale-.img, cluster-mode-not-carried-forward reboots, etc.) match this lost-internet-to-github.com mechanism, so while the mechanism is novel as a ledger entry, it is the same environmental SDN/broker network outage already confirmed twice earlier tonight.
+#### TestThreeNodesCluster
+
+##### Failure
+
+```
+Timed out waiting for cluster nodes [edge-dev1 edge-dev2 edge-dev3] to become ready in cluster "test-cluster" (device "edge-dev1")
+```
+
+##### Claude's conclusion
+
+Network config looks fine on the SDN side (default route present, DNS resolves), but all outbound TCP/ICMP to the real internet is dead — consistent with a Proxmox host uplink/NAT issue rather than anything inside the SDN VM itself.
+
+Root cause: Same mechanism as the three earlier failures tonight (`TestSingleNodeCluster`, `TestNativeKubeAppNetworking`, `TestAppInstancePurge`) and already written up in `live-investigation.md`. Live evidence on `edge-dev1` shows `kube-init` stuck in `INSTALLING`, retrying every 15s because it cannot download the k3s binary: `kube-init: ... WARNING: k3s version check failed: ... download k3s hash: curl https://github.com/k3s-io/k3s/releases/download/v1.34.2%2Bk3s1/sha256sum-amd64.txt: exit status 22` → `k3s binary missing at /var/lib/k3s/bin/k3s`. Confirmed on all three devices (`edge-dev1/2/3`) — `/var/lib/k3s/bin/` is absent everywhere, so no node has k3s installed and the cluster can never become ready, matching the reported "Timed out waiting for cluster nodes [edge-dev1 edge-dev2 edge-dev3] to become ready" exactly. Tracing to the SDN VM directly: DNS resolves `github.com` fine (`140.82.121.3`), but a live `curl https://github.com` from the SDN VM times out after 8s trying to establish the TCP connection, and `ping 8.8.8.8` is 100% packet loss — the SDN's uplink route/NAT to the real internet is down, same as the prior three occurrences tonight. `evetest broker status` shows the Proxmox host only 55% CPU / 72% RAM-committed, ruling out resource contention as the cause this time too.
+
+This is the fourth instance of the identical SDN-outbound-internet-outage signature in tonight's run alone (after `TestSingleNodeCluster`, `TestNativeKubeAppNetworking`, `TestAppInstancePurge`), all traceable to `kube-init`'s hard-coded GitHub release download in `pkg/kube/kube-init/update/k3s_update.go`. Per the ledger, `TestThreeNodesCluster` has previously failed under different mechanisms (VM-ID collision, `BootReasonKubeTransition` retry-reboot), but this lost-outbound-internet signature does not match any of those — it's new as a ledger entry for this specific test, though it is the same broader environmental SDN/broker network issue that has now recurred 4 times tonight, not an EVE/pillar code defect.
+#### TestThreeNodesPortScan
+
+##### Failure
+
+```
+Timed out waiting for cluster nodes [edge-dev1 edge-dev2 edge-dev3] to become ready in cluster "test-cluster" (device "edge-dev3")
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+All three devices are stuck in identical state: `edge-dev2`/`edge-dev3` are repeatedly re-spawning `curl -sfL -o /tmp/k3s.hash https://github.com/k3s-io/k3s/releases/download/...` (new PID every ~2s, confirming a fast-fail retry loop, not a hang), and a direct `curl -v` from `edge-dev2` shows why: `Resolving timed out after 10000 milliseconds` / `curl: (28)`. No device has `/var/lib/k3s/bin/` at all. Tracing to the SDN VM itself: `ping -c3 8.8.8.8` is 100% packet loss, its own dnsmasq isn't even listening (`nslookup ... Connection refused`), and the uplink interface `eth1` now reports no IPv4 address at all — the SDN emulator's path to the real internet is down, so `kube-init`'s hard-coded k3s-release download from `github.com` can never succeed, and `WaitForClusterNodeIsReady` times out exactly as reported.
+
+This is the same mechanism already diagnosed four times earlier in this run (`TestSingleNodeCluster`, `TestNativeKubeAppNetworking`, `TestAppInstancePurge`, `TestThreeNodesCluster` in `live-investigation.md`) — all traced to the identical SDN-outbound-internet/DNS outage — making this the fifth consecutive occurrence tonight, and arguably worse now (the uplink interface has lost its IP entirely, versus just packet loss earlier). Per the ledger, `TestThreeNodesPortScan` has one prior recorded failure, but it was a Proxmox VM-ID collision (different mechanism, not a match), and no ledger entry matches tonight's lost-outbound-internet signature for this test specifically — so while the specific test is new to this failure mode, the underlying environmental cause has now been confirmed repeatedly within this single run. `evetest broker status` can't report host resource stats (Proxmox API unauthorized), so host overload can't be ruled in or out, but the SDN-level evidence (dead uplink, no IP, no DNS) is sufficient on its own.
+#### TestMgmtProxy
+
+##### Failure
+
+```
+Device "edge-dev2" failed to confirm the latest config (version 1): timed out waiting for LastProcessedConfig >= 2026-12-02 00:49:27.106979719 +0000 UTC
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence on `edge-dev2` shows the controller pushed config v1 at `00:49:27.106979719Z` (matching the error message exactly) with a real DevicePortConfig (`eth0` DHCP + `eth1` static `10.244.245.3/24`). `nim`'s DPC verifier immediately entered `DPC_IPDNS_WAIT` and is still retrying every ~15s as of now (`00:51:52`+): `eth1` fails with `"no DNS server available"` (no resolv.conf generated for it), and even though `eth0` has a stable IP (`172.20.20.166`), its controller-ping also fails with `context deadline exceeded` because the verify check gates on both ports jointly. The device is still stuck `BOOTING`, well past the harness's confirmation window, while sibling devices `edge-dev1`/`edge-dev3` are already `ONLINE`.
+
+This is the identical `eth1`-no-DNS/`DPC_IPDNS_WAIT` joint-port-verification stall already documented repeatedly in `live-ledger.md` for this exact `"failed to confirm the latest config (version 1): timed out waiting for LastProcessedConfig"` signature — specifically for `TestMgmtProxy` on 2026-11-18, 2026-11-25, and 2026-11-26, and on `TestMgmtProxy`/`edge-dev3` as recently as 2026-11-30 — so this is a known, long-recurring issue dating back to at least 2026-11-07, not a new regression.
+
+It does **not** share a root cause with the earlier failures already investigated in this same run (`TestSingleNodeCluster`, `TestNativeKubeAppNetworking`, `TestAppInstancePurge`, `TestThreeNodesCluster`, `TestThreeNodesPortScan`), all of which were traced to the SDN VM's outbound-internet/DNS outage blocking `kube-init`'s GitHub k3s download — a completely different layer/mechanism from this device-level DPC/DNS-verification stall. `evetest broker status` shows the shared host at 71% RAM committed to VMs and load 23–44/96 CPUs, moderate but not clearly overloaded, consistent with the ledger's recurring (if unproven) correlation between host load and degraded DNS responsiveness during DPC convergence.
+#### TestTieBreakerCluster
+
+##### Failure
+
+```
+Timed out waiting for cluster nodes [edge-dev1 edge-dev2 edge-dev3] to become ready in cluster "test-cluster" (device "edge-dev1")
+```
+
+##### Claude's conclusion
+
+Host is moderately loaded (13% CPU, 79% VM-memory assigned) but not obviously overloaded, consistent with prior entries ruling out resource contention.
+
+**Root cause:** This is the sixth occurrence tonight of the identical signature already diagnosed in `live-investigation.md` for `TestSingleNodeCluster`, `TestNativeKubeAppNetworking`, `TestAppInstancePurge`, `TestThreeNodesCluster`, and `TestThreeNodesPortScan`. Live evidence on `edge-dev1` confirms it: `/var/lib/k3s/bin/` is absent, a `curl -sfL ... github.com/k3s-io/k3s/releases/.../sha256sum-amd64.txt` process is actively re-spawning (fast-retry loop), and a direct `curl -v https://github.com` from the device times out with `Resolving timed out after 8000 milliseconds`. Tracing to the SDN VM, its uplink (`eth1`) shows no IPv4 address at all and `ping 8.8.8.8` is 100% packet loss — the SDN emulator's outbound path to the real internet is down, so `kube-init`'s hard-coded GitHub release download (`pkg/kube/kube-init/update/k3s_update.go:26`) can never succeed on any of `edge-dev1/2/3`, causing `WaitForClusterNodeIsReady` to time out exactly as reported. This is the same environmental SDN/broker network outage already confirmed five times earlier in this run, not a new or independent cause, and per the ledger none of `TestTieBreakerCluster`'s prior entries match this lost-outbound-internet mechanism — so while this specific test is new to the signature, the underlying cause is a single ongoing environmental outage affecting the whole run, not an EVE/pillar code defect.
+#### TestClusterToSingleConversion
+
+##### Failure
+
+```
+Timed out waiting for cluster nodes [edge-dev1 edge-dev2 edge-dev3] to become ready in cluster "test-cluster" (device "edge-dev2")
+```
+
+##### Claude's conclusion
+
+Host is only 9% CPU, moderate memory commitment (75%) — not overloaded, ruling out resource contention as the cause. This confirms the SDN-level outage, not a host-load issue.
+
+###### Root cause
+
+Live evidence on `edge-dev1/2/3` shows `kube-init` is stuck retrying `INSTALLING` every 5s because it can never download the k3s binary: `WARNING: k3s version check failed: ... download k3s hash: curl https://github.com/k3s-io/k3s/releases/download/v1.34.2%2Bk3s1/sha256sum-amd64.txt: exit status 22` → `k3s binary missing at /var/lib/k3s/bin/k3s`, and `/var/lib/k3s/bin/` is entirely absent on all three devices. Tracing to the SDN VM directly confirms why: `ping 8.8.8.8` is 100% packet loss and `eth1` (the uplink) reports no IPv4 address at all — the SDN emulator's outbound path to the real internet is down, so `kube-init`'s hard-coded GitHub release download (`pkg/kube/kube-init/update/k3s_update.go:26`) can never succeed on any node, causing `WaitForClusterNodeIsReady` to time out exactly as reported. `evetest broker status` shows the host only 9% CPU with no swap used, ruling out resource contention.
+
+This is the same root cause already diagnosed six times earlier in this very run — `TestSingleNodeCluster`, `TestNativeKubeAppNetworking`, `TestAppInstancePurge`, `TestThreeNodesCluster`, `TestThreeNodesPortScan`, and `TestTieBreakerCluster` — all recorded in `live-investigation.md` as the identical SDN-outbound-internet-outage signature; this is simply the seventh occurrence, not an independent bug. It is not the same mechanism as the prior `TestClusterToSingleConversion` entry in `live-ledger.md` (2026-10-29 run #15), which was a dead broker/SDN gRPC connection (`EOF`/`i/o timeout` on the control-plane tunnel) rather than a dead data-plane uplink — so while this test has failed before under a different cause, tonight's failure is new for this specific test but matches a now heavily-recurring environmental SDN/broker network outage affecting this entire run, not an EVE/pillar code defect.
+#### TestClusterVMApp
+
+##### Failure
+
+```
+Timed out waiting for cluster nodes [edge-dev1 edge-dev2 edge-dev3] to become ready in cluster "test-cluster" (device "edge-dev2")
+```
+
+##### Claude's conclusion
+
+Host load is moderate (9% CPU, 74% VM memory committed, no swap) — not overloaded, so this isn't resource contention; it's an SDN-level network issue.
+
+Root cause: Live evidence on `edge-dev2` shows `kube-init` stuck in `INSTALLING`, retrying every 5s because it can never download the k3s binary (`WARNING: k3s version check failed: ... download k3s hash: curl https://github.com/k3s-io/k3s/releases/download/v1.34.2%2Bk3s1/sha256sum-amd64.txt: exit status 22` → `k3s binary missing at /var/lib/k3s/bin/k3s`, confirmed absent). Tracing to the SDN VM directly, `ping -c3 8.8.8.8` shows 100% packet loss and the uplink interface `eth1` reports no IPv4 address at all — the SDN emulator's path to the real internet is down, so `kube-init`'s hard-coded GitHub release download can never succeed, causing `WaitForClusterNodeIsReady` to time out exactly as reported.
+
+This is the identical signature already diagnosed seven times earlier in this same run (`TestSingleNodeCluster`, `TestNativeKubeAppNetworking`, `TestAppInstancePurge`, `TestThreeNodesCluster`, `TestThreeNodesPortScan`, `TestTieBreakerCluster`, `TestClusterToSingleConversion` — all recorded in `live-investigation.md`), making `TestClusterVMApp` the eighth consecutive occurrence of the same ongoing SDN-outbound-internet-outage in tonight's run, not an independent bug. Per the ledger, this specific lost-internet-to-GitHub mechanism doesn't match any prior documented failure for `TestClusterVMApp`, but it fits the run's now heavily-established pattern of broker/SDN network infrastructure flakiness rather than an EVE/pillar code defect — the entire run's cluster-related tests have been failing for the same environmental reason.
+#### TestTwoNodeHACluster
+
+##### Failure
+
+```
+Timed out waiting for cluster nodes [edge-dev1 edge-dev2] to become ready in cluster "test-two-node-ha-cluster" (device "edge-dev1")
+```
+
+##### Claude's conclusion
+
+This confirms the identical signature live: `/var/lib/k3s/bin/` absent on `edge-dev1`, `kube-init` logs show `WARNING: k3s version check failed: ... download k3s hash: curl https://github.com/k3s-io/k3s/releases/download/v1.34.2%2Bk3s1/sha256sum-amd64.txt: exit status 22` → `INSTALLING error: k3s binary missing at /var/lib/k3s/bin/k3s — retrying in 5s`, and the SDN VM's uplink `ping -c3 8.8.8.8` is 100% packet loss. Host (`pve-kratos`) is only 13% CPU, 78% VM-memory committed, no swap — not overloaded.
+
+Root cause: identical to the eight prior failures already diagnosed tonight in `live-investigation.md` (`TestSingleNodeCluster`, `TestNativeKubeAppNetworking`, `TestAppInstancePurge`, `TestThreeNodesCluster`, `TestThreeNodesPortScan`, `TestTieBreakerCluster`, `TestClusterToSingleConversion`, `TestClusterVMApp`) — the SDN emulator's uplink to the real internet is down for this client session, so `kube-init`'s hard-coded GitHub release download (`pkg/kube/kube-init/update/k3s_update.go:26`) can never fetch the k3s binary on either `edge-dev1` or `edge-dev2`, and `WaitForClusterNodeIsReady` times out exactly as reported. This makes `TestTwoNodeHACluster` the ninth consecutive occurrence of the same ongoing SDN-outbound-internet outage in this single run, not an independent bug. Per the ledger, this specific lost-internet-to-GitHub mechanism doesn't match any prior recorded failure for `TestTwoNodeHACluster` (which has no prior ledger entries at all), so while new as a ledger entry, it's the same environmental cause already established repeatedly tonight — not an EVE/pillar code defect.
+
+### TestPortScanSuite: failure analysis
+
+#### TestExternalPortScanKubevirt
+
+##### Failure
+
+```
+Timed out waiting for cluster node "edge-dev" to become ready
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+`edge-dev` never becomes a ready cluster node because `kube-init` can't install k3s: `/persist/kubelog/k3s-install.log` shows it stuck in a permanent `INSTALLING` retry loop since boot (22:37:59→present), repeatedly failing with `k3s binary missing at /var/lib/k3s/bin/k3s` → `update k3s to v1.34.2+k3s1: download k3s hash: curl https://github.com/k3s-io/k3s/releases/download/...: exit status 22`. The device log confirms why: `mgmtproxy` reports `CONNECT github.com:443 ... FAILED: dial tcp: lookup github.com: i/o timeout` every ~15s. This isn't DNS-specific or github-specific — `evetest sdn ssh` shows the SDN VM backing this device can resolve `github.com` fine (`getent hosts` works) but every real TCP connection out (`curl` to `github.com`'s resolved IP, `8.8.8.8:443`, `1.1.1.1:443`) times out, and even `ping -c3 8.8.8.8` gets 100% packet loss. So the SDN VM's uplink (`eth1`, on Proxmox host `pve-kratos`) has no real internet egress at all right now — this is an infrastructure/network-egress problem on the broker host for this run, not a pillar/kube-init code bug, though the design (k3s must always be freshly downloaded at boot rather than bundled in the rootfs, per `pkg/kube/kube-init/update/k3s_update.go`) makes cluster bring-up entirely dependent on that egress being available.
+
+This doesn't share a root cause with anything else in this run (no other failures investigated yet in this session), and I found no matching signature ("k3s binary missing", github.com download timeout, or broader internet-egress-blocked symptoms) anywhere in `live-ledger.md`, so this is not a previously-known/recurring issue — it's a new failure mode, most likely a transient loss of outbound internet connectivity on broker host `pve-kratos` for this run.
+
+### TestStorageSuite: failure analysis
+
+#### TestVaultZvolTrimReclaimsBlocks
+
+##### Failure
+
+```
+Timed out waiting for cluster node "edge-dev" to become ready
+```
+
+##### Claude's conclusion
+
+Confirmed — this is still actively looping on the live device right now, 5+ minutes after the test gave up.
+
+###### Root cause
+
+`edge-dev` never became a ready cluster node because `kube-init` could never install the k3s binary in the first place: live `/persist/kubelog/k3s-install.log` shows it stuck in an infinite `INSTALLING` retry loop since 22:43:42, failing every 15s with `curl https://github.com/.../sha256sum-amd64.txt: exit status 22` ("k3s binary missing at /var/lib/k3s/bin/k3s"), and it's still looping live at 22:55. Root is egress network connectivity, not EVE/pillar code: live SSH into `edge-dev` shows its DNS resolver (`nameserver 127.0.0.1`, the in-EVE nim dnsmasq) timing out entirely on `github.com` lookups, and SSH into the SDN shows its own upstream dnsmasq only resolved `github.com` after two `Connection refused` retries, after which a direct `curl` to `https://github.com:443` still failed with `Failed to connect ... after 132205 ms: Could not connect to server`. So the whole chain — EVE's resolver → SDN's dnsmasq → actual TCP path to github.com — is unable to reach GitHub's release-asset servers from this broker right now, which is an infra/egress problem external to EVE, not a storage or kube-init bug.
+
+This does **not** share a root cause with either of this test's two prior ledger occurrences: 2026-11-05 (kube-init phase-reset bug that silently skipped deploying KubeVirt/Longhorn) or 2026-11-11 (severe host storage I/O contention stalling k3s install). Those are a device-local bug and a storage/iowait flake respectively — tonight's failure is upstream network/DNS egress preventing the k3s binary from ever downloading, a new failure signature not previously recorded in the ledger. The broker itself looks otherwise healthy (29% CPU, ~30% memory used), so this looks like a transient GitHub-reachability/DNS issue from this specific broker/runner rather than host overcommit.
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNI
+
+##### Failure
+
+```
+timed out after 5m0.000625246s (excluding download) waiting for app "0fe866ff-ed5a-4085-b7be-12afd1055a5c" (container-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+###### Root cause analysis
+
+**Live evidence:** `container-app`'s content tree is stuck in `RESOLVING_TAG` with repeated `error getting manifest ... dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` (confirmed via `evetest eve app-info`). Reproducing live, `curl http://192.168.170.2:5000/v2/` from the device times out right now, but the identical request issued directly from the SDN VM itself succeeds instantly (`200 OK`, sub-ms RTT). `tcpdump` on the SDN's `eth1` shows the device's SYNs (NAT'd/masqueraded to `192.168.170.12`) going out repeatedly toward `192.168.170.2:5000` and getting **no response at all** (no SYN-ACK, no RST) — while the SDN's own non-forwarded traffic to the same IP:port works fine. `ip_forward=1` and the SDN's iptables FORWARD/NAT rules (`MASQUERADE -o eth1`) look correct, so this isn't a config error in EVE/pillar's NI reconciliation — the NI (`switch-ni`, bridged directly onto `ethernet0`) came up cleanly and the device's own management connectivity (172.20.20.123) is healthy throughout. The fault is specifically in the forwarded/NAT'd return path from the registry host back through the SDN's broker-side network, which is an SDN/broker infrastructure issue, not an EVE regression.
+
+**Relation to other evidence in this run:** no other failures were investigated in this run.
+
+**Ledger/recurring-issue check:** `TestSwitchNetworkInstanceSuite` has repeatedly hit `RESOLVING_TAG` timeouts against this same `192.168.170.2:5000` registry on other nights (first flagged ~2026-10-31/2026-11-02, recurring many times since across `TestSwitchNIDeletedWithAppsAttached`, `TestFlowLog`, acl-app variants, etc.), but every one of those prior cases was a **silent hung downloader goroutine** (resolve request logged once, then nothing — no error, no retry). Tonight's `TestSwitchNI` failure is mechanistically different: pillar logs explicit, correctly-retried I/O timeout errors every ~90s, and live packet capture shows the registry is simply unreachable over the forwarded path. So while this is the same general "stuck in RESOLVING_TAG against this registry" symptom family that's well-documented as recurring, this specific root cause (broken NAT/forward path, not a hung goroutine) hasn't appeared in the ledger before — it looks like a distinct, new manifestation of broker/SDN network flakiness rather than a repeat of the known downloader bug.
+
+No PR diff was supplied for this investigation, so no relatedness assessment is given.
+#### TestAirGapSwitchNI
+
+##### Failure
+
+```
+timed out after 5m0.000382111s (excluding download) waiting for app "f39bfd61-9108-4d17-a411-2b3e49fcb1c5" (app1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Not a resource-pressure story — the broker's at 15% CPU and 467 GiB free with no swap. This is a network/SDN-specific issue, consistent with the live packet capture.
+
+**Root cause:** `app1`'s content tree is stuck in `RESOLVING_TAG`, repeatedly failing to reach `192.168.170.2:5000` with `dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` (via `evetest eve app-info`). A `curl` from the device times out, but the identical request issued directly on the SDN VM returns `200 OK` instantly. A live `tcpdump` on the SDN's `eth1` shows the device's SYN (NAT'd to `192.168.170.12`) going out toward the registry and getting **no reply at all** — no SYN-ACK, no RST. This is exactly the same mechanism already diagnosed earlier in this run for `TestSwitchNI` (also a `local-ni`-backed app pulling from the same `192.168.170.2:5000` registry over the forwarded/NAT'd path), so it shares that root cause: a broken forwarded-return-path in the SDN/broker network infrastructure, not an EVE/pillar regression. The ledger has many prior `RESOLVING_TAG` timeouts against this same registry, but none previously diagnosed as this specific dropped-forwarding-path mechanism, and none under the name `TestAirGapSwitchNI` — this looks like a new manifestation of the same broker/SDN infra flakiness rather than a distinct new bug or a known recurring one under this test name.
+#### TestSwitchNetInstanceACLs
+
+##### Failure
+
+```
+timed out after 5m0.001186586s (excluding download) waiting for app "28cc0d0c-2ffb-4acc-830d-1d1893cda68c" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+`acl-app-1`'s content tree is stuck in `RESOLVING_TAG`, with `volumemgr`/downloader logging explicit, correctly-retried errors every ~30-60s: `error getting manifest ... dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout`, confirmed live via `evetest eve app-info`. Reproducing live right now: `curl` from the device to the registry times out, but the identical request from the SDN VM itself returns `200 OK` instantly. A live `tcpdump` on the SDN's `eth1` shows the device's NAT'd SYNs (`192.168.170.12:51997 → 192.168.170.2:5000`) going out repeatedly and getting **no reply at all** — no SYN-ACK, no RST — while NAT/forwarding config (`MASQUERADE -o eth1`, `ip_forward=1`) looks correct. The broker host isn't overloaded (17% CPU, 76% memory committed, no swap), so this isn't resource contention.
+
+This is mechanistically identical to the `TestSwitchNI` failure already investigated earlier in this same run (same registry, same NAT'd-SYN-gets-no-reply signature, same conclusion of a broken forwarded-return-path in SDN/broker infra) — it shares that root cause. It is *not* the same as the long-known, ledger-documented "hung downloader goroutine" pattern (silent `lookupResolveStatus... not found` with zero subsequent logging): those cases never log an error at all, whereas here pillar is actively retrying and logging explicit I/O timeouts. So while `RESOLVING_TAG` timeouts against this registry are a well-known recurring symptom family (first flagged ~2026-10-31/11-02), this specific dropped-forwarding-path mechanism is a new, distinct manifestation within this run rather than a repeat of that previously-documented bug.
+
+No PR diff was supplied for this investigation, so no relatedness verdict is given.
+#### TestSwitchNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000325116s (excluding download) waiting for app "3fddb859-d12b-4de3-9a31-654bd406c451" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Broker host isn't overloaded (25% CPU, 472 GiB free memory, no swap) — this isn't resource contention either. Everything matches the already-diagnosed pattern exactly.
+
+###### Root cause
+
+`acl-app-1`'s content tree is stuck in `RESOLVING_TAG` with `volumemgr`/downloader logging explicit, correctly-retried errors every ~60s (`error getting manifest ... dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout`, confirmed via `evetest eve app-info`). Live diagnosis confirms the registry itself is healthy — `curl` directly from the SDN VM to `192.168.170.2:5000/v2/` returns `200 OK` instantly, while the identical request from the device times out. A live `tcpdump` on the SDN's `eth1` shows the device's NAT'd SYNs (`192.168.170.7:xxxxx → 192.168.170.2:5000`) going out repeatedly and getting no reply at all (no SYN-ACK, no RST), despite correct-looking NAT/forward config (`MASQUERADE -o eth1`, `ip_forward=1`). The broker host is not overloaded (25% CPU, 472 GiB free, no swap), ruling out resource contention.
+
+This is mechanistically identical — same registry, same explicit-retry-with-i/o-timeout signature, same NAT'd-SYN-gets-no-reply packet capture — to the `TestSwitchNI`, `TestAirGapSwitchNI`, and `TestSwitchNetInstanceACLs` failures already investigated earlier in this same run, so it shares that root cause: a broken forwarded-return-path in the SDN/broker network infrastructure, not an EVE/pillar regression. Per the ledger, `TestSwitchNetInstanceACLsWithFlowLog` and sibling `RESOLVING_TAG` failures against this registry are long-recurring (first flagged ~2026-10-31/11-02), but every previously-recorded instance was the *silent hung downloader goroutine* pattern (resolve logged once, then nothing). Tonight's failure — and the other three in this run — show active, correctly-retried I/O timeouts with a corroborating dropped-NAT-path packet capture, which is a distinct, new manifestation of broker/SDN network flakiness rather than a repeat of that known downloader bug.
+#### TestSwitchNIWithMultiplePorts
+
+##### Failure
+
+```
+timed out after 5m0.000863924s (excluding download) waiting for app "a834b317-1285-4f5f-95fc-33feb9f781a0" (container-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+**Root cause:** `container-app`'s content tree is stuck in `RESOLVING_TAG`, with pillar logging explicit, correctly-retried errors (`error getting manifest ... dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout`, confirmed via `evetest eve app-info`). Reproducing live right now: a `curl` from the device to `http://192.168.170.2:5000/v2/` times out after 5s, while the identical request issued directly from the SDN VM returns `200 OK` instantly — the registry itself is healthy, only the forwarded/NAT'd path from the device is broken. The broker host isn't overloaded (37% CPU, 472 GiB free memory, no swap used), ruling out resource contention.
+
+This is mechanistically identical to all four earlier failures already investigated in this same run (`TestSwitchNI`, `TestAirGapSwitchNI`, `TestSwitchNetInstanceACLs`, `TestSwitchNetInstanceACLsWithFlowLog`) — same registry, same explicit-retry-with-i/o-timeout signature, same device-times-out/SDN-succeeds split. So this shares that root cause: a broken forwarded-return-path in the SDN/broker network infrastructure, not an EVE/pillar regression. Per the ledger, `RESOLVING_TAG` timeouts against this registry are a long-recurring symptom family (first flagged ~2026-10-31/11-02), but historically that was always the *silent hung downloader goroutine* pattern (one log line, then nothing). Tonight's five failures — including this one — all show active, correctly-retried I/O timeouts, which is a distinct, new manifestation of broker/SDN network flakiness affecting this entire run, not a repeat of the previously-documented downloader bug.
+#### TestAccessVLANs
+
+##### Failure
+
+```
+timed out after 5m0.000232038s (excluding download) waiting for app "0bd0bdf7-46ed-4635-aee2-1090e4262a14" (vlan100-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Registry is healthy and responds instantly to non-forwarded traffic from the SDN VM itself, confirming the break is specifically in the forwarded/NAT path.
+
+**Root cause:** `vlan100-app`'s content tree is stuck in `RESOLVING_TAG`, with pillar logging explicit, correctly-retried `error getting manifest ... dial tcp 172.22.12.15:0->192.168.170.2:5000: i/o timeout` errors (confirmed via `evetest eve app-info`). Reproducing live: a `curl` from the device to `http://192.168.170.2:5000/v2/` times out, while the identical request from the SDN VM itself returns `200 OK` instantly. A live `tcpdump` on the SDN's egress interface (`eth4`, the one actually carrying the `192.168.170.0/24` subnet) shows the device's NAT'd SYNs (`192.168.170.4 → 192.168.170.2:5000`) going out and retransmitting with **no reply at all** (no SYN-ACK, no RST), despite correct-looking NAT/forward config (`MASQUERADE -o eth4`, `ip_forward=1`). This is mechanistically identical to the `TestSwitchNI`, `TestAirGapSwitchNI`, `TestSwitchNetInstanceACLs`, `TestSwitchNetInstanceACLsWithFlowLog`, and `TestSwitchNIWithMultiplePorts` failures already investigated earlier in this same run — same registry, same explicit-retry-with-i/o-timeout signature, same device-times-out/SDN-succeeds split — so it shares that root cause: a broken forwarded-return-path in the SDN/broker network infrastructure, not an EVE/pillar regression. Per the ledger, `RESOLVING_TAG` timeouts against this registry are a long-recurring symptom family (first flagged ~2026-10-31/11-02), but historically that pattern was the *silent hung downloader goroutine* (one log line, then nothing); tonight's six failures all show active, correctly-retried I/O timeouts with a corroborating broken-NAT-path packet capture, which is a distinct, new manifestation of broker/SDN network flakiness affecting this entire run rather than a repeat of the previously-documented downloader bug.
+#### TestSwitchNIPortConfigRace
+
+##### Failure
+
+```
+timed out after 5m0.001033108s (excluding download) waiting for app "b1ad2e73-a2ce-4507-bda2-ee721dbeb20b" (container-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence is an exact match to the pattern already established six times earlier tonight in this same run: `container-app`'s content tree is stuck in `RESOLVING_TAG`, with `evetest eve app-info` showing explicit, correctly-retried errors (`error getting manifest ... dial tcp 10.53.10.123:0->192.168.170.2:5000: i/o timeout`, retried at 1-minute intervals). Live reproduction confirms the registry itself is healthy — `curl http://192.168.170.2:5000/v2/` from the device times out after 5s, while the identical request issued directly from the SDN VM returns `200 OK` in 6ms — with the SDN's NAT config (`MASQUERADE -o eth4`) looking correct, so the registry is reachable in principle but the forwarded/NAT'd return path from the device is not working.
+
+This is mechanistically identical to the `TestSwitchNI`, `TestAirGapSwitchNI`, `TestSwitchNetInstanceACLs`, `TestSwitchNetInstanceACLsWithFlowLog`, `TestSwitchNIWithMultiplePorts`, and `TestAccessVLANs` failures already investigated earlier in this same run (all against the same `192.168.170.2:5000` registry, all with the same device-times-out/SDN-succeeds signature) — it shares that root cause: a broken forwarded-return-path in the SDN/broker network infrastructure, not an EVE/pillar regression. The broker host is at 31% CPU with no swap and plenty of free memory/storage, ruling out resource contention.
+
+Per the ledger, `RESOLVING_TAG` timeouts against this registry are a long-recurring symptom family (first flagged ~2026-10-31/11-02), but historically that was the *silent hung downloader goroutine* pattern (one log line, then nothing). Tonight's seven failures — including this one — all show active, correctly-retried I/O timeouts, which is a distinct, new manifestation of broker/SDN network flakiness affecting this entire run rather than a repeat of the previously-documented downloader bug. Separately, this same test (`TestSwitchNIPortConfigRace`) has two unrelated prior ledger entries (a tc-ingress qdisc race earlier tonight at a different point in the test, and a zedagent-deferred-queue host-contention stall on 2026-11-04) — neither matches this registry-unreachable mechanism, so this specific failure mode is new for this test name but not new for this run overall.
+
+No PR diff was supplied for this investigation, so no relatedness assessment is given.
+#### TestSwitchNIDeletedWithAppsAttached
+
+##### Failure
+
+```
+timed out after 5m0.000335289s (excluding download) waiting for app "3c6b1f90-43d7-4a7a-9dd5-4454118250e4" (app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Broker is at 21% CPU, 481 GiB free memory, no swap — not overloaded, ruling out resource contention here too.
+
+###### Root cause
+
+`app-1`'s content tree is stuck in `RESOLVING_TAG`, with pillar logging explicit, correctly-retried `error getting manifest ... dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` errors (confirmed via `evetest eve app-info`). Live reproduction confirms the registry itself is healthy — `curl http://192.168.170.2:5000/v2/` from the device times out after 5s, while the identical request issued directly from the SDN VM returns `200 OK` in 6ms. The broker host is not overloaded (21% CPU, 481 GiB free, no swap used), ruling out resource contention.
+
+This is mechanistically identical to all seven other `RESOLVING_TAG` failures already investigated earlier in this same run (`TestSwitchNI`, `TestAirGapSwitchNI`, `TestSwitchNetInstanceACLs`, `TestSwitchNetInstanceACLsWithFlowLog`, `TestSwitchNIWithMultiplePorts`, `TestAccessVLANs`, `TestSwitchNIPortConfigRace`) — same registry, same explicit-retry-with-i/o-timeout signature, same device-times-out/SDN-succeeds split — so it shares that root cause: a broken forwarded-return-path in the SDN/broker network infrastructure, not an EVE/pillar regression. Per the ledger, `RESOLVING_TAG` timeouts against this registry are a long-recurring symptom family (first flagged ~2026-10-31/11-02), but historically that was the *silent hung downloader goroutine* pattern (one log line, then nothing). This run's eight failures (including this one) all show active, correctly-retried I/O timeouts, which is a distinct, new manifestation of broker/SDN network flakiness affecting this entire run rather than a repeat of the previously-documented downloader bug.
+
+### TestTelemetrySuite: failure analysis
+
+#### TestHardwareInventory
+
+##### Failure
+
+```
+
+hardware inventory changed across a reboot (-before +after)
+Expected
+    <string>:   (*info.HardwareInventory)(Inverse(protocmp.Transform, protocmp.Message{
+      	... // 8 identical entries
+      	"total_memory_bytes":  uint64(8589934592),
+      	"total_storage_bytes": uint64(68719476736),
+    - 	"tpm":                 s`{present:true  manufacturer:"IBM"  firmware_version:"8217.4131.22.13878"  spec_version:"2.0"}`,
+      	"usb_devices":         []protocmp.Message(Inverse(cmpopts.SortSlices, []protocmp.Message{{"@type": s"org.lfedge.eve.info.USBDevice", "bus_port": protocmp.Message{"@type": s"org.lfedge.eve.info.USBAddress", "port": string("0"), ...}, "driver": string("hub"), "parent": protocmp.Message{"@type": s"org.lfedge.eve.info.BusParent", "pci_parent": protocmp.Message{"@type": s"org.lfedge.eve.info.PCIAddress", "device": uint32(2)}}, ...}, {"@type": s"org.lfedge.eve.info.USBDevice", "bus_port": protocmp.Message{"@type": s"org.lfedge.eve.info.USBAddress", "port": string("0"), ...}, "driver": string("hub"), "parent": protocmp.Message{"@type": s"org.lfedge.eve.info.BusParent", "pci_parent": protocmp.Message{"@type": s"org.lfedge.eve.info.PCIAddress", "device": uint32(2)}}, ...}, {"@type": s"org.lfedge.eve.info.USBDevice", "bus_port": protocmp.Message{"@type": s"org.lfedge.eve.info.USBAddress", "port": string("0"), ...}, "driver": string("hub"), "parent": protocmp.Message{"@type": s"org.lfedge.eve.info.BusParent", "pci_parent": protocmp.Message{"@type": s"org.lfedge.eve.info.PCIAddress", "device": uint32(26)}}, ...}, {"@type": s"org.lfedge.eve.info.USBDevice", "bus_port": protocmp.Message{"@type": s"org.lfedge.eve.info.USBAddress", "port": string("0"), ...}, "driver": string("hub"), "parent": protocmp.Message{"@type": s"org.lfedge.eve.info.BusParent", "pci_parent": protocmp.Message{"@type": s"org.lfedge.eve.info.PCIAddress", "device": uint32(26), "function": uint32(1)}}, ...}, ...})),
+      	"watchdog_present":    bool(true),
+      }))
+    
+to be empty
+```
+
+##### Claude's conclusion
+
+**Root cause:** This is a genuine one‑shot timing race in `zedagent`'s hardware‑inventory collection, not an infra flake. Live evidence from the device's own logs right after the reboot: `2026-12-01 22:19:28.476|warn|zedagent| could not get hardware inventory: failed to query for TPM: open [/dev/tpmrm0]: device is not a TPM 2.0`. `zedagent` calls `hardware.GetInventoryInfo()` exactly once at startup, deliberately before config is applied (`pkg/pillar/cmd/zedagent/zedagent.go:432`), and `getTPMInfo()` (`pkg/pillar/hardware/inventory.go:563-595`) returns `nil, err` for any TPM error other than `os.ErrNotExist`/`ErrNoTPM` — wiping the whole `Tpm` field from the inventory proto rather than just reporting `present:false`. Right after this reboot the `tpm_tis` kernel driver had bound to `/dev/tpmrm0` (confirmed in dmesg: `tpm_tis MSFT0101:00: 2.0 TPM` at 22:19:06) but the node wasn't yet fully ready when zedagent probed it ~22s later, so the TPM capability query failed transiently with "device is not a TPM 2.0." By the time I checked the live device (minutes later), `/dev/tpm0`/`/dev/tpmrm0` work fine and `tpmmgr`/vault/attestation are all healthy (`vault:{state:"unlocked", tpmUsed:true}`), confirming the TPM itself is fine — only the single early-boot inventory snapshot lost the race. This has no entry in `live-ledger.md` for `TestHardwareInventory` or this signature, so it's not a previously known/recurring issue, and it's unrelated to any of the other failures already documented in the ledger for this run. Broker host load is modest (7% CPU, some swap use), which could plausibly widen the race window slightly but isn't the primary driver — the dominant cause is the missing-retry/early-probe design in `getTPMInfo()`/`zedagent`'s startup sequencing.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestEVEUpgradeKVMtoKVM
+
+##### Failure
+
+```
+timed out after 10m0.000462687s (excluding download) waiting for app "85271a37-b5ff-477b-8a05-20548035dfa1" (upgrade-test-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+`upgrade-test-app`'s content tree got stuck in `RESOLVING_TAG` for the entire 10-minute wait because the device could never reach the SDN's local registry mirror at `192.168.170.2:5000` — confirmed both in the harness log (repeated `error getting manifest: ... dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout` from 22:18:08 through to the 22:27:56 failure) and live via `evetest eve app-info`, which still shows the same error/backoff loop right now. Live packet capture on the SDN host's `eth1` shows why: SYN packets from the device, correctly NAT'd/masqueraded to the SDN host's own address `192.168.170.16`, go out to `192.168.170.2:5000` and are never answered, while a `curl` issued directly from the SDN host to the same `192.168.170.2:5000` gets an immediate `200 OK` every time — i.e. the registry is up and reachable from the SDN host itself, but packets arriving there via the NAT/forward path from the device's subnet get no response. Routing, NAT rules (`MASQUERADE -o eth1`), the FORWARD firewall chain (accept-all with conntrack), IP forwarding, and ARP for `192.168.170.2` all look correctly configured, so this looks like a registry-/network-side problem specific to forwarded traffic on this SDN instance rather than a pillar/downloader bug — the downloader itself is behaving correctly (logging the error and retrying with proper backoff). The broker host (`pve-kratos`) is healthy (13% CPU, no swap, 80% RAM committed), ruling out host overload as a contributing factor.
+
+This is not the same mechanism as the ledger's other `RESOLVING_TAG` entries (e.g. `TestSwitchNIDeletedWithAppsAttached`, `TestFlowLog`, `acl-app-*`), which were a silently-hung downloader goroutine with *no* error ever logged — here the error is logged repeatedly and clearly (`i/o timeout`), pointing to a real, persistent connectivity break rather than a stuck goroutine. I found no prior ledger entry for `TestEVEUpgradeKVMtoKVM` with this signature (its only earlier ledger entry was an unrelated broker-side Proxmox `lvremove`/LVM-in-use race), so this specific failure mode — forwarded device traffic to the SDN registry mirror getting no SYN-ACK while direct SDN-host traffic succeeds — is new, not a previously-documented recurring issue.
+#### TestEVEUpgradeKVMtoKVMWithOCIDatastore
+
+##### Failure
+
+```
+timed out after 10m0.000311369s (excluding download) waiting for app "604be9cb-5828-4cea-97c5-5463cc51df93" (upgrade-test-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Confirmed: the registry mirror answers fine directly from the SDN host (200 OK) but the device still cannot reach it through the NAT/forward path — the exact same break as the earlier failure in this run.
+
+This is the same root cause as the earlier `TestEVEUpgradeKVMtoKVM` failure already investigated in this run (`live-investigation.md`): the device cannot reach the SDN's registry mirror at `192.168.170.2:5000` through the NAT/forward path — confirmed live just now, where `curl` to that address from the SDN host itself returns `200` instantly, while the same `curl` run from the device times out (`exit status 28`, no response). The `appErr` log for this app shows the identical signature across 5+ retries (`dial tcp 172.20.20.123:0->192.168.170.2:5000: i/o timeout`), the same device IP, the same registry address, and the same `RESOLVING_TAG`-stuck symptom as before. This is not a new, independent bug — it is the same persistent SDN forwarding/NAT problem affecting this entire nightly run, now manifesting in the second `TestUpgradeSuite` test as well. Per the ledger, this specific forwarded-traffic failure mode has no prior history; it was first seen earlier tonight, not a long-standing recurring issue.
+#### TestEVEUpgradeKubevirtToKubevirt
+
+##### Failure
+
+```
+
+Timed out after 1200.001s.
+When passed a matcher, ReceiveMatcher's channel *must* receive something.
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+`TestEVEUpgradeKubevirtToKubevirt` never got past the initial `K3s node is ready` wait because the pinned pre-upgrade installer image (`0.0.0-master-66475696`) never brought k3s up at all. Live evidence on `edge-dev`: `/persist/kubelog/k3s-install.log` shows kube-init stuck printing `Network is not yet ready` every ~15s continuously from `22:56:44` through now (`23:20+`, still looping live), and `ps aux` inside the `kube` container repeatedly shows a blocking `curl -s https://get.k3s.io` (no `--max-time`) being re-run as that readiness check — even though the netns already has a valid default route (`eth0` via `172.20.20.1`, confirmed via `/proc/net/route`). This is the legacy, pre-Go-rewrite bash kube-init baked into that stale pinned base image, which hard-blocks on reaching the public internet before ever starting k3s; current master's equivalent (`pkg/kube/kube-init/prereqs.go:CheckNetwork`) was explicitly rewritten to be best-effort/non-fatal for exactly this reason (its own comment: "Failure is logged, never returned — kube-init must still proceed when controller-side connectivity is constrained"), but that fix lives only in the new Go rewrite and was never backported into the old pinned image. Since the evetest SDN sandbox gives the device no real internet egress, this legacy check can never succeed, so k3s/kubevirt never install, no `ZInfoKubeCluster` is ever published, and the test's `Eventually(clusterUpdates, 20m).Should(Receive(...))` times out with gomega's generic "nothing ever arrived on the channel" message (`ReceiveMatcher's channel *must* receive something` — this is just gomega's wording for "zero matching values received in time", not a closed-channel/stream-failure signal; the channel polled the full 1200s rather than erroring out early, which rules out a closed-channel/subscription-break).
+
+This is a different mechanism from this run's two earlier failures (`TestEVEUpgradeKVMtoKVM`/`...WithOCIDatastore`, both stuck on SDN NAT forwarding to the local registry mirror for a KVM app) — not the same root cause, though thematically both are network-related. It also doesn't exactly match any entry in `live-ledger.md`: the ledger extensively documents this same stale pinned image's legacy kube-init as buggy (standalone single-node bootstrap bug since 2026-11-16, a phase-reset "skip-deploy" bug, a "Single node mode prepare config.yaml" 35-minute-late-join bug), but none of those entries show this specific "blocks forever on an internet-reachability curl" signature — so this is a new, previously uncatalogued manifestation of the broader known "stale pinned pre-upgrade base image runs legacy, buggy kube-init" problem family, not a brand-new independent bug and not a regression in current master.
+#### TestThreeNodesUpgrade
+
+##### Failure
+
+```
+Timed out waiting for cluster nodes [edge-dev1 edge-dev2 edge-dev3] to become ready in cluster "test-cluster" (device "edge-dev3")
+```
+
+##### Claude's conclusion
+
+All three nodes confirmed stuck in the same legacy `kube-init` "Network is not yet ready" loop, blocking forever on the internet-reachability `curl https://get.k3s.io` check — none of them ever gets far enough to even attempt k3s init/join.
+
+Root cause: `TestThreeNodesUpgrade` failed because all three devices (`edge-dev1/2/3`) are pinned to the same stale pre-upgrade image `0.0.0-master-66475696` whose legacy bash `kube-init` blocks forever on a network-reachability check — confirmed live via `/persist/kubelog/k3s-install.log` on all three devices, each looping `Network is not yet ready` continuously (23:54 through 23:59, still ongoing), with `ps aux` showing each stuck on a blocking `curl ... https://get.k3s.io` with no timeout, exactly as diagnosed in this same run's `TestEVEUpgradeKubevirtToKubevirt` failure. Since k3s never even starts on any node, none can join or form the cluster, producing the "timed out waiting for cluster nodes to become ready" symptom. This shares a root cause with the earlier `TestEVEUpgradeKubevirtToKubevirt` failure in this same run (both are the legacy pinned-image kube-init hard-blocking on internet reachability in the no-egress SDN sandbox), and is part of the ledger's well-documented recurring "stale pinned pre-upgrade base image runs legacy, buggy kube-init" problem family tied to image `0.0.0-master-66475696` (first seen 2026-11-16, recurring repeatedly through 2026-11-30, including an entry in the 2026-11-30 run with this exact `TestThreeNodesUpgrade` failure message) — though the specific "blocks on internet-reachability curl" manifestation was only newly catalogued earlier in tonight's run, not an independent new bug.
+
 ## [2026-12-01 -- 0.0.0-master-73495934 (run #82)](https://github.com/lf-edge/eve/actions/runs/46522537059)
 
 [Full report](https://lf-edge.github.io/eve/test/master/runs/82/)
