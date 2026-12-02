@@ -136,9 +136,12 @@ format_chrony_args() {
 }
 
 # Wait until NTP synchronised
+# chronyd runs as root (see start_ntp_daemon). chronyc of chrony 4.8 gives up
+# root for the chrony user unless it is told which user to be, and that user
+# cannot reach the socket of a chronyd that runs as root.
 wait_ntp_sync() {
     echo "$(date -Ins -u) Wait NTP sync for 1 min"
-    /usr/bin/chronyc waitsync 6
+    /usr/bin/chronyc -u root waitsync 6
     ret_code=$?
     echo "$(date -Ins -u) chronyc waitsync: $ret_code"
 }
@@ -151,7 +154,7 @@ populate_ntp_sources() {
     # Creates string of servers in "add $mode $server iburst" format
     args=$(format_chrony_args "$ns" "add" "iburst")
     echo "$(date -Ins -u) chronyc -m $args"
-    echo "$args" | xargs /usr/bin/chronyc -m
+    echo "$args" | xargs /usr/bin/chronyc -u root -m
     ret_code=$?
     echo "$(date -Ins -u) chronyc: $ret_code"
     if [ "$ret_code" = "0" ]; then
@@ -167,13 +170,13 @@ reload_ntp_sources() {
     echo "$(date -Ins -u) Remove all NTP sources from chronyd"
     while true; do
         # Get all sources, skip 2 lines header, take first line
-        ip=$(/usr/bin/chronyc -n sources | tail +3 | head -1 | awk '{print $2}')
+        ip=$(/usr/bin/chronyc -u root -n sources | tail +3 | head -1 | awk '{print $2}')
         if [ -z "$ip" ]; then
             break
         fi
         # Delete IP
         echo "$(date -Ins -u) chronyc delete \"$ip\""
-        /usr/bin/chronyc delete "$ip"
+        /usr/bin/chronyc -u root delete "$ip"
         ret_code=$?
         echo "$(date -Ins -u) chronyc: $ret_code"
         if [ "$ret_code" != "0" ]; then
