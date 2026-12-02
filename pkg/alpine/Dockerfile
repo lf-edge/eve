@@ -3,9 +3,9 @@
 #
 # DON'T FORGET TO UPDATE THE HASH WHEN SOMETHING CHANGES!
 # please see https://github.com/lf-edge/eve/blob/master/docs/BUILD.md#how-to-update-eve-alpine-package
-FROM lfedge/eve-alpine:8c9af5568049068f10bc630065793c15d52fa931 AS cache-build
+FROM lfedge/eve-alpine-base:d6cb40645d10134d768e8aa4443f2df8bb505277 AS cache-build
 
-ARG ALPINE_VERSION=3.22
+ARG ALPINE_VERSION=3.24
 # this is only needed once, when this package
 # is rebased on the new version of Alpine and
 # you have to have FROM alpine:x.y.z above:
@@ -32,18 +32,18 @@ RUN [ -f /etc/apk/repositories.upstream ] || mv /etc/apk/repositories /etc/apk/r
 # hadolint ignore=DL3059
 RUN [ -f /etc/apk/cache.url ] || echo https://dl-cdn.alpinelinux.org/alpine > /etc/apk/cache.url
 RUN for repo in main community testing; do \
-    if [ ! -f "3.22/$repo" ]; then echo "skipping 3.22/$repo"; continue; fi &&\
+    if [ ! -f "3.24/$repo" ]; then echo "skipping 3.24/$repo"; continue; fi &&\
     packages="" &&\
-    if [ -f "3.22/$repo" ]; then packages="$packages $(cat "3.22/$repo")"; fi &&\
-    if [ -f "3.22/$repo.$(apk --print-arch)" ]; then packages="$packages $(cat "3.22/$repo.$(apk --print-arch)")"; fi &&\
-    if [ -n "$packages" ]; then build-cache.sh "3.22/$repo" "/mirror/$(dirname "3.22/$repo")" "$packages"; fi \
+    if [ -f "3.24/$repo" ]; then packages="$packages $(cat "3.24/$repo")"; fi &&\
+    if [ -f "3.24/$repo.$(apk --print-arch)" ]; then packages="$packages $(cat "3.24/$repo.$(apk --print-arch)")"; fi &&\
+    if [ -n "$packages" ]; then build-cache.sh "3.24/$repo" "/mirror/$(dirname "3.24/$repo")" "$packages"; fi \
 done
 
 # set the default repository to use
 RUN cp /mirror/${ALPINE_VERSION}/rootfs/etc/apk/repositories /etc/apk
 RUN apk update
 
-FROM lfedge/eve-alpine-base:77cc1495c875b7468dbf4123210abf86a1ffb852-ed0b52e43 AS compactor
+FROM lfedge/eve-alpine-base:d6cb40645d10134d768e8aa4443f2df8bb505277 AS compactor
 ARG TARGETARCH
 ARG GO_VERSION=1.26.11
 
