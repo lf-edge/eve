@@ -55,4 +55,10 @@ cp -r /etc/apk/keys "$ROOTFS/etc/apk"
 cp ~/.abuild/*.rsa.pub "$ROOTFS/etc/apk/keys/"
 cp ~/.abuild/*.rsa.pub /etc/apk/keys/
 echo "$CACHE/.." > "$ROOTFS/etc/apk/repositories"
-apk add -X "$CACHE/.." --no-cache --initdb -p "$ROOTFS" busybox alpine-release
+apk add -X "$CACHE/.." --no-cache --no-logfile --initdb -p "$ROOTFS" busybox alpine-release
+# apk 2 created these directories when it initialized a root, apk 3 does not.
+# Every package image starts from this root and most of them never install
+# alpine-baselayout, which would bring them.
+mkdir -p "$ROOTFS/proc" "$ROOTFS/tmp" "$ROOTFS/var/cache/apk" "$ROOTFS/var/cache/misc"
+chmod 0555 "$ROOTFS/proc"
+chmod 1777 "$ROOTFS/tmp"
