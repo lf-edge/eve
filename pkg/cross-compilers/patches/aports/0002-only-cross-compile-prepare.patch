@@ -4,17 +4,21 @@ Date: Fri, 9 Dec 2022 14:06:55 +0300
 Subject: [PATCH] only cross-compile prepare
 
 Signed-off-by: Petr Fedchenkov <giggsoff@gmail.com>
+
+[EVE: refreshed for aports v3.24.4. After the cross compilers, bootstrap.sh
+cross-builds a base system for the target. None of it ends up in the image,
+which only takes the packages of the build architecture.]
 ---
  scripts/bootstrap.sh | 3 +++
  1 file changed, 3 insertions(+)
 
 diff --git a/scripts/bootstrap.sh b/scripts/bootstrap.sh
-index 8af1db858a..f4662a30a6 100755
+index a9b4ec86..bf737fd2 100755
 --- a/scripts/bootstrap.sh
 +++ b/scripts/bootstrap.sh
-@@ -99,6 +99,9 @@ CTARGET=$TARGET_ARCH BOOTSTRAP=nobase APKBUILD=$(apkbuildname gcc) abuild -r
+@@ -128,6 +128,9 @@ BOOTSTRAP=nobase APKBUILD=$(apkbuildname gcc) abuild $abuild_opts
  # Cross build-base
- CTARGET=$TARGET_ARCH BOOTSTRAP=nobase APKBUILD=$(apkbuildname build-base) abuild -r
+ BOOTSTRAP=nobase APKBUILD=$(apkbuildname build-base) abuild $abuild_opts
  
 +# only prepare cross compiler
 +exit 0
@@ -22,6 +26,3 @@ index 8af1db858a..f4662a30a6 100755
  msg "Cross building base system"
  
  # Implicit dependencies for early targets
--- 
-2.37.2
-
