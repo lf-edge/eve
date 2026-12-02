@@ -1,0 +1,29 @@
+Subject: [PATCH] main/gcc: no libsanitizer in a cross compiler
+
+Since gcc 15 the APKBUILD enables libsanitizer when the target is x86_64.
+In a cross-bootstrap the sysroot of the target only has musl and
+libucontext at that point, no kernel headers, so the x86_64 cross
+compiler of an aarch64 host fails to build:
+
+    sanitizer_linux.cpp:30:14: fatal error: asm/param.h: No such file or
+    directory
+    >>> ERROR: gcc-x86_64: build failed
+
+Leave it out of cross compilers, as it was for every gcc up to 14.
+---
+ main/gcc/APKBUILD | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/main/gcc/APKBUILD b/main/gcc/APKBUILD
+--- a/main/gcc/APKBUILD
++++ b/main/gcc/APKBUILD
+@@ -310,6 +310,9 @@
+ 	x86_64)	_sanitizer_configure="--enable-libsanitizer" ;;
+ 	*)	_sanitizer_configure="--disable-libsanitizer" ;;
+ 	esac
++	# libsanitizer needs the kernel headers of the target, which the
++	# sysroot of a cross-bootstrap does not have
++	[ "$CHOST" != "$CTARGET" ] && _sanitizer_configure="--disable-libsanitizer"
+ 
+ 	case "$CTARGET_ARCH" in
+ 	mips*)	_hash_style_configure="--with-linker-hash-style=sysv" ;;

@@ -1,0 +1,45 @@
+From 2aa0eaee55c85d8e8bef5c058c6eb200f1c0243f Mon Sep 17 00:00:00 2001
+From: Hugo Osvaldo Barrera <hugo@whynothugo.nl>
+Date: Wed, 1 Jul 2026 23:58:08 +0200
+Subject: [PATCH] main/gcc: fix libgcc-static cross-bootstrap
+
+When bootstraping on x86_64 via './scripts/bootstrap.sh aarch64',
+gcc-aarch64 has dependency libgcc-static-aarch64. The former is a native
+package, but the latter is cross-compiled only, so cannot be installed,
+and the bootstrap process fails:
+
+    >>> build-base-aarch64: Analyzing dependencies...
+    ERROR: unable to select packages:
+      libgcc-static-aarch64 (no such package):
+        required by: gcc-aarch64-15.2.0-r6[libgcc-static-aarch64]
+      .makedepends-build-base-aarch64-20260701.212613:
+        masked in: cache
+        satisfies: world[.makedepends-build-base-aarch64=20260701.212613]
+    >>> ERROR: build-base-aarch64: builddeps failed
+    >>> build-base-aarch64: Uninstalling dependencies...
+    ERROR: No such package: .makedepends-build-base-aarch64
+    ERROR: No such package: .hostdepends-build-base-aarch64
+
+Build libgcc-static-aarch64 for the host architecture instead.
+
+See also: fd4fecacbfd0cd40be42efa3c9d72bc03a88428c
+
+[EVE: aports master has this since 2026-07-12, the 3.24-stable branch does
+not. Taken without the pkgrel bump, so that the cross compilers keep the
+release number of the gcc packages in eve-alpine.]
+---
+ main/gcc/APKBUILD | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/main/gcc/APKBUILD b/main/gcc/APKBUILD
+--- a/main/gcc/APKBUILD
++++ b/main/gcc/APKBUILD
+@@ -154,7 +154,7 @@ esac
+ $_libatomic && subpackages="$subpackages libatomic::$CTARGET_ARCH"
+ if $_libgcc; then
+ 	depends="$depends libgcc-static$_target"
+-	subpackages="$subpackages libgcc::$CTARGET_ARCH libgcc-static$_target:libgccstatic:$CTARGET_ARCH"
++	subpackages="$subpackages libgcc::$CTARGET_ARCH libgcc-static$_target:libgccstatic"
+ fi
+ $_libquadmath && subpackages="$subpackages libquadmath::$CTARGET_ARCH"
+ if $_libgomp; then
