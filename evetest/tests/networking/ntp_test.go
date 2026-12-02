@@ -189,8 +189,11 @@ func TestDeviceNTPConfig(test *testing.T) {
 	// column shows the numeric IP we configured, not a resolved hostname.
 	log.Infof("Phase 3: cross-checking via chronyc sources over SSH...")
 	sshTimeout := 30 * time.Second
+	// chronyd runs as root. chronyc of chrony 4.8 has to be told to stay root
+	// to reach its socket; older ones do not know the option.
 	output, _, err := device.RunShellScript(
-		"eve exec pillar chronyc -n sources", sshTimeout, 0)
+		"eve exec pillar chronyc -u root -n sources 2>/dev/null || "+
+			"eve exec pillar chronyc -n sources", sshTimeout, 0)
 	t.Expect(err).ToNot(HaveOccurred())
 	foundSyncedLine := false
 	for _, line := range strings.Split(output, "\n") {
