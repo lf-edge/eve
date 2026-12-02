@@ -52,6 +52,10 @@ COPY --from=cache-build /etc/apk/keys /etc/apk/keys/
 COPY --from=cache-build /mirror /mirror/
 COPY eve-alpine-deploy.sh go-compile.sh register-sbom-pkg.sh merge-sbom-db.sh /bin/
 
+# apk 3 logs every transaction to var/log/apk.log of the root it works on, with
+# the command line and the time. That file would end up in every package image.
+RUN echo no-logfile > /etc/apk/config
+
 RUN apk update && apk upgrade -a
 
 ADD "https://go.dev/dl/go${GO_VERSION}.linux-${TARGETARCH}.tar.gz" /tmp/go.tar.gz
