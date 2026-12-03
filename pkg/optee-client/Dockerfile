@@ -12,19 +12,10 @@ ARG BUILD_PKGS="bash binutils-dev bsd-compat-headers build-base bc bison \
 # hadolint ignore=DL3006
 RUN eve-alpine-deploy.sh
 
-COPY patches /patches
-
 ENV OPTEE_CLIENT_VERSION=4.9.0
 ADD --keep-git-dir=true https://github.com/OP-TEE/optee_client.git#${OPTEE_CLIENT_VERSION} /optee_client
 
 WORKDIR /optee_client
-
-# Apply patches
-RUN git config --global user.name 'Project EVE' && \
-    git config --global user.email 'builder@projecteve.dev' && \
-    for x in /patches/*.patch; do \
-      git am $x; \
-    done
 
 # Build tee-supplicant
 RUN cmake -DCMAKE_INSTALL_PREFIX=/build/usr && \
