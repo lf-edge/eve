@@ -1453,17 +1453,36 @@ func (th *TestHarness) connectToSDN(sdnUplinkIPs []string) {
 //
 // It asks the SDN service to probe connectivity to a well-known external endpoint
 // (currently www.google.com:443) and evaluates IPv4 and optionally IPv6 reachability.
-// If the required connectivity is not available, the test is skipped rather than failed.
+// A failed probe is repeated for sdnTestInternetConnRetryWindow, to ride out a
+// short outage of the SDN uplink, such as the DNS/DHCP restarts with the proxmox
+// provider (see sdnTestInternetConnRetryWindow). If the required connectivity is
+// still not available, the test is skipped rather than failed.
 func (th *TestHarness) checkInternetConnectivity(req RequireInternetConnectivity) {
-	ctx, cancel := context.WithTimeout(th.ctx, sdnTestInternetConnTimeout)
-	th.log.Debug("Submitting request to test Internet connectivity")
-	resp, err := th.sdnClient.CheckConnectivity(ctx, &api.SDNConnectivityRequest{
-		Hostname: "www.google.com",
-		Port:     443,
-	})
-	cancel()
-	if err != nil {
-		th.log.Error(err)
+	var resp *api.SDNConnectivityResponse
+	var err error
+	deadline := time.Now().Add(sdnTestInternetConnRetryWindow)
+	for {
+		ctx, cancel := context.WithTimeout(th.ctx, sdnTestInternetConnTimeout)
+		th.log.Debug("Submitting request to test Internet connectivity")
+		resp, err = th.sdnClient.CheckConnectivity(ctx, &api.SDNConnectivityRequest{
+			Hostname: "www.google.com",
+			Port:     443,
+		})
+		cancel()
+		if err != nil {
+			th.log.Error(err)
+		}
+		reachable := err == nil && resp.ReachableOverIpv4 &&
+			(resp.ReachableOverIpv6 || !req.RequireIPv6)
+		if reachable || time.Now().After(deadline) || th.ctx.Err() != nil {
+			break
+		}
+		th.log.Warnf("Internet connectivity test failed, retrying in %v",
+			sdnTestInternetConnRetryDelay)
+		select {
+		case <-th.ctx.Done():
+		case <-time.After(sdnTestInternetConnRetryDelay):
+		}
 	}
 	if err != nil || !resp.ReachableOverIpv4 {
 		th.t.Skipf("Test %q requires IPv4 Internet connectivity "+
