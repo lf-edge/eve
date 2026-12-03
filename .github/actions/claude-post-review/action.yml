@@ -31,12 +31,17 @@ runs:
         set -euo pipefail
         review="$RUNNER_TEMP/review.json"
         printf '%s' "$PAYLOAD" > "$review"
+        # Reviews of the same commit often have the same body ("No issues
+        # found."), so only one submitted since this run started posting is
+        # ours; a minute of slack covers the clocks.
+        since=$(date -u -d '-60 seconds' +%Y-%m-%dT%H:%M:%SZ)
 
         # A failed response does not mean the review was not created.
         already_posted() {
           gh api --paginate "repos/$REPO/pulls/$PR/reviews" 2>/dev/null |
-            jq -se --slurpfile r "$1" \
-              'any(.[][]; .commit_id == $r[0].commit_id and .body == $r[0].body)' \
+            jq -se --slurpfile r "$1" --arg since "$since" \
+              'any(.[][]; .commit_id == $r[0].commit_id and .body == $r[0].body
+                          and .submitted_at >= $since)' \
               >/dev/null
         }
 
