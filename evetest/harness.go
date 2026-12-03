@@ -135,6 +135,14 @@ const (
 	// Timeout for SDN to test Internet connectivity.
 	sdnTestInternetConnTimeout = time.Minute
 
+	// How long, and how often, a failed Internet connectivity test is
+	// repeated before the test that needs it is skipped. With the proxmox
+	// provider, the DNS/DHCP server of the SDN uplink (dnsmasq of the evetest
+	// SDN zone on the Proxmox host) is restarted on every SDN apply, and is
+	// then down for a few seconds.
+	sdnTestInternetConnRetryWindow = 30 * time.Second
+	sdnTestInternetConnRetryDelay  = 3 * time.Second
+
 	// Timeout for updating the SDN network model.
 	sdnApplyNetModelTimeout = time.Minute
 
