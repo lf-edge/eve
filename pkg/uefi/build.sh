@@ -43,7 +43,8 @@ set -e
 
 # shellcheck disable=SC2086
 case $(uname -m) in
-    riscv64) make -C /opensbi -j "$(nproc)" PLATFORM=generic
+    # This OpenSBI defines bool itself, which C23, the default of GCC 15, rejects.
+    riscv64) make -C /opensbi -j "$(nproc)" PLATFORM=generic platform-cflags-y=-std=gnu17
              cp /opensbi/build/platform/generic/firmware/fw_payload.elf OVMF_CODE.fd
              cp /opensbi/build/platform/generic/firmware/fw_payload.bin OVMF_VARS.fd
              cp /opensbi/build/platform/generic/firmware/fw_jump.bin OVMF.fd
