@@ -1,9 +1,8 @@
 ARG GOVER=1.26.11
 # Pin the Alpine minor version so this builder doesn't float to whatever Alpine
-# is newest with the unpinned golang:*-alpine tag. It uses 3.23 rather than
-# eve-alpine's 3.22 because golang images for newer Go releases are no longer
-# published for alpine3.22.
-FROM golang:${GOVER}-alpine3.23
+# is newest with the unpinned golang:*-alpine tag. It is the release that
+# eve-alpine is built from.
+FROM golang:${GOVER}-alpine3.24
 ARG USER
 ARG GROUP
 ARG UID
