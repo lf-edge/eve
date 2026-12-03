@@ -20,6 +20,10 @@ const (
 	// ClusterStatusPort - Port for k3s server for cluster status advertise
 	// See more detail description in pkg/pillar/docs/zedkube.md
 	ClusterStatusPort = "12346"
+)
+
+// The VNC paths are variables so that tests can use a directory of their own.
+var (
 	// VmiVNCDir is the directory for VNC parameter files.
 	// VmiVNCDir specifies the directory for VNC parameter files used by both remote-console and edgeview VNC.
 	VmiVNCDir = "/run/edgeview/VncParams"

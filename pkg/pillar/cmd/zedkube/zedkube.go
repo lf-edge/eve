@@ -1139,6 +1139,8 @@ func handleAppInstanceConfigDelete(ctxArg interface{}, key string,
 	config := configArg.(types.AppInstanceConfig)
 
 	z.checkDelIoAdapterEthernet(&config)
+	// A console left behind would block every other app's.
+	releaseAppVNC(config.UUIDandVersion.UUID.String())
 	log.Functionf("handleAppInstanceConfigDelete(%s) done", key)
 
 	// remove the cluster app status publication
