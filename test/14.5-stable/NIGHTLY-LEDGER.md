@@ -2,6 +2,53 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-03 -- 0.0.0-14.5-stable-8fba7abf (run #95)](https://github.com/lf-edge/eve/actions/runs/47031907188)
+
+[Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/95/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+
+Timed out after 180.000s.
+EVE should get device metrics through to the controller via the app-routed management path (mgmt path migrated to the gateway app)
+Expected
+    <<-chan *metrics.DeviceMetric | len:0, cap:100>: 0x3ea241385570
+to receive something.
+```
+
+##### Claude's conclusion
+
+Host load is minimal (0% CPU, lots of free memory), so this isn't resource contention — the failure is on EVE's own management-path reconciliation.
+
+**Root cause:** This is the known, recurring `TestMgmtTrafficRoutedViaApp` failure — first documented in the ledger on **2026-11-20 (run #29)** and recurring repeatedly since (e.g. **2026-11-30, run #80**; also noted at line 132 of the ledger for a run in between). Live device logs show the same pattern each time: after config version 3 was fetched at 04:39:46 (migrating the mgmt default route for eth1 to the gateway-app IP `10.60.20.150`), the DPC on eth1 flapped between `DPC_IPDNS_WAIT`/`DPC_ASYNC_WAIT`/`DPC_FAIL_WITH_IPANDDNS`, with `nim` repeatedly failing connectivity checks (`"All attempts to connect to ...adam.evetest:443/api/v2/edgedevice/ping failed: send via eth1 with src IP 10.60.20.5: ...context deadline exceeded"`) well past the test's 180s window (timeout hit at 04:42:46). Immediately after the pause, live logs show `nim`'s DPC reconciler still actively retrying/reconciling routes for eth1 (e.g. "DPC verify: runVerify, reason: IP address change for interface eth1" at 04:43:29), matching the documented self-healing behavior from prior nights where the DPC eventually converges a few minutes late, just past the test's wait budget. `evetest broker status` shows the host essentially idle (0% CPU, 85GiB free memory), ruling out host contention as a cause. No PR diff was provided for this investigation.
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestAccessVLANs
+
+##### Failure
+
+```
+
+Told to stop trying after 34.254s.
+Stop waiting for: NI is ONLINE
+Network instance is in error state
+networkID:"039b1bbd-7dfe-4df7-a839-3c5d6d717729" networkVersion:"1" instType:1 displayname:"vlan-switch" bridgeNum:1 networkErr:{description:"failed to update selection of ports for network instance 039b1bbd-7dfe-4df7-a839-3c5d6d717729: no port is matching label 'switch-ports'" timestamp:{seconds:1796272997 nanos:318034847} severity:SEVERITY_ERROR} state:ZNETINST_STATE_ERROR mtu:1500
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live device logs show a classic NI-activation-vs-DPC-convergence race, not a real configuration problem: the `zedagent` DevicePortConfig (which assigns the `switch-ports` shared label to `ethernet1/2/3`) passed its network test at `04:43:10.335`, but at `04:43:17.316-04:43:17.317` zedrouter processed a `DeviceNetworkStatus modify`/`handleDNSImpl` update and, during that transient recompute, logged `failed to update selection of ports for network instance 039b1bbd-...: no port is matching label 'switch-ports'`, flipping the `vlan-switch` NI to `ERROR` — exactly the error the test harness caught. The NI self-healed 29 seconds later at `04:43:46.512` (`ERROR -> ONLINE`), well after the test's 34.254s `StopIf` budget had already expired at `04:43:30`. `evetest broker status` shows the host `farfalle` is healthy (2% CPU, load 2.16, 48% RAM committed, no swapping), ruling out host overcommit as a factor here — this looks like a software-side convergence gap rather than environment slowness.
+
+This is not a repeat of a logged ledger entry (`TestAccessVLANs` / `switch-ports` doesn't appear in `live-ledger.md`), but it shares the same root-cause class the ledger already documents as a known, recurring issue since at least 2026-11-22: NI activation racing ahead of device port/DeviceNetworkStatus convergence after a DPC switch (previously seen as `"no port is matching label 'ethernet0'"` in `TestApplicationGateway`, and affecting `TestLocalNIWithMultiplePorts` on 2026-11-22/23). No other test in this run failed, so there's no shared root cause within this run beyond this one occurrence.
+
 ## [2026-12-01 -- 0.0.0-14.5-stable-6dd93fea (run #85)](https://github.com/lf-edge/eve/actions/runs/46572552395)
 
 [Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/85/)
