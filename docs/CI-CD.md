@@ -162,12 +162,15 @@ Two workflows review pull requests with Claude and post the result as a PR revie
   [claude-code-security-review](https://github.com/anthropics/claude-code-security-review)
   and posts each finding as an inline comment.
 
-Both run automatically when a pull request into master is opened, pushed to, reopened or marked
-ready for review, if its author has write or triage access to the repository. Draft pull requests
-are skipped, and so are pull requests into other branches, mostly backports of changes already
-reviewed on master. Anyone who has contributed to the repository can also ask for a code review of
-a pull request into any branch by writing `@claude` in a comment on its Conversation tab; a comment
-on a line of code does not work.
+Both run automatically once, when a pull request into master is opened or marked ready for
+review, if its author has write or triage access to the repository. Draft pull requests are
+skipped, and so are pull requests into other branches, mostly backports of changes already
+reviewed on master. Later pushes do not start a review: once a pull request has a review from
+each workflow, only a comment on its Conversation tab that starts with `@claude` starts both
+reviews again (a comment on a line of code does not work). Anyone with write or triage access
+can ask, on a pull request into any branch. The pull request's author can ask too if GitHub
+counts them as a contributor (a member, a collaborator or someone with a merged commit), once for
+each commit they push. Other comments are ignored.
 
 The reviews run after the `PR Event` workflow, as described below. Claude runs with a read-only
 token and returns its review as data, and a separate job without secrets posts it.
@@ -177,8 +180,8 @@ Instead, each review sets a commit status on the pull request's head, `Claude Re
 `Claude Security Review`: pending while it runs, then success, or error if it failed or timed
 out, linking to the run.
 
-The security review skips a push whose changes were already audited, such as a rebase, and does
-not post a finding again when one of the same category was already posted near the same line.
+The security review posts a review even when it has no findings, and does not post a finding again
+when one of the same category was already posted near the same line.
 
 ## Pull request automation
 

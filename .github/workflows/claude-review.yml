@@ -6,10 +6,14 @@ name: Claude Code
 # secrets, and GitHub blocks pull_request_target on public repositories from
 # December 2, 2026. Reviews therefore start in two ways that both run this
 # file from master, with the secrets:
-#   - workflow_run, after "PR Event" ran on the PR's
-#     pull_request event (opened, pushed to, reopened, ready for review);
-#   - issue_comment, when someone writes @claude in the Conversation tab.
-#     A review comment gets no secrets on a fork PR and cannot be used.
+#   - workflow_run, after "PR Event" ran on the PR's pull_request event,
+#     only until the PR has its first Claude review, so in practice when
+#     the PR is opened or marked ready for review;
+#   - issue_comment, when a comment in the Conversation tab starts with
+#     @claude, from someone with write or triage access, or from the PR's
+#     author if they are a contributor, once per pushed commit. A review
+#     comment gets no secrets on a fork PR and cannot be used.
+# The resolve job's claude-pr-resolve action applies these rules.
 #
 # The work is split into three jobs so that no job holds both the Anthropic
 # key and a token that can write to the repository:
@@ -34,21 +38,17 @@ jobs:
   resolve:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # The comment gate accepts CONTRIBUTOR on purpose: lf-edge members keep
-    # their membership private, so GitHub reports most of them as
-    # CONTRIBUTOR, and people with a merged commit may ask for a review too.
+    # Who may ask with @claude is checked in claude-pr-resolve: the PR's
+    # author can be anyone, and lf-edge members keep their membership
+    # private, so author_association cannot tell.
     if: |
       (github.event_name == 'workflow_run' &&
         github.event.workflow_run.event == 'pull_request' &&
         github.event.workflow_run.conclusion == 'success') ||
       (github.event_name == 'issue_comment' &&
         github.event.issue.pull_request != null &&
-        contains(github.event.comment.body, '@claude') && (
-          github.event.comment.author_association == 'MEMBER' ||
-          github.event.comment.author_association == 'COLLABORATOR' ||
-          github.event.comment.author_association == 'CONTRIBUTOR' ||
-          github.event.comment.author_association == 'OWNER'
-        ))
+        github.event.comment.user.type != 'Bot' &&
+        startsWith(github.event.comment.body, '@claude'))
     permissions:
       contents: read
       pull-requests: write  # to react to the @claude comment
@@ -65,6 +65,7 @@ jobs:
         uses: ./.github/actions/claude-pr-resolve
         with:
           github-token: ${{ github.token }}
+          review-marker: "**Claude review**"
       - if: steps.pr.outputs.number != ''
         env:
           GH_TOKEN: ${{ github.token }}
