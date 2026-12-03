@@ -2,6 +2,72 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-03 -- 0.0.0-13.4-stable-89d22b17 (run #96)](https://github.com/lf-edge/eve/actions/runs/47039337888)
+
+[Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/96/)
+
+### TestAppNICsSuite: failure analysis
+
+#### TestNetworkAdapterPassthrough
+
+##### Failure
+
+```
+
+Timed out after 300.001s.
+Expected to satisfy: eth1 is reported as an unused assignable adapter with a MAC address
+machineArch:"x86_64" cpuArch:"x86_64" platform:"x86_64" ncpu:4 memory:7816 storage:63153 powerCycleCounter:-1 minfo:{manufacturer:"QEMU" productName:"Standard PC (Q35 + ICH9, 2009)" version:"pc-q35-11.0" serialNumber:"Y8CDR6BJ" UUID:"Not Settable" biosVendor:"EFI Development Kit II / OVMF" biosVersion:"0.0.0" biosReleaseDate:"02/06/2015"} network:{macAddr:"da:39:78:d0:19:f2" devName:"ethernet0" IPAddrs:"172.20.20.123" defaultRouters:"172.20.20.1" dns:{DNSservers:"10.16.16.25" DNSdomain:"test."} ipv4_up:true uplink:true networkErr:{timestamp:{seconds:1796274526 nanos:40216297}} localName:"eth0" proxy:{}} assignableAdapters:{type:PhyIoNetEth name:"ethernet0" members:"ethernet0" usedByBaseOS:true ioAddressList:{macAddress:"da:39:78:d0:19:f2"} usage:PhyIoUsageMgmtAndApps} assignableAdapters:{type:PhyIoNetEth name:"ethernet1" members:"ethernet1" usage:PhyIoUsageDedicated} dns:{DNSservers:"10.16.16.25:53"} storageList:{mountPath:"/persist/netdump"} storageList:{device:"nbd15"} storageList:{mountPath:"/persist/newlog"} storageList:{device:"vda2" total:512 partitionLabel:"IMGA" partitionTypeGuid:"5dfbf5f4-2848-4bac-aa5e-0d9a20b745a6" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30052"} storageList:{device:"nbd10"} storageList:{mountPath:"/persist/vault/containerd"} storageList:{mountPath:"/persist/patchEnvelopesUsageCache"} storageList:{device:"vda3" total:512 partitionLabel:"IMGB" partitionTypeGuid:"5dfbf5f4-2848-4bac-aa5e-0d9a20b745a6" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30053"} storageList:{device:"nbd7"} storageList:{device:"vda" total:65536} storageList:{mountPath:"/persist/certs"} storageList:{device:"nbd13"} storageList:{mountPath:"/persist/containerd-system-root"} storageList:{mountPath:"/persist/clear/volumes"} storageList:{device:"nbd4"} storageList:{device:"nbd11"} storageList:{device:"vda1" total:36 partitionLabel:"EFI System" partitionTypeGuid:"c12a7328-f81f-11d2-ba4b-00a0c93ec93b" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30051"} storageList:{device:"nbd2"} storageList:{mountPath:"/config" total:1} storageList:{mountPath:"/persist/vault/volumes"} storageList:{mountPath:"/persist/vault/downloader"} storageList:{mountPath:"/persist/vault"} storageList:{device:"nbd0"} storageList:{mountPath:"/persist/memory-monitor/output"} storageList:{mountPath:"/persist" total:63153 storageLocation:true} storageList:{device:"nbd6"} storageList:{mountPath:"/" total:3908} storageList:{mountPath:"/persist/patchEnvelopesCache"} storageList:{mountPath:"/persist/vault/verifier"} storageList:{device:"nbd5"} storageList:{device:"nbd3"} storageList:{mountPath:"/persist/checkpoint"} storageList:{mountPath:"/persist/status"} storageList:{mountPath:"/persist/log"} storageList:{device:"nbd12"} storageList:{device:"nbd14"} storageList:{device:"nbd9"} storageList:{mountPath:"/persist/pubsub-large"} storageList:{device:"vda9" total:64473 partitionLabel:"P3" partitionTypeGuid:"5f24425a-2dfa-11e8-a270-7b663faccc2c" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30059"} storageList:{mountPath:"/persist/clear"} storageList:{mountPath:"/persist/tmp"} storageList:{device:"nbd8"} storageList:{device:"nbd1"} storageList:{mountPath:"/persist/ingested"} storageList:{mountPath:"/persist/agentdebug"} storageList:{mountPath:"/hostfs" total:267} storageList:{device:"vda4" total:1 partitionLabel:"CONFIG" partitionTypeGuid:"13307e62-cd9c-4920-8f9b-91b45828b798" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30054"} bootTime:{seconds:1796274386} swList:{activated:true partitionLabel:"IMGA" partitionDevice:"/dev/vda2" partitionState:"active" status:INSTALLED shortVersion:"0.0.0-13.4-stable-89d22b17-kvm-amd64" downloadProgress:100 userStatus:UPDATED} swList:{partitionLabel:"IMGB" partitionDevice:"/dev/vda3" partitionState:"unused" status:INITIAL} HostName:"7582394c-2d76-456f-824a-478120032a59" lastRebootReason:"NORMAL: First boot of device - at 2026-12-03T05:06:51.030330424Z" lastRebootTime:{seconds:1796274411 nanos:30330424} systemAdapter:{status:{version:1 key:"zedagent" timePriority:{seconds:1796274484 nanos:758258807} lastSucceeded:{seconds:1796274526 nanos:40264446} ports:{ifname:"eth0" name:"ethernet0" isMgmt:true free:true dhcpType:4 subnet:"172.20.20.0/24" domainname:"test." proxy:{} macAddr:"da:39:78:d0:19:f2" IPAddrs:"172.20.20.123" defaultRouters:"172.20.20.1" dns:{DNSservers:"10.16.16.25" DNSdomain:"test."} up:true err:{timestamp:{seconds:1796274526 nanos:40216297}} usage:PhyIoUsageMgmtAndApps networkUUID:"642a48b8-bd19-4f95-a697-40ae7cea7026" mtu:1500}}} HSMStatus:NOTFOUND HSMInfo:"Not Available" dataSecAtRestInfo:{status:DATASEC_AT_REST_DISABLED info:"TPM is either absent or not in use" vaultList:{name:"Application Data Store" status:DATASEC_AT_REST_DISABLED vaultErr:{description:"TPM is either absent or not in use" timestamp:{seconds:1796274472 nanos:924512045} severity:SEVERITY_ERROR} pcrStatus:PCR_DISABLED unlock_method:VAULT_UNLOCK_METHOD_NO_TPM}} sec_info:{sha_root_ca:"f>E\xe1H8V\xa8\x1e\xaf>\x1f\x9a\xfd\xbe\xc3JV\x99\x17\x12\x9e\xd8zH\x8f\x1c=\x02\x94\xa8\xcf" sha_tls_root_ca:"f>E\xe1H8V\xa8\x1e\xaf>\x1f\x9a\xfd\xbe\xc3JV\x99\x17\x12\x9e\xd8zH\x8f\x1c=\x02\x94\xa8\xcf"} configItemStatus:{configItems:{key:"app.allow.vnc" value:{value:"true"}} configItems:{key:"debug.default.loglevel" value:{value:"debug"}} configItems:{key:"debug.default.remote.loglevel" value:{value:"debug"}} configItems:{key:"debug.enable.console" value:{value:"true"}} configItems:{key:"debug.enable.ssh" value:{value:"ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC+H1RQUqHjFBJgGpslC73XsLz8Fg5WpNPble9naKyWz1Um8D2bOtQK/yguCImPeBYcH7/73z8dtC6d+dT0UF26+o7Vh6RN/U2X/5nkaZr7oM5QwwZTsD7Nd2Szww9wrRhXvpV0aFgUBDM9BIF1qBQxLNd+Jp8uttrgF3zj/cm7+SXllG54sv8WFBMfTX7J8cQ1jxLyp/Sc6PXK0zBaVzZwhmCCmI6CIzJK6ahMRgXm2vSP6doYibkB3ETSskaCXSHxDiZoaQK2ZY+GqNZkUusbau43MXVPTiJknXqUcmXhQmwyMSltQ3G54jcgn4TDObSQnW7vGdLI7zIEAHnk5D1BmKzQUBh5aRLdhBtb6T3uvVtAqGgnXWKD+d2GjMiy4G31zfIlArvC3G8LxwsDoxQL0XKaFjnEmXIptVXC68zq+laIM8YGDDOCEc6RfczP7lA4p6rv0gQUfTNqy0P3a4ulvIDb4hET1Gkh+Azkuw1do9NIhXPxDBmPdkTnKwJv6XelpdCPCw1QT5o7WdOkUgorf/e03jGDnnn1QBWpSPB9gLB/oDmT/Gzm8tCYaq7ggwYUq1fSMBvnbFaclH1KVcC2Gwn8UPLt9HHa/mGywuISZYl3gy7ztlKyAjHEZH053U7I8OaMvv/CFo9aR4Teeb5848REZYAes+yJIz3lJV1K5Q=="}} configItems:{key:"newlog.allow.fastupload" value:{value:"true"}} configItems:{key:"timer.config.interval" value:{value:"5"}} configItems:{key:"timer.download.retry" value:{value:"60"}} configItems:{key:"timer.location.app.interval" value:{value:"20"}} configItems:{key:"timer.location.cloud.interval" value:{value:"300"}} configItems:{key:"timer.metric.interval" value:{value:"20"}} configItems:{key:"timer.test.baseimage.update" value:{value:"60"}}} last_boot_reason:BOOT_REASON_FIRST hardware_watchdog_present:true capabilities:{HWAssistedVirtualization:true IOVirtualization:true} state:ZDEVICE_STATE_ONLINE maintenance_mode_reasons:MAINTENANCE_MODE_REASON_NONE storage_info:{pool_name:"/persist" storage_type:STORAGE_TYPE_INFO_EXT4 storage_state:STORAGE_STATUS_ONLINE disks:{disk_name:{name:"/dev/vda9" serial:"unknown"} status:STORAGE_STATUS_ONLINE smart_status:"failed"}} attestation_info:{state:ATTESTATION_STATE_COMPLETE} api_capability:API_CAPABILITY_ADAPTER_USER_LABELS optional_capabilities:{}
+```
+
+##### Claude's conclusion
+
+Confirmed: identical signature to the known recurring race.
+
+**Root cause:** `domainmgr.checkAndFillIoBundle(1 eth1 ethernet1)` ran once at boot+~105s (05:08:06.42) and hit `getMacAddr: Can't find ifname eth1`, leaving `ethernet1`'s MAC/`ioAddressList` permanently blank since this one-shot lookup is never retried. Live `dmesg` confirms why: the kernel renamed `eth1 → keth1` at boot+26.7s (NIM reconfiguring it for passthrough) and didn't rename it back `keth1 → eth1` until boot+100s, so the single scan landed just before the rename-back completed — the same `domainmgr`/kernel-interface-rename race documented repeatedly in the ledger. This is a **known, heavily recurring issue** dating back to at least 2026-11-20 (run #30), having recurred in essentially every nightly run since (including the immediately preceding night, 2026-11-29/30), and this is the only failure in this run so there's nothing else to share the root cause with. No PR diff was supplied, so this is a long-standing unfixed product race, not a new regression.
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+
+Timed out after 180.001s.
+EVE should get device metrics through to the controller via the app-routed management path (mgmt path migrated to the gateway app)
+Expected
+    <<-chan *metrics.DeviceMetric | len:0, cap:100>: 0x3122486f1880
+to receive something.
+```
+
+##### Claude's conclusion
+
+Enough evidence gathered. Summary:
+
+**Root cause:** This is a self-healing timing/budget race in the test itself, not a device or infrastructure bug. Live device logs show `nim` applied the Phase 4 migrated DPC (static `10.60.20.5`/gw `10.60.20.150` on eth1, no IP on eth0) at 05:47:06, but that DPC failed verification (`DPC_FAIL_WITH_IPANDDNS` at 05:47:38) after the expected one-time interface-cutover hiccup; it then fell back to the old pre-migration DHCP DPC, which *also* failed (`DPC_FAIL` at 05:48:29, `Ports [ethernet1] are not ready` since eth1 was already reconfigured). With both DPCs exhausted, `nim` dropped into the normal `testConnectivityToCloud` idle loop, which only retries every `timer.port.testinterval`=60s — it took two full 60s idle cycles (05:48:29→05:49:29→05:50:29) before actually re-testing the migrated DPC, which then succeeded immediately (dhcpcd got the static lease, and the controller saw the device reconnect from the app's NATed WAN IP `10.60.10.150` at 05:50:36, confirmed live by successful `curl`/`ping`/DNS to the controller right now). Total elapsed from migration to reconnection was ~210s, versus the test's `infoTimeout` budget of 180s — the code's own comment anticipates "the migrated DPC... retried at least twice at the 1 min floor," but here *both* the new and the fallback DPC failed outright before any idle-retry cycle even started, consuming two full minute-long idle windows instead of the one the budget math assumed.
+
+This doesn't share a root cause with other failures in this run (the ledger's `CREATING_VOLUME`/CPU-oversubscription class, or NI-port-label races) — live `evetest broker status` also shows a healthy, non-oversubscribed host (72% RAM, 11% CPU load), ruling out infra contention this time. Per `live-ledger.md`, `TestMgmtTrafficRoutedViaApp` has failed with this same general "DPC cutover race / budget too tight" mechanism before, but always at the later "firewall restricted, check 1/2" checkpoint (runs #35, #66, and the entry at line 1563 of the ledger); this is the first recorded occurrence of it tripping the earlier "mgmt path migrated to the gateway app" checkpoint instead — so it's the same known, recurring race class (dating back to at least 2026-11-21, run #35) manifesting one phase earlier than previously seen, rather than a brand-new issue.
+
+No PR diff was supplied for this investigation, so no relatedness judgment applies.
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000128507s (excluding download) waiting for app "0516b470-8045-4a52-988f-1243f643bc55" (acl-app-2) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+The device itself is idle (load average ~0, not CPU-starved), confirming this is not the usual oversubscription pattern.
+
+**Root cause:** `acl-app-2`'s content-tree resolve never completed. Device logs show `volumemgr` added a resolve config for datastore `c32ce985-f0c2-4da7-ad13-751a5e7bb95f` (acl-app-2's registry datastore) at 05:14:26.857, and `downloader` immediately logged `oci syncOp for ... filename: <lfedge/evetest-ubuntu-ctr:1.0>, downloadURL: <192.168.170.2:5000>` at 05:14:26.866 — and then never logged anything further for that resolve request for the rest of the 5-minute window (confirmed via live `evetest eve logs`, still stuck at `ActiveFileLocation is empty` through 05:19:39+). Critically, a concurrent resolve for `acl-app-1`'s datastore (`2cbd30ca-...`) issued at essentially the same instant (05:14:26.865) against the same registry URL completed successfully within ~0.5s (`handleResolveStatusImpl` at 05:14:27.331), so this was a one-off stall on that specific tag-resolve call, not a dead registry or dead device — both the device (`uptime`/`nproc` show idle, load ~0) and the broker host (`farfalle`→now `r660xs`, 2% CPU, 49% RAM, no swap) are healthy, ruling out the usual CPU/IO-oversubscription class that dominates this ledger.
+
+This is the identical failure signature documented once before in the ledger: `TestFlowLog` hit the exact same `RESOLVING_TAG` hang against the same registry (`192.168.170.2:5000`) on 2026-11-20 (run #30), where the conclusion was that `downloader`'s stall-detector (`maxStalledTime`, default 600s) can never fire before the test's fixed 5-minute timeout, guaranteeing a failure whenever an OCI tag-resolve call stalls transiently. For this specific test (`TestSwitchNetInstanceACLsWithFlowLog`), the ledger only shows prior failures via the unrelated `CREATING_VOLUME`/unpack-stall class (2026-11-22, 2026-11-29), so this exact `RESOLVING_TAG` manifestation is new to this test, but it's a recurrence of that broader known, pre-existing OCI-resolve-stall class rather than a new bug.
+
 ## [2026-12-01 -- 0.0.0-13.4-stable-2fb4f665 (run #86)](https://github.com/lf-edge/eve/actions/runs/46579761235)
 
 [Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/86/)
