@@ -5,14 +5,22 @@ name: Resolve the PR for a Claude review
 description: >-
   Shared by claude-review.yml and claude-sec-review.yml. Finds the PR a
   workflow_run or issue_comment event is about and decides whether to review
-  it. Nothing from a "PR Event" run is trusted, since a PR can
-  rewrite that workflow: the PR is looked up again by its head branch and
-  SHA. Automatic reviews are for non-draft PRs into the default branch by
-  authors with write or triage access; @claude works on a PR into any
-  branch. Outputs are empty when the PR should not be reviewed.
+  it. Nothing from a "PR Event" run is trusted, since a PR can rewrite that
+  workflow: the PR is looked up again by its head branch and SHA. A PR is
+  reviewed automatically only until it has its first review of this kind,
+  and only if it is a non-draft PR into the default branch by an author with
+  write or triage access. After that, another review is asked for with
+  @claude, on a PR into any branch: by anyone with write or triage access,
+  or by the PR's author if GitHub counts them as a contributor, once per
+  pushed commit. Outputs are empty when the PR should not be reviewed.
 
 inputs:
   github-token:
+    required: true
+  review-marker:
+    description: >-
+      Start of the body of the reviews this workflow posts, e.g.
+      "**Claude review**", used to tell whether the PR was reviewed already.
     required: true
 
 outputs:
@@ -29,15 +37,43 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.github-token }}
         REPO: ${{ github.repository }}
+        MARKER: ${{ inputs.review-marker }}
         EVENT: ${{ github.event_name }}
         HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
         HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
         ISSUE: ${{ github.event.issue.number }}
         COMMENT_ID: ${{ github.event.comment.id }}
+        COMMENTER: ${{ github.event.comment.user.login }}
+        ASSOCIATION: ${{ github.event.comment.author_association }}
       run: |
         set -euo pipefail
         skip() { echo "::notice::$1; not reviewing"; exit 0; }
+
+        # author_association hides private org membership, so ask for the
+        # role on the repo instead. The legacy .permission field reports
+        # triage as read, so the role name is needed too.
+        has_access() {
+          local access
+          access=$(gh api "repos/$REPO/collaborators/$1/permission" \
+                     --jq '[.permission, .role_name] | join("/")' \
+                     2>/dev/null || echo none)
+          echo "$1: $access"
+          case "$access" in
+            admin/*|maintain/*|write/*|*/triage) return 0 ;;
+            *) return 1 ;;
+          esac
+        }
+
+        # Whether this workflow already posted a review on the PR, or on
+        # commit $1 of it when given.
+        reviewed() {
+          gh api --paginate "repos/$REPO/pulls/$(jq -r .number <<<"$pr")/reviews" |
+            jq -s --arg m "$MARKER" --arg sha "${1:-}" \
+              'any(.[][]; .user.login == "github-actions[bot]"
+                          and (.body | startswith($m))
+                          and ($sha == "" or .commit_id == $sha))'
+        }
 
         if [ "$EVENT" = workflow_run ]; then
           # workflow_run.pull_requests is empty for fork PRs. Require that
@@ -48,26 +84,37 @@ runs:
                jq -c --arg sha "$HEAD_SHA" \
                  '[.[] | select(.head.sha == $sha)][0] // empty')
           [ -n "$pr" ] || skip "No open PR has $HEAD_SHA as its head"
+          number=$(jq -r .number <<<"$pr")
           [ "$(jq -r .draft <<<"$pr")" != true ] || skip "Draft PR"
           # Changes into other branches, mostly backports, were reviewed
           # on their way into the default branch.
           base=$(jq -r .base.ref <<<"$pr")
           [ "$base" = "$(jq -r .base.repo.default_branch <<<"$pr")" ] ||
             skip "PR into $base, not the default branch"
-          # author_association hides private org membership, so ask for
-          # the author's role on the repo instead. The legacy .permission
-          # field reports triage as read, so the role name is needed too.
-          author=$(jq -r .user.login <<<"$pr")
-          access=$(gh api "repos/$REPO/collaborators/$author/permission" \
-                     --jq '[.permission, .role_name] | join("/")' \
-                     2>/dev/null || echo none)
-          case "$access" in
-            admin/*|maintain/*|write/*|*/triage) ;;
-            *) skip "$author has no write or triage access ($access)" ;;
-          esac
+          has_access "$(jq -r .user.login <<<"$pr")" ||
+            skip "The author has no write or triage access"
+          # The PR Event run does not say whether the PR was opened or
+          # pushed to, so review automatically only until the first review
+          # is posted; later reviews are asked for with @claude.
+          [ "$(reviewed)" = false ] ||
+            skip "PR #$number was already reviewed; ask with @claude"
         elif [ "$EVENT" = issue_comment ]; then
           pr=$(gh api "repos/$REPO/pulls/$ISSUE")
           [ "$(jq -r .state <<<"$pr")" = open ] || skip "PR #$ISSUE is closed"
+          # Maintainers may always ask. The author may ask too if GitHub
+          # counts them as a contributor, but once per pushed commit: the
+          # API key must not be spent on repeated requests from anyone who
+          # opens a PR.
+          if ! has_access "$COMMENTER"; then
+            [ "$COMMENTER" = "$(jq -r .user.login <<<"$pr")" ] ||
+              skip "$COMMENTER is neither the author nor has write or triage access"
+            case "$ASSOCIATION" in
+              OWNER|MEMBER|COLLABORATOR|CONTRIBUTOR) ;;
+              *) skip "$COMMENTER is not a contributor ($ASSOCIATION)" ;;
+            esac
+            [ "$(reviewed "$(jq -r .head.sha <<<"$pr")")" = false ] ||
+              skip "This commit was already reviewed; push or ask a maintainer"
+          fi
           gh api -X POST "repos/$REPO/issues/comments/$COMMENT_ID/reactions" \
             -f content=eyes >/dev/null || true
         else

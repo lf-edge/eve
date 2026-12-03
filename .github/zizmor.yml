@@ -29,7 +29,7 @@ rules:
       # its structured output. PR-controlled values reach the shell only
       # through env.
       - claude-review.yml
-      # workflow_run after "PR Event": same split as
+      # workflow_run after "PR Event", and issue_comment: same split as
       # claude-review.yml. Checks out master only; the audit script reads
       # the PR diff over the API with a read-only token, and a job without
       # secrets posts the findings.
