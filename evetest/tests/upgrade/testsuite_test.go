@@ -16,10 +16,15 @@ import (
 // before the big rewrite of kube-init from shell scripts to Go.
 const initialEVEVersionForKubevirt = "0.0.0-master-66475696"
 
+// initialEVEVersionForTwoNodeHA is the master build a 2-node HA cluster forms
+// on before it is upgraded: the first published one with the etcd witness.
+const initialEVEVersionForTwoNodeHA = "0.0.0-master-19dfbb77"
+
 // TestUpgradeSuite runs TestEVEUpgrade across multiple hypervisor combinations,
-// then TestThreeNodesUpgrade and TestDeviceAddressesAcrossUpgrade.
+// then the EVE-k cluster upgrades and TestDeviceAddressesAcrossUpgrade. Heavy:
+// the cluster upgrades need EVE-k devices.
 func TestUpgradeSuite(test *testing.T) {
-	evetest.Init(test)
+	evetest.Init(test, evetest.WithTags(evetest.TagHeavyTest))
 	defer evetest.Close()
 
 	const (
@@ -84,6 +89,9 @@ func TestUpgradeSuite(test *testing.T) {
 		},
 		evetest.TestCase{
 			Test: TestThreeNodesUpgrade,
+		},
+		evetest.TestCase{
+			Test: TestTwoNodeHAUpgrade,
 		},
 		evetest.TestCase{
 			Test: TestDeviceAddressesAcrossUpgrade,

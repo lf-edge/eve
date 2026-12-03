@@ -12,7 +12,6 @@ import (
 	. "github.com/onsi/gomega"
 
 	eveconfig "github.com/lf-edge/eve-api/go/config"
-	"github.com/lf-edge/eve-api/go/evecommon"
 	"github.com/lf-edge/eve/evetest"
 	"github.com/lf-edge/eve/evetest/constants"
 	"github.com/lf-edge/eve/evetest/netmodels"
@@ -126,7 +125,7 @@ func TestThreeNodesUpgrade(test *testing.T) {
 	evetest.Setup(requirements...)
 	evetest.Checkpoint("setup-done")
 
-	clusterConfig := newThreeNodeClusterConfig(devName)
+	clusterConfig := newClusterConfig(devName[:]...)
 	cluster := evetest.NewEdgeCluster("test-cluster")
 	cluster.ApplyConfig(clusterConfig, true, true)
 	evetest.Checkpoint("initial-config-applied")
@@ -208,46 +207,4 @@ func TestThreeNodesUpgrade(test *testing.T) {
 	// refused while kubevirt's webhook is still starting has to wait out.
 	expectAppAnswers(15 * time.Minute)
 	evetest.Checkpoint("app-verified-post-upgrade")
-}
-
-// newThreeNodeClusterConfig returns the replicated-storage cluster config of
-// tests/cluster TestThreeNodesCluster: devName[0] bootstraps, eth0 is DHCP
-// mgmt+apps, and eth1 carries the cluster network with 10.244.244.2-4/24.
-func newThreeNodeClusterConfig(devName [3]string) *evetest.EdgeClusterConfig {
-	var nodes [3]evetest.ClusterNode
-	for i := 0; i < 3; i++ {
-		clusterIP := evetest.IPAddressWithPrefix(fmt.Sprintf("10.244.244.%d/24", i+2))
-		nodes[i] = evetest.ClusterNode{
-			DevName:          devName[i],
-			ClusterIP:        clusterIP,
-			ClusterInterface: "ethernet1",
-			BootstrapNode:    i == 0,
-		}
-	}
-	clusterConfig := evetest.NewEdgeClusterConfig(
-		eveconfig.ClusterType_CLUSTER_TYPE_REPLICATED_STORAGE,
-		nodes[:]...,
-	)
-	dhcpNet := clusterConfig.AddNetwork(
-		evetest.DHCPNetworkConfig{
-			NetworkType: evecommon.NetworkType_V4Only,
-		})
-	noIPNet := clusterConfig.AddNetwork(evetest.NoIPNetworkConfig{})
-	clusterConfig.AddNetworkAdapter(
-		evetest.NetworkAdapterConfig{
-			LogicalLabel:  "ethernet0",
-			PhysicalLabel: "eth0",
-			InterfaceName: "eth0",
-			NetworkUUID:   dhcpNet,
-			Usage:         evecommon.PhyIoMemberUsage_PhyIoUsageMgmtAndApps,
-		})
-	clusterConfig.AddNetworkAdapter(
-		evetest.NetworkAdapterConfig{
-			LogicalLabel:  "ethernet1",
-			PhysicalLabel: "eth1",
-			InterfaceName: "eth1",
-			NetworkUUID:   noIPNet,
-			Usage:         evecommon.PhyIoMemberUsage_PhyIoUsageShared,
-		})
-	return clusterConfig
 }
