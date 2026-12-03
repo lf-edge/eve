@@ -2,6 +2,83 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-03 -- 0.0.0-17.0-stable-de25ffaa (run #93)](https://github.com/lf-edge/eve/actions/runs/47007845388)
+
+[Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/93/)
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMIRSStrandedReplicasRecovery
+
+##### Failure
+
+```
+timed out after 20m0.003670522s (excluding download) waiting for app "5be9c6ab-4215-45ae-ad69-42991bf4625e" (vmirs-chaos-app) on device "edge-dev" to reach RUNNING state (last state: INSTALLED)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live console output shows a genuine kernel-level crash on `edge-dev`: at kernel uptime 864s (≈01:22:53, ~13 min after the config was applied and the app had reached `INSTALLED`), CPU#2 soft-locked for 22s inside a `switchdev_deferred_process_work` workqueue item doing an IOMMU TLB flush under virtio-net RX processing (`cache_tag_flush_range` → `intel_iommu_tlb_sync` → `__iommu_dma_unmap` → `virtnet_poll`), which triggered `Kernel panic - not syncing: softlockup: hung tasks` and a kdump-triggered reboot into the crash kernel. The crash kernel then hit the same chronic early-boot OOM-killer storm this image always produces during udev/mdev coldplug (seen identically on the first boot too), but under the crash kernel's much smaller `crashkernel=128M` reservation this appears to be fatal — console output simply stops mid-OOM-storm, and the device has been completely silent (no IP, SSH unreachable, state `SUSPECT`) ever since. That's why `vmirs-chaos-app` is permanently stuck at `INSTALLED` and the test timed out after 20 minutes waiting for `RUNNING`. `evetest broker status` shows the host healthy (13% CPU, no swap), ruling out resource contention as a cause. This is a new failure signature — no occurrence of this test, `switchdev_deferred_process_work` softlockup, or this IOMMU/virtio-net panic appears anywhere in `live-ledger.md` — and it doesn't share a root cause with any other documented recurring issue; it looks like a genuine EVE/kernel networking-driver bug exposed by whatever network churn this VMIRS chaos test injects, compounded by the crash kernel's own resource-starved boot path failing to complete the vmcore capture and recover.
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.000s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+Host is healthy (16% CPU, no swap, 76% VM memory assigned) — not an infra-driven flake.
+
+**Root cause:** This is the same long-standing `zedkube`/`zedmanager` failover-detection deadlock extensively documented in `live-ledger.md` for `TestVMAppPurgeDuringFailover`, first seen 2026-11-15 (run #19) and recurring on nearly every nightly run since. After `edge-dev1` (the DNID node) was powered off and the app failed over, `kubectl get vmirs,vmi,pods -n eve-kube-app` on both surviving nodes (`edge-dev2`, `edge-dev3`) shows zero resources, and `edge-dev3`'s zedbox logs — still looping live, well past the 900s timeout — repeat the exact known signature: `zedkube.checkAppsStatus` reporting `IsDNidNode:false ScheduledOnThisNode:false AppKubeStatus:NotInCluster`, `zedmanager.getKubeAppActivateStatus` logging `onTheDevice false`, `publishAppInstanceStatus` permanently "suppressed," and the kubevirt backend confirming `failover-purge-app-3921b-1 confirmed absent`. No new-generation domain config is ever handed to `domainmgr`, so no VMIRS is ever created. Broker host is healthy (16% CPU, no swap, 76% VM memory), ruling out an infra flake. This failure is unrelated to the other failure already investigated in this run (`TestVMIRSStrandedReplicasRecovery`, a kernel softlockup/panic on a different device) — it is purely a continuation of this known, unfixed `zedkube`/`zedmanager` deadlock bug.
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.00026142s (excluding download) waiting for app "8d1340a1-fb34-424a-ada5-1d835f5a36d2" (acl-app-2) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Confirmed: `ResolveConfig.Key()` embeds `Name` (`lfedge/evetest-ubuntu-ctr:1.0`, which contains a `/`) directly into the pubsub key, and `socketdriver.Publish()` on this branch still rejects any key containing `/` — so the publish silently errors out, no file ever lands in `/run/volumemgr/ResolveConfig/`, and downloader never resolves the tag. This is the exact mechanism identified earlier in the ledger.
+
+###### Root cause
+
+`acl-app-2`'s content tree (`e8392446-249a-409a-a728-0b5adcbcc251`, image `lfedge/evetest-ubuntu-ctr:1.0`) is permanently wedged at `State:101` (RESOLVING_TAG) with an empty `ContentSha256`. Live logs show `volumemgr`'s `MaybeAddResolveConfig(e8392446...) Done` firing twice (01:15:56 and 01:21:16), yet `/run/volumemgr/ResolveConfig/` on the device is empty — the write never landed. The mechanism: `types.ResolveConfig.Key()` (`pkg/pillar/types/resolvertypes.go:26-28`) builds the pubsub key as `DatastoreID+Name+Counter`, embedding the raw image reference (`lfedge/evetest-ubuntu-ctr:1.0`, which contains a `/`); `socketdriver.Publish()` (`pkg/pillar/pubsub/socketdriver/publish.go:51-52`) explicitly rejects any key containing a slash, and `publishResolveConfig()` in `handleresolve.go` discards that returned error, so the resolve request is silently dropped. `zedbox` (pid 2915) is alive and not watchdog-tripped, consistent with a silently-dropped request rather than a crash/hang. This is the **same known, long-recurring issue** documented extensively in the ledger (first seen 2026-11-15, recurring on 2026-11-17, 2026-11-23 twice, 2026-11-26/27, 2026-11-28/run #68, and again 2026-12-01 against `acl-app-1`) — tonight's failure (against the sibling `acl-app-2`, same test suite) is simply another instance of this same unfixed bug, not a new regression. No PR diff was provided for this investigation, so no relatedness verdict applies.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestThreeNodesUpgrade
+
+##### Failure
+
+```
+Timed out waiting for app "c459cca0-1348-4ee6-a706-158d82390a05" to be scheduled in cluster "test-cluster"
+```
+
+##### Claude's conclusion
+
+This confirms it: replicas came up fine on all three nodes (two `running`, one `stopped` on edge-dev1), the volume got re-attach-requested repeatedly every ~90s since 02:10:58 (attach POST loop), but the engine (`pvc-43bd5a13...-e-0`) itself never transitioned out of `stopped` — it's never actually started despite the attach requests succeeding at the API level, so `attachdetach-controller` keeps retrying and the pod stays `ContainerCreating` forever.
+
+I have enough evidence; summarizing.
+
+**Root cause:** Longhorn's engine-controller reconciliation stalled. Live state shows a healthy 3-node k3s cluster (all nodes `Ready`, this run did *not* hit the usual "each node bootstraps its own single-node k3s" race) and the app's two Longhorn replicas came up `running` on edge-dev2/edge-dev3, but the corresponding engine CRs (`pvc-43bd5a13...-e-0`, `pvc-5e683fe8...-e-0`) have sat `stopped` with no assigned instance-manager since ~02:10, so `longhorn-manager` keeps re-issuing the same `attach` call every ~90s with no progress, and `attachdetach-controller`/CSI report `FailedAttachVolume: ... DeadlineExceeded`, leaving the CDI-upload pod stuck `ContainerCreating` — exactly why `evetest` timed out waiting for app `c459cca0…` to be scheduled. The host (`farfalle`/pve-kratos broker) is not overcommitted (16% CPU, no swap, 75% memory), ruling out resource contention as the cause.
+
+This is the same known/recurring issue already in the ledger for this exact test: an identical "Longhorn engine never starts despite healthy replicas" mechanism was first recorded for `TestThreeNodesUpgrade` on an earlier night (app `f34d0440…`, same `FailedAttachVolume: ... DeadlineExceeded` signature, ledger line ~541), where it was noted as distinct from the test's other two known failure modes (k3s single-node-bootstrap race, and Proxmox ZFS-lock contention). Tonight's run is a further recurrence of that specific Longhorn-engine-stall variant, not a new regression and not related to the k3s-bootstrap-race variant that dominates most other ledger entries for this test.
+
 ## [2026-12-01 -- 0.0.0-17.0-stable-9e0f84ca (run #83)](https://github.com/lf-edge/eve/actions/runs/46549777270)
 
 [Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/83/)
