@@ -2,6 +2,24 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-03 -- 0.0.0-16.0-stable-e2e8fca2 (run #94)](https://github.com/lf-edge/eve/actions/runs/47024186009)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/94/)
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestLocalNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.001164635s (excluding download) waiting for app "8b680842-c3bd-45dc-8526-7ddc1ad4fc81" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+**Root cause:** `acl-app-1`'s container image resolve (`lfedge/evetest-ubuntu-ctr:1.0` against `192.168.170.2:5000`) started at `03:32:26.567` (`downloader: Resolve config create` → `manifestsDescImg(...)`) and then produced **zero** further log lines for the rest of the 5-minute run — no success, no error, no retry — leaving both apps on this device (`8b680842...`/acl-app-1 and `be8adcc6...`) stuck in `RESOLVING_TAG` as `countRunningAppsForUUIDs` keeps confirming every 5s. Live inspection shows the exact same fingerprint documented repeatedly before: two TCP connections from the device to `192.168.170.2:5000` are still `ESTABLISHED` with data stuck unacknowledged in the send queue (tx_queue 552B/102B, consistent with the earlier-reported `tx_queue=0x10F`-style black-hole), while a brand-new `curl` to that same registry from the same device succeeds instantly (`200`, 7ms) — so the registry itself is reachable, but these two specific connections are silently dropped on the path. The broker host (`pve-kratos`) is not overcommitted this time (73% memory, load 15 on 96 CPUs), ruling out host contention as the trigger here. This is the **same known, recurring issue** the ledger has already logged multiple times (2026-11-23, 2026-11-26, and again under `TestSwitchNIDeletedWithAppsAttached`/`TestFlowLog` on 2026-11-29 and 2026-11-30) — a TCP black-hole against the test registry combined with pillar's OCI resolve path (`manifestsDescImg`/`remote.Get()`) having no end-to-end timeout, so a single stalled connection hangs the app in `RESOLVING_TAG` forever instead of failing/retrying within a bounded time. Not a new product or test-logic bug.
+
 ## [2026-11-30 -- 16.0.4-rc3 (run #79)](https://github.com/lf-edge/eve/actions/runs/46344268419)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/79/)
