@@ -172,6 +172,10 @@ can ask, on a pull request into any branch. The pull request's author can ask to
 counts them as a contributor (a member, a collaborator or someone with a merged commit), once for
 each commit they push. Other comments are ignored.
 
+The code review reads the pull request's conversation first, including its own earlier reviews,
+so it does not raise the same points again and takes the reviewers' and the author's remarks into
+account. When an `@claude` comment asks a question, the review answers it at the top.
+
 The reviews run after the `PR Event` workflow, as described below. Claude runs with a read-only
 token and returns its review as data, and a separate job without secrets posts it.
 
