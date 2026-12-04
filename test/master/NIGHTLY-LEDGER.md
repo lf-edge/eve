@@ -2,6 +2,144 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-04 -- 0.0.0-master-bfdebddf (run #97)](https://github.com/lf-edge/eve/actions/runs/47212652149)
+
+[Full report](https://lf-edge.github.io/eve/test/master/runs/97/)
+
+### TestAppsSuite: failure analysis
+
+#### TestMemoryPressureEvents
+
+##### Failure
+
+```
+
+Timed out after 300.001s.
+the watcher did not force a GC on pillar's memory pressure
+Expected
+    <int>: 1
+to be >
+    <int>: 1
+```
+
+##### Claude's conclusion
+
+Broker host is healthy (13% CPU, no swap, 2.8TiB storage free), ruling out infra contention. I have enough evidence now.
+
+**Root cause:** Live `watcher` logs on `edge-dev` show exactly one "Received memory pressure event" line in the whole run, at 22:27:12 (from an earlier, unrelated test), which set the rate-limit gate to `next GC when MemStats.Alloc=73817KB` (~72MB). Every heap sample through `TestMemoryPressureEvents`'s own `memory.high` squeeze and 5-minute wait window (22:34:47–22:42:17) stays in the 31–47MB range, never crossing that threshold — and indeed `memory-monitor` logged three "pressure event" lines during the test (22:34:47, 22:35:18, 22:35:50) that produced no corresponding watcher GC. This is `handleMemoryPressureEvents`'s cross-test persistent gate (`pkg/pillar/cmd/watcher/watcher.go`) silently swallowing the test's deliberately-triggered pressure event because pillar's heap hadn't grown past the bar set by an earlier, unrelated pressure event.
+
+This is the exact mechanism already documented in `live-ledger.md` as a known, recurring issue — first seen 2026-12-01 (run #82) and recorded again in an earlier run today (2026-12-03, run #92, commit `19dfbb77e`) — tonight's failure (on top-of-tree commit `bfdebddf9`) is simply the latest recurrence of that same unfixed bug, not a new regression. No other failure has been investigated in this run yet, so there's nothing else to compare it against for a shared root cause.
+
+### TestLimitsSuite: failure analysis
+
+#### TestManyAppInterfaces
+
+##### Failure
+
+```
+
+Told to stop trying after 100.102s.
+pillar did not survive: the console shows: linuxkit-da3978d019f2:~# [6nRebooting EVE. Reason: panic: send on closed channelWatchdog report for IMGA EVE version 0.0.0-master-bfdebddf-kvm-amd64 at 2026-12-03T22:24:53+00:00: 3 /run/zedbox.pid
+At one point, however, the function did return successfully.
+Yet, Eventually failed because the matcher was not satisfied:
+The function passed to Eventually failed at /evetest/tests/limits/helpers_test.go:128 with:
+all 15 applications are reported running has not happened yet
+Expected
+    <bool>: false
+to be true
+```
+
+##### Claude's conclusion
+
+This matches exactly the same panic (same stack trace, same file/line) already documented in the ledger as a known recurring issue.
+
+**Root cause:** `zedbox` panicked with `panic: send on closed channel` in goroutine 9558, inside `objectMetadata.func1()` at `pkg/pillar/cmd/downloader/download.go:469`, confirmed live via `/persist/reboot-stack` on `edge-dev`, which also matches the watchdog reboot shown in the console output. This is the known close-vs-send race in the downloader where a per-download `receiveChan` is closed by `downloadHandler.delete()` while an in-flight `objectMetadata` goroutine is still writing to it; `TestManyAppInterfaces` provisions 15 apps with many interfaces, producing a burst of concurrent downloader config creates/deletes that reliably triggers the race, crashing `zedbox` and causing the watchdog reboot — hence `all 15 applications are reported running` never became true.
+
+This is the same mechanism already recorded in `live-ledger.md` as first documented 2026-11-05 and recurring on 2026-11-08, 2026-11-12, 2026-11-20 (×2), 2026-11-30, and again last night (2026-12-02, run #92, identical stack trace at the same line). Tonight's failure is at least the eighth documented occurrence of this unfixed bug — a known, long-recurring issue, not a new regression. No PR diff was supplied for this task, so no relatedness verdict is given.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestDNIDandBackupDNID
+
+##### Failure
+
+```
+Waiting for app "49999a62-6c58-49ba-a5ec-574b2b5bf04d" on device "edge-dev1" to reach state(s) [RUNNING]: context deadline exceeded
+```
+
+##### Claude's conclusion
+
+**Root cause:** `TestDNIDandBackupDNID`'s own final step — `PurgeApplication` on app `49999a62-...` (`vm2`) while its DNID node `edge-dev3` is still powered off/`SUSPECT` — triggered a purge-and-recreate cycle that got stuck. Live evidence on `edge-dev1`: the app's `AppInstanceStatus` shows `PurgeInprogress:4`, `State:119 (HALTED)`, `Activated:false`, `ActivateInprogress:true`, with a persistent `ErrorSourceType:"types.AppNetworkStatus"` error: `"failed items: VIF/nbu1x3 (failed to move veth peer pod6c270ef2f25 to net namespace cni-82629bc9-...: file exists)"`. `zedmanager`'s log shows this identical error re-logged repeatedly from `zedrouter` (confirmed at 23:17:49 and still recurring at 23:18:47, 40+ minutes after the purge began at 22:47:01) — the new-generation VIF setup can't complete because something (almost certainly a leftover veth/netns artifact from the just-purged prior generation) still occupies that CNI network-namespace path, so `zedrouter` never successfully re-establishes networking and the app can never progress past `HALTED`/`ActivateInprogress`. This matches `kubectl`-equivalent cluster state too: `evetest cluster info`'s `eve_vm_apps` list still shows only the pre-purge VMI (last transitioned 22:46:20, before the 22:47 purge), confirming no new pod/VMI for `vm2` was ever created after the purge.
+
+This is a distinct mechanism from the many prior `TestDNIDandBackupDNID` ledger entries (all about soft/preferred VMIRS node-affinity placing the VMI on the wrong node) and from the separate, well-known `TestVMAppPurgeDuringFailover` "no node ever re-requests a VMIRS" deadlock — both of those are zedkube/zedmanager designated-node logic gaps, whereas this is a zedrouter/CNI veth-cleanup race (a stale network-namespace artifact blocking recreation of the VIF). I checked `live-ledger.md` for this exact signature (`failed to move veth peer`, `file exists`) and found no prior occurrence — this is a new failure mode for this suite, not a previously recorded recurring issue, though it's reminiscent in spirit of other "stale leftover file blocks a post-purge retry" bugs already logged for `TestAppInstancePurge` (a different stale-artifact class entirely — `.img` files, not netns/veth). No PR diff was supplied for this task, so no relatedness verdict is given.
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.000s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+Broker host is healthy (54% CPU, 456GB free memory, no swap used), ruling out infra contention.
+
+**Root cause:** This is the same long-standing `TestVMAppPurgeDuringFailover` designated-node deadlock in `zedkube` already documented in `live-ledger.md` — recurring since it was first seen on 2026-10-29 (introduced by commit `98acf1411`), and hit again as recently as 2026-11-29/2026-11-30. Live evidence matches exactly: `edge-dev1` (the app's designated node) is in `EVE_DEVICE_STATE_SUSPECT`, `kubectl get vmirs,vmi,vm,pod -A` on `edge-dev2` returns zero VMIRS/VMI/VM across the cluster (only infra pods in `cdi`/`kube-system`/`kubevirt`/`longhorn-system`), and `edge-dev2`'s `/run/zedkube/ENClusterAppStatus/64c72ec5-....json` shows `IsDNidNode:false, ScheduledOnThisNode:false, AppKubeStatus:2 (NotInCluster)` — no surviving node ever reclaims designated-node status after the purge, so no new VMIRS is ever requested, exactly matching the test's `found []`. This is unrelated to the other failure investigated earlier in this run (`TestDNIDandBackupDNID`, a zedrouter/CNI veth-cleanup race) — different mechanism entirely. Broker host is healthy, ruling out infra contention.
+
+### TestNodeClusterSuite: failure analysis
+
+#### TestAppInstancePurge
+
+##### Failure
+
+```
+Device "edge-dev": expected 1 reboot(s) but observed 2
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is a self-inflicted watchdog reboot, not a cluster-transition bug. Live `/run/zedkube.touch`-staleness watchdog entries show it climbing from 500s past 530s between 22:36:59–22:37:17, while `zedkube`'s node-drain log in the same window shows it stuck in a tight 5s retry loop evicting `virt-api`/`virt-controller` pods that are blocked by their PodDisruptionBudgets (`"Cannot evict pod as it would violate the pod's disruption budget"`) — so `zedkube` never got a chance to kick its watchdog file during the drain for "leave cluster mode." That starved file caused the OS watchdog's repair binary (`/sbin/watchdog-report.sh`) to itself time out at 22:35:12 (`"child process did not return in time"`), forcing an unplanned reboot (`BootReasonWatchdogHung`, restart 0→1 at 22:37:34) *before* the device could complete the actual intended transition reboot (`BootReasonKubeTransition`, restart 1→2 at 22:38:53, confirmed via live `nodeagent.json`) — hence the harness's `checkRebootCounts` flagging "expected 1, observed 2." The broker host is healthy (4% CPU, load 2.5–4.3/32, no swap pressure), ruling out infra contention.
+
+This is a known, recurring mechanism for exactly this test: `live-ledger.md` documents the identical `zedkube` PDB-eviction-stall → `BootReasonWatchdogHung` → `BootReasonKubeTransition` double-reboot sequence for `TestAppInstancePurge` on **2026-11-16 (run #20)**, and the broader "extra unaccounted-for reboot during cluster-mode exit/join" class of harness-accounting failures recurs repeatedly (e.g. 2026-11-28 run #67, twice). Tonight's manifestation (functional test flow actually completed successfully — purge, recovery, VMIRS rename all passed — and only the final reboot-count assertion failed) matches that known pattern rather than being a new regression. No other failure has occurred yet in this run to compare against, and no PR diff was supplied for this task.
+
+### TestTelemetrySuite: failure analysis
+
+#### TestRemoteLogLevelNone
+
+##### Failure
+
+```
+
+Failed after 0.443s.
+The function passed to Consistently failed at /evetest/tests/telemetry/newlogd_test.go:233 with:
+EVE uploaded device logs generated after the reboot even though every remote log level is set to "none".
+903 log messages; by source: zedagent=333 nim=117 zedrouter=65 diag=62 domainmgr=50 zedmanager=35 nodeagent=32 ledmanager=30 wstunnelclient=26 monitor=24 loguploader=18 newlogd=17 vector=13 dhcpcd=12 tpmmgr=10 vector.out=10 watchdog.out=10 wwan=10 dnsmasq=9 vaultmgr=9 vcomlink=5 debug=3 =2 kernel=1
+  2026-12-03T22:19:56Z [error] zedagent: {"file":"/pillar/pubsub/socketdriver/publish.go:399","func":"github.com/lf-edge/eve/pkg/pillar/pubsub/socketdriver.(*Publisher).serialize","level":"error","msg":"serialize(zedagent/ConfigItemValueMap)...
+  2026-12-03T22:19:56Z [error] zedagent: {"file":"/pillar/pubsub/socketdriver/publish.go:373","func":"github.com/lf-edge/eve/pkg/pillar/pubsub/socketdriver.(*Publisher).serveConnection","level":"error","msg":"serveConnection(zedagent/ConfigI...
+  2026-12-03T22:19:56Z [debug] zedagent: {"file":"/pillar/cmd/zedagent/reportinfo.go:62","func":"github.com/lf-edge/eve/pkg/pillar/cmd/zedagent.deviceInfoTask","level":"debug","msg":"deviceInfoTask got message","pid":2497,"source":"zedagent"...
+Expected
+    <int>: 903
+to be zero-valued
+```
+
+##### Claude's conclusion
+
+Host load is moderate, so infra isn't the cause. This looks like a clean device-side boot-time race.
+
+###### Root cause
+
+Live Adam DB logs for this exact failure show a tight burst beginning at `22:19:56.75x` (right after the device rebooted at 22:19:12), with `wwan`, `newlogd` etc. hitting `agentlog.HandleGlobalConfig`/`handleGlobalConfigImpl` simultaneously with the upload, plus a `zedagent` `serveConnection`/`serialize` error — the identical signature already diagnosed in `live-ledger.md` for 2026-11-09 (run #12): each agent defaults to a non-"none" remote log level until its own first `GlobalConfig` update is locally processed post-boot, so the entire early-boot log burst (903 messages here vs. 846 then, same dominant sources: zedagent/nim/zedrouter/diag/domainmgr) escapes the controller's "none" setting and gets uploaded regardless.
+
+This is a **known, recurring issue**, first documented 2026-11-09 — tonight is the second captured occurrence of the same boot-time config-propagation race, not a new regression. No other failure in this run's investigation overlaps with this mechanism (unrelated: `TestDeviceLogs`'s evetest-side watch-channel bug), and the broker host is healthy (15% CPU, no swap, 461 GiB free RAM), ruling out infra contention. No PR diff was supplied for this task, so no relatedness verdict is given.
+
 ## [2026-12-03 -- 0.0.0-master-19dfbb77 (run #92)](https://github.com/lf-edge/eve/actions/runs/46980344773)
 
 [Full report](https://lf-edge.github.io/eve/test/master/runs/92/)
