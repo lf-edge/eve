@@ -224,14 +224,14 @@ runs:
       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
       with:
         name: evetest-artifacts-${{ inputs.test-suite }}
-        path: /tmp/prev-attempt
+        path: ${{ runner.temp }}/prev-attempt
 
     - name: Restore previous attempt's artifacts
       if: ${{ github.run_attempt > 1 }}
       shell: bash
       run: |
         echo "EVETEST_RESTART_ONLY_FAILED=true" >> "$GITHUB_ENV"
-        TARBALL="/tmp/prev-attempt/${{ inputs.test-suite }}.tar.gz"
+        TARBALL="$RUNNER_TEMP/prev-attempt/${{ inputs.test-suite }}.tar.gz"
         if [ -f "$TARBALL" ]; then
           tar xzf "$TARBALL" -C "$EVETEST_COLLECT_ARTIFACTS"
           echo "Restored previous attempt's artifacts from $TARBALL"
@@ -390,14 +390,14 @@ runs:
         fi
 
         "${GITHUB_ACTION_PATH}/merge-and-report-coverage.sh" \
-          /tmp/merged-coverage "### Coverage" "$COVER_DIRS"
+          "$RUNNER_TEMP/merged-coverage" "### Coverage" "$COVER_DIRS"
 
     - name: Upload coverage data
       if: ${{ always() && inputs.collect-coverage == 'true' }}
       uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f  # v7.0.0
       with:
         name: coverage-${{ inputs.test-suite }}
-        path: /tmp/merged-coverage/
+        path: ${{ runner.temp }}/merged-coverage/
         if-no-files-found: ignore
 
     - name: Build claude-analysis.md
@@ -495,15 +495,15 @@ runs:
       if: failure()
       shell: bash
       run: |
-        mkdir -p /tmp/upload
-        tar czf "/tmp/upload/${{ inputs.test-suite }}.tar.gz" -C "$EVETEST_COLLECT_ARTIFACTS" .
+        mkdir -p "$RUNNER_TEMP/upload"
+        tar czf "$RUNNER_TEMP/upload/${{ inputs.test-suite }}.tar.gz" -C "$EVETEST_COLLECT_ARTIFACTS" .
 
     - name: Upload artifacts
       if: failure()
       uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f  # v7.0.0
       with:
         name: evetest-artifacts-${{ inputs.test-suite }}
-        path: /tmp/upload/${{ inputs.test-suite }}.tar.gz
+        path: ${{ runner.temp }}/upload/${{ inputs.test-suite }}.tar.gz
         if-no-files-found: ignore
 
     - name: Clean up artifact directory
