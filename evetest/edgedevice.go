@@ -960,6 +960,19 @@ func (d *EdgeDevice) ExpectAdditionalReboots(count int) {
 	}
 }
 
+// BootTime is the boot time the device last reported in its info messages, or
+// a zero time if it has reported none. After a reboot it changes once the
+// device is back up and talking to the controller.
+func (d *EdgeDevice) BootTime() time.Time {
+	d.th.devicesM.Lock()
+	defer d.th.devicesM.Unlock()
+	devState, found := d.th.devices[d.devName]
+	if !found {
+		return time.Time{}
+	}
+	return devState.lastBootTime
+}
+
 // UnexpectedRebootCount is how many times the device has been seen rebooting
 // beyond what the test asked for (RequestReboot, SoftReboot, HardReboot,
 // UpgradeEVE, ExpectAdditionalReboots): the same count Close audits at the end of every
