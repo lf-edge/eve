@@ -24,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Masterminds/semver"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/edgenodeinfo"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/k3s"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/kubectlx"
@@ -752,8 +753,12 @@ func CleanCPUManagerState() error {
 
 // SetupLogging creates the kube log directory, symlinks /var/log
 // at it (so any logger that defaults to /var/log lands on persist),
-// pre-creates the k3s config drop-in directory, and records the
-// initial k3s version once.
+// pre-creates the k3s config drop-in directory, and makes sure the
+// initial k3s version is recorded. This is RunAll's first step, before
+// any k3s binary is reachable (the image ships none; the binary lives
+// under /var/lib, mounted by MountKubeRoot, and k3s.EnsureInstalled
+// links /usr/bin/k3s), so a node with no version recorded gets the one
+// this release pins.
 func SetupLogging() error {
 	if err := mkdirAll(KubeLogDir, 0755); err != nil {
 		return err
@@ -771,18 +776,54 @@ func SetupLogging() error {
 	if err := mkdirAll(k3s.K3sConfigDir, 0755); err != nil {
 		return err
 	}
-	if _, err := os.Stat(initialK3sVersion); os.IsNotExist(err) {
-		if version, verr := runCmdOutput("k3s", "--version"); verr != nil {
-			log.Printf("warning: could not determine k3s version: %v", verr)
-		} else if err := os.WriteFile(initialK3sVersion,
-			[]byte(version+"\n"), 0644); err != nil {
-			log.Printf("warning: could not write initial k3s version: %v", err)
-		} else {
-			log.Printf("recorded initial k3s version: %s", version)
-			syscall.Sync()
-		}
+	if err := recordInitialK3sVersion(initialK3sVersion,
+		k3s.K3sVersion); err != nil {
+		log.Printf("warning: record initial k3s version: %v "+
+			"(pillar refuses k3s.version while it is missing or unparsable)", err)
 	}
 	return nil
+}
+
+// recordInitialK3sVersion keeps in path the floor for pillar's
+// k3s.version check, which parses ">=" followed by the file's content as
+// a semver constraint and refuses older versions. The file holds one
+// line: a full k3s version such as v1.34.2+k3s1, and nothing else.
+//
+// A full version is kept, so a node keeps the floor it started with;
+// whitespace around it is dropped. A missing file, or one holding
+// anything else, is rewritten with shipped. A file that cannot be read
+// is reported and left as it is.
+func recordInitialK3sVersion(path, shipped string) error {
+	data, err := os.ReadFile(path)
+	missing := errors.Is(err, os.ErrNotExist)
+	if err != nil && !missing {
+		return err
+	}
+	version := strings.TrimSpace(string(data))
+	if !fullVersion(version) {
+		version = shipped
+	}
+	if string(data) == version+"\n" {
+		return nil
+	}
+	if err := state.AtomicWriteFile(path, []byte(version+"\n"), 0644); err != nil {
+		return err
+	}
+	held := fmt.Sprintf("the file held %q", data)
+	if missing {
+		held = "no file"
+	}
+	log.Printf("recorded initial k3s version %s (%s)", version, held)
+	return nil
+}
+
+// fullVersion reports whether s is a complete version with a leading v,
+// such as v1.34.2+k3s1: semver parses it and writes it back, without the
+// v, unchanged. v1 and v1.34 parse too, as 1.0.0 and 1.34.0, but would
+// lower pillar's floor.
+func fullVersion(s string) bool {
+	v, err := semver.NewVersion(s)
+	return err == nil && s == "v"+v.String()
 }
 
 // ---------------------------------------------------------------------------
