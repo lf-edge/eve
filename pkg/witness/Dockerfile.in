@@ -15,7 +15,7 @@
 # hadolint ignore=DL3006
 FROM KUBE_TAG AS kube
 
-FROM lfedge/eve-alpine:ce3d0be803cf6912083f71ec01761123faf9144f AS build
+FROM lfedge/eve-alpine:baaf760745e9195ab7785673983a7d9d51586166 AS build
 ARG TARGETARCH
 # iproute2 is not used by the witness itself; it is there because this
 # container has a network namespace of its own, and diagnosing what NIM

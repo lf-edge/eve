@@ -28,10 +28,10 @@ RUN cargo sbom > sbom.spdx.json
 
 RUN cp "/usr/local/my-installer/target/$CARGO_BUILD_TARGET/release/installer" /usr/local/my-installer/target/installer
 
-FROM lfedge/eve-debug:f028ce1a7eec4147b9ff4c408c7e2912659ee831 AS debug
+FROM lfedge/eve-debug:cd08af3b4eebaf2b69690d0b9dff3f60bc4521fd AS debug
 
 # Dockerfile to build installer img initrd
-FROM lfedge/eve-alpine:ce3d0be803cf6912083f71ec01761123faf9144f AS build
+FROM lfedge/eve-alpine:baaf760745e9195ab7785673983a7d9d51586166 AS build
 SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
 ENV BUILD_PKGS="mkinitfs grep patch make coreutils musl-dev gcc g++ perl \
     autoconf automake libtool file bsd-compat-headers libc-dev \
