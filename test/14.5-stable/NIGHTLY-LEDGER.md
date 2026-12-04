@@ -2,6 +2,35 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-04 -- 0.0.0-14.5-stable-8fba7abf (run #100)](https://github.com/lf-edge/eve/actions/runs/47263249321)
+
+[Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/100/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+
+Timed out after 180.001s.
+EVE should get device metrics through to the controller via the app-routed management path (firewall restricted, check 1/2)
+Expected
+    <<-chan *metrics.DeviceMetric | len:0, cap:100>: 0x1c41a1f8eee0
+to receive something.
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is a **different failure mode** from the previously recurring `TestMgmtTrafficRoutedViaApp` issue in the ledger (known since 2026-11-20/run #29, most recently 2026-12-03/run #95): those prior failures all died in Phase 4 (the "mgmt path migrated to the gateway app" wait) due to nim's DPC/DNS reconciler stalling. This run's Phase 4 actually succeeded quickly (checkpoint `mgmt-via-app-active` reached at 04:43:06), and the timeout instead happened in Phase 5, waiting for a metric update after the SDN firewall was restricted to only allow the app's WAN IP through.
+
+Live inspection shows the real cause: zedrouter's `ni-wan` network instance (which carries the gateway app's WAN-side NAT'd traffic) entered `ZNETINST_STATE_ERROR` almost immediately after creation, first with a `TCIngress/keth0` "Exclusivity flag on, cannot modify" error (cosmetic — TCIngress is only used for traffic mirroring/learning, not forwarding), but this later escalated into the Linux bridge device itself breaking: `VLANBridgeConfigurator.Delete` logged `"link eth0 is not a bridge"`, meaning the actual bridge backing `ni-wan` got replaced/corrupted at the kernel level, severing the app's only path to the physical network. Corroborating this, a live `brctl show`/`ip link` check caught the app's LAN-side vif (`nbu2x1`) completely unattached to any bridge (`no master`), and `logread` shows zedrouter's reconciler later tearing down and rebuilding the *entire* NI config (bridge ports, iptables ACLs, metadata-server DNAT rules) for both NIs around 04:50:01 and 04:51:38, finally self-healing by recreating the bridge under a new name (`bn2` instead of `eth0`) — several minutes after the test's 3‑minute wait budget expired.
+
+This looks like a genuine EVE/zedrouter network-instance-reconciler bug (bridge/TCIngress item lifecycle conflicting with the shared-port naming used for app-routed NIs), not environmental: `evetest broker status` shows the host at 5% CPU with ample free memory, ruling out resource contention. It does **not** appear in `live-ledger.md` under any prior date — this is a first-seen variant, sharing only the outward symptom (metrics timeout in this same test) with the known DPC-stall issue, but with a clearly distinct, newly-observed internal cause.
+
 ## [2026-12-03 -- 0.0.0-14.5-stable-8fba7abf (run #95)](https://github.com/lf-edge/eve/actions/runs/47031907188)
 
 [Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/95/)
