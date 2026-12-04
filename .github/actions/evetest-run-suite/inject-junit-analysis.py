@@ -71,6 +71,28 @@ def parse_sections(md_path):
     return sections
 
 
+# ANSI escape sequences (e.g. "\x1b[6n" captured from an EVE console) and
+# the other characters that XML 1.0 forbids. ElementTree writes them out
+# unescaped, and Allure then drops the whole JUnit file as unparsable.
+# Matches CSI sequences, OSC sequences (terminated by BEL or ST) and the
+# other escapes, such as "\x1bc" or the charset selection "\x1b(B".
+ANSI_ESCAPE = re.compile(
+    r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])')
+
+
+def xml_char(c):
+    """Return whether c may appear in an XML 1.0 document."""
+    code = ord(c)
+    if code < 0x20:
+        return c in '\t\n\r'
+    return code not in (0xFFFE, 0xFFFF)
+
+
+def xml_safe(text):
+    """Strip what cannot appear in an XML 1.0 attribute value."""
+    return ''.join(filter(xml_char, ANSI_ESCAPE.sub('', text)))
+
+
 def compose(failure, conclusion):
     """Format one test's failure message and conclusion as plain text."""
     parts = []
@@ -110,7 +132,7 @@ def main():
         else:
             continue
         if msg:
-            elem.set('message', msg)
+            elem.set('message', xml_safe(msg))
             changed += 1
 
     tree.write(xml_path, encoding='UTF-8', xml_declaration=True)
