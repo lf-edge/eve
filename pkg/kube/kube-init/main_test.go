@@ -36,7 +36,24 @@ func newTestDaemon() *daemon {
 		monRestartCh: make(chan monitor.RestartReason, 4),
 	}
 	d.enterStateFn = func(context.Context) {}
+	d.startContainerdWatchdog = func(context.Context) {}
 	return d
+}
+
+// TestContainerdReadyStartsWatchdog checks that STARTING_CTRD starts
+// the containerd watchdog, once, when containerd first answers.
+func TestContainerdReadyStartsWatchdog(t *testing.T) {
+	d := newTestDaemon()
+	started := 0
+	d.startContainerdWatchdog = func(context.Context) { started++ }
+	d.state = StateStartingCtrd
+	d.handleEvent(context.Background(), Event{Type: EvContainerdReady})
+	if started != 1 {
+		t.Errorf("watchdog started %d times, want 1", started)
+	}
+	if d.state != StateConfiguring {
+		t.Errorf("state = %v, want %v", d.state, StateConfiguring)
+	}
 }
 
 // TestTransitionTable is the FSM transition-graph contract test.
