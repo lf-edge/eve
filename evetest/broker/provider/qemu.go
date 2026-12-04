@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,11 +55,21 @@ type QemuProvider struct {
 type QemuProviderConf struct {
 	CommonProviderConf
 	ArtifactDir string
+	// DiskCache is the QEMU cache mode of the devices' disks. Empty keeps
+	// QEMU's default. "unsafe" drops the guests' flushes, which speeds up
+	// fsync-heavy guests (etcd) on a busy host at the cost of the disks'
+	// contents if QEMU is killed or the host crashes.
+	DiskCache string
 }
 
+// qemuDiskCacheModes are the cache modes QEMU accepts for -drive.
+var qemuDiskCacheModes = []string{
+	"writeback", "writethrough", "none", "directsync", "unsafe"}
+
 type qemuDevice struct {
-	name string
-	spec DeviceSpec
+	name      string
+	spec      DeviceSpec
+	diskCache string
 
 	args   []string
 	cmd    *exec.Cmd
@@ -105,6 +116,10 @@ type swtpm struct {
 
 // NewQemuProvider creates a new QEMU provider instance.
 func NewQemuProvider(conf QemuProviderConf) (*QemuProvider, error) {
+	if conf.DiskCache != "" && !slices.Contains(qemuDiskCacheModes, conf.DiskCache) {
+		return nil, fmt.Errorf("invalid QEMU disk cache mode %q, expected one of %s",
+			conf.DiskCache, strings.Join(qemuDiskCacheModes, ", "))
+	}
 	p := &QemuProvider{
 		conf:     conf,
 		watchers: make(map[string][]chan DeviceStatus),
@@ -424,6 +439,7 @@ func (p *QemuProvider) SetupDevice(
 	dev := &qemuDevice{
 		name:        name,
 		spec:        spec,
+		diskCache:   p.conf.DiskCache,
 		artifactDir: artifactDir,
 		tmpDir:      tmpDir,
 		qmpSocket:   filepath.Join(tmpDir, "qmp.sock"),
@@ -1651,8 +1667,11 @@ func (dev *qemuDevice) buildArgs() []string {
 		if disk.Format == DiskImageFormatRaw {
 			format = "raw"
 		}
-		args = append(args, "-drive",
-			fmt.Sprintf("file=%s,if=virtio,format=%s", disk.Path, format))
+		drive := fmt.Sprintf("file=%s,if=virtio,format=%s", disk.Path, format)
+		if dev.diskCache != "" {
+			drive += ",cache=" + dev.diskCache
+		}
+		args = append(args, "-drive", drive)
 	}
 
 	if dev.spec.UEFIFirmwareDirPath != "" {
