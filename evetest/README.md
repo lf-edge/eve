@@ -1218,6 +1218,7 @@ Common to every provider:
 | `EVETEST_BROKER_TEMPLATE_DISK_USAGE_THRESHOLD` | Disk usage percent (on the filesystem backing the broker's image directory) at or above which the broker evicts the oldest unreferenced EVE image templates, regardless of the retention setting above -- but only while free space is also below `EVETEST_BROKER_TEMPLATE_MIN_FREE_GIB`. Deliberately higher than `EVETEST_BROKER_DOCKER_DISK_USAGE_THRESHOLD`: broker hosts routinely idle above 80%, so an 80% threshold would evict every unreferenced template on every pass and the cache would never stay warm; templates are also the wrong thing to give up first -- one is 1-2 GB, where the Docker image store is tens of GB | `90` |
 | `EVETEST_BROKER_TEMPLATE_MIN_FREE_GIB` | Free-space floor, in GiB, on the filesystem backing the broker's image directory. Template eviction under disk pressure needs **both** usage at or above `EVETEST_BROKER_TEMPLATE_DISK_USAGE_THRESHOLD` **and** free space below this floor: on a 3 TB disk at 90% about 300 GB is still free, which is no reason to evict every template. `0` disables the floor (percentage-only eviction) | `100` |
 | `EVETEST_BROKER_PPROF_PORT` | Port for the broker's `net/http/pprof` debug endpoint (listens on all interfaces); `0` disables it | `0` (disabled) |
+| `EVETEST_BROKER_QEMU_DISK_CACHE` | QEMU cache mode of the EVE devices' disks, qemu provider only: `writeback`, `writethrough`, `none`, `directsync` or `unsafe`. `unsafe` ignores the guests' flushes, which speeds up fsync-heavy workloads such as etcd in a cluster test on a busy host; a disk may be left corrupt if the host crashes. Off by default; see [QEMU Disk Cache Mode](#qemu-disk-cache-mode) | empty (QEMU's default, `writeback`) |
 
 **Disk-pressure eviction floors.** Existing deployments that set only the percentage
 variables now also get the 100 GiB (templates) and 150 GiB (Docker) free-space floors, so
@@ -1245,6 +1246,35 @@ broker installer, not set by hand):
 | `EVETEST_BROKER_PROXMOX_STORAGE` | Proxmox storage ID used for VM disks, e.g. `local-lvm` | -- (required) |
 | `EVETEST_BROKER_PROXMOX_IMPORT_STORAGE` | Proxmox storage ID (with the `import` content type enabled) that VM disk images are uploaded to before being imported into VM disk storage | `local` |
 | `EVETEST_BROKER_PROXMOX_TLS_SKIP_VERIFY` | Disable TLS certificate verification for the Proxmox API connection (useful with the default self-signed PVE certificate) | `false` |
+
+### QEMU Disk Cache Mode
+
+`EVETEST_BROKER_QEMU_DISK_CACHE` is off by default for every test and every test run:
+the EVE devices' disks use QEMU's own default cache mode, `writeback`. It is an opt-in
+for slow or busy test hosts, where the guests' disk flushes become slow host fsyncs.
+In a cluster test, etcd then misses its deadlines, k3s restarts, and the cluster does
+not form within the test's timeout. With `unsafe`, QEMU ignores those flushes.
+
+`unsafe` only skips the host's sync of the image files to its own disk: a guest flush
+still writes QEMU's cached data to the host kernel. So a disk can only be lost when
+the test host crashes, and the devices' disks are always discarded: they hold no data
+to keep, and after a host crash the tests are run again on new disks anyway. Killing
+QEMU, as a test's hard power-off may, loses no more than with the default: only the
+writes the guest had not flushed, as on real hardware.
+
+The setting belongs to a run, not to a test:
+
+- In all-in-one mode, set it in the environment of `make evetest`. It applies to every
+  device of every test in that run.
+- In distributed mode, set it in the broker's own environment. It applies to every run
+  that broker serves, until the broker is restarted without it.
+
+No test sets it, and a test must pass with the default. A test whose result depends on
+the cache mode is a bug in that test.
+
+`none` and `directsync` open the disk images with `O_DIRECT`, which some filesystems,
+such as tmpfs, do not support. With the broker's image directory on one of those, the
+devices fail to power on.
 
 ## Deployment Modes
 
