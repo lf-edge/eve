@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/lf-edge/eve/evetest/utils"
@@ -63,7 +64,6 @@ func (th *TestHarness) runScriptOverSSH(ctx context.Context,
 
 	sshConfig := &ssh.ClientConfig{
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-		Timeout:         5 * time.Second,
 	}
 
 	switch a := auth.(type) {
@@ -81,14 +81,36 @@ func (th *TestHarness) runScriptOverSSH(ctx context.Context,
 		return fmt.Errorf("unsupported auth method type %T", auth)
 	}
 
-	client, err := ssh.Dial("tcp", addr, sshConfig)
+	conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return fmt.Errorf("SSH dial to %s failed: %w", addr, err)
 	}
+	// Close the connection if the context deadline expires, which aborts
+	// any step still waiting on the server: the handshake, the session
+	// setup, or Run. Closing only the session would leave Run waiting for
+	// an exit status the server sends when the remote command ends, which
+	// a command in uninterruptible sleep (e.g. a sync stuck on writeback)
+	// may not do for minutes. Addr is often a local tunnel port, which
+	// accepts the TCP connection even when the device does not respond.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+
+	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, sshConfig)
+	if err != nil {
+		_ = conn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("SSH handshake with %s: %w", addr, ctxErr)
+		}
+		return fmt.Errorf("SSH handshake with %s failed: %w", addr, err)
+	}
+	client := ssh.NewClient(sshConn, chans, reqs)
 	defer client.Close()
 
 	session, err := client.NewSession()
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("SSH session creation on %s: %w", addr, ctxErr)
+		}
 		return fmt.Errorf("SSH session creation failed: %w", err)
 	}
 	defer session.Close()
@@ -99,6 +121,7 @@ func (th *TestHarness) runScriptOverSSH(ctx context.Context,
 	doneCh := make(chan struct{})
 	defer close(doneCh)
 
+	var watchdogFired atomic.Bool
 	if stdoutWatchdogTimeout > 0 {
 		activityCh := make(chan struct{}, 1)
 		session.Stdout = &watchdogWriter{dst: stdout, activityCh: activityCh}
@@ -113,8 +136,10 @@ func (th *TestHarness) runScriptOverSSH(ctx context.Context,
 				case <-timer.C:
 					th.log.Errorf(
 						"Killing SSH session to %s due to stdout inactivity", addr)
+					watchdogFired.Store(true)
 					_ = session.Signal(ssh.SIGKILL)
-					_ = session.Close()
+					// The connection, not just the session: see above.
+					_ = client.Close()
 					return
 				case <-doneCh:
 					return
@@ -125,16 +150,17 @@ func (th *TestHarness) runScriptOverSSH(ctx context.Context,
 		session.Stdout = stdout
 	}
 
-	// Close the session if the context deadline expires.
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = session.Close()
-		case <-doneCh:
+	err = session.Run("sh -s")
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("SSH command on %s: %w", addr, ctxErr)
 		}
-	}()
-
-	return session.Run("sh -s")
+		if watchdogFired.Load() {
+			return fmt.Errorf("SSH command on %s killed: no stdout for %v: %w",
+				addr, stdoutWatchdogTimeout, err)
+		}
+	}
+	return err
 }
 
 // scpFromEVE copies a file (or, when recursive is true, a directory) from the
