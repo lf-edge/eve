@@ -14,7 +14,15 @@ In general, EVE is trying to make sure that its controller always has the last w
 * `bootstrap-config.pb`- initial device configuration used only until device is onboarded (see below for details)
 * `remote_access_disabled`- a file indicating remote access status, if it exist remote access (edge-view and ssh) is disabled. Please check [config document](SECURITY-ARCHITECTURE.md#disabling-remote-access) for more information.
 
-The initial content of these configuration files is stored in the EVE's source tree under [config](../config) folder. From there, these configuration files are baked into the EVE installer images. For the read-write bootable disk installer image these files can further be tweaked by mounting the "EVE" partition and editing those files directly on the installer image. This gives you an ability to take the default installer image and tweak it for your needs without re-building EVE from scratch (obviously this is not an option for a read-only ISO installer image). A typical workflow is to take an installer image from the official EVE build, flash it onto a USB flash drive, insert that USB flash drive into your desktop and edit file on the partition called EVE.
+The initial content of these configuration files is stored in the EVE's source tree under the [conf](../conf) folder. From there, these configuration files are baked into the EVE installer images. For the read-write bootable disk installer image these files can further be tweaked by mounting the "EVE" partition and editing those files directly on the installer image. This gives you an ability to take the default installer image and tweak it for your needs without re-building EVE from scratch (obviously this is not an option for a read-only ISO installer image). A typical workflow is to take an installer image from the official EVE build, flash it onto a USB flash drive, insert that USB flash drive into your desktop and edit file on the partition called EVE.
+
+The files can also be replaced when an image is generated from the published EVE container, which works for every output format, including the ISO installer. Mount a local folder holding the replacement files, named as above, at `/in`; each file in it overwrites the file of the same name in the image's configuration partition, and the others keep their defaults. For example, to use your own controller and onboarding token:
+
+```shell
+docker run --rm -v /path/to/my-conf:/in lfedge/eve:<version>-kvm installer_raw > installer.raw
+```
+
+where `/path/to/my-conf` contains `server`, `onboard.cert.pem` and `onboard.key.pem`. Single files can be mounted as well, for example `-v /path/to/server:/in/server`. Run the container with `help` for the full set of options.
 
 Once an installer has been run on an edge node, the content of the partition with label EVE found on the installer media is simply copied into the CONFIG partition on the edge node's local storage. From that point on, these files reside in the *read-only* CONFIG partition on the edge node and can NOT be changed by the controller.
 
