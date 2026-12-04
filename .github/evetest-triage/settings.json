@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "blockFileToolReadsOutsideWorkingDirectories": true
+  },
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "autoAllowBashIfSandboxed": false,
+    "allowUnsandboxedCommands": false,
+    "network": {
+      "allowedDomains": ["api.github.com", "github.com"]
+    }
+  }
+}
