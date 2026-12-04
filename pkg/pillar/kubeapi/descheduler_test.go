@@ -16,9 +16,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	v1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/client-go/kubecli"
+	"sigs.k8s.io/yaml"
 )
 
 func newTestLog() *base.LogObject {
@@ -71,7 +74,7 @@ func TestIsDeschedulerReady_Unschedulable(t *testing.T) {
 	node.Spec.Unschedulable = true
 	client := fake.NewSimpleClientset(node)
 
-	ready, err := isDeschedulerReadyWithClient(newTestLog(), client, "node1")
+	ready, _, err := isDeschedulerReadyWithClient(newTestLog(), client, "node1", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -91,12 +94,32 @@ func TestIsDeschedulerReady_NodeNotReady(t *testing.T) {
 	}
 	client := fake.NewSimpleClientset(node)
 
-	ready, err := isDeschedulerReadyWithClient(newTestLog(), client, "node1")
+	ready, _, err := isDeschedulerReadyWithClient(newTestLog(), client, "node1", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if ready {
 		t.Fatal("expected not-ready for not-Ready node")
+	}
+}
+
+// TestIsDeschedulerReady_KicksWatchdog checks that a check reaching the
+// Longhorn step kicks the watchdog before it: each step may take up to
+// kubeAPITimeout on the caller's main loop.
+func TestIsDeschedulerReady_KicksWatchdog(t *testing.T) {
+	client := fake.NewSimpleClientset(readyNode("node1"))
+
+	kicks := 0
+	ready, _, err := isDeschedulerReadyWithClient(newTestLog(), client, "node1",
+		func() { kicks++ })
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ready {
+		t.Fatal("expected not-ready without Longhorn")
+	}
+	if kicks == 0 {
+		t.Fatal("expected the watchdog to be kicked before the Longhorn step")
 	}
 }
 
@@ -175,6 +198,41 @@ func TestTriggerDescheduler_RecreateOnCompletion(t *testing.T) {
 
 	if _, err := client.BatchV1().Jobs(deschedulerNamespace).Get(ctx, deschedulerJobName, metav1.GetOptions{}); err != nil {
 		t.Errorf("job not recreated: %v", err)
+	}
+}
+
+// TestTriggerDescheduler_RecreateWhileOldPodsRemain covers a finished Job
+// whose pods are still there, as they are until garbage collection: the
+// recreate must not wait for them. The fake clientset deletes at once
+// whatever the propagation policy, so the reactor keeps the Job in place on
+// a Foreground delete, as the API server does until the Job's pods are gone.
+func TestTriggerDescheduler_RecreateWhileOldPodsRemain(t *testing.T) {
+	ctx := context.Background()
+	completedJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: deschedulerJobName, Namespace: deschedulerNamespace},
+		Status:     batchv1.JobStatus{Succeeded: 1},
+	}
+	client := fake.NewSimpleClientset(completedJob)
+	seedSetupResources(ctx, t, client)
+	client.PrependReactor("delete", "jobs",
+		func(action k8stesting.Action) (bool, runtime.Object, error) {
+			opts := action.(k8stesting.DeleteActionImpl).GetDeleteOptions()
+			policy := opts.PropagationPolicy
+			if policy != nil && *policy == metav1.DeletePropagationForeground {
+				return true, nil, nil
+			}
+			return false, nil, nil
+		})
+
+	if err := triggerDeschedulerWithClient(newTestLog(), client, "node1"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	job, err := client.BatchV1().Jobs(deschedulerNamespace).Get(ctx, deschedulerJobName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("job not recreated: %v", err)
+	}
+	if job.Status.Succeeded != 0 {
+		t.Errorf("the finished job was left in place instead of a new one")
 	}
 }
 
@@ -268,4 +326,28 @@ func TestEnsureVMsDeschedulerAnnotated_PatchesUnannotatedVMI(t *testing.T) {
 	if err := ensureVMsDeschedulerAnnotatedWithClient(newTestLog(), mockClient); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+}
+
+// TestDeschedulerPolicyNodeFit pins that the policy parses and that the
+// default evictor checks a pod fits elsewhere before evicting it.
+func TestDeschedulerPolicyNodeFit(t *testing.T) {
+	var policy struct {
+		Profiles []struct {
+			PluginConfig []struct {
+				Name string                 `json:"name"`
+				Args map[string]interface{} `json:"args"`
+			} `json:"pluginConfig"`
+		} `json:"profiles"`
+	}
+	if err := yaml.Unmarshal([]byte(deschedulerPolicyYAML), &policy); err != nil {
+		t.Fatalf("parse policy: %v", err)
+	}
+	for _, profile := range policy.Profiles {
+		for _, pc := range profile.PluginConfig {
+			if pc.Name == "DefaultEvictor" && pc.Args["nodeFit"] == true {
+				return
+			}
+		}
+	}
+	t.Error("policy does not set nodeFit on the DefaultEvictor")
 }
