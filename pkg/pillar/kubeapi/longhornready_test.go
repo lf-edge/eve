@@ -118,3 +118,72 @@ func TestCheckLonghornReadyExpectedDaemonsetNotReady(t *testing.T) {
 		t.Fatal("expected an error when an expected daemonset pod is not ready")
 	}
 }
+
+const lhTieBreakerSelectorValue = "false"
+
+// tieBreakerLonghornObjects is a cluster with longhorn-manager kept off
+// lhTestNode by the tie-breaker node selector: the node runs the other two
+// daemonsets and no longhorn-manager pod.
+func tieBreakerLonghornObjects(nodeLabels map[string]string) []runtime.Object {
+	manager := lhDaemonset(lhManagerDaemonset)
+	manager.Spec.Template.Spec.NodeSelector = map[string]string{
+		TieBreakerNodeLbl: lhTieBreakerSelectorValue}
+	return []runtime.Object{
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: lhTestNode, Labels: nodeLabels}},
+		manager,
+		lhDaemonset("longhorn-csi-plugin"), lhPod("longhorn-csi-plugin", true),
+		lhDaemonset("engine-image-ei-abcdef12"), lhPod("engine-image-ei-abcdef12", true),
+	}
+}
+
+// A tie-breaker node never runs longhorn-manager, so it has no instance
+// manager and no ready disk either. The check must pass without them, or
+// every caller waits out its whole timeout on each boot of that node.
+func TestCheckLonghornReadyOnNodeLonghornIsKeptOff(t *testing.T) {
+	savedIM, savedDisk := instanceManagerReady, diskStatusReady
+	t.Cleanup(func() { instanceManagerReady, diskStatusReady = savedIM, savedDisk })
+	gate := func(context.Context, string) error {
+		t.Error("a Longhorn gate ran on a node Longhorn is kept off")
+		return nil
+	}
+	instanceManagerReady, diskStatusReady = gate, gate
+
+	client := fake.NewSimpleClientset(tieBreakerLonghornObjects(
+		map[string]string{TieBreakerNodeLbl: TieBreakerNodeSet})...)
+	if err := checkLonghornReady(client, lhTestNode); err != nil {
+		t.Fatalf("expected ready on a tie-breaker node, got %v", err)
+	}
+	runs, err := longhornRunsOnNode(context.Background(), client, lhTestNode)
+	if err != nil || runs {
+		t.Fatalf("longhornRunsOnNode = %v, %v; want false, nil", runs, err)
+	}
+}
+
+// A node that does not carry the selector's label yet has just joined and is
+// about to be labelled: it still waits for longhorn-manager.
+func TestCheckLonghornReadyWaitsOnUnlabelledNode(t *testing.T) {
+	stubLonghornGates(t)
+	client := fake.NewSimpleClientset(tieBreakerLonghornObjects(nil)...)
+	if err := checkLonghornReady(client, lhTestNode); err == nil {
+		t.Fatal("expected an error while longhorn-manager is missing on an unlabelled node")
+	}
+	runs, err := longhornRunsOnNode(context.Background(), client, lhTestNode)
+	if err != nil || !runs {
+		t.Fatalf("longhornRunsOnNode = %v, %v; want true, nil", runs, err)
+	}
+}
+
+// A node the selector matches is an ordinary Longhorn node.
+func TestCheckLonghornReadyWaitsOnSelectedNode(t *testing.T) {
+	stubLonghornGates(t)
+	objs := tieBreakerLonghornObjects(map[string]string{
+		TieBreakerNodeLbl: lhTieBreakerSelectorValue})
+	client := fake.NewSimpleClientset(objs...)
+	if err := checkLonghornReady(client, lhTestNode); err == nil {
+		t.Fatal("expected an error while longhorn-manager is missing on a selected node")
+	}
+	client = fake.NewSimpleClientset(append(objs, lhPod(lhManagerDaemonset, true))...)
+	if err := checkLonghornReady(client, lhTestNode); err != nil {
+		t.Fatalf("expected ready once longhorn-manager runs, got %v", err)
+	}
+}
