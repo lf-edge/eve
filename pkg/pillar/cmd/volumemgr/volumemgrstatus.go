@@ -101,10 +101,11 @@ func publishVolumeMgrStatus(ctx *volumemgrContext) {
 // gate still outstanding when it is not, and the space left for volumes after
 // everything reserved for EVE has been subtracted.
 func (ctx *volumemgrContext) volumeMgrStatus(remaining uint64) types.VolumeMgrStatus {
-	ready, unmet := ctx.storageReadiness()
+	state, unmet := ctx.storageReadiness()
 	return types.VolumeMgrStatus{
 		Name:           agentName,
-		Initialized:    ready,
+		Initialized:    state == types.StorageStateReady,
+		StorageState:   state,
 		UnmetCondition: unmet,
 		RemainingSpace: remaining,
 	}
@@ -112,9 +113,9 @@ func (ctx *volumemgrContext) volumeMgrStatus(remaining uint64) types.VolumeMgrSt
 
 // setStorageReadiness records the storage verdict and wakes the status task so
 // the change is reported without waiting for the next tick.
-func (ctx *volumemgrContext) setStorageReadiness(ready bool, unmet string) {
+func (ctx *volumemgrContext) setStorageReadiness(state types.StorageState, unmet string) {
 	ctx.storageMu.Lock()
-	ctx.storageReady = ready
+	ctx.storageState = state
 	ctx.storageUnmet = unmet
 	ctx.storageMu.Unlock()
 
@@ -126,8 +127,8 @@ func (ctx *volumemgrContext) setStorageReadiness(ready bool, unmet string) {
 
 // storageReadiness returns whether storage is usable and, when it is not, the
 // outstanding gate.
-func (ctx *volumemgrContext) storageReadiness() (bool, string) {
+func (ctx *volumemgrContext) storageReadiness() (types.StorageState, string) {
 	ctx.storageMu.Lock()
 	defer ctx.storageMu.Unlock()
-	return ctx.storageReady, ctx.storageUnmet
+	return ctx.storageState, ctx.storageUnmet
 }

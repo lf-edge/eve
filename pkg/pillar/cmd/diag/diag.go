@@ -917,10 +917,16 @@ func printOutput(ctx *diagContext, caller string) {
 
 	// A node whose cluster storage is not usable cannot create any application
 	// volume; the condition says whether volumemgr is still waiting for it or
-	// gave up. An empty Name means volumemgr has not published a status yet.
-	if ctx.volumeMgrStatus.Name != "" && !ctx.volumeMgrStatus.Initialized {
+	// gave up. A node Longhorn is kept off, such as a tie-breaker, has none by
+	// design, which is not a fault. StorageStateUnknown means volumemgr has
+	// not published a status yet.
+	switch ctx.volumeMgrStatus.StorageState {
+	case types.StorageStateNotReady:
 		ctx.ph.Print("WARNING: cluster storage not ready: %s\n",
 			ctx.volumeMgrStatus.UnmetCondition)
+	case types.StorageStateNotHosted:
+		ctx.ph.Print("INFO: cluster storage: not hosted on this node " +
+			"(Longhorn is kept off it), no app volumes here\n")
 	}
 
 	// Determine what we print for app summary

@@ -687,8 +687,11 @@ func (status VolumeCreatePending) LogDelete(logBase *base.LogObject) {
 
 // VolumeMgrStatus :
 type VolumeMgrStatus struct {
-	Name        string
-	Initialized bool
+	Name string
+	// Initialized is true when app volumes can be created, that is when
+	// StorageState is StorageStateReady.
+	Initialized  bool
+	StorageState StorageState
 	// UnmetCondition names the readiness gate still outstanding when
 	// Initialized is false, e.g. "longhorn not ready: longhorn missing
 	// daemonset:engine-image". Empty when Initialized is true. Informational:
@@ -697,6 +700,24 @@ type VolumeMgrStatus struct {
 	UnmetCondition string
 	RemainingSpace uint64 // In bytes. Takes into account "reserved" for dom0
 }
+
+// StorageState is what VolumeMgrStatus reports about the storage app volumes
+// are created on.
+type StorageState uint8
+
+const (
+	// StorageStateUnknown is the zero value: no verdict published yet.
+	StorageStateUnknown StorageState = iota
+	// StorageStateReady means app volumes can be created.
+	StorageStateReady
+	// StorageStateNotReady means an EVE-k node's cluster storage is not
+	// usable yet, or the wait for it gave up. UnmetCondition names the gate.
+	StorageStateNotReady
+	// StorageStateNotHosted means the node holds no cluster storage by
+	// design: Longhorn is kept off it, as on a cluster's tie-breaker, and no
+	// app volume is placed there.
+	StorageStateNotHosted
+)
 
 // Key :
 func (status VolumeMgrStatus) Key() string {
