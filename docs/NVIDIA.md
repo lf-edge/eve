@@ -5,7 +5,7 @@ developer kits. EVE supports two versions of the Jetpack: 6.0 and 7.1. These
 versions cover different devices from different Jetson platforms, as shown by
 the Tables __1__ and __2__.
 
-> **Deprecated:** Jetpack 5.1.3 (`PLATFORM=nvidia-jp5`) is deprecated. The
+> __Deprecated:__ Jetpack 5.1.3 (`PLATFORM=nvidia-jp5`) is deprecated. The
 > Jetson Xavier platform, the main target of this Jetpack version, is EOL (End
 > of Life), and all Jetson Orin devices are covered by Jetpack 6.0
 > (`PLATFORM=nvidia-jp6`). The 17.10 build is the last one that ships
