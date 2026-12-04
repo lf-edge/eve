@@ -467,10 +467,17 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 		// deliberately coexist so we can observe how often the gate/retry fires
 		// after this wait has passed. Once we decide whether the retry earns its
 		// keep, drop one of the two so a volume is gated in a single place.
+		//
+		// A node Longhorn is kept off, such as a tie-breaker, never has ready
+		// storage, so it does not wait.
+		longhornNode, err := kubeapi.LonghornRunsOnNode(ctx.nodeName)
+		if err != nil {
+			longhornNode = true
+		}
 		storageDeadline := time.NewTimer(clusterStorageWait)
 		storageReady := false
 	storageWait:
-		for {
+		for longhornNode {
 			if clusterStorageReady(&ctx) {
 				storageReady = true
 				break
@@ -486,6 +493,10 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 		if storageReady {
 			ctx.setStorageReadiness(true, "")
 			log.Noticef("volumemgr run: cluster storage (longhorn+CDI) ready")
+		} else if !longhornNode {
+			ctx.setStorageReadiness(false, "longhorn does not run on this node")
+			log.Noticef("volumemgr run: longhorn does not run on this node; " +
+				"not waiting for cluster storage")
 		} else {
 			_, unmet := ctx.storageReadiness()
 			if unmet == "" || unmet == storageWaitPending {

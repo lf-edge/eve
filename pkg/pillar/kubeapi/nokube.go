@@ -78,6 +78,11 @@ func GetStorageClassForReplicaCount(count int) string {
 	return ""
 }
 
+// LonghornRunsOnNode is a stub for non EVE-k builds (no cluster storage).
+func LonghornRunsOnNode(string) (bool, error) {
+	return true, nil
+}
+
 // ClusterStorageReadyForVolumes is a stub for non EVE-k builds (no cluster storage).
 func ClusterStorageReadyForVolumes(*base.LogObject, string) bool {
 	return true
