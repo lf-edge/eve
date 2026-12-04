@@ -16,7 +16,6 @@
 /kernel-version.mk                    @rene @rucoder
 /build-tools/                         @rucoder @eriknordmark
 /images/                              @rucoder @rene @eriknordmark
-/boards/                              @rene
 /.github/                             @shjala @rene @europaul @eriknordmark @yash-zededa
 
 # Tests and auxiliary tooling

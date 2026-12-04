@@ -1,14 +1,23 @@
 # How to use EVE-OS on a NVIDIA Jetson platform
 
 NVIDIA Jetpack is the NVIDIA's software stack for Jetson modules and
-developer kits. EVE supports three versions of the Jetpack: 5.1.3, 6.0, and 7.1.
-These versions covers different devices from different Jetson platforms, as
-shown by the Tables __1__ and __2__.
+developer kits. EVE supports two versions of the Jetpack: 6.0 and 7.1. These
+versions cover different devices from different Jetson platforms, as shown by
+the Tables __1__ and __2__.
+
+> __Deprecated:__ Jetpack 5.1.3 (`PLATFORM=nvidia-jp5`) is deprecated. The
+> Jetson Xavier platform, the main target of this Jetpack version, is EOL (End
+> of Life), and all Jetson Orin devices are covered by Jetpack 6.0
+> (`PLATFORM=nvidia-jp6`). The 17.10 build is the last one that ships
+> `nvidia-jp5` images; later builds, including the ones from stable branches,
+> don't build, test or publish them anymore. The `nvidia-jp5` code (kernel,
+> packages and build support) is still present in the source tree, so local
+> builds remain possible, but they are not tested and receive no support.
 
 |            | Jetson AGX Orin | Jetson AGX Orin Industrial | Jetson Orin NX / Orin Nano | Jetson AGX Xavier | Jetson AGX Xavier Industrial | Jetson Xavier NX |
 |------------|-----------------|----------------------------|----------------------------|-------------------|------------------------------|------------------|
 | Jetpack 6.0   |:heavy_check_mark:|:heavy_check_mark:|:heavy_check_mark:| | | |
-| Jetpack 5.1.3 |:heavy_check_mark:|:heavy_check_mark:|:heavy_check_mark:|:heavy_check_mark:|:heavy_check_mark:|:heavy_check_mark:|
+| Jetpack 5.1.3 (deprecated) |:heavy_check_mark:|:heavy_check_mark:|:heavy_check_mark:|:heavy_check_mark:|:heavy_check_mark:|:heavy_check_mark:|
 
 Table __1__: Jetpack support. _Source: [Jetson Linux Archive](https://developer.nvidia.com/embedded/jetson-linux-archive)._
 
@@ -46,9 +55,12 @@ Currently EVE supports the following devices based on the NVIDIA's Jetson Orin p
 
 See [NVIDIA-ORIN.md](./NVIDIA-ORIN.md) for instructions on how to build and deploy EVE on these devices.
 
-## How to use on a Jetson Xavier NX platform
+## How to use on a Jetson Xavier NX platform (deprecated)
 
-Currently EVE supports the following devices based on the NVIDIA's Jetson Xavier NX platform:
+The Jetson Xavier NX platform is EOL and its support (`PLATFORM=nvidia-jp5`)
+is deprecated, see the notice at the top of this document. The following
+devices based on the NVIDIA's Jetson Xavier NX platform were supported up to
+the EVE 17.10 build:
 
 1. Lenovo ThinkEdge SE70
 1. Siemens SIMATIC IPC520A
@@ -68,20 +80,14 @@ The installation process will start and it will install EVE on the NVMe.
 
 If the installation succeed, the device will be powered off. Remove the USB Stick and power on the device again.
 
-## Partial supported devices
+## Unsupported devices
 
-### How to use on a Jetson Nano 4GB ARM board
+### Jetson Nano
 
-In Jetson Nano, from January 22, 2021, it became possible to save the u-boot to an internal qspi chip. Following the instructions from the first point and specifying the kernel and u-boot versions in the same way as in EVE, we can run it on the Jetson nano with 4GB of RAM.
-
-1. Follow steps in [instruction](https://github.com/lf-edge/eve/blob/master/boards/nvidia/jetson/README.md) for flash jetson boot flow partitions to qspi.
-1. Make sure you have a clean build directory (since this is a non-standard build) `rm -rf dist/arm64`
-1. Build a live image `make ZARCH=arm64 HV=kvm live-raw` (Only KVM is supported)
-1. Flash the `dist/arm64/current/live.raw` live EVE image onto your SD card by [following these instructions](../README.md#3-flash-the-image-to-the-device)
-
-> **:warning: WARNING !**
->
-> NVIDIA's kernel for Jetson Nano is based on an old Linux kernel version 4.x, not ported to EVE. Thus, the support for this device is limited.
+The Jetson Nano is EOL (End of Life) and it's no longer supported by EVE.
+NVIDIA's kernel for the Jetson Nano is based on an old Linux kernel version 4.x,
+which was never ported to EVE, so the support was always limited. The board
+assets that used to be provided under the `boards/` directory were removed.
 
 ## References
 
