@@ -77,8 +77,8 @@ Bus 001 Device 120: ID 0955:7e19 NVIDIA Corp. APX
 - Download and extract the NVIDIA's Jetpack tarball:
 
 ```sh
-wget https://developer.nvidia.com/downloads/embedded/l4t/r36_release_v3.0/release/jetson_linux_r36.3.0_aarch64.tbz2
-tar -xvjf jetson_linux_r36.3.0_aarch64.tbz2
+wget https://developer.nvidia.com/downloads/embedded/l4t/r36_release_v5.0/release/Jetson_Linux_r36.5.0_aarch64.tbz2
+tar -xvjf Jetson_Linux_r36.5.0_aarch64.tbz2
 ```
 
 - Execute the flash.sh script tool to flash the bootloader to the QSPI EEPROM:
