@@ -1,13 +1,13 @@
 # How to use EVE-OS on a NVIDIA Jetson platform
 
 NVIDIA Jetpack is the NVIDIA's software stack for Jetson modules and
-developer kits. EVE supports three versions of the Jetpack: 5.1.3, 6.0, and 7.1.
+developer kits. EVE supports three versions of the Jetpack: 5.1.3, 6.2.2, and 7.1.
 These versions covers different devices from different Jetson platforms, as
 shown by the Tables __1__ and __2__.
 
 |            | Jetson AGX Orin | Jetson AGX Orin Industrial | Jetson Orin NX / Orin Nano | Jetson AGX Xavier | Jetson AGX Xavier Industrial | Jetson Xavier NX |
 |------------|-----------------|----------------------------|----------------------------|-------------------|------------------------------|------------------|
-| Jetpack 6.0   |:heavy_check_mark:|:heavy_check_mark:|:heavy_check_mark:| | | |
+| Jetpack 6.2.2 |:heavy_check_mark:|:heavy_check_mark:|:heavy_check_mark:| | | |
 | Jetpack 5.1.3 |:heavy_check_mark:|:heavy_check_mark:|:heavy_check_mark:|:heavy_check_mark:|:heavy_check_mark:|:heavy_check_mark:|
 
 Table __1__: Jetpack support. _Source: [Jetson Linux Archive](https://developer.nvidia.com/embedded/jetson-linux-archive)._
