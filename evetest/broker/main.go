@@ -92,6 +92,7 @@ func main() {
 		conf := provider.QemuProviderConf{
 			CommonProviderConf: commonProviderConf,
 			ArtifactDir:        viper.GetString(constants.InternalArtifactDirEnv),
+			DiskCache:          viper.GetString(constants.BrokerQemuDiskCacheEnv),
 		}
 		deviceProvider, err = provider.NewQemuProvider(conf)
 		if err != nil {
