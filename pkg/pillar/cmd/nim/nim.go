@@ -175,6 +175,7 @@ func (n *nim) init() (err error) {
 		PubWwanConfig:        n.pubWwanConfig,
 		CipherMetrics:        n.cipherMetrics,
 		HVTypeKube:           base.IsHVTypeKube(),
+		ControllerPort:       n.controllerPort(),
 	}
 	n.dpcManager = &dpcmanager.DpcManager{
 		Log:                      n.Log,
@@ -353,6 +354,17 @@ func (n *nim) hasPersistLastconfig() bool {
 		return true
 	}
 	return false
+}
+
+// controllerPort returns the TCP port of the controller from /config/server.
+// The file is read only once, it can only change before onboarding.
+func (n *nim) controllerPort() uint16 {
+	server, err := os.ReadFile(types.ServerFileName)
+	if err != nil {
+		n.Log.Warnf("Failed to read %s, assuming controller port 443: %v",
+			types.ServerFileName, err)
+	}
+	return dpcreconciler.ControllerPortFromServer(string(server))
 }
 
 func (n *nim) initPublications() (err error) {

@@ -1425,6 +1425,203 @@ func TestMgmtProxyPortBlock(t *testing.T) {
 	t.Log("TestMgmtProxyPortBlock completed successfully")
 }
 
+// TestMgmtDSCPRules verifies that DSCP rules are emitted for IPv4 and IPv6 only
+// for management L3 ports and only when network.mgmt.dscp is non-zero.
+func TestMgmtDSCPRules(t *testing.T) {
+	g := initTest(t)
+
+	dpc := types.DevicePortConfig{
+		Version: types.DPCIsMgmt,
+		Key:     "zedagent",
+		Ports: []types.NetworkPortConfig{
+			{IfName: "eth0", IsMgmt: true, IsL3Port: true},
+			{IfName: "eth1", IsMgmt: false, IsL3Port: true},
+			{IfName: "eth2", IsMgmt: true, IsL3Port: false},
+			{IfName: "eth3", IsMgmt: true, IsL3Port: true, InvalidConfig: true},
+			{IfName: "", IsMgmt: true, IsL3Port: true},
+		},
+	}
+	gcp := types.DefaultConfigItemValueMap()
+
+	countDSCPRules := func(acls dg.Graph) (count int) {
+		iter := acls.Items(true)
+		for iter.Next() {
+			item, _ := iter.Item()
+			if rule, ok := item.(iptables.Rule); ok && rule.Target == "DSCP" {
+				count++
+			}
+		}
+		return count
+	}
+	genRules := func(hasMarkingRules bool) (v4, v6 dg.Graph) {
+		v4 = dg.New(dg.InitArgs{Name: "IPv4ACLs"})
+		v6 = dg.New(dg.InitArgs{Name: "IPv6ACLs"})
+		dpcReconciler.GetIntendedDSCPRules(*gcp, dpc, hasMarkingRules, v4, v6)
+		return v4, v6
+	}
+	findRule := func(acls dg.Graph, label string) *iptables.Rule {
+		iter := acls.Items(true)
+		for iter.Next() {
+			item, _ := iter.Item()
+			if rule, ok := item.(iptables.Rule); ok && rule.RuleLabel == label {
+				return &rule
+			}
+		}
+		return nil
+	}
+	const eth0Label = "Set DSCP for HTTPS egress on eth0"
+	const eth1Label = "Set DSCP for HTTPS egress on eth1"
+
+	v4, v6 := genRules(false)
+	g.Expect(findRule(v4, eth0Label)).To(BeNil(), "no rule expected when DSCP is 0")
+	g.Expect(findRule(v6, eth0Label)).To(BeNil(), "no rule expected when DSCP is 0")
+
+	gcp.SetGlobalValueInt(types.NetworkMgmtDSCP, 46)
+	v4, v6 = genRules(false)
+	for _, acls := range []dg.Graph{v4, v6} {
+		rule := findRule(acls, eth0Label)
+		g.Expect(rule).ToNot(BeNil())
+		g.Expect(rule.Table).To(Equal("mangle"))
+		g.Expect(rule.ChainName).To(Equal("OUTPUT" + iptables.DeviceChainSuffix))
+		g.Expect(rule.Target).To(Equal("DSCP"))
+		g.Expect(rule.TargetOpts).To(Equal([]string{"--set-dscp", "46"}))
+		g.Expect(rule.MatchOpts).To(Equal([]string{"-o", "eth0", "-p", "tcp", "--dport", "443"}))
+		g.Expect(rule.AppliedBefore).To(BeEmpty())
+		g.Expect(findRule(acls, eth1Label)).To(BeNil(), "non-mgmt port must not be marked")
+		g.Expect(countDSCPRules(acls)).To(Equal(1),
+			"non-L3, invalid and unnamed mgmt ports must not be marked")
+	}
+	g.Expect(findRule(v4, eth0Label).ForIPv6).To(BeFalse())
+	g.Expect(findRule(v6, eth0Label).ForIPv6).To(BeTrue())
+
+	v4, _ = genRules(true)
+	g.Expect(findRule(v4, eth0Label).AppliedBefore).To(Equal([]string{"Restore egress mark"}))
+
+	// Controller on a non-default port: marked together with 443.
+	dpcReconciler.ControllerPort = 3333
+	defer func() { dpcReconciler.ControllerPort = 0 }()
+	v4, _ = genRules(false)
+	g.Expect(findRule(v4, eth0Label).MatchOpts).To(Equal([]string{"-o", "eth0",
+		"-p", "tcp", "--match", "multiport", "--dports", "443,3333"}))
+
+	dpcReconciler.ControllerPort = 443
+	v4, _ = genRules(false)
+	g.Expect(findRule(v4, eth0Label).MatchOpts).To(Equal([]string{"-o", "eth0",
+		"-p", "tcp", "--dport", "443"}))
+
+	t.Log("TestMgmtDSCPRules completed successfully")
+}
+
+// TestMgmtDSCPReconcile verifies that a change of network.mgmt.dscp alone
+// triggers reconciliation that creates, updates and removes the DSCP rules.
+func TestMgmtDSCPReconcile(test *testing.T) {
+	t := initTest(test)
+	eth0Mac := "02:00:00:00:00:01"
+	networkMonitor.AddOrUpdateInterface(netmonitor.MockInterface{
+		Attrs: netmonitor.IfAttrs{
+			IfIndex:       1,
+			IfName:        "eth0",
+			IfType:        "device",
+			WithBroadcast: true,
+			AdminUp:       true,
+			LowerUp:       true,
+		},
+		HwAddr: macAddress(eth0Mac),
+	})
+	dpc := types.DevicePortConfig{
+		Version:      types.DPCIsMgmt,
+		Key:          "zedagent",
+		TimePriority: time.Now(),
+		Ports: []types.NetworkPortConfig{
+			{
+				IfName:       "eth0",
+				Phylabel:     "eth0",
+				Logicallabel: "mock-eth0",
+				IsMgmt:       true,
+				IsL3Port:     true,
+				DhcpConfig: types.DhcpConfig{
+					Dhcp: types.DhcpTypeClient,
+					Type: types.NetworkTypeIPv4,
+				},
+			},
+		},
+	}
+	aa := types.AssignableAdapters{
+		Initialized: true,
+		IoBundleList: []types.IoBundle{
+			{
+				Type:         types.IoNetEth,
+				Phylabel:     "eth0",
+				Logicallabel: "mock-eth0",
+				Usage:        evecommon.PhyIoMemberUsage_PhyIoUsageMgmtAndApps,
+				Ifname:       "eth0",
+				MacAddr:      eth0Mac,
+				IsPort:       true,
+			},
+		},
+	}
+	// A fresh GCP for every call: Args keeps the map, so mutating a shared one
+	// would also change the previous Args and hide the change.
+	reconcile := func(dscp uint32, flowlog bool) {
+		gcp := types.DefaultConfigItemValueMap()
+		gcp.SetGlobalValueInt(types.NetworkMgmtDSCP, dscp)
+		ctx := reconciler.MockRun(context.Background())
+		status := dpcReconciler.Reconcile(ctx, dpcrec.Args{
+			GCP: *gcp, DPC: dpc, AA: aa, FlowlogEnabled: flowlog})
+		t.Expect(status.Error).To(BeNil())
+		t.Expect(status.FailingItems).To(BeEmpty())
+	}
+	dscpRule := func(forIPv6 bool) dg.ItemRef {
+		return dg.Reference(iptables.Rule{
+			RuleLabel: "Set DSCP for HTTPS egress on eth0",
+			Table:     "mangle",
+			ChainName: "OUTPUT" + iptables.DeviceChainSuffix,
+			ForIPv6:   forIPv6,
+		})
+	}
+
+	reconcile(0, false)
+	t.Expect(itemIsCreated(dscpRule(false))).To(BeFalse())
+	t.Expect(itemIsCreated(dscpRule(true))).To(BeFalse())
+
+	reconcile(46, false)
+	t.Expect(itemIsCreated(dscpRule(false))).To(BeTrue())
+	t.Expect(itemIsCreated(dscpRule(true))).To(BeTrue())
+	t.Expect(itemDescription(dscpRule(false))).To(ContainSubstring("--set-dscp 46"))
+
+	// With egress marking rules the DSCP rule depends on "Restore egress mark".
+	reconcile(46, true)
+	t.Expect(itemIsCreated(dscpRule(false))).To(BeTrue())
+	t.Expect(itemIsCreatedWithLabel("Restore egress mark")).To(BeTrue())
+
+	reconcile(10, true)
+	t.Expect(itemDescription(dscpRule(false))).To(ContainSubstring("--set-dscp 10"))
+
+	reconcile(0, true)
+	t.Expect(itemIsCreated(dscpRule(false))).To(BeFalse())
+	t.Expect(itemIsCreated(dscpRule(true))).To(BeFalse())
+}
+
+func TestControllerPortFromServer(t *testing.T) {
+	g := NewGomegaWithT(t)
+	tests := map[string]uint16{
+		"zedcloud.example.com":   443,
+		"zedcloud.example.com\n": 443,
+		"mydomain.adam:3333":     3333,
+		"mydomain.adam:3333\n":   3333,
+		"192.168.1.10:8443":      8443,
+		"[2001:db8::1]:9443":     9443,
+		"2001:db8::1":            443,
+		"mydomain.adam:notaport": 443,
+		"mydomain.adam:0":        443,
+		"mydomain.adam:70000":    443,
+		"":                       443,
+	}
+	for server, expPort := range tests {
+		g.Expect(dpcrec.ControllerPortFromServer(server)).To(Equal(expPort), server)
+	}
+}
+
 func TestSingleEthInterfaceWithIPv6(test *testing.T) {
 	t := initTest(test)
 	eth0Mac := "02:00:00:00:00:01"

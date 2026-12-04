@@ -279,6 +279,13 @@ the points below cover only how NIM plumbs those signals into reconciliation:
   LOC counts as connectivity and the controller probe is then skipped.
 * **Flowlog state** — toggling on/off causes a partial ACLs reconciliation to
   enable or disable conntrack logging.
+* **Management DSCP** — a change of the `network.mgmt.dscp` config property
+  triggers a partial ACLs reconciliation. For every management L3 port, DpcReconciler
+  then adds (or removes, if the value is 0) an iptables `mangle` rule in
+  `OUTPUT-device` setting that DSCP on device-originated TCP traffic leaving
+  through the port to 443 or to the controller port. NIM parses the controller port
+  from `/config/server` once at startup (443 if not specified) and passes it to
+  DpcReconciler as `ControllerPort`.
 
 ## Metric publishing
 
