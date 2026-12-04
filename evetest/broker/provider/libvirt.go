@@ -1008,9 +1008,9 @@ func (p *LibvirtProvider) lookupDomainByName(name string) (*libvirt.Domain, erro
 }
 
 // ReconfigureDeviceDisks updates the disk list of a stopped domain by
-// undefining and redefining it with a new disk set. The domain UUID is
-// preserved so libvirt's swtpm state (keyed by UUID) survives the operation.
-// UEFI NVRAM is preserved by undefining without the NVRAM flag.
+// undefining and redefining it with a new disk set. The undefine keeps the
+// UEFI NVRAM and the swtpm state, and the redefinition keeps the domain UUID
+// that the swtpm state is stored under, so both survive the operation.
 // The domain must be in the stopped (shut-off) state before calling this.
 func (p *LibvirtProvider) ReconfigureDeviceDisks(
 	ctx context.Context, name string, newDisks []DiskImage) error {
@@ -1082,8 +1082,12 @@ func (p *LibvirtProvider) ReconfigureDeviceDisks(
 		return fmt.Errorf("failed to marshal updated domain XML for %q: %w", name, err)
 	}
 
-	// Keep NVRAM so OVMF_VARS.fd survives the undefine/redefine cycle.
-	if err := dom.UndefineFlags(libvirt.DOMAIN_UNDEFINE_KEEP_NVRAM); err != nil {
+	// Keep NVRAM so OVMF_VARS.fd survives the undefine/redefine cycle, and
+	// the swtpm state so the redefined domain has the TPM the installer
+	// provisioned: without KEEP_TPM libvirt deletes the state of a TPM that
+	// has no persistent_state.
+	if err := dom.UndefineFlags(libvirt.DOMAIN_UNDEFINE_KEEP_NVRAM |
+		libvirt.DOMAIN_UNDEFINE_KEEP_TPM); err != nil {
 		return fmt.Errorf("failed to undefine domain %q: %w", name, err)
 	}
 
