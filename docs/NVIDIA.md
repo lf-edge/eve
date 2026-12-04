@@ -68,20 +68,14 @@ The installation process will start and it will install EVE on the NVMe.
 
 If the installation succeed, the device will be powered off. Remove the USB Stick and power on the device again.
 
-## Partial supported devices
+## Unsupported devices
 
-### How to use on a Jetson Nano 4GB ARM board
+### Jetson Nano
 
-In Jetson Nano, from January 22, 2021, it became possible to save the u-boot to an internal qspi chip. Following the instructions from the first point and specifying the kernel and u-boot versions in the same way as in EVE, we can run it on the Jetson nano with 4GB of RAM.
-
-1. Follow steps in [instruction](https://github.com/lf-edge/eve/blob/master/boards/nvidia/jetson/README.md) for flash jetson boot flow partitions to qspi.
-1. Make sure you have a clean build directory (since this is a non-standard build) `rm -rf dist/arm64`
-1. Build a live image `make ZARCH=arm64 HV=kvm live-raw` (Only KVM is supported)
-1. Flash the `dist/arm64/current/live.raw` live EVE image onto your SD card by [following these instructions](../README.md#3-flash-the-image-to-the-device)
-
-> **:warning: WARNING !**
->
-> NVIDIA's kernel for Jetson Nano is based on an old Linux kernel version 4.x, not ported to EVE. Thus, the support for this device is limited.
+The Jetson Nano is EOL (End of Life) and it's no longer supported by EVE.
+NVIDIA's kernel for the Jetson Nano is based on an old Linux kernel version 4.x,
+which was never ported to EVE, so the support was always limited. The board
+assets that used to be provided under the `boards/` directory were removed.
 
 ## References
 
