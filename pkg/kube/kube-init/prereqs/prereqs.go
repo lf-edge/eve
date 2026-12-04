@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -83,6 +84,10 @@ var (
 	defaultPollInterval = 5 * time.Second
 	filePollInterval    = 1 * time.Second
 	containerdTimeout   = 30 * time.Second
+	// containerdDialTimeout bounds one connection attempt on the
+	// user-containerd socket.
+	containerdDialTimeout = 2 * time.Second
+	containerdSocket      = state.ContainerdSocket
 	// zvolWait bounds the wait for a zvol's device node to appear.
 	zvolWait = 10 * time.Minute
 	// witnessZvolMarker is pillar's record that the install reserved a
@@ -293,6 +298,47 @@ func isProcessRunning(cmdSubstr string) bool {
 		}
 	}
 	return false
+}
+
+// containerdUserRunning reports whether the user containerd that
+// StartContainerd launches is running. It is matched on argv[0] alone:
+// the k3s binary behind containerdBinDir/containerd rewrites its process
+// title, which leaves only the binary path, padded with blanks, in
+// /proc/<pid>/cmdline, so the "-c <config>" it was started with cannot be
+// matched. The path also keeps EVE's own containerd and the shims out.
+func containerdUserRunning() bool {
+	bin := filepath.Join(containerdBinDir, "containerd")
+	entries, err := os.ReadDir(procRoot)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() || len(name) == 0 || name[0] < '0' || name[0] > '9' {
+			continue
+		}
+		cmdline, err := os.ReadFile(filepath.Join(procRoot, name, "cmdline"))
+		if err != nil {
+			continue
+		}
+		argv0, _, _ := strings.Cut(string(cmdline), "\x00")
+		if strings.TrimRight(argv0, " ") == bin {
+			return true
+		}
+	}
+	return false
+}
+
+// containerdAnswers reports whether something accepts connections on the
+// user-containerd socket. A containerd that was killed leaves its socket
+// file behind, so the file existing proves nothing.
+func containerdAnswers() bool {
+	conn, err := net.DialTimeout("unix", containerdSocket, containerdDialTimeout)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }
 
 // hasDefaultRoute reports whether procNetRoute lists a default route
@@ -1033,11 +1079,35 @@ func readClusterAddrForProxy() (string, int) {
 	return cs.ClusterIP, cs.PrefixLen
 }
 
+// containerdStartMu serialises StartContainerd, which the FSM calls at
+// boot and the containerd watchdog calls on recovery.
+var containerdStartMu sync.Mutex
+
+// EnsureContainerd restarts the user containerd when it no longer
+// answers on its socket and its process is gone. A process that is
+// still running but not answering is left alone: it may still be
+// starting, and a second containerd beside it would fight it for the
+// socket.
+func EnsureContainerd(ctx context.Context) error {
+	if containerdAnswers() {
+		return nil
+	}
+	if containerdUserRunning() {
+		log.Printf("WARNING: user containerd is running but not answering on %s",
+			containerdSocket)
+		return nil
+	}
+	log.Printf("WARNING: user containerd is not running — restarting it")
+	return StartContainerd(ctx)
+}
+
 // StartContainerd brings up the user-side containerd that k3s'
 // kubelet talks to. Sets up runc/shim symlinks, starts containerd
-// as a detached process if not already running, and waits for the
-// socket to appear.
+// as a detached process if not already running, and waits until it
+// answers on its socket.
 func StartContainerd(ctx context.Context) error {
+	containerdStartMu.Lock()
+	defer containerdStartMu.Unlock()
 	log.Printf("setting up containerd")
 	if err := symlinkIfNeeded(filepath.Join(containerdBinDir, "runc"),
 		runcSymlink); err != nil {
@@ -1047,8 +1117,7 @@ func StartContainerd(ctx context.Context) error {
 		shimSymlink); err != nil {
 		return err
 	}
-	if isProcessRunning("containerd -c "+containerdConfigPath) ||
-		isProcessRunning("containerd --config "+containerdConfigPath) {
+	if containerdUserRunning() {
 		log.Printf("user containerd already running")
 		return waitForContainerdSock(ctx)
 	}
@@ -1094,31 +1163,36 @@ func StartContainerd(ctx context.Context) error {
 		log.Printf("WARNING: write mgmtproxy sentinel: %v", err)
 	}
 	// Reap the immediate child so the kernel doesn't accumulate
-	// zombies if containerd later exits. The detached process keeps
-	// its own fd on the log file.
-	go func() {
-		_ = cmd.Wait()
+	// zombies if containerd later exits, and record how it ended:
+	// containerd itself logs nothing when it is killed. The detached
+	// process keeps its own fd on the log file.
+	go func(pid int) {
+		if err := cmd.Wait(); err != nil {
+			log.Printf("WARNING: user containerd (PID %d) exited: %v", pid, err)
+		} else {
+			log.Printf("WARNING: user containerd (PID %d) exited with status 0", pid)
+		}
 		// A failed close here means we just leaked an fd on
-		// containerd's old log. Operationally non-fatal — the
-		// caller treats containerd exit as a restart trigger —
-		// but worth surfacing because repeated leaks would
-		// eventually exhaust the daemon's fd table.
+		// containerd's old log. Operationally non-fatal, but worth
+		// surfacing because repeated leaks would eventually
+		// exhaust the daemon's fd table.
 		if err := logFile.Close(); err != nil {
 			log.Printf("WARNING: close containerd log: %v", err)
 		}
-	}()
+	}(cmd.Process.Pid)
 	return waitForContainerdSock(ctx)
 }
 
-// waitForContainerdSock waits up to containerdTimeout for the
-// user-containerd socket to appear under state.ContainerdSocket.
+// waitForContainerdSock waits up to containerdTimeout for the user
+// containerd to answer on its socket. The file alone is not enough: a
+// killed containerd leaves it behind.
 func waitForContainerdSock(ctx context.Context) error {
 	deadline := time.After(containerdTimeout)
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if _, err := os.Stat(state.ContainerdSocket); err == nil {
-			log.Printf("containerd socket ready: %s", state.ContainerdSocket)
+		if containerdAnswers() {
+			log.Printf("containerd socket ready: %s", containerdSocket)
 			return nil
 		}
 		select {
@@ -1126,7 +1200,7 @@ func waitForContainerdSock(ctx context.Context) error {
 			return fmt.Errorf("waiting for containerd socket: %w", ctx.Err())
 		case <-deadline:
 			return fmt.Errorf("timed out after %s waiting for containerd socket %s",
-				containerdTimeout, state.ContainerdSocket)
+				containerdTimeout, containerdSocket)
 		case <-ticker.C:
 		}
 	}

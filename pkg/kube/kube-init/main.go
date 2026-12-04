@@ -573,6 +573,11 @@ type daemon struct {
 	// d.enterState; tests replace it with a no-op to isolate the
 	// transition graph from real work.
 	enterStateFn func(context.Context)
+
+	// startContainerdWatchdog starts the user-containerd watchdog.
+	// Defaults to monitor.StartContainerdWatchdog; tests replace it so
+	// the FSM tests never restart a real containerd.
+	startContainerdWatchdog func(context.Context)
 }
 
 // ===========================================================================
@@ -779,6 +784,7 @@ func main() {
 	// case. Default to first-boot until then.
 
 	d.enterStateFn = d.enterState
+	d.startContainerdWatchdog = monitor.StartContainerdWatchdog
 	d.run(ctx)
 }
 
@@ -1035,6 +1041,7 @@ func (d *daemon) handleInstalling(ctx context.Context, ev Event) {
 func (d *daemon) handleStartingCtrd(ctx context.Context, ev Event) {
 	switch ev.Type {
 	case EvContainerdReady:
+		d.startContainerdWatchdog(d.rootCtx)
 		d.transition(ctx, StateConfiguring, "containerd-ready")
 	case EvError:
 		d.lastError = ev.Err
@@ -3085,7 +3092,6 @@ func (d *daemon) runHealthWorker(ctx context.Context, mon *monitor.Monitor, sup 
 
 	if mon != nil {
 		mon.RunHealthChecks(ctx)
-		mon.CheckContainerd()
 	}
 	if ctx.Err() != nil {
 		return
