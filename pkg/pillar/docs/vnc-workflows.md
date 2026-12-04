@@ -15,7 +15,7 @@ Two independent callers can trigger this proxy:
 | Trigger | `AppInstanceConfig.RemoteConsole=true` | TCP command `appUUID:4822` |
 | Client | Guacamole (controller UI) | edgeview TCP relay to client |
 | Coordination file | `vmiVNC.run` (no `CallerPID`) | `vmiVNC.run` (with `CallerPID`) |
-| Cleanup owner | zedkube (RemoteConsole=false) | edgeview (`cleanupEveKVNC`) |
+| Cleanup owner | zedkube (RemoteConsole=false or app deleted) | edgeview (`cleanupEveKVNC`) |
 | Crash recovery | port probe at next start | `monitor_caller_pid` in vnc-proxy.sh |
 
 Both flows write the same file and rely on the same `vnc-proxy.sh` functions in
@@ -149,7 +149,7 @@ Controller                zedagent         zedkube            vmiVNC.run      vn
     │                        │                │                    │                │               │  connect     │
 ```
 
-### Stop (RemoteConsole disabled)
+### Stop (RemoteConsole disabled or app deleted)
 
 ```text
 Controller           zedagent          zedkube          vmiVNC.run     vnc-proxy.sh     virtctl
@@ -160,7 +160,7 @@ Controller           zedagent          zedkube          vmiVNC.run     vnc-proxy
     │                   │  pub config     │                  │               │              │
     │                   │────────────────►│                  │               │              │
     │                   │                 │ go runAppVNC()   │               │              │
-    │                   │                 │ os.Remove()      │               │              │
+    │                   │                 │ releaseAppVNC()  │               │              │
     │                   │                 │─────────────────►│               │              │
     │                   │                 │                  │ inotify DELETE│              │
     │                   │                 │                  │───────────────►              │
@@ -169,6 +169,12 @@ Controller           zedagent          zedkube          vmiVNC.run     vnc-proxy
     │                   │                 │                  │               │ VNC_RUNNING= │
     │                   │                 │                  │               │  false       │
 ```
+
+`releaseAppVNC()` removes the file only if it holds this app's remote console
+(no `CallerPID`, same `AppUUID`); another app's console or an edgeview session
+stays. It does not need the VMI, which may already be gone. zedkube also
+calls it when the app is deleted: the proxy keeps running while the file
+exists, so a deleted app's console would block every other app's.
 
 ---
 
