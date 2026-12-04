@@ -2,6 +2,48 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-04 -- 0.0.0-16.0-stable-e2e8fca2 (run #99)](https://github.com/lf-edge/eve/actions/runs/47255836038)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/99/)
+
+### TestAppRoutingSuite: failure analysis
+
+#### TestLocalNIWithMultiplePorts
+
+##### Failure
+
+```
+
+Told to stop trying after 0.534s.
+Stop waiting for: NI ONLINE with both static routes via ethernet0 and all connected routes present
+Network instance is in error state
+networkID:"697ab080-4a97-4253-bab2-3d130665e52e"  networkVersion:"1"  instType:2  displayname:"multi-port-ni"  activated:true  CurrentUplinkIntf:"eth0"  ports:"eth0"  ports:"eth1"  ports:"eth2"  ports:"eth3"  bridgeNum:1  bridgeName:"bn1"  bridgeIPAddr:"10.50.0.1"  ipAssignments:{macAddress:"00:16:3e:06:00:01"  ipAddress:"10.50.0.1"}  networkErr:{description:"IP Route: {dst=0.0.0.0/0, gw=<nil>, port=internet, probe={enabledGwPing=true, gwPingMaxCost=5, userProbe=<none>}, preferLowerCost=true, preferStrongerWwanSignal=false} is not matching any port\nIP Route: {dst=10.88.88.0/24, gw=<nil>, port=httpserver, probe={enabledGwPing=true, gwPingMaxCost=0, userProbe=tcp://10.88.88.70:80}, preferLowerCost=true, preferStrongerWwanSignal=false} is not matching any port"  timestamp:{seconds:1796353769  nanos:149531785}  severity:SEVERITY_ERROR}  state:ZNETINST_STATE_ERROR  mtu:1500  ip_routes:{destination_network:"0.0.0.0/0"  gateway:"192.168.30.1"  port:"eth2"}  ip_routes:{destination_network:"0.0.0.0/0"  gateway:"172.22.10.1"  port:"eth0"}  ip_routes:{destination_network:"172.22.10.0/24"  port:"eth0"}  ip_routes:{destination_network:"192.168.30.0/24"  port:"eth2"}
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence confirms this is the same self-resolving transient route-convergence race documented repeatedly in the ledger. `gotest.json` shows the test gave up at `03:09:29` (pause-on-failure triggered) after waiting only **0.534s** for NI `697ab080-...` (multi-port-ni) to reach ONLINE, but the harness's own log shows the NI transitioned `ERROR -> ONLINE` just **~11 seconds later** at `03:09:40`. Live inspection of the device right now shows routing table 801 is fully converged — default route via eth3, `10.88.88.0/24` via eth3, plus the eth0/eth2/eth1 connected routes all present — exactly the "resolved moments after timeout" pattern seen before.
+
+This is a **known, recurring issue**: `TestLocalNIWithMultiplePorts` hitting this exact same NI-error-then-self-resolve race was first logged **2026-11-21**, recurred **2026-11-25** and **2026-11-26** (where it gave up after 2.279s and resolved ~8s later), and now recurs again on **2026-12-04** with an even shorter 0.534s grace window before giving up. Root cause remains that this test lacks tolerance for a brief transient `ERROR` state during NI reconciliation on multi-uplink devices (unlike its sibling `TestLocalNI`), not a product/networking bug — the device's actual routing converges correctly within seconds.
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestLocalNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000891319s (excluding download) waiting for app "4900cde0-d802-4a8d-9214-a9bf054f6d83" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+A fresh connection to the registry succeeds instantly (200, 6ms), while two existing TCP connections to `192.168.170.2:5000` are stuck `ESTABLISHED` with unacknowledged send-queue data (`tx_queue=0x166`) and an active retransmit timer that has already fired 10 times — the exact black-hole fingerprint.
+
+**Root cause:** This is the identical known/recurring issue logged in the ledger for the night before (2026-12-03, run #94, same test `TestLocalNetInstanceACLsWithFlowLog`, same symptom), and before that on 2026-11-23, 2026-11-26, 2026-11-29, and 2026-11-30 under related suites. A specific TCP connection from the device to the test container registry at `192.168.170.2:5000` silently stalls (data sits unacked in the kernel send queue while the connection stays `ESTABLISHED` and keeps retransmitting) even though the registry itself remains reachable for new connections. Pillar's OCI image-resolve path (`manifestsDescImg`/`remote.Get()`) has no end-to-end timeout, so when its particular connection hits this black hole, the app's image resolve never completes or fails — it just hangs forever, stranding the app in `RESOLVING_TAG` until the test's 5-minute wait expires. This is a pre-existing, previously-documented infrastructure/network issue (likely in the SDN's connection tracking/NAT path), not a new product or test-logic bug, and shares the same root cause as last night's failure of this exact test.
+
 ## [2026-12-03 -- 0.0.0-16.0-stable-e2e8fca2 (run #94)](https://github.com/lf-edge/eve/actions/runs/47024186009)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/94/)
