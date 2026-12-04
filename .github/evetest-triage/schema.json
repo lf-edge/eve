@@ -1,0 +1,95 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["issues"],
+  "properties": {
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "category", "category_reason", "summary", "records", "components", "tracking_issues", "fix_prs", "owners"],
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "Short name of the bug, at most ~70 characters, e.g. 'downloader panics with send on closed channel'."
+          },
+          "category": {
+            "type": "string",
+            "enum": ["eve", "test", "infra", "harness", "unknown"],
+            "description": "eve: defect in EVE itself. test: the test's own expectation, logic or timeout is wrong while EVE behaves as intended. infra: runner/broker/host/network/registry/GitHub problem. harness: defect in the evetest framework, SDN, Adam or another fixture. unknown: the analyses do not support any of these."
+          },
+          "category_reason": {
+            "type": "string",
+            "description": "One sentence citing the evidence for the category."
+          },
+          "summary": {
+            "type": "string",
+            "maxLength": 250,
+            "description": "One sentence of at most ~200 characters: the symptom and the likely mechanism, naming the EVE component (for a test issue: the wrong assumption and what EVE correctly does). No dates, counts or links."
+          },
+          "records": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Ids (e.g. r97-2) of every ledger record that is an occurrence of this issue, from any date."
+          },
+          "components": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Repository paths (file or file:line) implicated by the analyses, most specific first."
+          },
+          "introduced_by": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["commit", "reason"],
+            "properties": {
+              "commit": {"type": "string", "description": "Full or abbreviated SHA of a commit in this repository."},
+              "reason": {"type": "string"}
+            },
+            "description": "Only when there is concrete evidence (see the instructions); otherwise omit."
+          },
+          "tracking_issues": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["number", "reason"],
+              "properties": {
+                "number": {"type": "integer"},
+                "reason": {"type": "string"}
+              }
+            },
+            "description": "Open GitHub issues that already report this bug. Often empty."
+          },
+          "fix_prs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["number", "confidence", "reason"],
+              "properties": {
+                "number": {"type": "integer"},
+                "confidence": {"type": "string", "enum": ["high", "medium"]},
+                "reason": {"type": "string"}
+              }
+            },
+            "description": "Open pull requests that very likely fix this issue. Usually empty."
+          },
+          "owners": {
+            "type": "array",
+            "maxItems": 2,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["github", "reason"],
+              "properties": {
+                "github": {"type": "string", "description": "GitHub login from the team list."},
+                "reason": {"type": "string", "description": "Which file/commit made you pick them."}
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

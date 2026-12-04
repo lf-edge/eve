@@ -14,7 +14,7 @@ and they currently include:
 * [Publish](https://github.com/lf-edge/eve/actions?query=workflow%3APublish) publishes various EVE build artifacts into an OCI Registry
 * [Pulls](https://github.com/lf-edge/eve/actions?query=workflow%3APRs) manages pull requests
 * [Apache Yetus](https://github.com/lf-edge/eve/actions?query=workflow%3A%22Apache+Yetus%22) runs static, lint-like [Apache Yetus](http://yetus.apache.org/) checks on EVE
-* [evetest PR and nightly](#evetest) run the [evetest](../evetest/README.md) integration tests on self-hosted runners
+* [evetest PR and nightly](#evetest) run the [evetest](../evetest/README.md) integration tests on self-hosted runners, and the [weekly triage](#weekly-triage) reports the EVE bugs they keep finding
 * [Claude Code](https://github.com/lf-edge/eve/actions?query=workflow%3A%22Claude+Code%22) and [Claude Security Review](https://github.com/lf-edge/eve/actions?query=workflow%3A%22Claude+Security+Review%22) review pull requests with Claude
 * [PR Event](https://github.com/lf-edge/eve/actions?query=workflow%3A%22PR+Event%22) triggers the pull request automation that needs secrets or write access
 
@@ -212,6 +212,54 @@ For a branch `<branch>` (e.g. `master`) the results are published at:
   ([master](https://lf-edge.github.io/eve/test/master/coverage))
 * Nightly ledger: `https://github.com/lf-edge/eve/blob/gh-pages/test/<branch>/NIGHTLY-LEDGER.md`
   ([master](https://github.com/lf-edge/eve/blob/gh-pages/test/master/NIGHTLY-LEDGER.md))
+
+### Weekly triage
+
+[evetest-triage.yml](../.github/workflows/evetest-triage.yml) runs every Monday, and on demand, and posts
+to Slack the EVE bugs and the mistakes in the tests themselves that keep failing the nightly runs, so
+that someone picks each of them up. Its scripts and Claude's instructions are in
+[.github/evetest-triage](../.github/evetest-triage). It:
+
+1. splits the nightly ledger of the branch into one record per failing test occurrence, with the failure
+   message and the live investigation recorded for it, and links each record to its test case in that
+   run's Allure report, or to the suite job's run summary when the report lacks it,
+2. lets Claude group the failures of the past week into issues, one per root cause, attach the older
+   occurrences of each, and classify each issue as an EVE bug, a test problem (the test expects
+   something EVE is not supposed to do, checks it wrongly, or has too short a timeout), an
+   infrastructure or evetest harness problem, or unclear,
+3. for each recurring EVE bug and test problem, lets Claude look for an open GitHub issue that already
+   reports it and an open PR that likely fixes it, and pick up to two owners from the team with
+   `git blame`/`git log`,
+4. computes occurrence counts, first-seen dates and links from the records themselves rather than from
+   Claude's answer, and keeps an EVE bug or test problem only if it failed in the past 7 days and in at
+   least 2 nightly runs within 30 days, so a one-off failure is ignored until it happens again,
+5. posts those, grouped into EVE bugs and test problems, to Slack as a single message titled with the
+   branch, and lists every issue, filtered ones included with the reason, in the workflow summary.
+
+Claude reads text anyone can write, such as issue and PR bodies, so it is locked down against prompt
+injection: it only gets read-only tools and a read-only GitHub token, its file tools only read the
+checkout and the triage data, its shell commands run in Claude Code's sandbox with network access to
+GitHub only, without the Anthropic API key in their environment and without access to the job's
+private files ([settings.json](../.github/evetest-triage/settings.json)), anything in its answer that looks like a
+secret is redacted before the answer is published, and it never sees the Slack webhook or the team's
+Slack member IDs. The workflow needs these repository secrets:
+
+* `ANTHROPIC_API_KEY`, shared with the PR and nightly workflows,
+* `EVETEST_TRIAGE_SLACK_WEBHOOK`: the incoming webhook of a Slack app, which also selects the channel.
+  Without it the workflow only writes the workflow summary,
+
+and the repository variable `EVETEST_TRIAGE_TEAM`: everyone who may be tagged, as
+`{"members": [{"github": "<github-login>", "slack": "<slack-member-id>"}]}` (the member ID is under
+"Copy member ID" in the person's Slack profile). Without it nobody is tagged. The workflow summary names
+people by GitHub login; only the Slack messages use the member IDs.
+
+When run by hand, `dry-run` writes the message to the workflow summary without posting it, and the other
+inputs select the branch, the time windows, the recurrence threshold, the model and a spend cap. If
+Claude stops before answering, for example at the spend cap, the workflow posts a short "incomplete"
+message with the reason instead of the report, and the run fails.
+
+The workflow first runs the unit tests of the triage script, which can also be run locally with
+`python3 -m unittest discover -s .github/evetest-triage`.
 
 ## Claude reviews
 

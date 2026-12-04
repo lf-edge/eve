@@ -1,0 +1,265 @@
+# Copyright (c) 2026, Zededa, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Weekly triage of the evetest nightly failures recorded in
+# gh-pages:test/<branch>/NIGHTLY-LEDGER.md (see evetest-nightly.yml): groups
+# the past week's failures into issues, drops infrastructure and evetest
+# harness problems and one-off failures, and posts the recurring EVE bugs and
+# test problems (wrong expectations or timeouts in the tests) to Slack with a
+# likely fix PR and up to two owners each. See "Weekly triage" in
+# docs/CI-CD.md.
+---
+name: evetest-triage
+on:  # yamllint disable-line rule:truthy
+  schedule:
+    - cron: '0 11 * * 1'  # 11:00 UTC, after the nightly runs finish
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch whose nightly ledger to triage"
+        type: string
+        default: master
+      lookback-days:
+        description: "Report issues that failed within this many days"
+        type: number
+        default: 7
+      history-days:
+        description: "Window for counting recurrences"
+        type: number
+        default: 30
+      min-occurrences:
+        description: "Report an issue only when it failed in at least this many nightly runs within history-days"
+        type: number
+        default: 2
+      model:
+        description: "Claude model"
+        type: string
+        default: claude-opus-5-5
+      max-budget-usd:
+        description: "Cap on Claude's API spend for this run"
+        type: number
+        default: 20
+      dry-run:
+        description: "Only write the job summary, do not post to Slack"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.branch || 'master' }}
+
+jobs:
+  triage:
+    if: github.repository == 'lf-edge/eve' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        # Unlike the implicit default, an explicit bash shell adds pipefail.
+        shell: bash
+    env:
+      BRANCH: ${{ inputs.branch || 'master' }}
+      LOOKBACK_DAYS: ${{ inputs.lookback-days || 7 }}
+      HISTORY_DAYS: ${{ inputs.history-days || 30 }}
+      MIN_OCCURRENCES: ${{ inputs.min-occurrences || 2 }}
+      MODEL: ${{ inputs.model || 'claude-opus-5-5' }}
+      MAX_BUDGET_USD: ${{ inputs.max-budget-usd || 20 }}
+      CLAUDE_CODE_VERSION: 2.1.337
+    steps:
+      # The scripts come from the workflow's own commit; the code to blame
+      # comes from the triaged branch, which may be a stable branch.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          sparse-checkout: .github/evetest-triage
+          path: tools
+          persist-credentials: false
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          ref: ${{ env.BRANCH }}
+          fetch-depth: 0
+          path: src
+          persist-credentials: false
+
+      - name: Test the triage script
+        run: python3 -B -m unittest discover -s "$GITHUB_WORKSPACE/tools/.github/evetest-triage"
+
+      # $DATA is what Claude reads and what gets uploaded. Everything else the
+      # job writes (the team with its Slack member IDs from the
+      # EVETEST_TRIAGE_TEAM repository variable, Claude's raw output, the Slack
+      # payload) goes to $PRIVATE, which Claude's commands cannot read.
+      - name: Collect the ledger, open PRs and team
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TEAM_JSON: ${{ vars.EVETEST_TRIAGE_TEAM }}
+        run: |
+          DATA="$RUNNER_TEMP/triage"
+          PRIVATE="$RUNNER_TEMP/private"
+          TRIAGE_DIR="$GITHUB_WORKSPACE/tools/.github/evetest-triage"
+          mkdir -p "$DATA" "$PRIVATE"
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          PAGES_URL="https://${GITHUB_REPOSITORY_OWNER}.github.io/${REPO_NAME}/test/${BRANCH}/"
+          LEDGER_URL="https://github.com/${GITHUB_REPOSITORY}/blob/gh-pages/test/${BRANCH}/NIGHTLY-LEDGER.md"
+          TODAY=$(date -u +%Y-%m-%d)
+          WINDOW_START=$(date -u -d "$TODAY - $LOOKBACK_DAYS days" +%Y-%m-%d)
+          HISTORY_START=$(date -u -d "$TODAY - $HISTORY_DAYS days" +%Y-%m-%d)
+          {
+            echo "DATA=$DATA"
+            echo "PRIVATE=$PRIVATE"
+            echo "TRIAGE_DIR=$TRIAGE_DIR"
+            echo "PAGES_URL=$PAGES_URL"
+            echo "LEDGER_URL=$LEDGER_URL"
+            echo "TODAY=$TODAY"
+            echo "WINDOW_START=$WINDOW_START"
+            echo "HISTORY_START=$HISTORY_START"
+          } >> "$GITHUB_ENV"
+
+          curl -fsSL -o "$DATA/ledger.md" \
+            "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/gh-pages/test/${BRANCH}/NIGHTLY-LEDGER.md"
+          python3 "$TRIAGE_DIR/triage.py" parse --ledger "$DATA/ledger.md" \
+            --records "$DATA/records.jsonl" --index "$DATA/index.tsv" \
+            --today "$TODAY" --history-days "$HISTORY_DAYS"
+
+          gh pr list -R "$GITHUB_REPOSITORY" --state open --limit 500 \
+            --json number,title,author,isDraft,updatedAt,body,files \
+            | jq '[.[] | {number, title, author: .author.login, isDraft, updatedAt,
+                          body: ((.body // "")[0:1500]), files: [.files[].path]}]' \
+            > "$DATA/open-prs.json"
+          gh issue list -R "$GITHUB_REPOSITORY" --state open --limit 1000 \
+            --json number,title,author,labels,updatedAt,body \
+            | jq '[.[] | {number, title, author: .author.login, labels: [.labels[].name], updatedAt,
+                          body: ((.body // "")[0:2000])}]' \
+            > "$DATA/open-issues.json"
+
+          TEAM="$PRIVATE/team.json"
+          echo "TEAM=$TEAM" >> "$GITHUB_ENV"
+          if [ -z "$TEAM_JSON" ]; then
+            echo "::warning::EVETEST_TRIAGE_TEAM is not set; nobody will be tagged"
+            TEAM_JSON='{"members": []}'
+          fi
+          printf '%s' "$TEAM_JSON" > "$TEAM"
+          if ! jq -e '.members | arrays | all(.github | type == "string")' "$TEAM" >/dev/null 2>&1; then
+            echo "::error::EVETEST_TRIAGE_TEAM is not of the form {\"members\": [{\"github\": ..., \"slack\": ...}]}"
+            exit 1
+          fi
+          jq '{members: [.members[] | {github}]}' "$TEAM" > "$DATA/team.json"
+
+          sed -e "s|@@REPO@@|${GITHUB_REPOSITORY}|g" -e "s|@@BRANCH@@|${BRANCH}|g" \
+              -e "s|@@DATA@@|${DATA}|g" -e "s|@@WINDOW_START@@|${WINDOW_START}|g" \
+              -e "s|@@HISTORY_START@@|${HISTORY_START}|g" -e "s|@@MIN_OCC@@|${MIN_OCCURRENCES}|g" \
+            "$TRIAGE_DIR/prompt.md" > "$DATA/prompt.md"
+
+          IN_WINDOW=$(awk -F'\t' -v s="$WINDOW_START" '$2 > s' "$DATA/index.tsv" | wc -l)
+          echo "IN_WINDOW=$IN_WINDOW" >> "$GITHUB_ENV"
+          echo "$IN_WINDOW failure record(s) since $WINDOW_START."
+
+      # bubblewrap and socat back Claude Code's command sandbox.
+      - name: Install Claude Code
+        if: env.IN_WINDOW != '0'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bubblewrap socat
+          npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+
+      # Claude reads text anyone can write (issue and PR bodies, test output),
+      # so a prompt injection must not be able to leak the secrets or change
+      # anything. Its Bash tool only runs allowlisted commands that cannot run
+      # other programs, inside a sandbox that can reach only GitHub, without
+      # ANTHROPIC_API_KEY in their environment (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).
+      # Its file tools and commands only read the checkout and $DATA (not
+      # /proc, $HOME or the rest of $RUNNER_TEMP), and the sandbox also denies
+      # $PRIVATE outright. Its raw output stays in $PRIVATE; the render step
+      # scrubs anything that looks like a secret before publishing it. The
+      # GitHub token is read-only and the Slack webhook is only exposed to the
+      # posting step below.
+      - name: Group the failures into issues with Claude
+        working-directory: src
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: 1
+        run: |
+          if [ "$IN_WINDOW" = "0" ]; then
+            echo '{"issues": []}' > "$PRIVATE/claude-triage.json"
+            exit 0
+          fi
+          ALLOWED=(
+            Read Grep Glob
+            "Bash(git log:*)" "Bash(git blame:*)" "Bash(git show:*)"
+            "Bash(git rev-parse:*)" "Bash(git merge-base:*)"
+            "Bash(gh pr view:*)" "Bash(gh pr diff:*)" "Bash(gh pr list:*)" "Bash(gh search prs:*)"
+            "Bash(gh issue view:*)" "Bash(gh issue list:*)" "Bash(gh search issues:*)"
+            "Bash(gh api repos/${GITHUB_REPOSITORY}/commits/*)"
+            "Bash(jq:*)" "Bash(grep:*)" "Bash(head:*)" "Bash(tail:*)" "Bash(wc:*)" "Bash(cut:*)"
+          )
+          jq --arg private "$PRIVATE" '.sandbox.filesystem.denyRead = [$private]' \
+            "$TRIAGE_DIR/settings.json" > "$PRIVATE/claude-settings.json"
+          status=0
+          claude -p "$(cat "$DATA/prompt.md")" \
+            --model "$MODEL" \
+            --output-format json \
+            --json-schema "$(cat "$TRIAGE_DIR/schema.json")" \
+            --max-budget-usd "$MAX_BUDGET_USD" \
+            --settings "$PRIVATE/claude-settings.json" \
+            --add-dir "$DATA" \
+            --allowedTools "$(IFS=,; echo "${ALLOWED[*]}")" \
+            --disallowedTools "Write,Edit,NotebookEdit,WebFetch,WebSearch,Agent" \
+            > "$PRIVATE/claude.json" || status=$?
+          jq -r '"Claude: \(.subtype), \(.num_turns) turns, $\(.total_cost_usd), \(.duration_ms / 1000 | floor)s"' \
+            "$PRIVATE/claude.json" | tee -a "$GITHUB_STEP_SUMMARY" || true
+          if jq -e '.structured_output | objects' "$PRIVATE/claude.json" \
+              > "$PRIVATE/claude-triage.json" 2>/dev/null && [ -s "$PRIVATE/claude-triage.json" ]; then
+            exit 0
+          fi
+          # Claude stopped early, e.g. at the spend cap or the turn limit: the
+          # report says so instead of going missing, and the last step fails.
+          reason=$(jq -r '.subtype // empty' "$PRIVATE/claude.json" 2>/dev/null | tr -cd 'a-z_' || true)
+          [ "$reason" = success ] && reason="no structured output"
+          reason=${reason:-claude exited with status $status}
+          echo "TRIAGE_INCOMPLETE=$reason" >> "$GITHUB_ENV"
+          echo '{"issues": []}' > "$PRIVATE/claude-triage.json"
+
+      - name: Render the report
+        run: |
+          python3 "$TRIAGE_DIR/triage.py" render \
+            --records "$DATA/records.jsonl" --triage "$PRIVATE/claude-triage.json" \
+            --triage-out "$DATA/triage.json" \
+            --team "$TEAM" --repo "$GITHUB_REPOSITORY" --branch "$BRANCH" \
+            --today "$TODAY" --lookback-days "$LOOKBACK_DAYS" --history-days "$HISTORY_DAYS" \
+            --min-occurrences "$MIN_OCCURRENCES" \
+            --pages-url "$PAGES_URL" --ledger-url "$LEDGER_URL" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --incomplete "${TRIAGE_INCOMPLETE:-}" \
+            --slack-out "$PRIVATE/slack.json" --markdown-out "$DATA/summary.md"
+          cat "$DATA/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post to Slack
+        if: ${{ !inputs.dry-run }}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.EVETEST_TRIAGE_SLACK_WEBHOOK }}
+        run: |
+          if [ -z "$SLACK_WEBHOOK_URL" ]; then
+            echo "::warning::EVETEST_TRIAGE_SLACK_WEBHOOK is not set; not posting"
+            exit 0
+          fi
+          curl -fsS -X POST -H 'Content-Type: application/json' \
+            --data-binary @"$PRIVATE/slack.json" "$SLACK_WEBHOOK_URL"
+
+      - name: Upload triage data
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f  # v7.0.0
+        with:
+          name: evetest-triage
+          path: ${{ runner.temp }}/triage/
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Fail if Claude did not finish
+        if: env.TRIAGE_INCOMPLETE != ''
+        run: |
+          echo "::error::Claude did not finish the triage: $TRIAGE_INCOMPLETE"
+          exit 1
