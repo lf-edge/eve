@@ -185,7 +185,9 @@ Instead, each review sets a commit status on the pull request's head, `Claude Re
 out, linking to the run.
 
 The security review posts a review even when it has no findings, and does not post a finding again
-when one of the same category was already posted near the same line.
+when one of the same category was already posted near the same line. It audits the pull request's
+diff without `vendor/`. When that diff is too long for one prompt, it posts nothing and sets the
+status to success with "Not audited", so the next push tries again.
 
 ## Pull request automation
 
