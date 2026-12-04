@@ -459,13 +459,26 @@ func (handler *volumeHandlerCSI) getVolumeFilePath() (string, error) {
 // Creates a dest qcow2 file from the srcLocation
 func (handler *volumeHandlerCSI) CopyImgDirToRawImg(ctx context.Context, log *base.LogObject, srcLocation string, destFile string) error {
 
-	args := []string{srcLocation, destFile}
+	tmpRawFile := destFile + ".raw"
+	removeFiles := func() {
+		for _, f := range []string{destFile, tmpRawFile} {
+			if err := os.Remove(f); err != nil && !os.IsNotExist(err) {
+				log.Warnf("CopyImgDirToRawImg: failed to remove %s: %v", f, err)
+			}
+		}
+	}
+	// Leftovers of an interrupted build: a cancelled context SIGKILLs the
+	// script, so its own cleanup does not run.
+	removeFiles()
+
+	args := []string{srcLocation, destFile, tmpRawFile}
 
 	log.Noticef("%s args %v", imageToQcowScript, args)
 
 	output, err := base.Exec(log, imageToQcowScript, args...).WithContext(ctx).WithUnlimitedTimeout(120 * time.Hour).CombinedOutput()
 
 	if err != nil {
+		removeFiles()
 		return fmt.Errorf("CopyImgDirToRawImg: Failed to create raw image file  %s: %w", output, err)
 	}
 
