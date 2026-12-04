@@ -4,11 +4,16 @@
 package prereqs
 
 import (
+	"errors"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Masterminds/semver"
+	"github.com/lf-edge/eve/pkg/kube/kube-init/k3s"
 )
 
 // TestScanForDefaultRoute exercises /proc/net/route parsing for the
@@ -199,3 +204,89 @@ func TestAddrsContain(t *testing.T) {
 		})
 	}
 }
+
+// TestRecordInitialK3sVersion pins the file pillar's k3s.version check
+// reads: one full version, which pillar parses as ">=" + the file. A full
+// version already recorded is kept (whitespace around it dropped), even
+// when it is newer than the shipped one; other content becomes the
+// shipped version; an unreadable file is left alone and the read error
+// returned.
+func TestRecordInitialK3sVersion(t *testing.T) {
+	cases := []struct {
+		name     string
+		existing *string // nil = no file
+		shipped  string
+		want     string
+	}{
+		{name: "no file", shipped: "v1.35.0+k3s1", want: "v1.35.0+k3s1\n"},
+		{name: "no file, this release", shipped: k3s.K3sVersion,
+			want: k3s.K3sVersion + "\n"},
+		{name: "version", existing: ptr("v1.34.2+k3s1\n"),
+			shipped: "v1.35.0+k3s1", want: "v1.34.2+k3s1\n"},
+		{name: "version newer than shipped", existing: ptr("v1.35.0+k3s1\n"),
+			shipped: "v1.34.2+k3s1", want: "v1.35.0+k3s1\n"},
+		{name: "version without newline", existing: ptr("v1.34.2+k3s1"),
+			shipped: "v1.35.0+k3s1", want: "v1.34.2+k3s1\n"},
+		{name: "version in stray whitespace", existing: ptr(" v1.34.2+k3s1\u00a0\v\n"),
+			shipped: "v1.35.0+k3s1", want: "v1.34.2+k3s1\n"},
+		{name: "empty file", existing: ptr(""), shipped: "v1.35.0+k3s1",
+			want: "v1.35.0+k3s1\n"},
+		{name: "partial version", existing: ptr("v1\n"),
+			shipped: "v1.35.0+k3s1", want: "v1.35.0+k3s1\n"},
+		{name: "k3s --version output",
+			existing: ptr("k3s version v1.34.2+k3s1 (b1259e7c)\ngo version go1.24.9\n"),
+			shipped:  "v1.35.0+k3s1", want: "v1.35.0+k3s1\n"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "initial_k3s_version")
+			if c.existing != nil {
+				if err := os.WriteFile(path, []byte(*c.existing), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Twice: a second boot must leave the file as the first wrote
+			// it, without writing it again.
+			for run := 1; run <= 2; run++ {
+				before, _ := os.Stat(path)
+				if err := recordInitialK3sVersion(path, c.shipped); err != nil {
+					t.Fatalf("run %d: %v", run, err)
+				}
+				got, err := os.ReadFile(path)
+				if err != nil || string(got) != c.want {
+					t.Fatalf("run %d: file = %q (%v), want %q", run, got, err, c.want)
+				}
+				after, _ := os.Stat(path)
+				if (run == 2 || (c.existing != nil && *c.existing == c.want)) &&
+					!os.SameFile(before, after) {
+					t.Fatalf("run %d: a file already right was written again", run)
+				}
+				constraint, err := semver.NewConstraint(">=" + string(got))
+				if err != nil {
+					t.Fatalf("run %d: pillar's constraint: %v", run, err)
+				}
+				version, err := semver.NewVersion(strings.TrimSpace(string(got)))
+				if err != nil || !constraint.Check(version) {
+					t.Fatalf("run %d: %q does not admit itself (%v)", run, got, err)
+				}
+			}
+		})
+	}
+
+	t.Run("unreadable file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "initial_k3s_version")
+		if err := os.Mkdir(path, 0755); err != nil {
+			t.Fatal(err)
+		}
+		var pathErr *fs.PathError
+		err := recordInitialK3sVersion(path, "v1.35.0+k3s1")
+		if !errors.As(err, &pathErr) || pathErr.Op != "read" {
+			t.Fatalf("err = %v, want the read error", err)
+		}
+		if fi, err := os.Stat(path); err != nil || !fi.IsDir() {
+			t.Fatalf("path changed: %v, %v", fi, err)
+		}
+	})
+}
+
+func ptr(s string) *string { return &s }
