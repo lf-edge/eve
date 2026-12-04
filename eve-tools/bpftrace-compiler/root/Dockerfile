@@ -5,9 +5,9 @@ ARG EVE_KERNEL
 # hadolint ignore=DL3006
 FROM ${EVE_KERNEL} AS kernel
 
-FROM lfedge/eve-bpftrace:7c4d9eff6f2d72e6da23ff7e31f78e45752306e8 AS eve-bpftrace
+FROM lfedge/eve-bpftrace:f8fb9cd1d12a7f35c4f2187e462123a194286df1 AS eve-bpftrace
 
-FROM lfedge/eve-alpine:a5885b38222df4ba5add4acca2d219c85741bf79 AS bpftrace
+FROM lfedge/eve-alpine:cda433a7600c2486a9011c2de8b7e676483e25ac AS bpftrace
 
 # hadolint ignore=DL3018
 RUN apk add --no-cache --initdb make gcc g++ git perl musl-dev cmake zlib-dev bcc-dev libbpf-dev cereal flex bison llvm20-libs llvm20-dev llvm20-static clang20-dev clang20-static clang20-libclang pahole gtest-dev bash binutils libpcap
