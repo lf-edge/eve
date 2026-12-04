@@ -3,6 +3,7 @@ module github.com/lf-edge/eve/pkg/kube/kube-init
 go 1.26.0
 
 require (
+	github.com/Masterminds/semver v1.5.0
 	github.com/containerd/containerd/v2 v2.2.10
 	github.com/containerd/errdefs v1.0.0
 	github.com/lf-edge/eve/pkg/pillar v0.0.0-20261116211132-d577f4620e81
@@ -30,7 +31,6 @@ replace (
 
 require (
 	cyphar.com/go-pathrs v0.2.1 // indirect
-	github.com/Masterminds/semver v1.5.0 // indirect
 	github.com/Microsoft/go-winio v0.6.2 // indirect
 	github.com/Microsoft/hcsshim v0.14.1 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
