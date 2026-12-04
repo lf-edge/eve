@@ -263,6 +263,12 @@ const (
 	// disables it. Read by evetest-broker.
 	BrokerPprofPortEnv = "BROKER_PPROF_PORT"
 
+	// BrokerQemuDiskCacheEnv specifies the QEMU cache mode of the EVE devices'
+	// disks (writeback, writethrough, none, directsync or unsafe). Empty
+	// (default) keeps QEMU's own default, writeback. Read by evetest-broker
+	// with the qemu provider.
+	BrokerQemuDiskCacheEnv = "BROKER_QEMU_DISK_CACHE"
+
 	// BrokerMaxClientsEnv specifies the maximum number of concurrent evetest clients
 	// the broker will serve. Once this many clients are connected, Connect calls
 	// for brand-new clients fail with an error until a session frees up (reconnects
@@ -542,6 +548,7 @@ func InitViperConfig() {
 	viper.SetDefault(BrokerLibvirtURIEnv, DefaultBrokerLibvirtURI)
 	viper.SetDefault(BrokerImageDirEnv, DefaultBrokerImageDir)
 	viper.SetDefault(BrokerPprofPortEnv, 0)
+	viper.SetDefault(BrokerQemuDiskCacheEnv, "")
 	viper.SetDefault(BrokerMaxClientsEnv, DefaultBrokerMaxClients)
 	viper.SetDefault(BrokerDockerImageRetentionEnv, DefaultBrokerDockerImageRetentionMinutes)
 	viper.SetDefault(BrokerDockerDiskUsageThresholdEnv, DefaultBrokerDockerDiskUsageThresholdPercent)
