@@ -61,14 +61,14 @@ runs:
         name: eve-${{ inputs.hypervisor }}-${{ inputs.arch }}-${{ inputs.platform }}
         run-id: ${{ inputs.source-run-id }}
         github-token: ${{ github.token }}
-        path: /tmp/eve-image/${{ inputs.hypervisor }}
+        path: ${{ runner.temp }}/eve-image/${{ inputs.hypervisor }}
 
     - name: Wait before retrying the EVE image download
       if: steps.download.outcome == 'failure'
       shell: bash
       run: |
         echo "::warning::Downloading the EVE ${{ inputs.hypervisor }} image failed; retrying in 60s"
-        rm -rf "/tmp/eve-image/${{ inputs.hypervisor }}"
+        rm -rf "$RUNNER_TEMP/eve-image/${{ inputs.hypervisor }}"
         sleep 60
 
     - name: Download the EVE image artifact (retry)
@@ -78,14 +78,14 @@ runs:
         name: eve-${{ inputs.hypervisor }}-${{ inputs.arch }}-${{ inputs.platform }}
         run-id: ${{ inputs.source-run-id }}
         github-token: ${{ github.token }}
-        path: /tmp/eve-image/${{ inputs.hypervisor }}
+        path: ${{ runner.temp }}/eve-image/${{ inputs.hypervisor }}
 
     - name: Upload the EVE image to the broker
       if: steps.claim.outputs.ticket != ''
       shell: bash
       env:
         TICKET: ${{ steps.claim.outputs.ticket }}
-        TARFILE: /tmp/eve-image/${{ inputs.hypervisor }}/eve-${{ inputs.hypervisor }}-${{ inputs.arch }}-${{ inputs.platform }}.tar
+        TARFILE: ${{ runner.temp }}/eve-image/${{ inputs.hypervisor }}/eve-${{ inputs.hypervisor }}-${{ inputs.arch }}-${{ inputs.platform }}.tar
       run: |
         evetest broker image upload --ticket "$TICKET" "$TARFILE"
         rm -rf "$(dirname "$TARFILE")"

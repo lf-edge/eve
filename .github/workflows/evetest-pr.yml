@@ -590,8 +590,12 @@ jobs:
           mkdir -p "$EVETEST_COLLECT_ARTIFACTS"
           # May be root-owned if a previous run was killed mid-way.
           sudo rm -fr "${EVETEST_COLLECT_ARTIFACTS:?}"/*
-          # Self-hosted runner: /tmp isn't wiped between jobs.
-          rm -rf /tmp/eve-image /tmp/prev-attempt /tmp/upload /tmp/merged-coverage /tmp/coverage.txt
+          # Large scratch files live in $RUNNER_TEMP (on disk, as /tmp may be
+          # a small tmpfs). The runner empties it between jobs, but not if it
+          # was killed mid-job. The /tmp paths are leftovers of older runs.
+          rm -rf "${RUNNER_TEMP:?}/eve-image" "$RUNNER_TEMP/prev-attempt" "$RUNNER_TEMP/upload" \
+            "$RUNNER_TEMP/merged-coverage" "$RUNNER_TEMP/merged-coverage.txt"
+          rm -rf /tmp/eve-image /tmp/prev-attempt /tmp/upload /tmp/merged-coverage /tmp/merged-coverage.txt /tmp/coverage.txt
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
