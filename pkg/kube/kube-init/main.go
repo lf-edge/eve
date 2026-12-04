@@ -959,6 +959,7 @@ func (d *daemon) handleInstalling(ctx context.Context, ev Event) {
 func (d *daemon) handleStartingCtrd(ctx context.Context, ev Event) {
 	switch ev.Type {
 	case EvContainerdReady:
+		monitor.StartContainerdWatchdog(d.rootCtx)
 		d.transition(ctx, StateConfiguring, "containerd-ready")
 	case EvError:
 		d.lastError = ev.Err
@@ -3034,7 +3035,6 @@ func (d *daemon) runHealthWorker(ctx context.Context, mon *monitor.Monitor, sup 
 
 	if mon != nil {
 		mon.RunHealthChecks(ctx)
-		mon.CheckContainerd()
 	}
 	if ctx.Err() != nil {
 		return

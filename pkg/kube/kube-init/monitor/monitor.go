@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lf-edge/eve/pkg/kube/kube-init/components"
@@ -317,34 +318,43 @@ func (m *Monitor) RunHealthChecks(ctx context.Context) {
 	}
 }
 
-// CheckContainerd verifies the user-containerd socket is still
-// present and restarts containerd if it isn't. Image-import,
-// ctr, and crictl calls all target this socket; a missing socket
-// silently breaks all of them.
+// containerdWatchdogActive keeps a second containerd watchdog from
+// starting if containerd is reported ready again in the same daemon.
+var containerdWatchdogActive atomic.Bool
+
+// StartContainerdWatchdog restarts the user containerd whenever it has
+// died, checking every healthCheckInterval until ctx ends. kubelet,
+// image import, ctr and crictl all depend on it, and nothing else
+// brings it back.
 //
-// containerd is started once at boot (prereqs.StartContainerd)
-// with no per-process supervisor — if it dies, nothing else
-// brings it back. This watchdog is the recovery path: call it
-// from the health-worker tick and it auto-recovers within one
-// 15s interval.
-func (m *Monitor) CheckContainerd() {
-	if _, err := os.Stat(state.ContainerdSocket); err == nil {
-		return
-	} else if !errors.Is(err, os.ErrNotExist) {
-		log.Printf("WARNING: containerd watchdog: stat %s: %v",
-			state.ContainerdSocket, err)
+// Call it once containerd first answers, with the daemon's long-lived
+// context, so it covers every later state. Tying it to RUNNING would
+// miss the case it matters most for: a node that loses containerd while
+// deploying or joining never becomes Ready, so it never reaches RUNNING.
+func StartContainerdWatchdog(ctx context.Context) {
+	if !containerdWatchdogActive.CompareAndSwap(false, true) {
 		return
 	}
-	log.Printf("WARNING: containerd socket %s missing — restarting containerd",
-		state.ContainerdSocket)
-	// StartContainerd is idempotent; on success it returns when
-	// the socket is back. Bound with a short context: a hanging
-	// restart should not block the next health tick.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := prereqs.StartContainerd(ctx); err != nil {
-		log.Printf("WARNING: containerd restart failed: %v", err)
-	}
+	go func() {
+		defer containerdWatchdogActive.Store(false)
+		ticker := time.NewTicker(healthCheckInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			// Holding the "wait" breakpoint stops the restart too, so
+			// a node can be worked on by hand.
+			state.WaitForItem(ctx, "wait")
+			checkCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			if err := prereqs.EnsureContainerd(checkCtx); err != nil {
+				log.Printf("WARNING: containerd restart failed: %v", err)
+			}
+			cancel()
+		}
+	}()
 }
 
 // ---------------------------------------------------------------------------
