@@ -6,6 +6,7 @@ package evetest
 import (
 	"reflect"
 	"testing"
+	"time"
 
 	eveinfo "github.com/lf-edge/eve-api/go/info"
 )
@@ -37,5 +38,26 @@ func TestAppNodeNames(t *testing.T) {
 	}
 	if got := appNodeNames(info, "vm9"); got != nil {
 		t.Fatalf("appNodeNames for an unknown app = %v, want nil", got)
+	}
+}
+
+// A stored report counts for WaitForNodesReadySince only from the reboot on,
+// and never when the boot time is unknown.
+func TestReportsSince(t *testing.T) {
+	boot := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	for _, tc := range []struct {
+		name  string
+		since time.Time
+		at    time.Time
+		want  bool
+	}{
+		{"sent before the reboot", boot, boot.Add(-time.Second), false},
+		{"sent at the reboot", boot, boot, true},
+		{"sent after the reboot", boot, boot.Add(3 * time.Minute), true},
+		{"boot time unknown", time.Time{}, boot, false},
+	} {
+		if got := reportsSince(tc.since)(tc.at); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

@@ -84,7 +84,7 @@ func (ec *EdgeCluster) ApplyConfig(clusterConfig *EdgeClusterConfig,
 // report can predate the reboot and still show the node Ready, so use
 // WaitForFreshNodesReady there.
 func (ec *EdgeCluster) WaitUntilNodesAreReady(timeout time.Duration) {
-	ec.waitUntilNodesAreReady(timeout, false)
+	ec.waitUntilNodesAreReady(timeout, anyReport)
 }
 
 // WaitForFreshNodesReady is WaitUntilNodesAreReady, except that it counts only
@@ -93,10 +93,33 @@ func (ec *EdgeCluster) WaitUntilNodesAreReady(timeout time.Duration) {
 // until Kubernetes marks it NotReady, so call it only once an outage has
 // lasted that long.
 func (ec *EdgeCluster) WaitForFreshNodesReady(timeout time.Duration) {
-	ec.waitUntilNodesAreReady(timeout, true)
+	ec.waitUntilNodesAreReady(timeout, noStoredReport)
 }
 
-func (ec *EdgeCluster) waitUntilNodesAreReady(timeout time.Duration, freshOnly bool) {
+// WaitForNodesReadySince is WaitUntilNodesAreReady, except that the last
+// report already received counts only if the device stamped it at or after
+// since. Use it after a node reboots, with that node's BootTime: EVE sends
+// cluster info only when it changes, so a cluster that settled before the
+// call sends nothing more, and WaitForFreshNodesReady would wait for a
+// report that never comes. A zero since accepts no stored report.
+func (ec *EdgeCluster) WaitForNodesReadySince(timeout time.Duration, since time.Time) {
+	ec.waitUntilNodesAreReady(timeout, reportsSince(since))
+}
+
+// A storedReportFilter says whether the last report already received, stamped
+// by its device at the given time, may satisfy a wait.
+type storedReportFilter func(at time.Time) bool
+
+func anyReport(time.Time) bool      { return true }
+func noStoredReport(time.Time) bool { return false }
+
+func reportsSince(since time.Time) storedReportFilter {
+	return func(at time.Time) bool {
+		return !since.IsZero() && !at.Before(since)
+	}
+}
+
+func (ec *EdgeCluster) waitUntilNodesAreReady(timeout time.Duration, stored storedReportFilter) {
 	if len(ec.devices) == 0 {
 		ec.th.t.Fatalf("WaitUntilNodesAreReady: no devices in cluster %q "+
 			"(call ApplyConfig first)", ec.clusterName)
@@ -105,7 +128,7 @@ func (ec *EdgeCluster) waitUntilNodesAreReady(timeout time.Duration, freshOnly b
 	for i, dev := range ec.devices {
 		expectedNodes[i] = dev.devName
 	}
-	ec.WaitUntilClusterInfoSatisfies(timeout, freshOnly,
+	ec.waitUntilClusterInfoSatisfies(timeout, stored,
 		fmt.Sprintf("cluster nodes %v to become ready", expectedNodes),
 		func(info *eveinfo.ZInfoKubeCluster) bool {
 			return allNodesReady(info, expectedNodes)
@@ -122,6 +145,15 @@ func (ec *EdgeCluster) waitUntilNodesAreReady(timeout time.Duration, freshOnly b
 // call are ignored. description is used only for logging.
 func (ec *EdgeCluster) WaitUntilClusterInfoSatisfies(timeout time.Duration,
 	freshOnly bool, description string, pred func(*eveinfo.ZInfoKubeCluster) bool) {
+	stored := storedReportFilter(anyReport)
+	if freshOnly {
+		stored = noStoredReport
+	}
+	ec.waitUntilClusterInfoSatisfies(timeout, stored, description, pred)
+}
+
+func (ec *EdgeCluster) waitUntilClusterInfoSatisfies(timeout time.Duration,
+	stored storedReportFilter, description string, pred func(*eveinfo.ZInfoKubeCluster) bool) {
 	if len(ec.devices) == 0 {
 		ec.th.t.Fatalf("WaitUntilClusterInfoSatisfies: no devices in cluster %q "+
 			"(call ApplyConfig first)", ec.clusterName)
@@ -152,7 +184,7 @@ func (ec *EdgeCluster) WaitUntilClusterInfoSatisfies(timeout time.Duration,
 	// longer holds.
 	// All devices share one configured cluster, so any of them can vet the
 	// report's cluster ID (see clusterReportMatches).
-	if info := ec.newestClusterInfo(nil); !freshOnly && info != nil &&
+	if info, at := ec.newestClusterInfo(nil); info != nil && stored(at) &&
 		ec.devices[0].clusterReportMatches(info) && pred(info) {
 		ec.th.log.Infof("%s: already satisfied", description)
 		return
@@ -273,7 +305,7 @@ func (ec *EdgeCluster) FindDeviceHostingApp(appUUID uuid.UUID,
 	// Subscribe before reading the stored reports, so an update landing
 	// between the two is not missed.
 	updates := ec.watchClusterInfo(ctx, excluded)
-	if info := ec.newestClusterInfo(excluded); info != nil {
+	if info, _ := ec.newestClusterInfo(excluded); info != nil {
 		if nodeName := hostingNode(info); nodeName != "" {
 			return hostDevice(nodeName)
 		}
@@ -329,7 +361,7 @@ func (ec *EdgeCluster) WaitUntilAppIsHostedOn(appUUID uuid.UUID, devName string,
 
 	updates := ec.watchClusterInfo(ctx, nil)
 	var lastSeen []string
-	if info := ec.newestClusterInfo(nil); info != nil {
+	if info, _ := ec.newestClusterInfo(nil); info != nil {
 		lastSeen = appNodeNames(info, appDisplayName)
 		if onlyOnDev(lastSeen) {
 			return hostDev
@@ -375,8 +407,10 @@ func (ec *EdgeCluster) deviceByName(devName string) *EdgeDevice {
 }
 
 // newestClusterInfo returns the most recently sent ZInfoKubeCluster report
-// stored for any cluster device not in excluded, or nil if there is none.
-func (ec *EdgeCluster) newestClusterInfo(excluded map[string]bool) *eveinfo.ZInfoKubeCluster {
+// stored for any cluster device not in excluded and the time its device
+// stamped it, or nil and a zero time if there is none.
+func (ec *EdgeCluster) newestClusterInfo(excluded map[string]bool) (
+	*eveinfo.ZInfoKubeCluster, time.Time) {
 	var newest *eveinfo.ZInfoMsg
 	for _, dev := range ec.devices {
 		if excluded[dev.devName] {
@@ -394,7 +428,10 @@ func (ec *EdgeCluster) newestClusterInfo(excluded map[string]bool) *eveinfo.ZInf
 				}
 			})
 	}
-	return newest.GetClusterInfo()
+	if newest == nil {
+		return nil, time.Time{}
+	}
+	return newest.GetClusterInfo(), newest.GetAtTimeStamp().AsTime()
 }
 
 // watchClusterInfo merges new ZInfoKubeCluster reports from every cluster
