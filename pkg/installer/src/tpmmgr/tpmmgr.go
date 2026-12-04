@@ -385,7 +385,7 @@ func testEcdhAES() error {
 	publicB := cert.PublicKey.(*ecdsa.PublicKey)
 
 	//multiply privateA with publicB (Controller Part)
-	X, Y := elliptic.P256().Params().ScalarMult(publicB.X, publicB.Y, privateA)
+	X, Y := elliptic.P256().Params().ScalarMult(publicB.X, publicB.Y, privateA) //nolint:staticcheck
 
 	fmt.Printf("publicAX, publicAY, X/Y = %v, %v, %v, %v\n", publicAX, publicAY, X, Y)
 	encryptKey, err := etpm.Sha256FromECPoint(X, Y, publicB)
