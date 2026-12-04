@@ -412,6 +412,8 @@ worker was busy.
 `publishVolumesSnapshotStatus` saves every status as the record of the
 snapshot, and `unpublishVolumesSnapshotStatus` removes the record with the
 status. So the record says what volumemgr was doing when the device went down.
+The record of a snapshot in the state `Creating` has a file name of its own,
+see [Serialization and Deserialization](#serialization-and-deserialization).
 At boot `restoreSnapshotState` turns each record into the status to start with:
 
 * `Created` is published as it was saved.
@@ -1063,6 +1065,14 @@ processing. The constants that define the names of the files and the directory
 are located in the
 [types/locationconsts.go](../types/locationconsts.go)
 file.
+
+Volumemgr keeps its record in `volumesSnapshotStatus.json` once the snapshot
+was created, and in `volumesSnapshotStatus.creating.json` before that, which
+is also where the record of a creation that failed stays. An older version of
+EVE keeps no state in the record: it takes every `volumesSnapshotStatus.json`
+for a snapshot that exists. That version runs after this one when an update of
+EVE falls back, and does not look for the other file. If both files are there,
+`volumesSnapshotStatus.json` is the record.
 
 ## Ensuring Maximum Snapshots Limit
 
