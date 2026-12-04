@@ -372,7 +372,7 @@ func TestKubeComponentsUpgradeCluster(test *testing.T) {
 		log.Infof("Upgrading %s to %q", devName[i], targetVersion)
 		device.UpgradeEVE(targetVersion, evetest.HypervisorKubevirt,
 			evetest.BaseOSDatastoreHTTP, true, false, kubeUpgradeTimeout)
-		cluster.WaitForFreshNodesReady(clusterNodesReadyTimeout)
+		cluster.WaitForNodesReadySince(clusterNodesReadyTimeout, device.BootTime())
 		evetest.Checkpoint(fmt.Sprintf("node-%s-upgraded", devName[i]))
 		if i > 0 {
 			expectKubeComponentsDeferred(t, device, appliedBefore[i],

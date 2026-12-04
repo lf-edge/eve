@@ -200,7 +200,7 @@ func TestThreeNodesUpgrade(test *testing.T) {
 		log.Infof("Upgrading %s to %q", devName[i], targetVersion)
 		device.UpgradeEVE(targetVersion, evetest.HypervisorKubevirt,
 			evetest.BaseOSDatastoreHTTP, true, false)
-		cluster.WaitForFreshNodesReady(30 * time.Minute)
+		cluster.WaitForNodesReadySince(30*time.Minute, device.BootTime())
 		evetest.Checkpoint(fmt.Sprintf("node-%s-upgraded", devName[i]))
 	}
 
