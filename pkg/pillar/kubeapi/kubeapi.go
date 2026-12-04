@@ -19,6 +19,7 @@ import (
 	"github.com/lf-edge/eve/pkg/pillar/pubsub"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	"github.com/longhorn/longhorn-manager/k8s/pkg/client/clientset/versioned"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -178,6 +179,10 @@ type WaitForKubernetesOptions struct {
 	// and Ready on this node. Set by callers that attach persistent volumes
 	// (e.g., volumemgr).
 	WaitForLonghorn bool
+	// ComponentsGate, if set, is waited on before KubeVirt or Longhorn
+	// are checked, so that neither is trusted while kube-init is still
+	// upgrading the kube components.
+	ComponentsGate *KubeComponentsGate
 }
 
 // WaitForKubernetes waits until the kubernetes API server is reachable, this
@@ -246,6 +251,11 @@ func WaitForKubernetes(agentName string, ps *pubsub.PubSub, stillRunning *time.T
 				lastUnmet = fmt.Errorf("node not ready: %w", err)
 				return false, nil
 			}
+			if (opts.WaitForKubevirt || opts.WaitForLonghorn) &&
+				!opts.ComponentsGate.Ready() {
+				lastUnmet = errors.New("kube component update pass not finished")
+				return false, nil
+			}
 			if opts.WaitForKubevirt {
 				if err := waitForKubevirtReady(config); err != nil {
 					lastUnmet = fmt.Errorf("kubevirt not ready: %w", err)
@@ -280,6 +290,55 @@ func WaitForKubernetes(agentName string, ps *pubsub.PubSub, stillRunning *time.T
 	return nodeReadyErr
 }
 
+// lhManagerDaemonset is the daemonset whose pod makes a node a Longhorn node:
+// it registers the node, and Longhorn then gives it an instance manager and
+// records its disks.
+const lhManagerDaemonset = "longhorn-manager"
+
+// daemonsetKeptOffNode reports whether the daemonset's node selector names a
+// label the node carries with another value, as a tie-breaker node does for
+// the daemonsets kept off it. A label the node does not carry at all is not
+// taken for one: a node that has just joined is labelled a moment later, and
+// must go on waiting for its pods.
+func daemonsetKeptOffNode(ds *appsv1.DaemonSet, nodeLabels map[string]string) bool {
+	for key, want := range ds.Spec.Template.Spec.NodeSelector {
+		if got, ok := nodeLabels[key]; ok && got != want {
+			return true
+		}
+	}
+	return false
+}
+
+// LonghornRunsOnNode reports whether Longhorn is meant to run on the node. It
+// is not where longhorn-manager is kept off by its node selector; storage then
+// never becomes ready there, and waiting for it only delays the caller.
+func LonghornRunsOnNode(nodeName string) (bool, error) {
+	client, err := GetClientSet()
+	if err != nil {
+		return true, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), kubeAPITimeout)
+	defer cancel()
+	return longhornRunsOnNode(ctx, client, nodeName)
+}
+
+func longhornRunsOnNode(ctx context.Context, client kubernetes.Interface,
+	nodeName string) (bool, error) {
+	ds, err := client.AppsV1().DaemonSets(longhornNamespace).
+		Get(ctx, lhManagerDaemonset, metav1.GetOptions{})
+	if err != nil {
+		return true, err
+	}
+	if len(ds.Spec.Template.Spec.NodeSelector) == 0 {
+		return true, nil
+	}
+	node, err := client.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	if err != nil {
+		return true, err
+	}
+	return !daemonsetKeptOffNode(ds, node.Labels), nil
+}
+
 func checkLonghornReady(client kubernetes.Interface, nodeName string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), kubeAPITimeout)
 	defer cancel()
@@ -299,6 +358,8 @@ func checkLonghornReady(client kubernetes.Interface, nodeName string) error {
 	// expected daemonsets above gate readiness: anything else sharing the
 	// namespace is not ours to judge, and a permanently unready stray would
 	// otherwise block every volume on this node for as long as it exists.
+	var nodeLabels map[string]string
+	longhornNode := true
 	for _, lhDaemonset := range lhDaemonsets.Items {
 		lhDsName := lhDaemonset.GetName()
 		expected := false
@@ -310,6 +371,25 @@ func checkLonghornReady(client kubernetes.Interface, nodeName string) error {
 		}
 		if !expected {
 			continue
+		}
+		// A daemonset kept off this node has no pod to wait for here.
+		if len(lhDaemonset.Spec.Template.Spec.NodeSelector) > 0 {
+			if nodeLabels == nil {
+				node, err := client.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+				if err != nil {
+					return fmt.Errorf("unable to get node %s: %v", nodeName, err)
+				}
+				nodeLabels = node.Labels
+				if nodeLabels == nil {
+					nodeLabels = map[string]string{}
+				}
+			}
+			if daemonsetKeptOffNode(&lhDaemonset, nodeLabels) {
+				if lhDsName == lhManagerDaemonset {
+					longhornNode = false
+				}
+				continue
+			}
 		}
 
 		var labelSelectors []string
@@ -344,6 +424,11 @@ func checkLonghornReady(client kubernetes.Interface, nodeName string) error {
 		}
 	}
 
+	// Without longhorn-manager the node gets no instance manager and no ready
+	// disk, so the two gates below would never pass.
+	if !longhornNode {
+		return nil
+	}
 	if err := instanceManagerReady(ctx, nodeName); err != nil {
 		return err
 	}

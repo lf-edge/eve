@@ -126,7 +126,7 @@ func TestThreeNodesUpgrade(test *testing.T) {
 	evetest.Setup(requirements...)
 	evetest.Checkpoint("setup-done")
 
-	clusterConfig := newThreeNodeClusterConfig(devName)
+	clusterConfig := newThreeNodeClusterConfig(devName, false)
 	cluster := evetest.NewEdgeCluster("test-cluster")
 	cluster.ApplyConfig(clusterConfig, true, true)
 	evetest.Checkpoint("initial-config-applied")
@@ -200,7 +200,7 @@ func TestThreeNodesUpgrade(test *testing.T) {
 		log.Infof("Upgrading %s to %q", devName[i], targetVersion)
 		device.UpgradeEVE(targetVersion, evetest.HypervisorKubevirt,
 			evetest.BaseOSDatastoreHTTP, true, false)
-		cluster.WaitForFreshNodesReady(30 * time.Minute)
+		cluster.WaitForNodesReadySince(30*time.Minute, device.BootTime())
 		evetest.Checkpoint(fmt.Sprintf("node-%s-upgraded", devName[i]))
 	}
 
@@ -213,7 +213,9 @@ func TestThreeNodesUpgrade(test *testing.T) {
 // newThreeNodeClusterConfig returns the replicated-storage cluster config of
 // tests/cluster TestThreeNodesCluster: devName[0] bootstraps, eth0 is DHCP
 // mgmt+apps, and eth1 carries the cluster network with 10.244.244.2-4/24.
-func newThreeNodeClusterConfig(devName [3]string) *evetest.EdgeClusterConfig {
+// With tieBreaker set, devName[2] is the cluster's tie-breaker.
+func newThreeNodeClusterConfig(devName [3]string,
+	tieBreaker bool) *evetest.EdgeClusterConfig {
 	var nodes [3]evetest.ClusterNode
 	for i := 0; i < 3; i++ {
 		clusterIP := evetest.IPAddressWithPrefix(fmt.Sprintf("10.244.244.%d/24", i+2))
@@ -222,6 +224,7 @@ func newThreeNodeClusterConfig(devName [3]string) *evetest.EdgeClusterConfig {
 			ClusterIP:        clusterIP,
 			ClusterInterface: "ethernet1",
 			BootstrapNode:    i == 0,
+			TieBreaker:       tieBreaker && i == 2,
 		}
 	}
 	clusterConfig := evetest.NewEdgeClusterConfig(

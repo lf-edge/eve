@@ -20,6 +20,7 @@ import (
 type WaitForKubernetesOptions struct {
 	WaitForKubevirt bool
 	WaitForLonghorn bool
+	ComponentsGate  *KubeComponentsGate
 }
 
 // WaitForKubernetes in this file is just stub for non EVE-k builds.
@@ -75,6 +76,11 @@ func GetSupportedReplicaCountForCluster(isTwoNodeHACluster bool) (int, error) {
 // GetStorageClassForReplicaCount is an empty implementation for non-kubevirt builds
 func GetStorageClassForReplicaCount(count int) string {
 	return ""
+}
+
+// LonghornRunsOnNode is a stub for non EVE-k builds (no cluster storage).
+func LonghornRunsOnNode(string) (bool, error) {
+	return true, nil
 }
 
 // ClusterStorageReadyForVolumes is a stub for non EVE-k builds (no cluster storage).
