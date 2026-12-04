@@ -14,7 +14,9 @@ else
   ALPINE_VERSION=v$1
 fi
 
-ALPINE_REPO="$(cat /etc/apk/cache.url)/$ALPINE_VERSION"
+ALPINE_URL="$(cat /etc/apk/cache.url)"
+ALPINE_REPO="$ALPINE_URL/$ALPINE_VERSION"
+ALPINE_RELEASE="$ALPINE_URL/$(dirname "$ALPINE_VERSION")"
 CACHE="$2/$(apk --print-arch)"
 ROOTFS="$CACHE/../rootfs"
 shift 2
@@ -24,11 +26,22 @@ shift 2
 
 PKGS=${@}
 
+# apk resolves dependencies only in the repositories it is given, and the
+# packages of community and testing depend on the ones in main. apk 3
+# fetches nothing and still exits 0 when a dependency cannot be resolved.
+REPOS="-X $ALPINE_RELEASE/main -X $ALPINE_RELEASE/community"
+case "$ALPINE_VERSION" in
+  */main|*/community) ;;
+  *) REPOS="$REPOS -X $ALPINE_REPO" ;;
+esac
+
 # fetch the missing packages
 # shellcheck disable=SC2086
 if [ -n "$PKGS" ]; then
-   apk fetch -X "$ALPINE_REPO" --no-cache --recursive -o "$CACHE" $PKGS || \
-     apk fetch -X "$ALPINE_REPO" --no-cache -o "$CACHE" $PKGS
+   apk fetch $REPOS --no-cache --recursive -o "$CACHE" $PKGS
+   for p in $PKGS; do
+      ls "$CACHE/$p"-[0-9]*.apk > /dev/null 2>&1 || bail "$p was not fetched from $ALPINE_VERSION"
+   done
 fi
 
 # index the cache
@@ -42,4 +55,10 @@ cp -r /etc/apk/keys "$ROOTFS/etc/apk"
 cp ~/.abuild/*.rsa.pub "$ROOTFS/etc/apk/keys/"
 cp ~/.abuild/*.rsa.pub /etc/apk/keys/
 echo "$CACHE/.." > "$ROOTFS/etc/apk/repositories"
-apk add -X "$CACHE/.." --no-cache --initdb -p "$ROOTFS" busybox alpine-release
+apk add -X "$CACHE/.." --no-cache --no-logfile --initdb -p "$ROOTFS" busybox alpine-release
+# apk 2 created these directories when it initialized a root, apk 3 does not.
+# Every package image starts from this root and most of them never install
+# alpine-baselayout, which would bring them.
+mkdir -p "$ROOTFS/proc" "$ROOTFS/tmp" "$ROOTFS/var/cache/apk" "$ROOTFS/var/cache/misc"
+chmod 0555 "$ROOTFS/proc"
+chmod 1777 "$ROOTFS/tmp"
