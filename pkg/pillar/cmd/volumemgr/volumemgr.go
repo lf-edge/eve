@@ -141,13 +141,13 @@ type volumemgrContext struct {
 	gcRunning            bool
 	initGced             bool // Will be marked true after initObjects are garbage collected
 
-	// storageReady is false while an EVE-k node's cluster storage is not usable,
-	// whether the startup wait is still running or gave up; storageUnmet then
-	// carries the outstanding gate. Both are reported through VolumeMgrStatus.
-	// The startup path writes them while volumeMgrStatusTask reads them from
-	// another goroutine, so storageMu must be held for either.
+	// storageState says whether app volumes can be created here; when they
+	// cannot, storageUnmet carries the reason. Both are reported through
+	// VolumeMgrStatus. The startup path writes them while
+	// volumeMgrStatusTask reads them from another goroutine, so storageMu
+	// must be held for either.
 	storageMu     sync.Mutex
-	storageReady  bool
+	storageState  types.StorageState
 	storageUnmet  string
 	statusTrigger chan struct{}
 
@@ -257,13 +257,14 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 		hvTypeKube:         base.IsHVTypeKube(),
 		// Only an EVE-k node has cluster storage to wait for; everywhere else
 		// storage is usable as soon as volumemgr is up.
-		storageReady:              !base.IsHVTypeKube(),
+		storageState:              types.StorageStateReady,
 		statusTrigger:             make(chan struct{}, 1),
 		pendingIngest:             make(map[string]bool),
 		inflightBlobIngests:       make(map[string]string),
 		isCurrentlyBackupDNIDFunc: kubeapi.IsCurrentlyBackupDNID,
 	}
 	if ctx.hvTypeKube {
+		ctx.storageState = types.StorageStateNotReady
 		ctx.storageUnmet = storageWaitPending
 	}
 	agentbase.Init(&ctx, logger, log, agentName,
@@ -438,7 +439,7 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 			})
 		if err != nil {
 			log.Errorf("volumemgr run: wait for kubernetes error %v", err)
-			ctx.setStorageReadiness(false, err.Error())
+			ctx.setStorageReadiness(types.StorageStateNotReady, err.Error())
 		} else {
 			log.Noticef("volumemgr run: kubernetes node ready, longhorn ready")
 		}
@@ -453,10 +454,30 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 		// deliberately coexist so we can observe how often the gate/retry fires
 		// after this wait has passed. Once we decide whether the retry earns its
 		// keep, drop one of the two so a volume is gated in a single place.
+		//
+		// A node Longhorn is kept off, such as a tie-breaker, never has ready
+		// storage, so it does not wait. Asked again on every tick, so a
+		// failed check or a tie-breaker label applied late still ends the
+		// wait early. An error counts as Longhorn running here.
+		var lastRunsErr string
+		longhornRunsOnNode := func() bool {
+			runs, err := kubeapi.LonghornRunsOnNode(ctx.nodeName)
+			if err != nil {
+				if err.Error() != lastRunsErr {
+					log.Warnf("volumemgr run: cannot tell whether longhorn "+
+						"runs on this node, waiting for cluster storage: %v", err)
+				}
+				lastRunsErr = err.Error()
+				return true
+			}
+			lastRunsErr = ""
+			return runs
+		}
+		longhornNode := longhornRunsOnNode()
 		storageDeadline := time.NewTimer(clusterStorageWait)
 		storageReady := false
 	storageWait:
-		for {
+		for longhornNode {
 			if clusterStorageReady(&ctx) {
 				storageReady = true
 				break
@@ -466,18 +487,25 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 				break storageWait
 			case <-stillRunning.C:
 				ps.StillRunning(agentName, warningTime, errorTime)
+				longhornNode = longhornRunsOnNode()
+				ps.StillRunning(agentName, warningTime, errorTime)
 			}
 		}
 		storageDeadline.Stop()
 		if storageReady {
-			ctx.setStorageReadiness(true, "")
+			ctx.setStorageReadiness(types.StorageStateReady, "")
 			log.Noticef("volumemgr run: cluster storage (longhorn+CDI) ready")
+		} else if !longhornNode {
+			ctx.setStorageReadiness(types.StorageStateNotHosted,
+				"longhorn does not run on this node")
+			log.Noticef("volumemgr run: longhorn does not run on this node; " +
+				"not waiting for cluster storage")
 		} else {
 			_, unmet := ctx.storageReadiness()
 			if unmet == "" || unmet == storageWaitPending {
 				unmet = "cluster storage (longhorn+CDI) not ready"
 			}
-			ctx.setStorageReadiness(false, unmet)
+			ctx.setStorageReadiness(types.StorageStateNotReady, unmet)
 			log.Warnf("volumemgr run: timeout waiting for cluster storage; " +
 				"volumes will defer and retry")
 		}

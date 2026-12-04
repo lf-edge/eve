@@ -54,6 +54,7 @@ func TestDiagReportsUnmetStorageCondition(t *testing.T) {
 	const condition = "longhorn not ready: daemonset:longhorn-manager not running on node"
 	out := printSummary(t, types.VolumeMgrStatus{
 		Name:           "volumemgr",
+		StorageState:   types.StorageStateNotReady,
 		UnmetCondition: condition,
 	})
 	if !strings.Contains(out, storageWarning+": "+condition) {
@@ -63,11 +64,28 @@ func TestDiagReportsUnmetStorageCondition(t *testing.T) {
 
 func TestDiagQuietWhenStorageIsReady(t *testing.T) {
 	out := printSummary(t, types.VolumeMgrStatus{
-		Name:        "volumemgr",
-		Initialized: true,
+		Name:         "volumemgr",
+		Initialized:  true,
+		StorageState: types.StorageStateReady,
 	})
 	if strings.Contains(out, storageWarning) {
 		t.Fatalf("a node with usable storage must not be warned about, got:\n%s", out)
+	}
+}
+
+// A node Longhorn is kept off, such as a tie-breaker, has no cluster storage
+// by design: it gets an informational line, not the warning.
+func TestDiagNotesStorageNotHosted(t *testing.T) {
+	out := printSummary(t, types.VolumeMgrStatus{
+		Name:           "volumemgr",
+		StorageState:   types.StorageStateNotHosted,
+		UnmetCondition: "longhorn does not run on this node",
+	})
+	if strings.Contains(out, storageWarning) {
+		t.Fatalf("a node Longhorn is kept off must not be warned about, got:\n%s", out)
+	}
+	if !strings.Contains(out, "INFO: cluster storage: not hosted on this node") {
+		t.Fatalf("summary must say storage is not hosted here, got:\n%s", out)
 	}
 }
 

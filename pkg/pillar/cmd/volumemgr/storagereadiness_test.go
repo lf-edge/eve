@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lf-edge/eve/pkg/pillar/types"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -18,19 +19,31 @@ const testUnmetCondition = "timed out waiting for the condition (last unmet " +
 // everything outside volumemgr, from a node that is genuinely healthy.
 func TestVolumeMgrStatusReportsUnmetCondition(t *testing.T) {
 	ctx := volumemgrContext{statusTrigger: make(chan struct{}, 1)}
-	ctx.setStorageReadiness(false, testUnmetCondition)
+	ctx.setStorageReadiness(types.StorageStateNotReady, testUnmetCondition)
 	status := ctx.volumeMgrStatus(1024)
 	assert.False(t, status.Initialized)
+	assert.Equal(t, types.StorageStateNotReady, status.StorageState)
 	assert.Equal(t, testUnmetCondition, status.UnmetCondition)
 	assert.Equal(t, uint64(1024), status.RemainingSpace)
 }
 
 func TestVolumeMgrStatusReportsStorageReady(t *testing.T) {
 	ctx := volumemgrContext{statusTrigger: make(chan struct{}, 1)}
-	ctx.setStorageReadiness(true, "")
+	ctx.setStorageReadiness(types.StorageStateReady, "")
 	status := ctx.volumeMgrStatus(1024)
 	assert.True(t, status.Initialized)
+	assert.Equal(t, types.StorageStateReady, status.StorageState)
 	assert.Empty(t, status.UnmetCondition)
+}
+
+// A node Longhorn is kept off, such as a tie-breaker, cannot create app
+// volumes, so it is not Initialized, but it says why in StorageState.
+func TestVolumeMgrStatusReportsStorageNotHosted(t *testing.T) {
+	ctx := volumemgrContext{statusTrigger: make(chan struct{}, 1)}
+	ctx.setStorageReadiness(types.StorageStateNotHosted, "longhorn does not run on this node")
+	status := ctx.volumeMgrStatus(1024)
+	assert.False(t, status.Initialized)
+	assert.Equal(t, types.StorageStateNotHosted, status.StorageState)
 }
 
 // While the EVE-k cluster-storage wait is still running the status must already
@@ -38,7 +51,7 @@ func TestVolumeMgrStatusReportsStorageReady(t *testing.T) {
 // reports nothing is indistinguishable from one that never started.
 func TestVolumeMgrStatusReportsPendingWait(t *testing.T) {
 	ctx := volumemgrContext{statusTrigger: make(chan struct{}, 1)}
-	ctx.setStorageReadiness(false, storageWaitPending)
+	ctx.setStorageReadiness(types.StorageStateNotReady, storageWaitPending)
 	status := ctx.volumeMgrStatus(1024)
 	assert.False(t, status.Initialized)
 	assert.Equal(t, storageWaitPending, status.UnmetCondition)
@@ -48,10 +61,10 @@ func TestVolumeMgrStatusReportsPendingWait(t *testing.T) {
 // verdict recorded before the status task runs cannot wedge startup.
 func TestSetStorageReadinessNeverBlocks(t *testing.T) {
 	ctx := volumemgrContext{statusTrigger: make(chan struct{}, 1)}
-	ctx.setStorageReadiness(false, testUnmetCondition)
-	ctx.setStorageReadiness(true, "")
-	ready, unmet := ctx.storageReadiness()
-	assert.True(t, ready)
+	ctx.setStorageReadiness(types.StorageStateNotReady, testUnmetCondition)
+	ctx.setStorageReadiness(types.StorageStateReady, "")
+	state, unmet := ctx.storageReadiness()
+	assert.Equal(t, types.StorageStateReady, state)
 	assert.Empty(t, unmet)
 }
 
