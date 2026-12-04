@@ -606,12 +606,6 @@ func InstallKubeVirt(ctx context.Context) error {
 		return fmt.Errorf("apply kubevirt CR: %w", err)
 	}
 
-	// Replica patch is best-effort — the CR controller may still be
-	// starting; the next steady-state tick will reconcile.
-	if err := kubeVirtConfigReplicas(ctx, 3); err != nil {
-		log.Printf("warning: KubeVirt replica count patch: %v", err)
-	}
-
 	log.Printf("applying KubeVirt feature gates")
 	if err := kubectlx.ApplyFile(ctx, kc, kubevirtFeatures, kubectlx.ApplyOptions{}); err != nil {
 		return fmt.Errorf("apply kubevirt features: %w", err)
@@ -631,45 +625,6 @@ func WaitKubeVirtReady(ctx context.Context) error {
 		kubevirtGVK, kubectlx.KubeVirtNamespace, kubevirtCRName,
 		"{.status.phase}", "Deployed",
 		kubectlx.WaitFromContext)
-}
-
-// kubeVirtConfigReplicas patches virt-operator Deployment replicas
-// and KubeVirt CR infra.replicas in one shot.
-//
-// Uses server-side apply with a dedicated field manager
-// ("kube-init-replicas") so subsequent SSAs of the operator
-// manifest under FM="kube-init" don't race for ownership of
-// .spec.replicas — the two managers own disjoint fields cleanly,
-// and both use Force via kubectlx's default so field-manager
-// hand-off is transparent. Merge patches don't work here: they
-// create an Update-op ownership record that SSA sees as a foreign
-// owner and rejects with a conflict on retry.
-func kubeVirtConfigReplicas(ctx context.Context, replicas int) error {
-	log.Printf("setting virt-operator and KubeVirt infra replicas to %d", replicas)
-	kc := kubeclient.Default()
-
-	deployApply := fmt.Sprintf(
-		`{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"virt-operator","namespace":%q},"spec":{"replicas":%d}}`,
-		kubectlx.KubeVirtNamespace, replicas)
-	force := true
-	if _, err := kc.Clientset.AppsV1().Deployments(kubectlx.KubeVirtNamespace).
-		Patch(ctx, "virt-operator", types.ApplyPatchType,
-			[]byte(deployApply),
-			metav1.PatchOptions{FieldManager: "kube-init-replicas", Force: &force},
-		); err != nil {
-		return fmt.Errorf("patch virt-operator deployment: %w", err)
-	}
-
-	crApply := fmt.Sprintf(
-		`{"apiVersion":"kubevirt.io/v1","kind":"KubeVirt","metadata":{"name":"kubevirt","namespace":%q},"spec":{"infra":{"replicas":%d}}}`,
-		kubectlx.KubeVirtNamespace, replicas)
-	if _, err := kc.Dynamic.Resource(kubectlx.KubeVirtGVR).Namespace(kubectlx.KubeVirtNamespace).
-		Patch(ctx, "kubevirt", types.ApplyPatchType, []byte(crApply),
-			metav1.PatchOptions{FieldManager: "kube-init-replicas", Force: &force},
-		); err != nil {
-		return fmt.Errorf("patch KubeVirt CR infra.replicas: %w", err)
-	}
-	return nil
 }
 
 // ---------------------------------------------------------------------------
