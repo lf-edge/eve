@@ -83,13 +83,42 @@ jobs:
       pull-requests: read
     outputs:
       findings: ${{ steps.audit.outputs.findings }}
+      too-large: ${{ steps.audit.outputs.too-large }}
+    env:
+      EXCLUDE_DIRECTORIES: vendor
     steps:
       # master, never the PR head: the claude CLI runs in this tree and
-      # honors its .claude and .mcp.json configs. The script reads the PR's
-      # diff through the API, so this tree only supplies context.
+      # honors its .claude and .mcp.json configs. The PR's commits are only
+      # fetched as objects, to build its diff.
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
           persist-credentials: false
+      # The script's own API request for the diff fails with a 406 beyond
+      # 300 files, and any vendor bump gets there. git builds the same diff
+      # GitHub shows, from the merge base to the head, without the excluded
+      # directories.
+      - name: Build the PR's diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.resolve.outputs.number }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          base=$(gh api "repos/$REPO/pulls/$PR" --jq .base.ref)
+          mb=$(gh api "repos/$REPO/compare/$base...$SHA?per_page=1" \
+                 --jq .merge_base_commit.sha)
+          git fetch --no-tags --depth=1 origin "$mb" "$SHA"
+          exclude=()
+          IFS=, read -ra dirs <<<"$EXCLUDE_DIRECTORIES"
+          for d in "${dirs[@]}"; do
+            exclude+=(":(exclude)$d/*" ":(exclude)*/$d/*")
+          done
+          git diff "$mb" "$SHA" -- . "${exclude[@]}" > "$RUNNER_TEMP/pr.diff"
+          git diff -z --name-only "$mb" "$SHA" -- . "${exclude[@]}" \
+            > "$RUNNER_TEMP/pr.files"
+          echo "$(tr -cd '\0' < "$RUNNER_TEMP/pr.files" | wc -c) files," \
+               "$(wc -c < "$RUNNER_TEMP/pr.diff") bytes of diff to audit"
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
           repository: anthropics/claude-code-security-review
@@ -111,18 +140,60 @@ jobs:
           CLAUDE_MODEL: claude-opus-5-5
           CLAUDE_TIMEOUT: "20"
           ENABLE_CLAUDE_FILTERING: "true"
-          EXCLUDE_DIRECTORIES: vendor
           REPO_PATH: ${{ github.workspace }}
+          PR_DIFF: ${{ runner.temp }}/pr.diff
+          PR_FILES: ${{ runner.temp }}/pr.files
+          # Takes the diff and the list of changed files from git, as the
+          # API lists only the first 100 files. When the prompt is too long
+          # the script would retry without the diff and have Claude read
+          # the changed files, but this tree is master, not the PR head, so
+          # that would audit the wrong code: stop instead.
+          AUDIT: |
+            import json, os, sys
+            from claudecode import github_action_audit as audit
+
+            with open(os.environ["PR_DIFF"], encoding="utf-8", errors="replace") as f:
+                diff = f.read()
+            with open(os.environ["PR_FILES"], encoding="utf-8", errors="replace") as f:
+                files = [n for n in f.read().split("\0") if n]
+            client = audit.GitHubActionClient
+            get_pr_data = client.get_pr_data
+            get_prompt = audit.get_security_audit_prompt
+
+            def pr_data(self, repo, number):
+                data = get_pr_data(self, repo, number)
+                data["files"] = [{"filename": n} for n in files
+                                 if not self._is_excluded(n)]
+                return data
+
+            def prompt(*args, include_diff=True, **kwargs):
+                if not include_diff:
+                    print(json.dumps({"error": "The diff is too long for the prompt",
+                                      "too_large": True}))
+                    sys.exit(audit.EXIT_GENERAL_ERROR)
+                return get_prompt(*args, **kwargs)
+
+            client.get_pr_data = pr_data
+            client.get_pr_diff = lambda self, repo, number: self._filter_generated_files(diff)
+            audit.get_security_audit_prompt = prompt
+            audit.main()
         run: |
           set -uo pipefail
           results="$RUNNER_TEMP/results.json"
           # Exits 1 when it finds a HIGH severity issue; that is a result,
-          # not a failure, so judge the run by its output instead.
+          # not a failure, so judge the run by its output instead. The step
+          # shell is bash -e, so the exit code must be caught to get there.
+          rc=0
           (cd .sec-review && PYTHONPATH="$PWD" "$RUNNER_TEMP/venv/bin/python" \
-             -u claudecode/github_action_audit.py) \
-            > "$results" 2> "$RUNNER_TEMP/error.log"
+             -u -c "$AUDIT") \
+            > "$results" 2> "$RUNNER_TEMP/error.log" || rc=$?
+          if jq -e '.too_large' "$results" >/dev/null 2>&1; then
+            echo "::notice::The PR's diff is too long for the audit's prompt; not audited"
+            echo "too-large=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if ! jq -e 'has("findings")' "$results" >/dev/null 2>&1; then
-            echo "::error::Security audit failed: $(jq -r '.error // empty' "$results" 2>/dev/null)"
+            echo "::error::Security audit failed (exit $rc): $(jq -r '.error // empty' "$results" 2>/dev/null)"
             cat "$RUNNER_TEMP/error.log"
             exit 1
           fi
@@ -140,7 +211,9 @@ jobs:
 
   post:
     needs: [resolve, security-review]
-    if: needs.security-review.result == 'success'
+    if: |
+      needs.security-review.result == 'success' &&
+      needs.security-review.outputs.too-large != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -215,6 +288,7 @@ jobs:
           SHA: ${{ needs.resolve.outputs.sha }}
           AUDIT_RESULT: ${{ needs.security-review.result }}
           POST_RESULT: ${{ needs.post.result }}
+          TOO_LARGE: ${{ needs.security-review.outputs.too-large }}
           POSTED: ${{ needs.post.outputs.posted }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -233,6 +307,9 @@ jobs:
           if [ "$AUDIT_RESULT" = cancelled ] || [ "$POST_RESULT" = cancelled ]; then
             state=error
             description="Timed out or cancelled: audit $AUDIT_RESULT, post $POST_RESULT"
+          elif [ "$AUDIT_RESULT" = success ] && [ "$TOO_LARGE" = true ]; then
+            state=success
+            description="Not audited: the diff is too long for one prompt"
           elif [ "$AUDIT_RESULT" != success ] || [ "$POST_RESULT" != success ]; then
             state=error
             description="Failed: audit $AUDIT_RESULT, post $POST_RESULT"
