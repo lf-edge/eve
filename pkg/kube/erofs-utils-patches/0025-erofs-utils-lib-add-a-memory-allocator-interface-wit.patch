@@ -1,0 +1,783 @@
+From 31dc309b9bba61ecc77e2e63740d6fd38c2903c8 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 16:36:59 +0000
+Subject: [PATCH 25/41] erofs-utils: lib: add a memory allocator interface with
+ a ring backend
+
+The coming --mem-stream mode keeps file data in flight in one bounded
+region of memory: the tar reader allocates there and waits while the
+region is full, compression and the in-order writer free in any order.
+
+Add that allocator.  memalloc.c reserves the region (an anonymous
+mapping, so untouched pages cost nothing; malloc() without
+<sys/mman.h>) and owns the lock, the waiting, abort and the statistics.
+A backend lays the allocations out behind struct erofs_memalloc_ops and
+never blocks.  Without multithreading no other thread can make room, so
+an allocation that would wait fails with -EDEADLK instead, and
+erofs_memalloc_alloc_nowait() does so in any build, for a caller that
+knows that no other thread frees.
+
+The first backend is a ring: allocations follow one another from the
+head and their space comes back at the tail, in allocation order.  An
+allocation that does not fit before the end of the region starts over
+at the region start, and the skipped end is stepped over by the tail.
+A free that comes before an older one is marked and reclaimed once the
+tail reaches it; a shrink records the new size, and its space comes
+back the same way.  Allocations are 64-byte aligned.
+
+There is no user yet; --mem-stream comes later in this series.
+
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/Makefile.am         |   5 +-
+ lib/liberofs_memalloc.h | 118 ++++++++++++++++
+ lib/memalloc.c          | 301 ++++++++++++++++++++++++++++++++++++++++
+ lib/memalloc_backend.h  |  72 ++++++++++
+ lib/memalloc_ring.c     | 195 ++++++++++++++++++++++++++
+ 5 files changed, 689 insertions(+), 2 deletions(-)
+ create mode 100644 lib/liberofs_memalloc.h
+ create mode 100644 lib/memalloc.c
+ create mode 100644 lib/memalloc_backend.h
+ create mode 100644 lib/memalloc_ring.c
+
+diff --git a/lib/Makefile.am b/lib/Makefile.am
+index e84030d..ff0fc98 100644
+--- a/lib/Makefile.am
++++ b/lib/Makefile.am
+@@ -34,12 +34,13 @@ noinst_HEADERS = $(top_srcdir)/include/erofs_fs.h \
+       $(top_srcdir)/lib/liberofs_rebuild.h \
+       $(top_srcdir)/lib/liberofs_xxhash.h \
+       $(top_srcdir)/lib/liberofs_gzran.h \
++      $(top_srcdir)/lib/liberofs_memalloc.h \
+       $(top_srcdir)/lib/liberofs_metabox.h \
+       $(top_srcdir)/lib/liberofs_nbd.h \
+       $(top_srcdir)/lib/liberofs_s3.h \
+       $(top_srcdir)/lib/liberofs_ublk.h
+ 
+-noinst_HEADERS += compressor.h
++noinst_HEADERS += compressor.h memalloc_backend.h
+ if ENABLE_FANOTIFY
+ noinst_HEADERS += $(top_srcdir)/lib/liberofs_fanotify.h
+ endif
+@@ -50,7 +51,7 @@ liberofs_la_SOURCES = config.c io.c cache.c super.c inode.c xattr.c exclude.c \
+ 		      fragments.c dedupe.c uuid_unparse.c uuid.c tar.c \
+ 		      block_list.c rebuild.c diskbuf.c bitops.c dedupe_ext.c \
+ 		      vmdk.c metabox.c global.c importer.c base64.c manifest.c \
+-		      deltas/dm_persistent.c
++		      deltas/dm_persistent.c memalloc.c memalloc_ring.c
+ 
+ liberofs_la_CFLAGS = -Wall ${libuuid_CFLAGS} -I$(top_srcdir)/include
+ liberofs_la_LIBADD = $(LIBEROFS_LIBS)
+diff --git a/lib/liberofs_memalloc.h b/lib/liberofs_memalloc.h
+new file mode 100644
+index 0000000..6c6c450
+--- /dev/null
++++ b/lib/liberofs_memalloc.h
+@@ -0,0 +1,118 @@
++/* SPDX-License-Identifier: GPL-2.0+ OR MIT */
++#ifndef __EROFS_LIB_LIBEROFS_MEMALLOC_H
++#define __EROFS_LIB_LIBEROFS_MEMALLOC_H
++
++#include "erofs/defs.h"
++
++/*
++ * An arena: one region of memory, reserved once and handed out in pieces
++ * of any size.  An allocation waits while there is no room for it
++ * (back-pressure); frees and shrinks may come in any order and from any
++ * thread.  A backend decides the layout (lib/memalloc_backend.h).
++ *
++ * Waiters are not served in order: when room is made, every waiter tries
++ * again and the first to take the lock wins, so a large allocation may
++ * wait behind a stream of smaller ones.
++ *
++ * Every pointer handed out is EROFS_MEMALLOC_ALIGN-aligned, and nothing
++ * more is promised (not the block size).  The region is an anonymous
++ * mapping where <sys/mman.h> exists: its start is page-aligned, and its
++ * pages cost memory only once they are touched.  Elsewhere it comes from
++ * malloc(), its start EROFS_MEMALLOC_ALIGN-aligned, with no such promise.
++ *
++ * Misuse that would corrupt the arena (freeing or shrinking a pointer it
++ * did not hand out, a double free where the backend can tell, a shrink
++ * that grows) is logged and abort()s, in release builds too.
++ *
++ * The arena's own lock is taken last: no call into it calls back into its
++ * caller, so a caller may hold a lock of its own around any call for lock
++ * order.  Not around an erofs_memalloc_alloc() that waits for room, though,
++ * if the thread that frees memory needs that lock: it would never run.
++ */
++
++#define EROFS_MEMALLOC_ALIGN	64
++
++enum erofs_memalloc_kind {
++	EROFS_MEMALLOC_RING,
++};
++
++struct erofs_memalloc_stats {
++	u64 cap;		/* usable bytes of the region */
++	/*
++	 * The bytes of the region that are not free: cap - in_use is free.
++	 * Free bytes do not take every size (the ring's free space may be
++	 * split at the region end), but in_use drops whenever a free or a
++	 * shrink makes room, and it is 0 exactly when the arena is empty.
++	 */
++	u64 in_use;
++	u64 high_water;		/* the highest in_use so far */
++	/*
++	 * The part of in_use that no live allocation asked for, so that
++	 * in_use - waste is the sum of the live allocations' sizes (as
++	 * shrunk): headers, rounding, and space a backend has not reclaimed
++	 * yet.  Each backend's file says what it counts.
++	 */
++	u64 waste;
++	u64 allocs;		/* allocations handed out */
++	u64 waits;		/* allocations that had to wait for room */
++	u64 wait_ns;		/* the time they waited, in all */
++};
++
++struct erofs_memalloc;
++
++/* the kind called @name ("ring"), or -EINVAL */
++int erofs_memalloc_kind_from_name(const char *name);
++
++/*
++ * An arena of @cap bytes, which the backend may round down (the stats
++ * report the usable size): the ring to a multiple of EROFS_MEMALLOC_ALIGN.
++ * @min_block is the caller's granule, the fs block size, and a backend may
++ * use it as it likes; the ring does not.  Returns an ERR_PTR: -EINVAL for a
++ * bad kind, cap or min_block, -E2BIG for a cap the backend cannot index,
++ * or -ENOMEM.
++ */
++struct erofs_memalloc *erofs_memalloc_create(enum erofs_memalloc_kind kind,
++					     u64 cap, u32 min_block);
++/*
++ * Waits until @size bytes fit.  ERR_PTR(-EINVAL) for a @size of 0,
++ * ERR_PTR(-E2BIG) if they never fit, ERR_PTR(-ECANCELED) once
++ * erofs_memalloc_abort() was called, and, in a build without
++ * multithreading, ERR_PTR(-EDEADLK) instead of a wait.  ERR_PTR(-ENOSPC)
++ * is a backend bug: an empty arena with no room for a size that fits it.
++ */
++void *erofs_memalloc_alloc(struct erofs_memalloc *ma, size_t size);
++/*
++ * The same, but ERR_PTR(-EDEADLK) where it would wait, also in a build
++ * with multithreading: for a caller that knows no other thread frees.
++ */
++void *erofs_memalloc_alloc_nowait(struct erofs_memalloc *ma, size_t size);
++/* any order, any thread; NULL is a no-op */
++void erofs_memalloc_free(struct erofs_memalloc *ma, void *ptr);
++/*
++ * Shrinks an allocation to its first @new_size bytes, at most its current
++ * size; 0 is allowed.  The ring only records the new size: it gives
++ * nothing back until the allocation is freed and the tail passes it.  NULL
++ * is a no-op.
++ */
++void erofs_memalloc_shrink(struct erofs_memalloc *ma, void *ptr,
++			   size_t new_size);
++/*
++ * How many allocations of @size bytes fit at once in an empty arena: the
++ * best case, exact for the backend's headers, rounding and layout; 0 if
++ * @size is 0 or never fits.  Later, fewer may fit: the ring, whose live
++ * allocations may start in mid-region, can lose up to one at the region
++ * end, and mixed sizes leave gaps.  A caller that needs N allocations live
++ * at once leaves some slack.
++ */
++u64 erofs_memalloc_capacity(struct erofs_memalloc *ma, size_t size);
++/* fails every waiting and later allocation with -ECANCELED */
++void erofs_memalloc_abort(struct erofs_memalloc *ma);
++void erofs_memalloc_stats(struct erofs_memalloc *ma,
++			  struct erofs_memalloc_stats *st);
++/*
++ * Frees the arena, and with it every allocation still live.  No other call
++ * on @ma may run at the same time or later.
++ */
++void erofs_memalloc_destroy(struct erofs_memalloc *ma);
++
++#endif
+diff --git a/lib/memalloc.c b/lib/memalloc.c
+new file mode 100644
+index 0000000..f2997dd
+--- /dev/null
++++ b/lib/memalloc.c
+@@ -0,0 +1,301 @@
++// SPDX-License-Identifier: GPL-2.0+ OR MIT
++/*
++ * The arena allocator: one region of memory, a backend that lays the
++ * allocations out in it, and the waiting that turns a full region into
++ * back-pressure.
++ */
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include "erofs/err.h"
++#include "erofs/lock.h"
++#include "memalloc_backend.h"
++#ifdef HAVE_SYS_MMAN_H
++#include <sys/mman.h>
++#endif
++
++struct erofs_memalloc {
++	struct erofs_memalloc_region r;
++	const struct erofs_memalloc_ops *ops;
++	void *mem;		/* the mapping or malloc()'s pointer */
++	size_t memsize;
++	erofs_mutex_t lock;
++#ifdef EROFS_MT_ENABLED
++	pthread_cond_t room;	/* in_use went down, or abort */
++#endif
++	bool aborted;
++	u64 high_water, allocs, waits, wait_ns;
++};
++
++static const struct {
++	enum erofs_memalloc_kind kind;
++	const char *name;
++	const struct erofs_memalloc_ops *ops;
++} erofs_memalloc_backends[] = {
++	{ EROFS_MEMALLOC_RING, "ring", &erofs_memalloc_ring_ops },
++};
++
++int erofs_memalloc_kind_from_name(const char *name)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(erofs_memalloc_backends); ++i)
++		if (!strcmp(name, erofs_memalloc_backends[i].name))
++			return erofs_memalloc_backends[i].kind;
++	return -EINVAL;
++}
++
++/*
++ * Reserves the usable cap the backend left.  With mmap, untouched pages
++ * cost no memory; malloc() gives no such promise.
++ */
++static int erofs_memalloc_reserve(struct erofs_memalloc *ma)
++{
++	u64 cap = ma->r.cap;
++
++#ifdef HAVE_SYS_MMAN_H
++	ma->memsize = cap;
++	ma->mem = mmap(NULL, ma->memsize, PROT_READ | PROT_WRITE,
++		       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++	if (ma->mem == MAP_FAILED)
++		return -errno;
++	ma->r.base = ma->mem;		/* page-aligned */
++#else
++	ma->memsize = cap + EROFS_MEMALLOC_ALIGN - 1;
++	ma->mem = malloc(ma->memsize);
++	if (!ma->mem)
++		return -ENOMEM;
++	ma->r.base = (u8 *)round_up((uintptr_t)ma->mem, EROFS_MEMALLOC_ALIGN);
++#endif
++	return 0;
++}
++
++static void erofs_memalloc_release(struct erofs_memalloc *ma)
++{
++#ifdef HAVE_SYS_MMAN_H
++	munmap(ma->mem, ma->memsize);
++#else
++	free(ma->mem);
++#endif
++}
++
++struct erofs_memalloc *erofs_memalloc_create(enum erofs_memalloc_kind kind,
++					     u64 cap, u32 min_block)
++{
++	const struct erofs_memalloc_ops *ops = NULL;
++	struct erofs_memalloc *ma;
++	unsigned int i;
++	int err;
++
++	for (i = 0; i < ARRAY_SIZE(erofs_memalloc_backends); ++i)
++		if (erofs_memalloc_backends[i].kind == kind)
++			ops = erofs_memalloc_backends[i].ops;
++	if (!ops || !cap || cap > SIZE_MAX - EROFS_MEMALLOC_ALIGN)
++		return ERR_PTR(-EINVAL);
++
++	ma = calloc(1, sizeof(*ma));
++	if (!ma)
++		return ERR_PTR(-ENOMEM);
++	ma->ops = ops;
++	ma->r.cap = cap;
++	/* the backend rounds the cap first: only the usable part is reserved */
++	err = ops->init(&ma->r, min_block);
++	if (err)
++		goto err_free;
++	err = erofs_memalloc_reserve(ma);
++	if (err)
++		goto err_exit;
++	erofs_mutex_init(&ma->lock);
++#ifdef EROFS_MT_ENABLED
++	pthread_cond_init(&ma->room, NULL);
++#endif
++	return ma;
++
++err_exit:
++	ops->exit(&ma->r);
++err_free:
++	free(ma);
++	return ERR_PTR(err);
++}
++
++#ifdef EROFS_MT_ENABLED
++static u64 erofs_memalloc_now_ns(void)
++{
++	struct timespec ts;
++
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
++}
++#endif
++
++static void *__erofs_memalloc_alloc(struct erofs_memalloc *ma, size_t size,
++				    bool may_wait)
++{
++#ifdef EROFS_MT_ENABLED
++	bool waited = false;
++	u64 start = 0;
++#endif
++	void *ptr;
++
++	if (!size)
++		return ERR_PTR(-EINVAL);
++	erofs_mutex_lock(&ma->lock);
++	while (1) {
++		if (ma->aborted) {
++			ptr = ERR_PTR(-ECANCELED);
++			break;
++		}
++		ptr = ma->ops->try_alloc(&ma->r, size);
++		if (ptr)
++			break;
++		/*
++		 * An empty arena with no room for a size that fits it: a
++		 * backend bug.  No free would ever end the wait, so fail.
++		 */
++		if (__erofs_unlikely(!ma->r.in_use)) {
++			DBG_BUGON(1);
++			ptr = ERR_PTR(-ENOSPC);
++			break;
++		}
++#ifdef EROFS_MT_ENABLED
++		if (may_wait) {
++			if (!waited) {
++				waited = true;
++				++ma->waits;
++				start = erofs_memalloc_now_ns();
++			}
++			pthread_cond_wait(&ma->room, &ma->lock);
++			continue;
++		}
++#endif
++		/* no other thread can make room */
++		ptr = ERR_PTR(-EDEADLK);
++		break;
++	}
++#ifdef EROFS_MT_ENABLED
++	if (waited)
++		ma->wait_ns += erofs_memalloc_now_ns() - start;
++#endif
++	if (!IS_ERR(ptr)) {
++		++ma->allocs;
++		ma->high_water = max(ma->high_water, ma->r.in_use);
++	}
++	erofs_mutex_unlock(&ma->lock);
++	return ptr;
++}
++
++void *erofs_memalloc_alloc(struct erofs_memalloc *ma, size_t size)
++{
++	return __erofs_memalloc_alloc(ma, size, true);
++}
++
++void *erofs_memalloc_alloc_nowait(struct erofs_memalloc *ma, size_t size)
++{
++	return __erofs_memalloc_alloc(ma, size, false);
++}
++
++/*
++ * Every waiter checks again: the room made may fit one waiter's size and
++ * not another's.
++ */
++static void erofs_memalloc_wake_all(struct erofs_memalloc *ma)
++{
++#ifdef EROFS_MT_ENABLED
++	pthread_cond_broadcast(&ma->room);
++#endif
++}
++
++/* cheap checks that @ptr is one this arena handed out */
++static void erofs_memalloc_check_ptr(struct erofs_memalloc *ma, void *ptr)
++{
++	uintptr_t p = (uintptr_t)ptr, base = (uintptr_t)ma->r.base;
++
++	erofs_memalloc_bug_on(p < base || p - base >= ma->r.cap,
++			      "a pointer outside the arena");
++	erofs_memalloc_bug_on(p & (EROFS_MEMALLOC_ALIGN - 1),
++			      "a misaligned pointer");
++}
++
++void erofs_memalloc_free(struct erofs_memalloc *ma, void *ptr)
++{
++	u64 in_use;
++
++	if (!ptr)
++		return;
++	erofs_memalloc_check_ptr(ma, ptr);
++	erofs_mutex_lock(&ma->lock);
++	in_use = ma->r.in_use;
++	ma->ops->free(&ma->r, ptr);
++	if (ma->r.in_use < in_use)
++		erofs_memalloc_wake_all(ma);
++	erofs_mutex_unlock(&ma->lock);
++}
++
++void erofs_memalloc_shrink(struct erofs_memalloc *ma, void *ptr,
++			   size_t new_size)
++{
++	u64 in_use, size;
++
++	if (!ptr)
++		return;
++	erofs_memalloc_check_ptr(ma, ptr);
++	erofs_mutex_lock(&ma->lock);
++	size = ma->ops->size(&ma->r, ptr);
++	erofs_memalloc_bug_on(new_size > size, "a shrink that grows");
++	if (new_size < size) {
++		in_use = ma->r.in_use;
++		ma->ops->shrink(&ma->r, ptr, new_size);
++		if (ma->r.in_use < in_use)
++			erofs_memalloc_wake_all(ma);
++	}
++	erofs_mutex_unlock(&ma->lock);
++}
++
++void erofs_memalloc_abort(struct erofs_memalloc *ma)
++{
++	erofs_mutex_lock(&ma->lock);
++	ma->aborted = true;
++	erofs_memalloc_wake_all(ma);
++	erofs_mutex_unlock(&ma->lock);
++}
++
++u64 erofs_memalloc_capacity(struct erofs_memalloc *ma, size_t size)
++{
++	u64 n;
++
++	if (!size)
++		return 0;
++	erofs_mutex_lock(&ma->lock);
++	n = ma->ops->capacity(&ma->r, size);
++	erofs_mutex_unlock(&ma->lock);
++	return n;
++}
++
++void erofs_memalloc_stats(struct erofs_memalloc *ma,
++			  struct erofs_memalloc_stats *st)
++{
++	erofs_mutex_lock(&ma->lock);
++	*st = (struct erofs_memalloc_stats) {
++		.cap = ma->r.cap,
++		.in_use = ma->r.in_use,
++		.high_water = ma->high_water,
++		.waste = ma->r.waste,
++		.allocs = ma->allocs,
++		.waits = ma->waits,
++		.wait_ns = ma->wait_ns,
++	};
++	erofs_mutex_unlock(&ma->lock);
++}
++
++void erofs_memalloc_destroy(struct erofs_memalloc *ma)
++{
++	if (!ma)
++		return;
++	ma->ops->exit(&ma->r);
++	erofs_memalloc_release(ma);
++#ifdef EROFS_MT_ENABLED
++	pthread_cond_destroy(&ma->room);
++	pthread_mutex_destroy(&ma->lock);
++#endif
++	free(ma);
++}
+diff --git a/lib/memalloc_backend.h b/lib/memalloc_backend.h
+new file mode 100644
+index 0000000..70e3e20
+--- /dev/null
++++ b/lib/memalloc_backend.h
+@@ -0,0 +1,72 @@
++/* SPDX-License-Identifier: GPL-2.0+ OR MIT */
++/*
++ * The interface between the arena core (memalloc.c) and its backends.  Only
++ * memalloc*.c include it: users of the arena go through
++ * liberofs_memalloc.h, which runs every backend op under the lock.
++ */
++#ifndef __EROFS_LIB_MEMALLOC_BACKEND_H
++#define __EROFS_LIB_MEMALLOC_BACKEND_H
++
++#include <stdlib.h>
++#include "erofs/print.h"
++#include "liberofs_memalloc.h"
++
++/*
++ * memalloc.c owns the region, the lock, waiting and abort.  A backend lays
++ * the allocations out in the region, keeps in_use and waste up to date, and
++ * never blocks.
++ *
++ * init() and exit() run unlocked and single-threaded, from
++ * erofs_memalloc_create() and erofs_memalloc_destroy().  init() may lower
++ * the cap; it sees no memory yet, because the core reserves the region
++ * after it, at the size it leaves.  Every other op runs with the lock held.
++ *
++ * Waiters are woken only when a free or a shrink lowers in_use.  So a
++ * backend must lower in_use whenever it makes room, and must fit every
++ * size it does not refuse with -E2BIG once in_use is 0: no free is left to
++ * wake a waiter then, and the core fails such an allocation with -ENOSPC.
++ *
++ * Before free, shrink and size, the core checks that the pointer lies in
++ * the region and is EROFS_MEMALLOC_ALIGN-aligned, and that a shrink does
++ * not grow the allocation.  On top of that, a backend checks what it can
++ * cheaply tell (a double free, a pointer that does not start an
++ * allocation) with erofs_memalloc_bug_on().
++ */
++struct erofs_memalloc_region {
++	u8 *base;		/* EROFS_MEMALLOC_ALIGN-aligned; NULL in init */
++	u64 cap;		/* usable bytes: init may lower it */
++	u64 in_use, waste;	/* as in struct erofs_memalloc_stats */
++	void *private_data;
++};
++
++struct erofs_memalloc_ops {
++	int (*init)(struct erofs_memalloc_region *r, u32 min_block);
++	void (*exit)(struct erofs_memalloc_region *r);
++	/* NULL if @size does not fit now, ERR_PTR(-E2BIG) if it never will */
++	void *(*try_alloc)(struct erofs_memalloc_region *r, size_t size);
++	void (*free)(struct erofs_memalloc_region *r, void *ptr);
++	/* @new_size is below the allocation's size (the core checked it) */
++	void (*shrink)(struct erofs_memalloc_region *r, void *ptr,
++		       size_t new_size);
++	/* the size of the live allocation at @ptr, as asked or shrunk */
++	u64 (*size)(struct erofs_memalloc_region *r, void *ptr);
++	/* erofs_memalloc_capacity(), for a @size above 0 */
++	u64 (*capacity)(struct erofs_memalloc_region *r, size_t size);
++};
++
++extern const struct erofs_memalloc_ops erofs_memalloc_ring_ops;
++
++/*
++ * A broken contract that would corrupt the arena if the call went on.
++ * BUG_ON() and DBG_BUGON() are assert()s, compiled out of release builds
++ * (NDEBUG), so this check stays in every build: it logs and aborts.
++ */
++#define erofs_memalloc_bug_on(cond, what) do {				\
++	if (__erofs_unlikely(cond)) {					\
++		erofs_err("memory arena misuse in %s(): %s",		\
++			  __func__, what);				\
++		abort();						\
++	}								\
++} while (0)
++
++#endif
+diff --git a/lib/memalloc_ring.c b/lib/memalloc_ring.c
+new file mode 100644
+index 0000000..932ed85
+--- /dev/null
++++ b/lib/memalloc_ring.c
+@@ -0,0 +1,195 @@
++// SPDX-License-Identifier: GPL-2.0+ OR MIT
++/*
++ * The ring backend: allocations follow one another from the head, and
++ * their space comes back at the tail, in allocation order.
++ *
++ * Each allocation is a block: a header in its own EROFS_MEMALLOC_ALIGN
++ * bytes, then the data, rounded up to EROFS_MEMALLOC_ALIGN.  A block that
++ * does not fit before the end of the region starts over at the region
++ * start; the skipped end gets a header marked free, so the tail steps over
++ * it like over a freed block.
++ *
++ * free() only marks the block; the tail then sweeps over every freed block
++ * it reaches.  A block freed before an older one is reclaimed when the
++ * older one goes.  shrink() records the new size; that space, too, comes
++ * back only when the tail passes the block.  An empty ring starts over at
++ * the region start (see ring_sweep()).
++ *
++ * Waste (struct erofs_memalloc_stats) is each block's header and rounding,
++ * the end of the region skipped at a wrap, and the bytes freed or shrunk
++ * off that the tail has not reclaimed yet.  A freed block's header keeps
++ * its mark until the space is reused, so a second free of it aborts.
++ */
++#include "erofs/err.h"
++#include "memalloc_backend.h"
++
++struct erofs_ring_hdr {
++	u64 span;	/* bytes the block takes, header included */
++	u64 len;	/* the allocation's size, as shrunk */
++	bool freed;
++};
++
++#define RING_HDRSZ	EROFS_MEMALLOC_ALIGN
++
++struct erofs_ring {
++	u64 head;	/* where the next block goes */
++	u64 tail;	/* the oldest block not reclaimed */
++};
++
++static struct erofs_ring_hdr *ring_hdr(struct erofs_memalloc_region *r,
++				       u64 off)
++{
++	return (struct erofs_ring_hdr *)(r->base + off);
++}
++
++/* the header of the live block at @ptr, in the region (the core checked) */
++static struct erofs_ring_hdr *ring_hdr_of(struct erofs_memalloc_region *r,
++					  void *ptr)
++{
++	struct erofs_ring_hdr *hdr;
++
++	erofs_memalloc_bug_on((u8 *)ptr < r->base + RING_HDRSZ,
++			      "not a ring allocation");
++	hdr = (struct erofs_ring_hdr *)((u8 *)ptr - RING_HDRSZ);
++	erofs_memalloc_bug_on(hdr->freed, "a block freed already");
++	return hdr;
++}
++
++/* the bytes a block of @size takes: its header and the data, rounded up */
++static u64 ring_span(size_t size)
++{
++	return RING_HDRSZ + round_up((u64)size, EROFS_MEMALLOC_ALIGN);
++}
++
++static int ring_init(struct erofs_memalloc_region *r, u32 min_block)
++{
++	struct erofs_ring *ring;
++
++	BUILD_BUG_ON(sizeof(struct erofs_ring_hdr) > RING_HDRSZ);
++	r->cap = round_down(r->cap, EROFS_MEMALLOC_ALIGN);
++	if (r->cap < RING_HDRSZ + EROFS_MEMALLOC_ALIGN)
++		return -EINVAL;
++	ring = calloc(1, sizeof(*ring));
++	if (!ring)
++		return -ENOMEM;
++	r->private_data = ring;
++	return 0;
++}
++
++static void ring_exit(struct erofs_memalloc_region *r)
++{
++	free(r->private_data);
++}
++
++static void *ring_try_alloc(struct erofs_memalloc_region *r, size_t size)
++{
++	struct erofs_ring *ring = r->private_data;
++	struct erofs_ring_hdr *hdr;
++	u64 span, off, skip = 0;
++
++	if (size > r->cap - RING_HDRSZ)
++		return ERR_PTR(-E2BIG);
++	span = ring_span(size);
++
++	if (r->in_use == r->cap)
++		return NULL;
++	if (ring->head < ring->tail) {
++		/* wrapped: the room lies between head and tail */
++		if (ring->tail - ring->head < span)
++			return NULL;
++		off = ring->head;
++	} else if (r->cap - ring->head >= span) {
++		off = ring->head;
++	} else if (ring->tail >= span) {
++		/* skip the end of the region and start over */
++		skip = r->cap - ring->head;
++		*ring_hdr(r, ring->head) = (struct erofs_ring_hdr) {
++			.span = skip,
++			.freed = true,
++		};
++		off = 0;
++	} else {
++		return NULL;
++	}
++
++	hdr = ring_hdr(r, off);
++	*hdr = (struct erofs_ring_hdr) { .span = span, .len = size };
++	ring->head = off + span;
++	if (ring->head == r->cap)
++		ring->head = 0;
++	r->in_use += skip + span;
++	r->waste += skip + span - size;
++	return (u8 *)hdr + RING_HDRSZ;
++}
++
++/* reclaims the freed blocks at the tail */
++static void ring_sweep(struct erofs_memalloc_region *r)
++{
++	struct erofs_ring *ring = r->private_data;
++
++	while (r->in_use) {
++		struct erofs_ring_hdr *hdr = ring_hdr(r, ring->tail);
++
++		if (!hdr->freed)
++			return;
++		ring->tail += hdr->span;
++		if (ring->tail == r->cap)
++			ring->tail = 0;
++		r->in_use -= hdr->span;
++		r->waste -= hdr->span;
++	}
++	/*
++	 * Empty: start over at the region start.  Not only to reuse touched
++	 * pages, also for liveness: with head == tail in mid-region, the
++	 * room lies in two pieces, and a request larger than both would
++	 * never fit, though nothing is in use and so no free would come.
++	 */
++	ring->head = ring->tail = 0;
++}
++
++static void ring_free(struct erofs_memalloc_region *r, void *ptr)
++{
++	struct erofs_ring_hdr *hdr = ring_hdr_of(r, ptr);
++
++	hdr->freed = true;
++	r->waste += hdr->len;
++	ring_sweep(r);
++}
++
++static void ring_shrink(struct erofs_memalloc_region *r, void *ptr,
++			size_t new_size)
++{
++	struct erofs_ring_hdr *hdr = ring_hdr_of(r, ptr);
++
++	r->waste += hdr->len - new_size;
++	hdr->len = new_size;
++}
++
++static u64 ring_size(struct erofs_memalloc_region *r, void *ptr)
++{
++	return ring_hdr_of(r, ptr)->len;
++}
++
++/*
++ * The best case, exact: an empty ring starts at the region start, and
++ * blocks of one size follow back to back; one more fits neither before the
++ * end nor, with the oldest block at the start, after a wrap.  Once the
++ * oldest live block is in mid-region, the end of the region may be too
++ * short for a block and is skipped at the wrap: then one block less fits.
++ */
++static u64 ring_capacity(struct erofs_memalloc_region *r, size_t size)
++{
++	if (size > r->cap - RING_HDRSZ)
++		return 0;
++	return r->cap / ring_span(size);
++}
++
++const struct erofs_memalloc_ops erofs_memalloc_ring_ops = {
++	.init = ring_init,
++	.exit = ring_exit,
++	.try_alloc = ring_try_alloc,
++	.free = ring_free,
++	.shrink = ring_shrink,
++	.size = ring_size,
++	.capacity = ring_capacity,
++};
+-- 
+2.43.0
+

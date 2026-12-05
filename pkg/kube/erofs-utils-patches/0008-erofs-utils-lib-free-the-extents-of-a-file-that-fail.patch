@@ -1,0 +1,125 @@
+From 3b677f5ea80ae7316016e5302c957979afb9f9f1 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 22:21:53 +0000
+Subject: [PATCH 08/41] erofs-utils: lib: free the extents of a file that fails
+ to commit
+
+erofs_commit_compressed_file() leaves the file's extents in the
+compression context on its early error exits, before they are turned
+into metadata: since the function was split out, when the index
+buffer cannot be allocated (now a failure of z_erofs_prepare_layout()),
+and since commit 84bae6acdbee ("erofs-utils: lib: keep full data until
+the fragment is committed"), when the fragment commit fails, as it does
+with -Efragments when the temporary packed file cannot be written (a
+full tmpdir).  Its callers then free or reuse the context, and the
+extents leak.
+
+z_erofs_prepare_layout() moves the extents onto the metadata it
+allocates, but left the caller's list head pointing into them, and on
+a failed conversion to the compact index format it returned without
+freeing that metadata, extents and all.
+z_erofs_rebuild_load_metadata(), which frees its list when
+z_erofs_prepare_layout() fails, then walked into that metadata.
+
+Empty the caller's list once the extents have moved, give them back
+when the conversion fails, and free whatever the context still holds
+on the error exits, with one helper, z_erofs_free_extents(), which
+z_erofs_free_metadata() and z_erofs_rebuild_load_metadata() now use
+too.
+
+Fixes: ca5e84ed408a ("erofs-utils: lib: split out erofs_commit_compressed_file()")
+Fixes: 84bae6acdbee ("erofs-utils: lib: keep full data until the fragment is committed")
+Fixes: 6c2d57540118 ("erofs-utils: mkfs: defer compressed metadata generation")
+Fixes: 1c230a485f25 ("erofs-utils: mkfs: support rebuild mode for compressed inodes")
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/compress.c | 31 ++++++++++++++++++++-----------
+ 1 file changed, 20 insertions(+), 11 deletions(-)
+
+diff --git a/lib/compress.c b/lib/compress.c
+index fac15b5..e651009 100644
+--- a/lib/compress.c
++++ b/lib/compress.c
+@@ -1096,6 +1096,7 @@ static int z_erofs_prepare_layout(struct erofs_inode *inode,
+ 		return -ENOMEM;
+ 	init_list_head(&ctx->extents);
+ 	list_splice_tail(extents, &ctx->extents);
++	init_list_head(extents);
+ 
+ 	/* if the entire file is a fragment, a simplified form is used. */
+ 	if (inode->i_size <= inode->fragment_size) {
+@@ -1185,8 +1186,12 @@ static int z_erofs_prepare_layout(struct erofs_inode *inode,
+ 	if (inode->datalayout == EROFS_INODE_COMPRESSED_COMPACT) {
+ 		ret = z_erofs_convert_to_compact_format(inode, 0, metasz,
+ 							NULL);
+-		if (ret < 0)
++		if (ret < 0) {
++			/* the extents stay the caller's */
++			list_splice_tail(&ctx->extents, extents);
++			free(ctx);
+ 			return ret;
++		}
+ 		metasz = ret;
+ 	}
+ 
+@@ -1427,18 +1432,24 @@ int z_erofs_compress_segment(struct z_erofs_compress_sctx *ctx,
+ 	return 0;
+ }
+ 
++static void z_erofs_free_extents(struct list_head *extents)
++{
++	struct z_erofs_extent_item *ei, *n;
++
++	list_for_each_entry_safe(ei, n, extents, list) {
++		list_del(&ei->list);
++		free(ei);
++	}
++}
++
+ void z_erofs_free_metadata(struct erofs_inode *inode)
+ {
+ 	struct z_erofs_metadata_ctx *mctx = inode->compressmeta;
+-	struct z_erofs_extent_item *ei, *n;
+ 
+ 	if (!mctx)
+ 		return;
+ 
+-	list_for_each_entry_safe(ei, n, &mctx->extents, list) {
+-		list_del(&ei->list);
+-		free(ei);
+-	}
++	z_erofs_free_extents(&mctx->extents);
+ 	free(mctx);
+ 	inode->compressmeta = NULL;
+ }
+@@ -1509,6 +1520,7 @@ err_free_meta:
+ 	z_erofs_free_metadata(inode);
+ 	inode->extent_isize = 0;
+ err_free_idata:
++	z_erofs_free_extents(&ictx->extents);
+ 	erofs_bdrop(bh, true);	/* revoke buffer */
+ 	if (inode->idata) {
+ 		free(inode->idata);
+@@ -2506,7 +2518,7 @@ int z_erofs_rebuild_load_metadata(struct erofs_rebuild_params *params,
+ 		.buf = __EROFS_BUF_INITIALIZER,
+ 		.m_la = 0,
+ 	};
+-	struct z_erofs_extent_item *ei, *n;
++	struct z_erofs_extent_item *ei;
+ 	erofs_off_t pend = EROFS_NULL_ADDR;
+ 	bool consecutive = true;
+ 	LIST_HEAD(extents);
+@@ -2620,9 +2632,6 @@ err_free_ei:
+ err_out:
+ 	free(inode->idata);
+ 	inode->idata = NULL;
+-	list_for_each_entry_safe(ei, n, &extents, list) {
+-		list_del(&ei->list);
+-		free(ei);
+-	}
++	z_erofs_free_extents(&extents);
+ 	return err;
+ }
+-- 
+2.43.0
+

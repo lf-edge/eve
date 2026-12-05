@@ -1,0 +1,97 @@
+From afeebef6db6258ebbc6ac1440b8d64bf58b3ae63 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 22:38:45 +0000
+Subject: [PATCH 18/41] erofs-utils: lib: fail a file whose digest cannot be
+ computed
+
+With --xattr-inode-digest, erofs_set_inode_fingerprint() and
+tarerofs_write_uncompressed_file() ignore what erofs_sha256_process()
+and erofs_sha256_done() return.  With OpenSSL either can fail (a
+context that could not be allocated, or a failed EVP call), and then
+mkfs records the digest of part of the data, or, when
+erofs_sha256_done() fails, whatever the stack held in the output
+buffer, and still exits 0 with a wrong digest in the image.
+erofs_set_inode_fingerprint() also leaks the OpenSSL context when the
+read of the data fails.
+
+Fail the file instead, with -EIO and a message naming it, and end the
+hash on every path, which frees its OpenSSL context:
+tarerofs_write_uncompressed_file() now also ends it when a read or a
+write fails.
+
+Fixes: 5e7cdf7593ae ("erofs-utils: mkfs: add `--xattr-inode-digest` option")
+Fixes: 210670413056 ("erofs-utils: mkfs: tar: support set fingerprint for `--sort=none`")
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/inode.c | 15 ++++++++++++---
+ lib/tar.c   | 17 ++++++++++++++---
+ 2 files changed, 26 insertions(+), 6 deletions(-)
+
+diff --git a/lib/inode.c b/lib/inode.c
+index 916ca77..ab28751 100644
+--- a/lib/inode.c
++++ b/lib/inode.c
+@@ -2092,13 +2092,22 @@ static int erofs_set_inode_fingerprint(struct erofs_inode *inode, int fd,
+ 
+ 		ret = erofs_io_pread(&vf, buf,
+ 				     min_t(u64, remaining, sizeof(buf)), pos);
+-		if (ret <= 0)
++		if (ret <= 0) {
++			/* always end the hash: OpenSSL allocates a context */
++			erofs_sha256_done(&md, out + sizeof("sha256:") - 1);
+ 			return ret < 0 ? ret : -EIO;
+-		erofs_sha256_process(&md, buf, ret);
++		}
++		if (erofs_sha256_process(&md, buf, ret))
++			break;
+ 		remaining -= ret;
+ 		pos += ret;
+ 	}
+-	erofs_sha256_done(&md, out + sizeof("sha256:") - 1);
++	/* never record the digest of part of the data, or garbage */
++	if (erofs_sha256_done(&md, out + sizeof("sha256:") - 1) || remaining) {
++		erofs_err("failed to compute the digest of %s",
++			  inode->i_srcpath);
++		return -EIO;
++	}
+ #if defined(_WIN32) && !defined(__CYGWIN__)
+ 	ret = erofs_io_lseek(&vf, pos - inode->i_size, SEEK_SET);
+ 	if (ret < 0)
+diff --git a/lib/tar.c b/lib/tar.c
+index 84cea94..1e94db5 100644
+--- a/lib/tar.c
++++ b/lib/tar.c
+@@ -755,16 +755,27 @@ static int tarerofs_write_uncompressed_file(struct erofs_inode *inode,
+ 			ret = -EIO;
+ 			break;
+ 		}
+-		if (ishare_xattr_prefix_id)
+-			erofs_sha256_process(&md, buf, ret);
++		if (ishare_xattr_prefix_id &&
++		    erofs_sha256_process(&md, buf, ret)) {
++			erofs_err("failed to compute the digest of %s",
++				  inode->i_srcpath);
++			ret = -EIO;
++			break;
++		}
+ 	}
+ 	inode->idata_size = 0;
+ 	inode->datasource = EROFS_INODE_DATA_SOURCE_NONE;
++	/* always end the hash: OpenSSL allocates a context */
++	if (ishare_xattr_prefix_id &&
++	    erofs_sha256_done(&md, out + sizeof("sha256:") - 1) && ret >= 0) {
++		erofs_err("failed to compute the digest of %s",
++			  inode->i_srcpath);
++		ret = -EIO;
++	}
+ 	if (ret < 0)
+ 		return ret;
+ 
+ 	if (ishare_xattr_prefix_id) {
+-		erofs_sha256_done(&md, out + sizeof("sha256:") - 1);
+ 		memcpy(out, "sha256:", sizeof("sha256:") - 1);
+ 		ret = erofs_setxattr(inode, ishare_xattr_prefix_id, "",
+ 				     out, sizeof(out));
+-- 
+2.43.0
+

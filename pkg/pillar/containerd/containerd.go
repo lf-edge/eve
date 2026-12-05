@@ -75,8 +75,9 @@ const (
 )
 
 var (
-	// default snapshotter used by containerd
-	defaultSnapshotter = "overlayfs"
+	// default snapshotter used by containerd, set by init from the
+	// hypervisor type (snapshotterFor)
+	defaultSnapshotter string
 	// default services namespace
 	servicesNamespace = ctrdServicesNamespace
 	// shouldStartUserContainerd tracks if we are starting user-app containerd
@@ -95,11 +96,20 @@ func GetServicesNamespace() string {
 	return servicesNamespace
 }
 
+// snapshotterFor returns the snapshotter pillar uses: EVE-K's containerd
+// defaults to erofs, kvm uses overlayfs.
+func snapshotterFor(isKube bool) string {
+	if isKube {
+		return "erofs"
+	}
+	return "overlayfs"
+}
+
 func init() {
 	logrus.Info("Containerd Init")
 
+	defaultSnapshotter = snapshotterFor(base.IsHVTypeKube())
 	if base.IsHVTypeKube() {
-		defaultSnapshotter = "overlayfs"
 		servicesNamespace = ctrdKubeServicesNamespace
 		// EVE 'k' image starts its own containerd in the kube container
 		shouldStartUserContainerd = false

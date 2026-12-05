@@ -1,0 +1,408 @@
+From 407309a96e74c6773d5cc12778cc5ab7c939fc4f Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 16:37:00 +0000
+Subject: [PATCH 36/41] erofs-utils: lib: free --mem-stream whole-file inputs
+ once unneeded
+
+A file in whole-file mode kept all its inputs until the writer decided
+whether compression saves space, because when it does not, the writer
+stores the file unencoded from them.  But the decision can be certain
+long before the file's last segment is compressed.
+
+The writer falls back when the compressed size plus the indexes reach
+the file size.  The compressed data of a segment never exceeds its size
+rounded up to the block size, and those add up to the file size rounded
+up; the indexes are never larger than full indexes unless the data may
+be unaligned (z_erofs_mem_index_bound()).  So once the segments
+compressed so far have saved more than that rounding plus the bound on
+the indexes, the file stays compressed whatever its other segments
+produce: free the inputs of its compressed segments then, and those of
+the others as they are compressed.  The decision itself does not change,
+and should it ever fall back after all, the writer fails with an
+internal error instead of reading freed memory.
+
+At -d3 the stream reports how many whole-mode inputs went before the
+writer's decision, and how many of them before their file's last segment
+was compressed.
+
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/compress.c          |  30 +++++++
+ lib/liberofs_compress.h |   8 ++
+ lib/memstream.c         | 195 +++++++++++++++++++++++++++++++++-------
+ 3 files changed, 200 insertions(+), 33 deletions(-)
+
+diff --git a/lib/compress.c b/lib/compress.c
+index 8f11ffa..043b3b9 100644
+--- a/lib/compress.c
++++ b/lib/compress.c
+@@ -2653,6 +2653,36 @@ unsigned int z_erofs_mem_peak_workers(void)
+ #endif
+ }
+ 
++/*
++ * Whole-file mode stores the file unencoded when erofs_commit_compressed_file()
++ * finds ptotal + idata_size + extent_isize >= i_size.  Without ztailpacking
++ * and fragments (--mem-stream refuses both, and dedupe) a file has neither
++ * inline data nor a fragment, and its extent_isize is at most the full
++ * indexes, EROFS_FULL_INDEXES_SZ(), unless its data may be unaligned
++ * (z_erofs_prepare_layout()):
++ *  - full indexes are exactly that, 16 + 8 bytes per block of the file;
++ *  - compact indexes are never larger: at most 4 bytes per block, against
++ *    8, plus a header and padding;
++ *  - encoded extents (48-bit layout) are chosen when smaller than the full
++ *    indexes, or when an extent's pstart or plen is not block-aligned.
++ *    Only data_unaligned makes a plen unaligned (otherwise raw extents take
++ *    a block and compressed ones are rounded up to blocks), and the
++ *    segments are committed back to back from a block-aligned start.
++ * Unaligned data (data_unaligned, only under the 48-bit layout: by default
++ * with a compressor that compresses to any size, zstd or libdeflate, or
++ * when unaligned extents are asked for) has no bound short of the number
++ * of extents.
++ */
++u64 z_erofs_mem_index_bound(const struct z_erofs_compress_ictx *ictx)
++{
++	const struct erofs_importer_params *params = ictx->im->params;
++
++	if (!ictx->mem || ictx->data_unaligned || params->ztailpacking ||
++	    params->fragments)
++		return UINT64_MAX;
++	return EROFS_FULL_INDEXES_SZ(ictx->inode);
++}
++
+ int z_erofs_mem_queue_segment(struct z_erofs_compress_ictx *ictx,
+ 			      unsigned int idx, u8 *out, u32 out_cap,
+ 			      void (*done)(void *priv, int err, u32 out_len),
+diff --git a/lib/liberofs_compress.h b/lib/liberofs_compress.h
+index a38fba9..189278a 100644
+--- a/lib/liberofs_compress.h
++++ b/lib/liberofs_compress.h
+@@ -74,6 +74,14 @@ int z_erofs_mem_init(struct erofs_sb_info *sbi);
+ unsigned int z_erofs_mem_workers(void);
+ /* the most workers that compressed segments at the same time so far */
+ unsigned int z_erofs_mem_peak_workers(void);
++/*
++ * Whole-file mode: an upper bound on the size of the indexes the commit lays
++ * the file out with, whatever its segments produce, or UINT64_MAX if there
++ * is none: the data may be unaligned, or inlined or in a fragment, or the
++ * file is not a memfile's.  So the file is certain to stay compressed once
++ * its compressed size plus this is below its size.
++ */
++u64 z_erofs_mem_index_bound(const struct z_erofs_compress_ictx *ictx);
+ /* ERR_PTR on errors; @vf is a vfile on @mf, borrowed as by binding it */
+ struct z_erofs_compress_ictx *
+ z_erofs_mem_prepare(struct erofs_importer *im, struct erofs_inode *inode,
+diff --git a/lib/memstream.c b/lib/memstream.c
+index 8416564..88dcd62 100644
+--- a/lib/memstream.c
++++ b/lib/memstream.c
+@@ -86,14 +86,42 @@ struct erofs_memstream_seg {
+ };
+ 
+ /*
+- * A regular file in the pipeline, from its header to its commit.  The
+- * reader sets it up and fills it; nqueued and state change under the
+- * pipeline's lock, as do the segments' results (seg[], ndone).  The rest is
+- * the writer's once the job is listed: begun, ncommitted, the commit's
+- * buffers, and the inputs and outputs of the segments it has committed.
+- * A compressed segment's memory passes from the reader to its compressor's
+- * done() when it is queued, which may give some of it back (see
+- * erofs_memstream_done()), and then to the writer when done() reports.
++ * A regular file in the pipeline, from its header to its commit.  Who may
++ * touch what ("the lock" is the pipeline's, ms->lock):
++ *  - set up by the reader before the job is listed, then only read: ms,
++ *    kind, inode (the pointer), nsegs, must_save, mf, vf, seg[k].job;
++ *  - under the lock: list, state, nqueued, ndone, seg[k].done, saved,
++ *    stays_compressed;
++ *  - the writer's alone: begun, ncommitted, bh, pos;
++ *  - ictx: the reader queues segments through it while the job is
++ *    FILLING, and meanwhile the writer commits the segments queued before,
++ *    which touches other parts of it; the writer releases it (at the
++ *    commit's end, or in erofs_memstream_release_job()) only once the
++ *    reader is done with the job;
++ *  - the inode: the reader sets its xattrs and settles their size before
++ *    it closes the job under the lock, and the writer reads that size only
++ *    to end the commit; the writer lays the data out, and nothing reads
++ *    that before erofs_memstream_finish() returns.
++ * Segment k's memory, in[k] and seg[k].out, is allocated by the reader,
++ * which alone touches it until it hands the segment over, and never after:
++ * to the writer by counting it in nqueued under the lock (PLAIN), to a
++ * worker by queueing it (z_erofs_mem_queue_segment()), whose done() may
++ * free in[k] before the reader counts the segment in nqueued.  Then:
++ *  - PLAIN: the writer writes in[k] and frees it;
++ *  - compressed: the compressor reads in[k] through vf and writes
++ *    seg[k].out, and its done() shrinks seg[k].out to the data;
++ *  - STREAMING: done() also frees in[k], without the lock (no thread reads
++ *    it again: the writer only checks that it is gone, once it has seen
++ *    seg[k].done); the writer frees seg[k].out once it is written;
++ *  - WHOLE: in[k] stays until the file is certain to stay compressed; the
++ *    done() that proves it frees the inputs of the segments reported so
++ *    far, and every later done() its own, all under the lock
++ *    (erofs_memstream_whole_done(), which reads in[j] only for a segment
++ *    j that has reported, so in[j] was stored before it was queued);
++ *    otherwise the writer reads them for the raw rewrite, after the last
++ *    report, and frees them, the outputs first;
++ *  - whatever is left, erofs_memstream_release_job() frees, once the job
++ *    is settled (erofs_memstream_settled()).
+  */
+ struct erofs_memstream_job {
+ 	struct list_head list;		/* the writer's, in tar order */
+@@ -106,6 +134,14 @@ struct erofs_memstream_job {
+ 	unsigned int ndone;		/* compressed kinds: results reported */
+ 	unsigned int ncommitted;	/* segments committed by the writer */
+ 	bool begun;			/* the writer has begun the commit */
++	/*
++	 * Whole-file mode, under the pipeline's lock: what the compressed
++	 * segments saved so far, how much they must save for the file to stay
++	 * compressed whatever the rest produce, and whether they have (see
++	 * erofs_memstream_whole_done()).
++	 */
++	u64 saved, must_save;
++	bool stays_compressed;
+ 
+ 	/* the compressed kinds: the compressor reads in[] through vf */
+ 	struct z_erofs_compress_ictx *ictx;	/* until the commit ends */
+@@ -120,6 +156,13 @@ struct erofs_memstream_job {
+ 	void *in[];			/* in[k]: segment k's data */
+ };
+ 
++/*
++ * The pipeline.  Set up by erofs_memstream_init() and then only read: im,
++ * ma, segsz, max_whole_segs, max_jobs, threaded, writer.  Everything else
++ * is under its lock, and so are the jobs' fields that struct
++ * erofs_memstream_job says; the statistics (peak_jobs, job_waits,
++ * whole_freed*) are read without it once the writer thread has ended.
++ */
+ struct erofs_memstream {
+ 	struct erofs_importer *im;
+ 	struct erofs_memalloc *ma;
+@@ -127,15 +170,22 @@ struct erofs_memstream {
+ 	/* M: the longest compressed file in whole-file mode, in segments */
+ 	u64 max_whole_segs;
+ 	/*
+-	 * The pipeline's lock: the list, each job's nqueued and state, the
+-	 * segments' results, err and stop.  Never held while waiting for the
+-	 * arena or the compression workqueue, nor around the writer's work.
++	 * The pipeline's lock.  It is held for short steps only: never while
++	 * waiting, but on its own condition variables, nor around the
++	 * writer's work or a compression.  Lock order: the arena's lock may
++	 * be taken while it is held (to free, or to abort), never the other
++	 * way round: the arena calls nothing back.
+ 	 */
+ 	erofs_mutex_t lock;
+ 	struct list_head jobs;		/* the writer's, in tar order */
+ 	unsigned int njobs, peak_jobs;	/* listed now, and at most so far */
+ 	unsigned int max_jobs;		/* see erofs_memstream_admit() */
+ 	u64 job_waits;			/* the reader's waits for max_jobs */
++	/*
++	 * Whole-mode inputs freed before the writer's decision, and of them
++	 * those freed before their file's last segment was compressed.
++	 */
++	u64 whole_freed, whole_freed_early;
+ 	/*
+ 	 * The first error, the one stop signal of the pipeline (see
+ 	 * erofs_memstream_set_err_locked()); and whether the writer has
+@@ -148,8 +198,13 @@ struct erofs_memstream {
+ 	bool threaded;			/* the writer is a thread of its own */
+ 	bool stop;			/* exit: the writer ends when idle */
+ 	pthread_t writer;
+-	pthread_cond_t wake;		/* for the writer: something changed */
+-	/* for the reader: the list is empty, or down to max_jobs / 2 */
++	/* for the writer, its only waiter: something changed */
++	pthread_cond_t wake;
++	/*
++	 * For the reader, its only waiter (in erofs_memstream_admit(), then
++	 * in erofs_memstream_finish()): the list is down to max_jobs / 2 or
++	 * empty, or there is an error.  An error broadcasts it all the same.
++	 */
+ 	pthread_cond_t left;
+ #endif
+ };
+@@ -397,6 +452,13 @@ erofs_memstream_new_job(struct erofs_memstream *ms, struct erofs_inode *inode,
+ 		job->ictx = NULL;
+ 		goto err_out;
+ 	}
++	if (job->kind == EROFS_MEMSTREAM_WHOLE) {
++		u64 bound = z_erofs_mem_index_bound(job->ictx);
++
++		/* the segments' room adds up to the size in whole blocks */
++		job->must_save = bound == UINT64_MAX ? UINT64_MAX :
++			round_up(inode->i_size, blksz) - inode->i_size + bound;
++	}
+ 	return job;
+ err_out:
+ 	free(job->seg);
+@@ -505,17 +567,72 @@ static int erofs_memstream_fill(struct erofs_memstream *ms,
+ 	return 0;
+ }
+ 
++/* frees segment @k's input, which nothing reads again */
++static void erofs_memstream_free_input(struct erofs_memstream *ms,
++				       struct erofs_memstream_job *job,
++				       unsigned int k)
++{
++	void *in = job->in[k];
++
++	DBG_BUGON(!in);			/* freed once, by one path */
++	job->in[k] = NULL;		/* the memfile's segment k */
++	erofs_memalloc_free(ms->ma, in);
++}
++
++/* whole-file mode: frees segment @k's input, counted; under the lock */
++static void erofs_memstream_whole_free(struct erofs_memstream *ms,
++				       struct erofs_memstream_job *job,
++				       unsigned int k)
++{
++	erofs_memstream_free_input(ms, job, k);
++	ms->whole_freed++;
++	if (job->ndone < job->nsegs)
++		ms->whole_freed_early++;
++}
++
++/*
++ * Whole-file mode, segment @k compressed into @out_len bytes.  The writer
++ * stores the file unencoded, from its inputs, if its compressed size plus
++ * its indexes reach its size (z_erofs_mem_index_bound()).  The room of each
++ * segment is its size rounded up to the block size, which the compressed
++ * data never exceeds, and these add up to i_size rounded up.  So once the
++ * segments compressed so far saved more than must_save, that rounding plus
++ * the bound on the indexes, the file stays compressed whatever the other
++ * segments produce, and no input of it is read again: the inputs of the
++ * compressed segments go back to the arena now, those of the others as
++ * they report.  Under the lock.
++ */
++static void erofs_memstream_whole_done(struct erofs_memstream *ms,
++				       struct erofs_memstream_job *job,
++				       unsigned int k, u32 out_len)
++{
++	const unsigned int blksz = erofs_blksiz(ms->im->sbi);
++	unsigned int j;
++
++	job->saved += round_up(erofs_memstream_seglen(ms, job, k), blksz) -
++		out_len;
++	if (!job->stays_compressed) {
++		if (job->saved <= job->must_save)
++			return;
++		job->stays_compressed = true;
++		for (j = 0; j < job->nsegs; ++j)
++			if (j != k && job->seg[j].done && job->in[j])
++				erofs_memstream_whole_free(ms, job, j);
++	}
++	erofs_memstream_whole_free(ms, job, k);
++}
++
+ /*
+  * A compressor's result for a segment (see z_erofs_mem_queue_segment()),
+  * on its worker.  The memory the segment no longer needs goes back to the
+  * arena at once, where the reader may be waiting for room: the end of the
+- * room for its compressed data, and, in streaming mode, its input, which
+- * nothing reads again.  A whole-mode file keeps its inputs until the
+- * writer has decided how to store it: it writes them if compression saves
+- * nothing.  Freeing never waits, so the worker never blocks on the arena.
+- * The lock taken here publishes the segment's result, which the compressor
+- * left in the file's context without a barrier, to the writer: it commits
+- * the segment only once it has seen seg->done under the same lock.
++ * room for its compressed data, and its input, which nothing reads again
++ * in streaming mode, nor in whole-file mode once it is certain that the
++ * file stays compressed (otherwise the writer may write it from them).
++ * Freeing never waits, so the worker never blocks on the arena.  The lock
++ * taken here publishes the segment's result, which the compressor left in
++ * the file's context without a barrier, to the writer: it commits the
++ * segment only once it has seen seg->done under the same lock.
+  */
+ static void erofs_memstream_done(void *priv, int err, u32 out_len)
+ {
+@@ -528,12 +645,8 @@ static void erofs_memstream_done(void *priv, int err, u32 out_len)
+ 	if (!err) {
+ 		erofs_memalloc_shrink(ms->ma, seg->out,
+ 				      round_up(out_len, blksz));
+-		if (job->kind == EROFS_MEMSTREAM_STREAMING) {
+-			void *in = job->in[k];
+-
+-			job->in[k] = NULL;	/* the memfile's segment k */
+-			erofs_memalloc_free(ms->ma, in);
+-		}
++		if (job->kind == EROFS_MEMSTREAM_STREAMING)
++			erofs_memstream_free_input(ms, job, k);
+ 	}
+ 	erofs_mutex_lock(&ms->lock);
+ 	seg->done = true;
+@@ -549,6 +662,8 @@ static void erofs_memstream_done(void *priv, int err, u32 out_len)
+ 			  k, job->inode->i_srcpath, erofs_strerror(err));
+ 	if (err)
+ 		erofs_memstream_set_err_locked(ms, err);
++	else if (job->kind == EROFS_MEMSTREAM_WHOLE)
++		erofs_memstream_whole_done(ms, job, k, out_len);
+ 	erofs_memstream_wake(ms);
+ 	erofs_mutex_unlock(&ms->lock);
+ }
+@@ -676,8 +791,10 @@ static int erofs_memstream_commit_segment(struct erofs_memstream *ms,
+ 	return 0;
+ }
+ 
++/* @inputs_freed: stays_compressed, which the caller read under the lock */
+ static int erofs_memstream_end(struct erofs_memstream *ms,
+-			       struct erofs_memstream_job *job)
++			       struct erofs_memstream_job *job,
++			       bool inputs_freed)
+ {
+ 	struct erofs_inode *inode = job->inode;
+ 	int ret;
+@@ -695,6 +812,13 @@ static int erofs_memstream_end(struct erofs_memstream *ms,
+ 	}
+ 	if (ret == Z_EROFS_MEM_FLAT)
+ 		return 0;
++	if (ret == EROFS_RETVAL_FALLBACK && inputs_freed) {
++		/* the inputs are gone: z_erofs_mem_index_bound() was wrong */
++		erofs_err("--mem-stream: %s falls back to unencoded data after its inputs were freed (internal error)",
++			  inode->i_srcpath);
++		DBG_BUGON(1);
++		return -EFAULT;
++	}
+ 	if (ret != EROFS_RETVAL_FALLBACK ||
+ 	    job->kind != EROFS_MEMSTREAM_WHOLE) {
+ 		if (ret > 0) {
+@@ -825,8 +949,10 @@ static bool erofs_memstream_step(struct erofs_memstream *ms)
+ 			DBG_BUGON(1);
+ 			ret = -EFAULT;
+ 		} else {
++			bool inputs_freed = job->stays_compressed;
++
+ 			erofs_mutex_unlock(&ms->lock);
+-			ret = erofs_memstream_end(ms, job);
++			ret = erofs_memstream_end(ms, job, inputs_freed);
+ 			erofs_mutex_lock(&ms->lock);
+ 			put = !ret;
+ 		}
+@@ -1017,20 +1143,23 @@ int erofs_memstream_finish(struct erofs_memstream *ms)
+  * At -d3: the arena's size, the most of it in use at once, its waste, how
+  * many allocations had to wait for room and for how long in all, the most
+  * files in the pipeline at once, how often the reader waited for that
+- * limit, then what is still in use (0 once every job is released), the
+- * workers and the most of them compressing at once, and the limit of files
+- * in the pipeline at once.  After the writer thread has ended.
++ * limit, the inputs of whole-mode files freed before the writer's
++ * decision, all and those before their file's last segment was compressed,
++ * then what is still in use (0 once every job is released), the workers
++ * and the most of them compressing at once, and the limit of files in the
++ * pipeline at once.  After the writer thread has ended.
+  */
+ static void erofs_memstream_report(struct erofs_memstream *ms)
+ {
+ 	struct erofs_memalloc_stats st;
+ 
+ 	erofs_memalloc_stats(ms->ma, &st);
+-	erofs_info("mem-stream: cap %llu high_water %llu waste %llu allocs %llu waits %llu wait_ms %llu jobs %u job_waits %llu in_use %llu workers %u busy_peak %u max_jobs %u",
++	erofs_info("mem-stream: cap %llu high_water %llu waste %llu allocs %llu waits %llu wait_ms %llu jobs %u job_waits %llu whole_freed %llu whole_freed_early %llu in_use %llu workers %u busy_peak %u max_jobs %u",
+ 		   st.cap | 0ULL, st.high_water | 0ULL, st.waste | 0ULL,
+ 		   st.allocs | 0ULL, st.waits | 0ULL,
+ 		   (st.wait_ns / 1000000) | 0ULL, ms->peak_jobs,
+-		   ms->job_waits | 0ULL, st.in_use | 0ULL,
++		   ms->job_waits | 0ULL, ms->whole_freed | 0ULL,
++		   ms->whole_freed_early | 0ULL, st.in_use | 0ULL,
+ 		   z_erofs_mem_workers(), z_erofs_mem_peak_workers(),
+ 		   ms->max_jobs);
+ }
+-- 
+2.43.0
+

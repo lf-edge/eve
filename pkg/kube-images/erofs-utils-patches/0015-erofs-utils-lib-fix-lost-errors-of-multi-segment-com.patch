@@ -1,0 +1,106 @@
+From 65993e0fb79f07c3d17c3641e06eeebc83db6493 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 22:37:30 +0000
+Subject: [PATCH 15/41] erofs-utils: lib: fix lost errors of multi-segment
+ compressed writes
+
+erofs_mt_write_compressed_file() reaps the segments of a file in order
+and stored each segment's result in ret, overwriting the one before.
+When a segment failed, or its data write in z_erofs_merge_segment()
+failed, and a later segment of the same file succeeded, the error was
+lost: mkfs committed the file without the failed part and exited 0.
+With a 40 MiB file (three 16 MiB segments) and a write error in its
+first or second segment, the image passes fsck.erofs, but the file is
+cut short and fsck.erofs --extract fails.
+
+Keep the first error.  After it, only wait for the remaining segments
+and free what they produced, without writing them.  Then free the
+extents of the segments merged before the error, which the error path
+leaked, and revoke the data buffer.  This also stops freeing the
+context while its segments are still being compressed when the data
+buffer cannot be allocated: the segments are reaped on that path too.
+
+Fixes: 5115db2f7545 ("erofs-utils: mkfs: add per-segment reaper for multi-threaded compression")
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/compress.c | 36 ++++++++++++++++++------------------
+ 1 file changed, 18 insertions(+), 18 deletions(-)
+
+diff --git a/lib/compress.c b/lib/compress.c
+index 8bcb1ec..97fb1cc 100644
+--- a/lib/compress.c
++++ b/lib/compress.c
+@@ -1893,43 +1893,40 @@ static void z_erofs_mt_drop_segment(struct z_erofs_compress_sctx *sctx)
+ int erofs_mt_write_compressed_file(struct z_erofs_compress_ictx *ictx)
+ {
+ 	struct erofs_sb_info *sbi = ictx->inode->sbi;
+-	struct erofs_buffer_head *bh = NULL;
++	struct erofs_buffer_head *bh;
+ 	struct erofs_compress_work *head = ictx->mtworks, *cur;
+-	erofs_off_t pstart, ptotal = 0;
++	erofs_off_t pstart = 0, ptotal = 0;
+ 	struct erofs_bufmgr *bmgr = ictx->device_id ?
+ 		sbi->devs[ictx->device_id - 1].bmgr : sbi->bmgr;
+-	int ret;
++	int ret = 0, err;
+ 
+ 	bh = erofs_balloc(bmgr, DATA, 0, 0);
+-	if (IS_ERR(bh)) {
++	if (IS_ERR(bh))
+ 		ret = PTR_ERR(bh);
+-		goto out;
+-	}
++	else
++		pstart = erofs_pos(sbi, erofs_mapbh(NULL, bh->block));
+ 
+ 	DBG_BUGON(!head);
+-	pstart = erofs_pos(sbi, erofs_mapbh(NULL, bh->block));
+-
+-	ret = 0;
+ 	do {
+ 		cur = head;
+ 		head = cur->next;
+ 
+ 		pthread_mutex_lock(&ictx->mutex);
+-		while ((ret = cur->errcode) > 0)
++		while ((err = cur->errcode) > 0)
+ 			pthread_cond_wait(&cur->cond, &ictx->mutex);
+ 		pthread_mutex_unlock(&ictx->mutex);
+ 
+-		if (!ret) {
+-			int ret2;
+-
++		/* after the first error, only reap the remaining segments */
++		if (!ret && !err) {
+ 			cur->ctx.pstart = pstart;
+-			ret2 = z_erofs_merge_segment(ictx, &cur->ctx);
+-			if (ret2)
+-				ret = ret2;
+-
++			err = z_erofs_merge_segment(ictx, &cur->ctx);
+ 			ptotal += cur->ctx.pstart - pstart;
+ 			pstart = cur->ctx.pstart;
++		} else {
++			z_erofs_mt_drop_segment(&cur->ctx);
+ 		}
++		if (!ret)
++			ret = err;
+ 
+ 		pthread_mutex_lock(&z_erofs_mt_ctrl.mutex);
+ 		cur->next = z_erofs_mt_ctrl.idle;
+@@ -1938,8 +1935,11 @@ int erofs_mt_write_compressed_file(struct z_erofs_compress_ictx *ictx)
+ 	} while (head);
+ 
+ 	if (ret) {
++		/* the extents of the segments merged before the error */
++		z_erofs_free_extents(&ictx->extents);
+ 		/* as erofs_write_compressed_file() does on errors */
+-		erofs_bdrop(bh, true);	/* revoke buffer */
++		if (!IS_ERR(bh))
++			erofs_bdrop(bh, true);	/* revoke buffer */
+ 		free(ictx->inode->idata);
+ 		ictx->inode->idata = NULL;
+ 		goto out;
+-- 
+2.43.0
+

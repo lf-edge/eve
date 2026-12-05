@@ -21,9 +21,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/lf-edge/eve/pkg/kube/kube-init/edgenodeinfo"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/k3s"
@@ -53,17 +57,20 @@ const (
 )
 
 const (
-	containerdUserLog    = KubeLogDir + "/containerd-user.log"
-	initialK3sVersion    = KubeLogDir + "/initial_k3s_version"
-	kubeRootExt4         = "/persist/vault/kube"
-	kubeRootZFS          = "/dev/zvol/persist/etcd-storage"
-	witnessRootVault     = "/persist/vault/witness"
-	witnessRootZvol      = "/dev/zvol/persist/witness-storage"
-	kubeRootMountpoint   = "/var/lib"
-	persistTypeFile      = "/run/eve.persist_type"
-	eveReleasePath       = "/run/eve-release"
-	osReleasePath        = "/etc/os-release"
-	containerdBinDir     = "/var/lib/rancher/k3s/data/current/bin"
+	containerdUserLog  = KubeLogDir + "/containerd-user.log"
+	initialK3sVersion  = KubeLogDir + "/initial_k3s_version"
+	kubeRootExt4       = "/persist/vault/kube"
+	kubeRootZFS        = "/dev/zvol/persist/etcd-storage"
+	witnessRootVault   = "/persist/vault/witness"
+	witnessRootZvol    = "/dev/zvol/persist/witness-storage"
+	kubeRootMountpoint = "/var/lib"
+	persistTypeFile    = "/run/eve.persist_type"
+	eveReleasePath     = "/run/eve-release"
+	osReleasePath      = "/etc/os-release"
+	containerdBinDir   = "/var/lib/rancher/k3s/data/current/bin"
+	// containerdBin is the user containerd's file name in containerdBinDir,
+	// and so its comm.
+	containerdBin        = "containerd"
 	containerdConfigPath = "/etc/containerd/config-k3s.toml"
 	containerdSockDir    = "/run/containerd-user"
 	runcSymlink          = "/usr/bin/runc"
@@ -91,6 +98,16 @@ var (
 	procMounts        = "/proc/mounts"
 	procRoot          = "/proc"
 	hostnameBin       = "/bin/hostname"
+
+	// containerdPidFile records the user containerd kube-init started
+	// (containerdRecord). k3s's multi-call binary blanks the command line,
+	// so nothing else tells that process apart.
+	containerdPidFile = "/run/containerd-user.pid"
+	// containerdStopGrace is how long a stop waits for the user
+	// containerd to exit after SIGTERM, and again after SIGKILL.
+	containerdStopGrace = 10 * time.Second
+	// containerdSocket is state.ContainerdSocket; tests point it elsewhere.
+	containerdSocket = state.ContainerdSocket
 )
 
 // kernelModules lists modules to modprobe at startup. Individual
@@ -990,34 +1007,122 @@ func readClusterAddrForProxy() (string, int) {
 	return cs.ClusterIP, cs.PrefixLen
 }
 
+// containerdMu serializes starting, stopping and restarting the user
+// containerd. Both the state machine (STARTING_CTRD) and the RUNNING
+// watchdog do it, and a watchdog left over when RUNNING exits can still be
+// at it: unserialized, each could find none running and start one.
+var containerdMu sync.Mutex
+
+// launcher starts the user containerd and returns its PID.
+// launchContainerd is the real one.
+type launcher func() (pid int, err error)
+
 // StartContainerd brings up the user-side containerd that k3s'
-// kubelet talks to. Sets up runc/shim symlinks, starts containerd
-// as a detached process if not already running, and waits for the
+// kubelet talks to, unless it is already running, and waits for the
 // socket to appear.
 func StartContainerd(ctx context.Context) error {
-	log.Printf("setting up containerd")
+	return startContainerd(ctx, launchContainerd)
+}
+
+func startContainerd(ctx context.Context, launch launcher) error {
+	containerdMu.Lock()
+	err := ensureContainerdLocked(launch)
+	containerdMu.Unlock()
+	if err != nil {
+		return err
+	}
+	return waitForContainerdSock(ctx)
+}
+
+// ensureContainerdLocked launches the user containerd unless it is running.
+// containerdMu must be held.
+func ensureContainerdLocked(launch launcher) error {
+	if ContainerdRunning() {
+		log.Printf("user containerd already running")
+		return nil
+	}
+	return launchLocked(launch)
+}
+
+// launchLocked launches the user containerd, records it in
+// containerdPidFile and logs it. containerdMu must be held.
+func launchLocked(launch launcher) error {
+	pid, err := launch()
+	if err != nil {
+		return err
+	}
+	// Unrecorded, it would pass for not running and get a second one
+	// started beside it. The launcher's reaper collects it.
+	if err := recordContainerd(pid); err != nil {
+		_ = unix.Kill(pid, unix.SIGKILL)
+		return fmt.Errorf("record the user containerd (PID %d): %w", pid, err)
+	}
+	log.Printf("started user containerd (PID %d)", pid)
+	return nil
+}
+
+// RestartContainerd is the watchdog's restart of the user containerd. One
+// launched less than three socket waits (3 x containerdTimeout) ago may
+// still be bringing up its socket, reconnecting every pod's shim first, so
+// it is waited on as StartContainerd does. An older one is stopped first;
+// StartContainerd alone leaves a live containerd be.
+func RestartContainerd(ctx context.Context) error {
+	return restartContainerd(ctx, launchContainerd)
+}
+
+func restartContainerd(ctx context.Context, launch launcher) error {
+	containerdMu.Lock()
+	err := func() error {
+		if rec, ok := runningContainerd(); ok {
+			age, err := rec.age()
+			if err != nil {
+				log.Printf("WARNING: age of the user containerd (PID %d): %v", rec.pid, err)
+			} else if age < 3*containerdTimeout {
+				log.Printf("user containerd (PID %d) started %v ago, waiting for its socket",
+					rec.pid, age.Round(time.Second))
+				return nil
+			}
+		}
+		// A stop that has begun runs to the launch even if the caller's
+		// context ends: stopping without relaunching would leave no
+		// containerd. Both stop graces bound it.
+		if err := stopContainerdLocked(context.WithoutCancel(ctx)); err != nil {
+			return err
+		}
+		return launchLocked(launch)
+	}()
+	containerdMu.Unlock()
+	if err != nil {
+		return err
+	}
+	return waitForContainerdSock(ctx)
+}
+
+// launchContainerd starts the user containerd as a detached process, with
+// the runc/shim symlinks it needs, and reaps it once it exits.
+func launchContainerd() (int, error) {
 	if err := symlinkIfNeeded(filepath.Join(containerdBinDir, "runc"),
 		runcSymlink); err != nil {
-		return err
+		return 0, err
 	}
 	if err := symlinkIfNeeded(filepath.Join(containerdBinDir, "containerd-shim-runc-v2"),
 		shimSymlink); err != nil {
-		return err
-	}
-	if isProcessRunning("containerd -c "+containerdConfigPath) ||
-		isProcessRunning("containerd --config "+containerdConfigPath) {
-		log.Printf("user containerd already running")
-		return waitForContainerdSock(ctx)
+		return 0, err
 	}
 	if err := mkdirAll(containerdSockDir, 0755); err != nil {
-		return err
+		return 0, err
+	}
+	// A killed containerd leaves its socket, which waitForContainerdSock
+	// would take for the new one's.
+	if err := os.Remove(containerdSocket); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("WARNING: remove stale %s: %v", containerdSocket, err)
 	}
 	logFile, err := os.OpenFile(containerdUserLog,
 		os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
-		return fmt.Errorf("open containerd log %s: %w", containerdUserLog, err)
+		return 0, fmt.Errorf("open containerd log %s: %w", containerdUserLog, err)
 	}
-	cmd := exec.Command(filepath.Join(containerdBinDir, "containerd"),
+	cmd := exec.Command(filepath.Join(containerdBinDir, containerdBin),
 		"-c", containerdConfigPath)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
@@ -1038,9 +1143,8 @@ func StartContainerd(ctx context.Context) error {
 
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
-		return fmt.Errorf("start containerd: %w", err)
+		return 0, fmt.Errorf("start containerd: %w", err)
 	}
-	log.Printf("started user containerd (PID %d)", cmd.Process.Pid)
 
 	// Sentinel for operators: containerd unsets HTTPS_PROXY after
 	// reading it for the CRI client, so /proc/<pid>/environ becomes
@@ -1064,18 +1168,206 @@ func StartContainerd(ctx context.Context) error {
 			log.Printf("WARNING: close containerd log: %v", err)
 		}
 	}()
-	return waitForContainerdSock(ctx)
+	return cmd.Process.Pid, nil
+}
+
+// userHZ is the unit of the times in /proc/<pid>/stat, USER_HZ: 100 on
+// every architecture EVE runs on.
+const userHZ = 100
+
+// containerdRecord is what containerdPidFile holds, "PID STARTTIME\n": the
+// user containerd's PID and its start time, field 22 of /proc/<pid>/stat,
+// in clock ticks after boot. With pid: host a later process given the same
+// PID can be another containerd, the system's or one in a pod; its start
+// time tells it apart.
+type containerdRecord struct {
+	pid       int
+	startTime uint64 // parsed as 63 bits: age() makes a time.Duration of it
+}
+
+// recordContainerd writes pid's record to containerdPidFile, through a
+// rename so no reader sees half of it.
+func recordContainerd(pid int) error {
+	_, _, start, err := procStat(pid)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(containerdPidFile), filepath.Base(containerdPidFile)+".*")
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(tmp, "%d %d\n", pid, start)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), containerdPidFile)
+	}
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+	}
+	return err
+}
+
+// readContainerdRecord returns the record in containerdPidFile; ok is false
+// when there is none, or it is garbled, which is logged.
+func readContainerdRecord() (rec containerdRecord, ok bool) {
+	data, err := os.ReadFile(containerdPidFile)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("WARNING: read %s: %v", containerdPidFile, err)
+		}
+		return containerdRecord{}, false
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) == 2 {
+		rec.pid, err = strconv.Atoi(fields[0])
+		if err == nil {
+			rec.startTime, err = strconv.ParseUint(fields[1], 10, 63)
+		}
+	}
+	if len(fields) != 2 || err != nil || rec.pid <= 0 {
+		log.Printf("WARNING: %s holds no PID and start time: %q", containerdPidFile, data)
+		return containerdRecord{}, false
+	}
+	return rec, true
+}
+
+// procStat returns pid's comm, state and start time from
+// <procRoot>/<pid>/stat.
+func procStat(pid int) (comm string, state byte, startTime uint64, err error) {
+	path := filepath.Join(procRoot, strconv.Itoa(pid), "stat")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	// comm, in parentheses, may itself hold spaces and parentheses.
+	s := string(data)
+	open, end := strings.IndexByte(s, '('), strings.LastIndexByte(s, ')')
+	var fields []string
+	if open >= 0 && end > open {
+		fields = strings.Fields(s[end+1:])
+	}
+	// fields[0] is field 3, the state; field 22, the start time, is fields[19].
+	if len(fields) < 20 || fields[0] == "" {
+		return "", 0, 0, fmt.Errorf("malformed %s: %q", path, s)
+	}
+	if startTime, err = strconv.ParseUint(fields[19], 10, 63); err != nil {
+		return "", 0, 0, fmt.Errorf("start time in %s: %w", path, err)
+	}
+	return s[open+1 : end], fields[0][0], startTime, nil
+}
+
+// alive reports whether rec's process still runs: a containerd with the
+// recorded start time, not a zombie.
+func (rec containerdRecord) alive() bool {
+	comm, state, start, err := procStat(rec.pid)
+	return err == nil && comm == containerdBin && start == rec.startTime &&
+		state != 'Z' && state != 'X'
+}
+
+// age returns how long ago rec's process started.
+func (rec containerdRecord) age() (time.Duration, error) {
+	data, err := os.ReadFile(filepath.Join(procRoot, "uptime"))
+	if err != nil {
+		return 0, err
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) == 0 {
+		return 0, fmt.Errorf("empty %s/uptime", procRoot)
+	}
+	up, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s/uptime: %w", procRoot, err)
+	}
+	// Divide first: start time times time.Second overflows int64 after
+	// about 1067 days of uptime.
+	return time.Duration(up*float64(time.Second)) -
+		time.Duration(rec.startTime)*(time.Second/userHZ), nil
+}
+
+// ContainerdRunning reports whether the user containerd kube-init started
+// is running: the process in containerdPidFile is alive, is a containerd,
+// and has the recorded start time. A missing pidfile, or a process that
+// exited or was replaced by another with the same PID, counts as not
+// running.
+func ContainerdRunning() bool {
+	_, ok := runningContainerd()
+	return ok
+}
+
+// ContainerdExited reports whether the user containerd kube-init recorded
+// is gone: crashed, killed or exited. A containerd that crashed leaves its
+// socket file. With no record it is false: kube-init cannot tell then, and
+// starting one could put a second beside a live one.
+func ContainerdExited() bool {
+	rec, ok := readContainerdRecord()
+	return ok && !rec.alive()
+}
+
+// runningContainerd returns the record in containerdPidFile if
+// ContainerdRunning.
+func runningContainerd() (containerdRecord, bool) {
+	rec, ok := readContainerdRecord()
+	return rec, ok && rec.alive()
+}
+
+// stopContainerdLocked stops the user containerd, if it runs: SIGTERM, then
+// SIGKILL if it has not exited within containerdStopGrace. Only that
+// process is signalled; the shims, and so the containers, keep running.
+// containerdMu must be held.
+func stopContainerdLocked(ctx context.Context) error {
+	rec, ok := runningContainerd()
+	if !ok {
+		return nil
+	}
+	for _, sig := range []unix.Signal{unix.SIGTERM, unix.SIGKILL} {
+		log.Printf("stopping user containerd (PID %d): %v", rec.pid, sig)
+		if err := unix.Kill(rec.pid, sig); err != nil && !errors.Is(err, unix.ESRCH) {
+			return fmt.Errorf("signal user containerd (PID %d): %w", rec.pid, err)
+		}
+		exited, err := waitContainerdExit(ctx, rec, containerdStopGrace)
+		if err != nil {
+			return err
+		}
+		if exited {
+			if err := os.Remove(containerdPidFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+				log.Printf("WARNING: remove %s: %v", containerdPidFile, err)
+			}
+			return nil
+		}
+		log.Printf("user containerd (PID %d) still running after %v", rec.pid, containerdStopGrace)
+	}
+	return fmt.Errorf("user containerd (PID %d) still running after SIGKILL", rec.pid)
+}
+
+// waitContainerdExit polls until rec's process no longer runs, for at most
+// timeout.
+func waitContainerdExit(ctx context.Context, rec containerdRecord, timeout time.Duration) (bool, error) {
+	deadline := time.After(timeout)
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for rec.alive() {
+		select {
+		case <-ctx.Done():
+			return false, fmt.Errorf("waiting for user containerd (PID %d) to exit: %w", rec.pid, ctx.Err())
+		case <-deadline:
+			return false, nil
+		case <-ticker.C:
+		}
+	}
+	return true, nil
 }
 
 // waitForContainerdSock waits up to containerdTimeout for the
-// user-containerd socket to appear under state.ContainerdSocket.
+// user-containerd socket, containerdSocket, to appear.
 func waitForContainerdSock(ctx context.Context) error {
 	deadline := time.After(containerdTimeout)
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if _, err := os.Stat(state.ContainerdSocket); err == nil {
-			log.Printf("containerd socket ready: %s", state.ContainerdSocket)
+		if _, err := os.Stat(containerdSocket); err == nil {
+			log.Printf("containerd socket ready: %s", containerdSocket)
 			return nil
 		}
 		select {
@@ -1083,7 +1375,7 @@ func waitForContainerdSock(ctx context.Context) error {
 			return fmt.Errorf("waiting for containerd socket: %w", ctx.Err())
 		case <-deadline:
 			return fmt.Errorf("timed out after %s waiting for containerd socket %s",
-				containerdTimeout, state.ContainerdSocket)
+				containerdTimeout, containerdSocket)
 		case <-ticker.C:
 		}
 	}

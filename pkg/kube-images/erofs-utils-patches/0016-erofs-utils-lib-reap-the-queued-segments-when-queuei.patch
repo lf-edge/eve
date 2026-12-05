@@ -1,0 +1,44 @@
+From 5faa4feea8e2a907a21765c57f28bdcf3dcbd630 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 22:37:59 +0000
+Subject: [PATCH 16/41] erofs-utils: lib: reap the queued segments when
+ queueing more fails
+
+z_erofs_mt_compress() queues the segments of a file one by one, and
+returns -ENOMEM when it cannot allocate the work of a later one, before
+it records the queued ones in ictx->mtworks.
+erofs_begin_compressed_file() then frees the context while the
+compression workers still compress those segments into it: a
+use-after-free when memory runs out in the middle of a multi-segment
+file.
+
+Record the works queued so far before returning, so that the
+erofs_abort_compressed_file() of the error path waits for them and
+frees what they produced.
+
+Fixes: af61e61a8935 ("erofs-utils: mkfs: prepare inter-file multi-threaded compression")
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/compress.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/lib/compress.c b/lib/compress.c
+index 97fb1cc..67fb4dc 100644
+--- a/lib/compress.c
++++ b/lib/compress.c
+@@ -1832,8 +1832,11 @@ int z_erofs_mt_compress(struct z_erofs_compress_ictx *ictx)
+ 		pthread_mutex_unlock(&z_erofs_mt_ctrl.mutex);
+ 		if (!cur) {
+ 			cur = calloc(1, sizeof(*cur));
+-			if (!cur)
++			if (!cur) {
++				/* erofs_abort_compressed_file() reaps them */
++				ictx->mtworks = head;
+ 				return -ENOMEM;
++			}
+ 			pthread_cond_init(&cur->cond, NULL);
+ 		}
+ 		*last = cur;
+-- 
+2.43.0
+

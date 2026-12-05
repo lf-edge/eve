@@ -1,6 +1,6 @@
 #!/bin/bash
 
-set -e
+set -eo pipefail
 
 yq() {
   docker run -i --rm -v "${PWD}/":/workdir -w /workdir mikefarah/yq:4.40.5 "$@"
@@ -115,6 +115,7 @@ main() {
         if [ ! -f "${modifier}" ]; then
             continue
         fi
+        echo "[INFO] ${out_templ_path}: applying modifier ${modifier}"
         # shellcheck disable=SC2094
         yq --from-file "${modifier}" < "${out_templ_path}" | spongefile "${out_templ_path}"|| exit 1
     done

@@ -81,6 +81,54 @@ func TestSizeFromDirReportsProgress(t *testing.T) {
 	}
 }
 
+// Under EVE-K, containerd's EROFS snapshotter mounts every image layer
+// under /persist/vault/containerd: the walk stays on the starting
+// directory's filesystem. Under kvm nothing is mounted there, and the walk
+// is as it always was.
+func TestSizeFromDirStaysOnOneFilesystemUnderKube(t *testing.T) {
+	for _, tt := range []struct {
+		kube bool
+		want uint64
+	}{
+		{kube: true, want: 110},
+		{kube: false, want: 210},
+	} {
+		t.Run(fmt.Sprintf("kube=%v", tt.kube), func(t *testing.T) {
+			log := base.NewSourceLogObject(logrus.StandardLogger(), t.Name(), 0) //nolint:staticcheck
+			tmpdir := t.TempDir()
+			for _, d := range []string{"same", "mounted"} {
+				if err := os.Mkdir(tmpdir+"/"+d, 0755); err != nil {
+					t.Fatalf("os.Mkdir failed: %v", err)
+				}
+				if err := os.WriteFile(tmpdir+"/"+d+"/file", make([]byte, 100), 0644); err != nil {
+					t.Fatalf("os.WriteFile failed: %v", err)
+				}
+			}
+			if err := os.WriteFile(tmpdir+"/top", make([]byte, 10), 0644); err != nil {
+				t.Fatalf("os.WriteFile failed: %v", err)
+			}
+
+			origDevice, origKube := deviceOf, isKube
+			defer func() { deviceOf, isKube = origDevice, origKube }()
+			deviceOf = func(fi os.FileInfo) (uint64, bool) {
+				if fi.Name() == "mounted" {
+					return 42, true
+				}
+				return origDevice(fi)
+			}
+			isKube = func() bool { return tt.kube }
+
+			size, err := SizeFromDir(log, tmpdir, nil)
+			if err != nil {
+				t.Fatalf("SizeFromDir failed: %v", err)
+			}
+			if size != tt.want {
+				t.Fatalf("SizeFromDir = %d, want %d", size, tt.want)
+			}
+		})
+	}
+}
+
 func TestIsWholeFilesystem(t *testing.T) {
 	tests := []struct {
 		name string

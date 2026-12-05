@@ -4,9 +4,12 @@
 package monitor
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -161,6 +164,84 @@ func TestNoteJoinProgressKicksTheClock(t *testing.T) {
 	}
 	if got >= joinStallTimeout {
 		t.Errorf("a just-advanced join would be rebooted (%v >= %v)", got, joinStallTimeout)
+	}
+}
+
+// TestHeldJoinIsNotAStall: kube-init holds the bring-up until the update
+// is committed, and a reboot during that hold falls back to the old
+// release. A hold keeps the watchdog from taking it for a stall, and its
+// end restarts the clock, so the time held does not count afterwards
+// either.
+func TestHeldJoinIsNotAStall(t *testing.T) {
+	resetJoinProgress(t)
+	joinWatchdogActive.Store(true)
+	t.Cleanup(func() { joinWatchdogActive.Store(false) })
+	written := time.Now().Add(-30 * time.Minute)
+
+	if !joinStalled(written) {
+		t.Fatal("precondition: a join with no progress for 30 minutes is stalled")
+	}
+	release := HoldForCommit()
+	t.Cleanup(release)
+	if joinStalled(written) {
+		t.Error("a held join was taken for a stalled one")
+	}
+	release()
+	if CommitHeld() {
+		t.Fatal("still held after the release")
+	}
+	if joinStalled(written) {
+		t.Error("stalled right after the hold ended: the time held counted")
+	}
+}
+
+// TestHeldJoinLogsOnce: the watchdog ticks every 15 s, and a hold lasts
+// the update test window; it says it is paused once per hold.
+func TestHeldJoinLogsOnce(t *testing.T) {
+	resetJoinProgress(t)
+	var logs bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	written := time.Now().Add(-30 * time.Minute)
+	const paused = "cluster join paused"
+
+	release := HoldForCommit()
+	t.Cleanup(release)
+	for range 3 {
+		joinStalled(written)
+	}
+	if n := strings.Count(logs.String(), paused); n != 1 {
+		t.Errorf("%q logged %d times over three ticks of one hold, want once", paused, n)
+	}
+	release()
+	joinStalled(written)
+	release = HoldForCommit()
+	t.Cleanup(release)
+	joinStalled(written)
+	if n := strings.Count(logs.String(), paused); n != 2 {
+		t.Errorf("%q logged %d times over two holds, want twice", paused, n)
+	}
+}
+
+// TestOverlappingHolds: a cancelled hold ends a moment after the next one
+// has begun. Its end must not end the other, and releasing twice counts
+// once.
+func TestOverlappingHolds(t *testing.T) {
+	first := HoldForCommit()
+	second := HoldForCommit()
+	t.Cleanup(func() {
+		first()
+		second()
+	})
+	first()
+	first()
+	if !CommitHeld() {
+		t.Fatal("the end of one hold ended the other")
+	}
+	second()
+	if CommitHeld() {
+		t.Error("held after every hold ended")
 	}
 }
 

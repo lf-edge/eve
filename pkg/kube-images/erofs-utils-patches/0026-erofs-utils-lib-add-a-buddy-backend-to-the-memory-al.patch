@@ -1,0 +1,429 @@
+From ce5447a6e8578e3c61d08ef80bd8f7907227df9b Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 16:36:59 +0000
+Subject: [PATCH 26/41] erofs-utils: lib: add a buddy backend to the memory
+ allocator
+
+The second arena backend: blocks of min_block (the fs block size) times
+a power of two, split on demand so the block mix follows the sizes
+asked for, and merged with their buddy again as soon as both are free.
+shrink() keeps the start of a block, rounded up to min_block, and gives
+the rest back at once as the largest aligned blocks it holds.  Its
+waste is the rounding of each allocation up to its block.
+
+The usable cap is the cap rounded down to min_block, split into top
+blocks following its binary digits (300M = 256M + 32M + 8M + 4M).  Each
+top block is a buddy tree of its own, and the largest one is the
+largest allocation.  Its capacity for a size, in an empty arena, is
+exact: the number of blocks of that order the top blocks hold.
+
+The bookkeeping lives outside the region, one entry per min_block, so
+only data handed out touches the region's pages.  Unit indices are 32
+bits wide, so a cap of 2^32 min_blocks or more is refused with -E2BIG.
+A free or a shrink of a pointer that does not start a live allocation
+aborts, like the core's other misuse checks.
+
+Why a second backend: the ring needs no bookkeeping, but gets space
+back only in allocation order, so one allocation held for long (a
+file kept whole until its commit decides how to store it) holds back
+everything allocated after it, and its head sweeps the whole region,
+which therefore all ends up resident.  The buddy reuses freed blocks at
+once, at the cost of the rounding.  In the measurements behind the
+--mem-stream defaults, later in this series, the buddy made the reader
+wait less for room at every cap tried and kept less memory resident, so
+it becomes the default there; the ring stays selectable.
+
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/Makefile.am         |   3 +-
+ lib/liberofs_memalloc.h |  27 ++--
+ lib/memalloc.c          |   1 +
+ lib/memalloc_backend.h  |   1 +
+ lib/memalloc_buddy.c    | 274 ++++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 294 insertions(+), 12 deletions(-)
+ create mode 100644 lib/memalloc_buddy.c
+
+diff --git a/lib/Makefile.am b/lib/Makefile.am
+index ff0fc98..117719b 100644
+--- a/lib/Makefile.am
++++ b/lib/Makefile.am
+@@ -51,7 +51,8 @@ liberofs_la_SOURCES = config.c io.c cache.c super.c inode.c xattr.c exclude.c \
+ 		      fragments.c dedupe.c uuid_unparse.c uuid.c tar.c \
+ 		      block_list.c rebuild.c diskbuf.c bitops.c dedupe_ext.c \
+ 		      vmdk.c metabox.c global.c importer.c base64.c manifest.c \
+-		      deltas/dm_persistent.c memalloc.c memalloc_ring.c
++		      deltas/dm_persistent.c memalloc.c memalloc_ring.c \
++		      memalloc_buddy.c
+ 
+ liberofs_la_CFLAGS = -Wall ${libuuid_CFLAGS} -I$(top_srcdir)/include
+ liberofs_la_LIBADD = $(LIBEROFS_LIBS)
+diff --git a/lib/liberofs_memalloc.h b/lib/liberofs_memalloc.h
+index 6c6c450..e00e42b 100644
+--- a/lib/liberofs_memalloc.h
++++ b/lib/liberofs_memalloc.h
+@@ -34,6 +34,7 @@
+ 
+ enum erofs_memalloc_kind {
+ 	EROFS_MEMALLOC_RING,
++	EROFS_MEMALLOC_BUDDY,
+ };
+ 
+ struct erofs_memalloc_stats {
+@@ -41,8 +42,9 @@ struct erofs_memalloc_stats {
+ 	/*
+ 	 * The bytes of the region that are not free: cap - in_use is free.
+ 	 * Free bytes do not take every size (the ring's free space may be
+-	 * split at the region end), but in_use drops whenever a free or a
+-	 * shrink makes room, and it is 0 exactly when the arena is empty.
++	 * split at the region end, the buddy's is in blocks), but in_use
++	 * drops whenever a free or a shrink makes room, and it is 0 exactly
++	 * when the arena is empty.
+ 	 */
+ 	u64 in_use;
+ 	u64 high_water;		/* the highest in_use so far */
+@@ -60,16 +62,18 @@ struct erofs_memalloc_stats {
+ 
+ struct erofs_memalloc;
+ 
+-/* the kind called @name ("ring"), or -EINVAL */
++/* the kind called @name ("ring" or "buddy"), or -EINVAL */
+ int erofs_memalloc_kind_from_name(const char *name);
+ 
+ /*
+  * An arena of @cap bytes, which the backend may round down (the stats
+- * report the usable size): the ring to a multiple of EROFS_MEMALLOC_ALIGN.
+- * @min_block is the caller's granule, the fs block size, and a backend may
+- * use it as it likes; the ring does not.  Returns an ERR_PTR: -EINVAL for a
+- * bad kind, cap or min_block, -E2BIG for a cap the backend cannot index,
+- * or -ENOMEM.
++ * report the usable size): the ring to a multiple of EROFS_MEMALLOC_ALIGN,
++ * the buddy to a multiple of @min_block.  @min_block is the caller's
++ * granule, the fs block size, and a backend may use it as it likes: the
++ * buddy's smallest block (a power of two from EROFS_MEMALLOC_ALIGN to the
++ * cap), unused by the ring.  Returns an ERR_PTR: -EINVAL for a bad kind,
++ * cap or min_block, -E2BIG for a cap the backend cannot index (the buddy:
++ * 2^32 min_blocks or more), or -ENOMEM.
+  */
+ struct erofs_memalloc *erofs_memalloc_create(enum erofs_memalloc_kind kind,
+ 					     u64 cap, u32 min_block);
+@@ -90,9 +94,10 @@ void *erofs_memalloc_alloc_nowait(struct erofs_memalloc *ma, size_t size);
+ void erofs_memalloc_free(struct erofs_memalloc *ma, void *ptr);
+ /*
+  * Shrinks an allocation to its first @new_size bytes, at most its current
+- * size; 0 is allowed.  The ring only records the new size: it gives
+- * nothing back until the allocation is freed and the tail passes it.  NULL
+- * is a no-op.
++ * size; 0 is allowed.  The buddy gives the end back at once, keeping at
++ * least one min_block until the free.  The ring only records the new
++ * size: it gives nothing back until the allocation is freed and the tail
++ * passes it.  NULL is a no-op.
+  */
+ void erofs_memalloc_shrink(struct erofs_memalloc *ma, void *ptr,
+ 			   size_t new_size);
+diff --git a/lib/memalloc.c b/lib/memalloc.c
+index f2997dd..97f9d8b 100644
+--- a/lib/memalloc.c
++++ b/lib/memalloc.c
+@@ -33,6 +33,7 @@ static const struct {
+ 	const struct erofs_memalloc_ops *ops;
+ } erofs_memalloc_backends[] = {
+ 	{ EROFS_MEMALLOC_RING, "ring", &erofs_memalloc_ring_ops },
++	{ EROFS_MEMALLOC_BUDDY, "buddy", &erofs_memalloc_buddy_ops },
+ };
+ 
+ int erofs_memalloc_kind_from_name(const char *name)
+diff --git a/lib/memalloc_backend.h b/lib/memalloc_backend.h
+index 70e3e20..697966a 100644
+--- a/lib/memalloc_backend.h
++++ b/lib/memalloc_backend.h
+@@ -55,6 +55,7 @@ struct erofs_memalloc_ops {
+ };
+ 
+ extern const struct erofs_memalloc_ops erofs_memalloc_ring_ops;
++extern const struct erofs_memalloc_ops erofs_memalloc_buddy_ops;
+ 
+ /*
+  * A broken contract that would corrupt the arena if the call went on.
+diff --git a/lib/memalloc_buddy.c b/lib/memalloc_buddy.c
+new file mode 100644
+index 0000000..1e86920
+--- /dev/null
++++ b/lib/memalloc_buddy.c
+@@ -0,0 +1,274 @@
++// SPDX-License-Identifier: GPL-2.0+ OR MIT
++/*
++ * The buddy backend: blocks of min_block << order bytes, each starting at
++ * a multiple of its size.  A block's buddy is the other half of the block
++ * it was split from.
++ *
++ * The region, cut to a multiple of min_block, is split into top blocks
++ * following the binary digits of its size, largest first: 300 KiB of
++ * 4 KiB blocks is 256 + 32 + 8 + 4 KiB.  Each top block is a buddy tree of
++ * its own: blocks never merge across top blocks, and the largest top
++ * block is the largest allocation.
++ *
++ * An allocation takes a block of the smallest order that fits it, split
++ * from the smallest free block large enough; the halves split off stay
++ * free.  A freed block merges with its buddy while the buddy is free, so
++ * an empty region is its top blocks again.  shrink() keeps the start of
++ * the block, rounded up to min_block, and frees the rest at once, as the
++ * largest aligned blocks it holds.
++ *
++ * The bookkeeping lives outside the region, one entry per min_block, so
++ * only the data that is handed out touches the region's pages.  Unit
++ * indices are u32: a cap of 2^32 min_blocks or more is refused (-E2BIG).
++ *
++ * Waste (struct erofs_memalloc_stats) is each allocation's rounding up to
++ * its block: a power of two times min_block, or, after a shrink, a
++ * multiple of min_block.  A free or shrink of a pointer that does not
++ * start a live allocation aborts.
++ */
++#include "erofs/err.h"
++#include "erofs/list.h"
++#include "memalloc_backend.h"
++
++enum {
++	BUDDY_INSIDE,		/* not the first unit of a block */
++	BUDDY_FREE,
++	BUDDY_USED,
++};
++
++/* one per min_block of the region; only a block's first one is used */
++struct erofs_buddy_unit {
++	union {
++		struct list_head list;	/* BUDDY_FREE: in free[order] */
++		u64 len;		/* BUDDY_USED: the size, as shrunk */
++	};
++	u32 span;		/* BUDDY_USED: the units the allocation holds */
++	u8 order;		/* BUDDY_FREE */
++	u8 state;
++};
++
++struct erofs_buddy {
++	unsigned int blkbits;		/* min_block == 1 << blkbits */
++	u32 nunits;			/* the region in min_block units */
++	unsigned int max_order;		/* the largest top block's */
++	struct erofs_buddy_unit *units;
++	struct list_head free[];	/* the free blocks of each order */
++};
++
++static void buddy_add_free(struct erofs_buddy *b, u32 i, unsigned int order)
++{
++	struct erofs_buddy_unit *u = &b->units[i];
++
++	u->state = BUDDY_FREE;
++	u->order = order;
++	list_add(&u->list, &b->free[order]);
++}
++
++static int buddy_init(struct erofs_memalloc_region *r, u32 min_block)
++{
++	unsigned int blkbits, order;
++	struct erofs_buddy *b;
++	u32 nunits, i;
++
++	if (min_block < EROFS_MEMALLOC_ALIGN ||
++	    (min_block & (min_block - 1)) || r->cap < min_block)
++		return -EINVAL;
++	blkbits = ilog2(min_block);
++	if (r->cap >> blkbits > UINT32_MAX)	/* unit indices are u32 */
++		return -E2BIG;
++	nunits = r->cap >> blkbits;
++
++	b = malloc(sizeof(*b) + (ilog2(nunits) + 1) * sizeof(b->free[0]));
++	if (!b)
++		return -ENOMEM;
++	b->units = calloc(nunits, sizeof(*b->units));
++	if (!b->units) {
++		free(b);
++		return -ENOMEM;
++	}
++	b->blkbits = blkbits;
++	b->nunits = nunits;
++	b->max_order = ilog2(nunits);
++	for (order = 0; order <= b->max_order; ++order)
++		init_list_head(&b->free[order]);
++	/* the top blocks: nunits' binary digits, largest first */
++	for (order = b->max_order + 1, i = 0; order--; ) {
++		if (nunits & (1U << order)) {
++			buddy_add_free(b, i, order);
++			i += 1U << order;
++		}
++	}
++	r->cap = (u64)nunits << blkbits;
++	r->private_data = b;
++	return 0;
++}
++
++static void buddy_exit(struct erofs_memalloc_region *r)
++{
++	struct erofs_buddy *b = r->private_data;
++
++	free(b->units);
++	free(b);
++}
++
++/*
++ * The smallest order whose blocks hold @size bytes; above max_order if
++ * even the largest top block does not.
++ */
++static unsigned int buddy_order(struct erofs_buddy *b, size_t size)
++{
++	u64 units;
++
++	if (size > (u64)b->nunits << b->blkbits)
++		return b->max_order + 1;
++	units = DIV_ROUND_UP((u64)size, 1ULL << b->blkbits);
++	return units > 1 ? ilog2(units - 1) + 1 : 0;
++}
++
++/* frees the block of @order at unit @i, merged with its free buddies */
++static void buddy_release(struct erofs_buddy *b, u32 i, unsigned int order)
++{
++	/*
++	 * The order of @i's top block.  The top blocks follow nunits' binary
++	 * digits, largest first, so @i lies in the one of the highest bit
++	 * where @i and nunits differ (nunits has it, @i does not).
++	 */
++	unsigned int top = ilog2(i ^ b->nunits);
++
++	while (order < top) {
++		u32 j = i ^ (1U << order);
++		struct erofs_buddy_unit *buddy = &b->units[j];
++
++		if (buddy->state != BUDDY_FREE || buddy->order != order)
++			break;
++		list_del(&buddy->list);
++		b->units[max(i, j)].state = BUDDY_INSIDE;
++		i = min(i, j);
++		++order;
++	}
++	buddy_add_free(b, i, order);
++}
++
++/* frees units [@i, @end) as the largest aligned blocks they hold */
++static void buddy_release_range(struct erofs_buddy *b, u32 i, u32 end)
++{
++	while (i < end) {
++		unsigned int order = 0;
++
++		while (!(i & (1U << order)) &&
++		       i + (2ULL << order) <= end)
++			++order;
++		buddy_release(b, i, order);
++		i += 1U << order;
++	}
++}
++
++static void *buddy_try_alloc(struct erofs_memalloc_region *r, size_t size)
++{
++	struct erofs_buddy *b = r->private_data;
++	unsigned int order, n;
++	struct erofs_buddy_unit *u;
++	u32 i;
++
++	order = buddy_order(b, size);
++	if (order > b->max_order)
++		return ERR_PTR(-E2BIG);
++	for (n = order; n <= b->max_order; ++n)
++		if (!list_empty(&b->free[n]))
++			break;
++	if (n > b->max_order)
++		return NULL;
++	u = list_first_entry(&b->free[n], struct erofs_buddy_unit, list);
++	list_del(&u->list);
++	i = u - b->units;
++	while (n > order) {		/* split: the upper half stays free */
++		--n;
++		buddy_add_free(b, i + (1U << n), n);
++	}
++	u->state = BUDDY_USED;
++	u->len = size;
++	u->span = 1U << order;
++	r->in_use += (u64)u->span << b->blkbits;
++	r->waste += ((u64)u->span << b->blkbits) - size;
++	return r->base + ((u64)i << b->blkbits);
++}
++
++/* the unit of the live allocation at @ptr, in the region (the core checked) */
++static struct erofs_buddy_unit *buddy_unit_of(struct erofs_memalloc_region *r,
++					      void *ptr, u32 *i)
++{
++	struct erofs_buddy *b = r->private_data;
++	u64 off = (u8 *)ptr - r->base;
++
++	erofs_memalloc_bug_on(off & ((1ULL << b->blkbits) - 1),
++			      "not the start of a block");
++	*i = off >> b->blkbits;
++	erofs_memalloc_bug_on(b->units[*i].state != BUDDY_USED,
++			      "not a live allocation (a double free?)");
++	return &b->units[*i];
++}
++
++static void buddy_free(struct erofs_memalloc_region *r, void *ptr)
++{
++	struct erofs_buddy *b = r->private_data;
++	struct erofs_buddy_unit *u;
++	u64 bytes;
++	u32 i;
++
++	u = buddy_unit_of(r, ptr, &i);
++	bytes = (u64)u->span << b->blkbits;
++	r->in_use -= bytes;
++	r->waste -= bytes - u->len;
++	buddy_release_range(b, i, i + u->span);
++}
++
++static void buddy_shrink(struct erofs_memalloc_region *r, void *ptr,
++			 size_t new_size)
++{
++	struct erofs_buddy *b = r->private_data;
++	struct erofs_buddy_unit *u;
++	u64 keep, freed;
++	u32 i, span;
++
++	u = buddy_unit_of(r, ptr, &i);
++	/* the first unit stays, even for 0 bytes: free() finds it there */
++	keep = max_t(u64, DIV_ROUND_UP((u64)new_size, 1ULL << b->blkbits), 1);
++	span = u->span;
++	freed = (span - keep) << b->blkbits;
++	r->waste += u->len - new_size;
++	r->waste -= freed;
++	r->in_use -= freed;
++	u->len = new_size;
++	u->span = keep;
++	buddy_release_range(b, i + keep, i + span);
++}
++
++static u64 buddy_size(struct erofs_memalloc_region *r, void *ptr)
++{
++	u32 i;
++
++	return buddy_unit_of(r, ptr, &i)->len;
++}
++
++/*
++ * The best case, exact: in an empty arena, a top block of order t holds
++ * 2^(t - order) blocks of @order, and the top blocks are nunits' binary
++ * digits, so they hold nunits >> order.  Blocks of other sizes still live
++ * can leave fewer whole blocks of @order.
++ */
++static u64 buddy_capacity(struct erofs_memalloc_region *r, size_t size)
++{
++	struct erofs_buddy *b = r->private_data;
++
++	return (u64)b->nunits >> buddy_order(b, size);
++}
++
++const struct erofs_memalloc_ops erofs_memalloc_buddy_ops = {
++	.init = buddy_init,
++	.exit = buddy_exit,
++	.try_alloc = buddy_try_alloc,
++	.free = buddy_free,
++	.shrink = buddy_shrink,
++	.size = buddy_size,
++	.capacity = buddy_capacity,
++};
+-- 
+2.43.0
+

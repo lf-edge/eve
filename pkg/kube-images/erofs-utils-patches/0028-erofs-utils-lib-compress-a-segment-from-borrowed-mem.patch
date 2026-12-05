@@ -1,0 +1,682 @@
+From bb4baffd17ad13b75469ab69cb5534ff5f4d4a0c Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 16:36:59 +0000
+Subject: [PATCH 28/41] erofs-utils: lib: compress a segment from borrowed
+ memory
+
+A source that keeps a file's data in memory (a memfile) can lend each
+segment to the compressor rather than have it read into the queue.  The
+window then slides over the lent memory: each refill exposes the bytes
+the read would have copied, and z_erofs_need_refill() moves the queue
+pointer where it used to memmove the unconsumed tail.  The compressor
+sees exactly the windows it sees today, so no pcluster can decompress to
+more than before, and the output does not change.
+
+On top of that, add an interface for a file whose data is a memfile, one
+segment at a time.  z_erofs_mem_prepare() sets the file up at once: a
+compression context of its own (never the shared one, so several such
+files may be in flight), its segments those of the memfile.
+z_erofs_mem_compress_segment() compresses segment k (file bytes from
+k * segment size) into the caller's buffer, which must hold the segment
+rounded up to the block size; the compressor starts afresh for each
+segment, as on the multi-threaded path, so the extents are that path's
+at the same segment size.  Its body takes the compressor and its scratch
+buffer as parameters, so that a worker thread can pass its own; inline,
+the configuration's compressor and a scratch buffer of its own are used.
+Every copy into the caller's buffer is checked against its size first.
+
+Then z_erofs_mem_commit_begin(), z_erofs_mem_commit_segment() for each
+segment in order, once it is compressed, and z_erofs_mem_commit_end()
+commit the file, on one thread.  The file's data goes after everything
+mapped so far, and its blocks are mapped as its segments are committed,
+so nothing else may be allocated between begin and end; the commit fails
+if something was.  In whole-file mode, the only mode so far, the end
+takes the decision of erofs_commit_compressed_file() and writes the
+segments' data only if the file stays compressed: a file stored
+unencoded costs no write.  erofs_abort_compressed_file() drops such a
+file once none of its segments is being compressed: the file's state
+counts the segments in flight, and the caller makes sure that count is
+0 first.
+
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/compress.c          | 418 +++++++++++++++++++++++++++++++++++++---
+ lib/liberofs_compress.h |  43 +++++
+ 2 files changed, 430 insertions(+), 31 deletions(-)
+
+diff --git a/lib/compress.c b/lib/compress.c
+index deee535..11ca929 100644
+--- a/lib/compress.c
++++ b/lib/compress.c
+@@ -36,6 +36,8 @@ struct z_erofs_extent_item {
+ 	struct z_erofs_inmem_extent e;
+ };
+ 
++struct z_erofs_mem_file;
++
+ struct z_erofs_compress_ictx {		/* inode context */
+ 	struct erofs_vfile _vf, *vf;
+ 	struct erofs_importer *im;
+@@ -64,6 +66,8 @@ struct z_erofs_compress_ictx {		/* inode context */
+ 
+ 	struct erofs_compress_work *mtworks;
+ #endif
++	/* a memfile's segments: see z_erofs_mem_compress_segment() */
++	struct z_erofs_mem_file *mem;
+ };
+ 
+ static struct z_erofs_compress_ictx g_ictx;
+@@ -83,6 +87,8 @@ struct z_erofs_compress_sctx {		/* segment context */
+ 
+ 	erofs_off_t remaining;
+ 	unsigned int head, tail;
++	/* the queue is the source's memory: see z_erofs_compress_segment() */
++	bool borrowed;
+ 
+ 	unsigned int pclustersize;
+ 	erofs_off_t pstart, poff;
+@@ -91,6 +97,7 @@ struct z_erofs_compress_sctx {		/* segment context */
+ 	int seg_idx;
+ 
+ 	void *membuf;
++	erofs_off_t membuf_size;	/* the bytes membuf has room for */
+ };
+ 
+ #ifdef EROFS_MT_ENABLED
+@@ -140,6 +147,8 @@ struct z_erofs_mgr {
+ #ifdef EROFS_MT_ENABLED
+ 	struct z_erofs_compress_fslot fslot[1024];
+ #endif
++	/* the scratch of memfile segments compressed inline with ccfg[] */
++	char *mem_destbuf;
+ };
+ 
+ static bool z_erofs_mt_enabled;
+@@ -289,7 +298,11 @@ static bool z_erofs_need_refill(struct z_erofs_compress_sctx *ctx)
+ 
+ 	qh_aligned = round_down(ctx->head, erofs_blksiz(inode->sbi));
+ 	qh_after = ctx->head - qh_aligned;
+-	memmove(ctx->queue, ctx->queue + qh_aligned, ctx->tail - qh_aligned);
++	if (ctx->borrowed)	/* the same window, moved, not copied */
++		ctx->queue += qh_aligned;
++	else
++		memmove(ctx->queue, ctx->queue + qh_aligned,
++			ctx->tail - qh_aligned);
+ 	ctx->tail -= qh_aligned;
+ 	ctx->head = qh_after;
+ 	return true;
+@@ -429,6 +442,10 @@ static int write_uncompressed_block(struct z_erofs_compress_sctx *ctx,
+ 	memcpy(dst, ctx->queue + ctx->head + rightpart, count - rightpart);
+ 
+ 	if (ctx->membuf) {
++		if (ctx->poff + bs > ctx->membuf_size) {
++			DBG_BUGON(1);
++			return -EFAULT;
++		}
+ 		erofs_dbg("Recording %u uncompressed data of %s", count,
+ 			  inode->i_srcpath);
+ 		memcpy(ctx->membuf + ctx->poff, dst, bs);
+@@ -740,6 +757,10 @@ frag_packing:
+ 
+ 		/* write compressed data */
+ 		if (ctx->membuf) {
++			if (ctx->poff + e->plen > ctx->membuf_size) {
++				DBG_BUGON(1);
++				return -EFAULT;
++			}
+ 			erofs_dbg("Recording %u compressed data of %u bytes of %s",
+ 				  e->length, e->plen, inode->i_srcpath);
+ 
+@@ -1367,6 +1388,26 @@ int z_erofs_compress_segment(struct z_erofs_compress_sctx *ctx,
+ 		}
+ 	}
+ 
++	/*
++	 * When the source lends the segment's bytes (a memory source), the
++	 * queue is that memory: each refill exposes the bytes the read below
++	 * would have copied, and z_erofs_need_refill() moves the queue instead
++	 * of the data, so the compressor sees the very same windows.  Not for
++	 * the last segment with fragments, which may read its tail again.
++	 */
++	if (offset != -1 && !frag && ctx->remaining == (size_t)ctx->remaining) {
++		const void *src = erofs_io_borrow(vf, ictx->fpos + offset,
++						  ctx->remaining);
++
++		if (src) {
++			/* read-only: only need_refill() writes the queue */
++			ctx->queue = (u8 *)src;
++			ctx->borrowed = true;
++		}
++	}
++	if (__erofs_unlikely(!ctx->queue))	/* nothing lent, no queue */
++		return -EOPNOTSUPP;
++
+ 	ctx->pstart = pstart;
+ 	ctx->poff = 0;
+ 	while (ctx->remaining) {
+@@ -1387,12 +1428,14 @@ int z_erofs_compress_segment(struct z_erofs_compress_sctx *ctx,
+ 			return -EFAULT;
+ 		}
+ 
+-		ret = (offset == -1 ?
+-			erofs_io_read(vf, ctx->queue + ctx->tail, rx) :
+-			erofs_io_pread(vf, ctx->queue + ctx->tail, rx,
+-				       ictx->fpos + offset));
+-		if (ret != rx)
+-			return ret < 0 ? ret : -EIO;
++		if (!ctx->borrowed) {
++			ret = (offset == -1 ?
++				erofs_io_read(vf, ctx->queue + ctx->tail, rx) :
++				erofs_io_pread(vf, ctx->queue + ctx->tail, rx,
++					       ictx->fpos + offset));
++			if (ret != rx)
++				return ret < 0 ? ret : -EIO;
++		}
+ 
+ 		ctx->remaining -= rx;
+ 		ctx->tail += rx;
+@@ -1498,9 +1541,11 @@ int erofs_commit_compressed_file(struct z_erofs_compress_ictx *ictx,
+ 	if (!ictx->fragemitted)
+ 		sbi->saved_by_deduplication += inode->fragment_size;
+ 
+-	if (ptotal)
++	/* a memfile's data is mapped as its segments are committed */
++	if (ptotal && !ictx->mem)
+ 		(void)erofs_bh_balloon(bh, ptotal);
+-	else if (!params->fragments && params->dedupe != EROFS_DEDUPE_FORCE_ON)
++	else if (!ptotal && !params->fragments &&
++		 params->dedupe != EROFS_DEDUPE_FORCE_ON)
+ 		DBG_BUGON(!inode->idata_size);
+ 
+ 	erofs_info("compressed %s (%llu bytes) into %llu bytes",
+@@ -1696,7 +1741,8 @@ static int __z_erofs_mt_workfn(struct erofs_compress_work *cwork, void *tlsp)
+ 	sctx->destbuf = tls->destbuf;
+ 	sctx->chandle = &lc->handle;
+ 	erofs_compressor_reset(sctx->chandle);
+-	sctx->membuf = malloc(round_up(sctx->remaining, erofs_blksiz(sbi)));
++	sctx->membuf_size = round_up(sctx->remaining, erofs_blksiz(sbi));
++	sctx->membuf = malloc(sctx->membuf_size);
+ 	if (!sctx->membuf)
+ 		return -ENOMEM;
+ 	return z_erofs_compress_segment(sctx,
+@@ -2025,8 +2071,10 @@ int z_erofs_mt_global_exit(void)
+ }
+ #endif
+ 
+-void *erofs_prepare_compressed_file(struct erofs_importer *im,
+-				    struct erofs_inode *inode)
++/* @own: a context of its own, never the shared g_ictx */
++static void *__erofs_prepare_compressed_file(struct erofs_importer *im,
++					     struct erofs_inode *inode,
++					     bool own)
+ {
+ 	const struct erofs_importer_params *params = im->params;
+ 	struct erofs_sb_info *sbi = inode->sbi;
+@@ -2051,7 +2099,7 @@ void *erofs_prepare_compressed_file(struct erofs_importer *im,
+ 	inode->idata_size = 0;
+ 	inode->fragment_size = 0;
+ 
+-	if (!z_erofs_mt_enabled || all_fragments) {
++	if (!own && (!z_erofs_mt_enabled || all_fragments)) {
+ #ifdef EROFS_MT_ENABLED
+ 		pthread_mutex_lock(&g_ictx.mutex);
+ 		while (g_ictx.seg_num) {
+@@ -2066,7 +2114,7 @@ void *erofs_prepare_compressed_file(struct erofs_importer *im,
+ #endif
+ 		ictx = &g_ictx;
+ 	} else {
+-		/* no segments (->mtworks) until z_erofs_mt_compress() */
++		/* no segments (->mtworks, ->mem) until they are set up */
+ 		ictx = calloc(1, sizeof(*ictx));
+ 		if (!ictx)
+ 			return ERR_PTR(-ENOMEM);
+@@ -2136,6 +2184,12 @@ err_out:
+ 	return ERR_PTR(-EINVAL);
+ }
+ 
++void *erofs_prepare_compressed_file(struct erofs_importer *im,
++				    struct erofs_inode *inode)
++{
++	return __erofs_prepare_compressed_file(im, inode, false);
++}
++
+ /*
+  * @vf is borrowed: it is copied by value and never closed here.  The caller
+  * keeps it open until erofs_write_compressed_file() or
+@@ -2205,6 +2259,22 @@ err_out:
+ 	return ret;
+ }
+ 
++/* release @ictx once its file is done; @err < 0 marks g_ictx failed */
++static void z_erofs_put_ictx(struct z_erofs_compress_ictx *ictx, int err)
++{
++	if (ictx != &g_ictx) {
++		free(ictx);
++		return;
++	}
++#ifdef EROFS_MT_ENABLED
++	pthread_mutex_lock(&ictx->mutex);
++	/* mark as failed to avoid further processing */
++	ictx->seg_num = err < 0 ? INT_MAX : 0;
++	pthread_cond_signal(&ictx->cond);
++	pthread_mutex_unlock(&ictx->mutex);
++#endif
++}
++
+ int erofs_write_compressed_file(struct z_erofs_compress_ictx *ictx)
+ {
+ 	static u8 g_queue[Z_EROFS_COMPR_QUEUE_SZ];
+@@ -2260,16 +2330,298 @@ err_free_idata:
+ 		inode->idata = NULL;
+ 	}
+ out:
+-#ifdef EROFS_MT_ENABLED
+-	pthread_mutex_lock(&ictx->mutex);
+-	if (ret < 0 && ret != EROFS_RETVAL_FALLBACK)
+-		/* mark as failed to avoid further processing */
+-		ictx->seg_num = INT_MAX;
+-	else
+-		ictx->seg_num = 0;
+-	pthread_cond_signal(&ictx->cond);
+-	pthread_mutex_unlock(&ictx->mutex);
+-#endif
++	z_erofs_put_ictx(ictx, ret);
++	return ret;
++}
++
++/*
++ * --mem-stream: a file whose data is a memfile (erofs_io_open_memfile()) is
++ * compressed one segment at a time, straight from the memfile's memory, and
++ * committed in segment order.  Its segments are the memfile's, so its
++ * extents are those of the multi-threaded path at that segment size.
++ */
++enum z_erofs_mem_seg_state {
++	Z_EROFS_MEM_SEG_PENDING,	/* not compressed yet */
++	Z_EROFS_MEM_SEG_COMPRESSED,	/* its extents and output ready */
++	Z_EROFS_MEM_SEG_COMMITTED,	/* placed after the one before */
++};
++
++struct z_erofs_mem_seg {
++	struct list_head extents;	/* placed when committed */
++	const u8 *out;			/* its compressed data */
++	u32 out_len;
++	enum z_erofs_mem_seg_state state;
++};
++
++enum z_erofs_mem_mode {
++	Z_EROFS_MEM_UNCOMMITTED,	/* before z_erofs_mem_commit_begin() */
++	Z_EROFS_MEM_WHOLE,		/* written once the file is decided */
++};
++
++struct z_erofs_mem_file {
++	u64 segsz;			/* the memfile's segment size */
++	unsigned int nsegs;
++	unsigned int next;		/* the next segment to commit */
++	/* segments handed to a compressor that has not returned yet */
++	unsigned int inflight;
++	enum z_erofs_mem_mode mode;
++	struct erofs_buffer_head *bh;	/* the file's data, till the end */
++	erofs_off_t pstart;		/* where its data starts */
++	erofs_off_t pos;		/* where the next segment's data goes */
++	struct z_erofs_mem_seg seg[];
++};
++
++/* an internal error of --mem-stream on @inode */
++static int z_erofs_mem_bug(struct erofs_inode *inode, const char *what)
++{
++	erofs_err("--mem-stream: %s in %s (internal error)", what,
++		  inode->i_srcpath);
++	DBG_BUGON(1);
++	return -EFAULT;
++}
++
++struct z_erofs_compress_ictx *
++z_erofs_mem_prepare(struct erofs_importer *im, struct erofs_inode *inode,
++		    struct erofs_vfile *vf, const struct erofs_memfile *mf)
++{
++	struct z_erofs_compress_ictx *ictx;
++	struct z_erofs_mem_file *mem;
++	unsigned int i;
++
++	/* the compressor cuts the file where the memfile does */
++	if (mf->size != inode->i_size || !mf->nsegs || mf->nsegs > INT_MAX ||
++	    mf->segsz % erofs_blksiz(inode->sbi))
++		return ERR_PTR(z_erofs_mem_bug(inode, "a wrong memfile"));
++	if (mf->nsegs > (SIZE_MAX - sizeof(*mem)) / sizeof(mem->seg[0]))
++		return ERR_PTR(-EFBIG);
++	mem = calloc(1, sizeof(*mem) + mf->nsegs * sizeof(mem->seg[0]));
++	if (!mem)
++		return ERR_PTR(-ENOMEM);
++	mem->segsz = mf->segsz;
++	mem->nsegs = mf->nsegs;
++	for (i = 0; i < mf->nsegs; ++i)
++		init_list_head(&mem->seg[i].extents);
++
++	ictx = __erofs_prepare_compressed_file(im, inode, true);
++	if (IS_ERR(ictx)) {
++		free(mem);
++		return ictx;
++	}
++	erofs_bind_compressed_file(ictx, vf, 0);
++	/* the last segment is the one that ends the file */
++	ictx->seg_num = mf->nsegs;
++	ictx->mem = mem;
++	return ictx;
++}
++
++static void z_erofs_mem_drop(struct z_erofs_compress_ictx *ictx)
++{
++	struct z_erofs_mem_file *mf = ictx->mem;
++	unsigned int i;
++
++	if (!mf)
++		return;
++	for (i = 0; i < mf->nsegs; ++i)
++		z_erofs_free_extents(&mf->seg[i].extents);
++	if (mf->bh)
++		erofs_bdrop(mf->bh, true);	/* revoke buffer */
++	free(mf);
++	ictx->mem = NULL;
++}
++
++/*
++ * Compresses segment @idx into @out with the compressor @chandle and its
++ * scratch buffer @destbuf (Z_EROFS_DESTBUF_SZ bytes, zeroed: the bytes in
++ * front of compressed data in it are its padding).  The caller owns both,
++ * so a thread passes its own.  @out_cap must hold the segment's size
++ * rounded up to the block size: a pcluster is kept compressed only if it
++ * saves a block, so the compressed data never needs more.
++ */
++static int z_erofs_mem_run(struct z_erofs_compress_ictx *ictx,
++			   unsigned int idx, u8 *out, u32 out_cap,
++			   struct erofs_compress *chandle, char *destbuf,
++			   u32 *out_len)
++{
++	struct erofs_inode *inode = ictx->inode;
++	struct z_erofs_mem_file *mf = ictx->mem;
++	const u64 off = (u64)idx * mf->segsz;
++	struct z_erofs_compress_sctx sctx = {
++		.ictx = ictx,
++		.chandle = chandle,
++		.destbuf = destbuf,
++		.remaining = min_t(u64, mf->segsz, inode->i_size - off),
++		.seg_idx = idx,
++		.pivot = &dummy_pivot,
++		.pclustersize = z_erofs_get_pclustersize(ictx),
++		.membuf = out,
++		.membuf_size = out_cap,
++		/* no queue: the window slides over the memfile's memory */
++	};
++	struct z_erofs_mem_seg *seg = &mf->seg[idx];
++	int ret;
++
++	if (!destbuf ||
++	    out_cap < round_up(sctx.remaining, erofs_blksiz(inode->sbi)))
++		return z_erofs_mem_bug(inode, "no room for compressed data");
++	init_list_head(&sctx.extents);
++	/* as on the multi-threaded path: no state from the last segment */
++	erofs_compressor_reset(chandle);
++	ret = z_erofs_compress_segment(&sctx, off, EROFS_NULL_ADDR);
++	/* each copy into @out is checked against out_cap first */
++	if (!ret && sctx.poff > out_cap) {
++		DBG_BUGON(1);
++		ret = -EFAULT;
++	}
++	if (ret) {
++		if (sctx.pivot != &dummy_pivot)
++			free(sctx.pivot);
++		z_erofs_free_extents(&sctx.extents);
++		erofs_err("--mem-stream: failed to compress segment %u of %s: %s",
++			  idx, inode->i_srcpath, erofs_strerror(ret));
++		return ret;
++	}
++	list_splice_tail(&sctx.extents, &seg->extents);
++	seg->out = out;
++	seg->out_len = sctx.poff;
++	seg->state = Z_EROFS_MEM_SEG_COMPRESSED;
++	*out_len = sctx.poff;
++	return 0;
++}
++
++int z_erofs_mem_compress_segment(struct z_erofs_compress_ictx *ictx,
++				 unsigned int idx, u8 *out, u32 out_cap,
++				 u32 *out_len)
++{
++	struct z_erofs_mgr *zmgr = ictx->inode->sbi->zmgr;
++	struct z_erofs_mem_file *mf = ictx->mem;
++	int ret;
++
++	if (!mf || idx >= mf->nsegs ||
++	    mf->seg[idx].state != Z_EROFS_MEM_SEG_PENDING)
++		return z_erofs_mem_bug(ictx->inode,
++				       "a segment compressed twice");
++	/* the scratch of ccfg[]'s compressors: one thread compresses inline */
++	if (!zmgr->mem_destbuf) {
++		zmgr->mem_destbuf = calloc(1, Z_EROFS_DESTBUF_SZ);
++		if (!zmgr->mem_destbuf) {
++			erofs_err("--mem-stream: no memory to compress %s",
++				  ictx->inode->i_srcpath);
++			return -ENOMEM;
++		}
++	}
++	++mf->inflight;
++	ret = z_erofs_mem_run(ictx, idx, out, out_cap, &ictx->ccfg->handle,
++			      zmgr->mem_destbuf, out_len);
++	--mf->inflight;
++	return ret;
++}
++
++int z_erofs_mem_commit_begin(struct z_erofs_compress_ictx *ictx)
++{
++	struct erofs_inode *inode = ictx->inode;
++	struct erofs_sb_info *sbi = inode->sbi;
++	struct erofs_bufmgr *bmgr = ictx->device_id ?
++		sbi->devs[ictx->device_id - 1].bmgr : sbi->bmgr;
++	struct z_erofs_mem_file *mf = ictx->mem;
++	struct erofs_buffer_head *bh;
++
++	if (!mf || mf->mode != Z_EROFS_MEM_UNCOMMITTED)
++		return z_erofs_mem_bug(inode, "a commit begun twice");
++	/* the data goes after everything written so far, as one run */
++	bh = erofs_balloc(bmgr, DATA, 0, 0);
++	if (IS_ERR(bh)) {
++		erofs_err("--mem-stream: failed to allocate the data of %s: %s",
++			  inode->i_srcpath, erofs_strerror(PTR_ERR(bh)));
++		return PTR_ERR(bh);
++	}
++	mf->bh = bh;
++	mf->pstart = erofs_pos(sbi, erofs_mapbh(NULL, bh->block));
++	mf->pos = mf->pstart;
++	mf->mode = Z_EROFS_MEM_WHOLE;
++	return 0;
++}
++
++int z_erofs_mem_commit_segment(struct z_erofs_compress_ictx *ictx,
++			       unsigned int idx)
++{
++	struct erofs_inode *inode = ictx->inode;
++	struct z_erofs_mem_file *mf = ictx->mem;
++	struct z_erofs_extent_item *ei;
++	struct z_erofs_mem_seg *seg;
++	erofs_off_t pos;
++	int ret;
++
++	if (!mf || mf->mode == Z_EROFS_MEM_UNCOMMITTED || idx != mf->next ||
++	    mf->seg[idx].state != Z_EROFS_MEM_SEG_COMPRESSED)
++		return z_erofs_mem_bug(inode, "a segment out of order");
++	seg = &mf->seg[idx];
++
++	/* placed after the previous segment's, as z_erofs_merge_segment() */
++	pos = mf->pos;
++	list_for_each_entry(ei, &seg->extents, list) {
++		/* nothing is deduplicated, inlined or a fragment */
++		if (ei->e.pstart != EROFS_NULL_ADDR ||
++		    ei->e.inlined || !ei->e.plen)
++			break;
++		ei->e.pstart = pos;
++		pos += ei->e.plen;
++	}
++	if (&ei->list != &seg->extents || pos - mf->pos != seg->out_len)
++		return z_erofs_mem_bug(inode, "extents unlike their data");
++
++	/*
++	 * Map the segment's blocks now, so that nothing else is ever given
++	 * them.  This fails if anything else was mapped after the file's data
++	 * since z_erofs_mem_commit_begin(), which the caller rules out.
++	 */
++	ret = erofs_bh_balloon(mf->bh, seg->out_len);
++	if (ret < 0)
++		return z_erofs_mem_bug(inode, "data mapped during the commit");
++	seg->state = Z_EROFS_MEM_SEG_COMMITTED;
++	mf->pos = pos;
++	++mf->next;
++	return 0;
++}
++
++int z_erofs_mem_commit_end(struct z_erofs_compress_ictx *ictx)
++{
++	struct erofs_inode *inode = ictx->inode;
++	struct z_erofs_mem_file *mf = ictx->mem;
++	struct erofs_buffer_head *bh;
++	erofs_off_t pos, ptotal;
++	unsigned int i;
++	int ret;
++
++	if (!mf || mf->mode == Z_EROFS_MEM_UNCOMMITTED ||
++	    mf->next != mf->nsegs || mf->inflight) {
++		ret = z_erofs_mem_bug(inode, "a commit ended early");
++		goto out;
++	}
++	for (i = 0; i < mf->nsegs; ++i) {
++		list_splice_tail(&mf->seg[i].extents, &ictx->extents);
++		init_list_head(&mf->seg[i].extents);
++	}
++	/* the commit takes the buffer over */
++	bh = mf->bh;
++	mf->bh = NULL;
++	ptotal = mf->pos - mf->pstart;
++
++	ret = erofs_commit_compressed_file(ictx, bh, mf->pstart, ptotal);
++	if (ret < 0)
++		erofs_err("--mem-stream: failed to commit %s: %s",
++			  inode->i_srcpath, erofs_strerror(ret));
++	/* nothing is written for a file stored unencoded */
++	for (i = 0, pos = mf->pstart; !ret && i < mf->nsegs; ++i) {
++		ret = erofs_dev_write(inode->sbi, ictx->device_id,
++				      mf->seg[i].out, pos, mf->seg[i].out_len);
++		if (ret)
++			erofs_err("--mem-stream: failed to write the data of %s: %s",
++				  inode->i_srcpath, erofs_strerror(ret));
++		pos += mf->seg[i].out_len;
++	}
++out:
++	z_erofs_mem_drop(ictx);
++	z_erofs_put_ictx(ictx, ret);
+ 	return ret;
+ }
+ 
+@@ -2279,12 +2631,19 @@ out:
+  * freed, once the segments still being compressed are done and what they
+  * produced is freed; the shared context is not freed but released, marked
+  * as failed, as erofs_write_compressed_file() does on errors.  @ictx cannot
+- * be used afterwards.
++ * be used afterwards.  A memfile's file (z_erofs_mem_prepare()) is not
++ * waited for: the caller makes sure first that no compressor still works on
++ * any of its segments, those it handed out and that have not returned
++ * (z_erofs_mem_file's inflight).
+  */
+ void erofs_abort_compressed_file(struct z_erofs_compress_ictx *ictx)
+ {
+ 	struct erofs_inode *inode = ictx->inode;
+ 
++	if (ictx->mem) {
++		DBG_BUGON(ictx->mem->inflight);
++		z_erofs_mem_drop(ictx);
++	}
+ #ifdef EROFS_MT_ENABLED
+ 	if (ictx != &g_ictx) {
+ 		struct erofs_compress_work *cur, *head = ictx->mtworks;
+@@ -2304,16 +2663,12 @@ void erofs_abort_compressed_file(struct z_erofs_compress_ictx *ictx)
+ 			z_erofs_mt_ctrl.idle = cur;
+ 			pthread_mutex_unlock(&z_erofs_mt_ctrl.mutex);
+ 		}
+-		free(ictx);
+-	} else {
+-		pthread_mutex_lock(&ictx->mutex);
+-		ictx->seg_num = INT_MAX;
+-		pthread_cond_signal(&ictx->cond);
+-		pthread_mutex_unlock(&ictx->mutex);
+ 	}
+ #endif
+ 	free(inode->idata);
+ 	inode->idata = NULL;
++	/* frees @ictx, or marks the shared one failed */
++	z_erofs_put_ictx(ictx, -ECANCELED);
+ }
+ 
+ int erofs_begin_compress_dir(struct erofs_importer *im,
+@@ -2595,6 +2950,7 @@ int z_erofs_compress_exit(struct erofs_sb_info *sbi)
+ 		free(sbi->zmgr->ccfg[i].zset.alg);
+ 		free(sbi->zmgr->ccfg[i].zset.extraopts);
+ 	}
++	free(sbi->zmgr->mem_destbuf);
+ 	free(sbi->zmgr);
+ 	return 0;
+ }
+diff --git a/lib/liberofs_compress.h b/lib/liberofs_compress.h
+index ddb8703..4f13e72 100644
+--- a/lib/liberofs_compress.h
++++ b/lib/liberofs_compress.h
+@@ -25,6 +25,49 @@ int erofs_begin_compressed_file(struct z_erofs_compress_ictx *ictx);
+ void erofs_abort_compressed_file(struct z_erofs_compress_ictx *ictx);
+ int erofs_write_compressed_file(struct z_erofs_compress_ictx *ictx);
+ 
++/*
++ * A file whose data is a memfile (erofs_io_open_memfile(), --mem-stream) is
++ * compressed one segment at a time, straight from the memfile's memory, then
++ * committed in segment order.  Its segments are the memfile's: segment @idx
++ * holds the file bytes from @idx * mf->segsz.  The compressor starts afresh
++ * for each segment, so the extents are those of the multi-threaded path at
++ * the same segment size.
++ *
++ * z_erofs_mem_prepare() sets the file up: its context is its own (never the
++ * shared one), so several such files may be in flight at once, and it knows
++ * the segments from the start.  Segment @idx is compressed into @out, which
++ * must hold the segment's size rounded up to the block size (a pcluster is
++ * kept compressed only if it saves a block).  The commit then runs on one
++ * thread, in segment order: z_erofs_mem_commit_begin(), then
++ * z_erofs_mem_commit_segment() for each segment once it is compressed, then
++ * z_erofs_mem_commit_end().  The file's data goes after everything mapped so
++ * far, and its blocks are mapped as its segments are committed, so between
++ * begin and end no other buffer may be allocated: the commit fails if one
++ * was.  The file is committed in whole-file mode: nothing is written before
++ * the end has decided whether compression saves space, so @out must stay
++ * valid until then.  If it saves nothing, the caller writes the file
++ * unencoded.  Until z_erofs_mem_commit_end(), erofs_abort_compressed_file()
++ * drops the file, once no segment of it is being compressed.
++ */
++struct erofs_memfile;
++/* ERR_PTR on errors; @vf is a vfile on @mf, borrowed as by binding it */
++struct z_erofs_compress_ictx *
++z_erofs_mem_prepare(struct erofs_importer *im, struct erofs_inode *inode,
++		    struct erofs_vfile *vf, const struct erofs_memfile *mf);
++/* inline, on the caller's thread: the compressors of the configuration */
++int z_erofs_mem_compress_segment(struct z_erofs_compress_ictx *ictx,
++				 unsigned int idx, u8 *out, u32 out_cap,
++				 u32 *out_len);
++int z_erofs_mem_commit_begin(struct z_erofs_compress_ictx *ictx);
++int z_erofs_mem_commit_segment(struct z_erofs_compress_ictx *ictx,
++			       unsigned int idx);
++/*
++ * 0: the file is stored compressed; EROFS_RETVAL_FALLBACK: compression saves
++ * no space and nothing was written, so the caller writes the file
++ * unencoded; or a -errno.  It releases @ictx in every case.
++ */
++int z_erofs_mem_commit_end(struct z_erofs_compress_ictx *ictx);
++
+ int erofs_begin_compress_dir(struct erofs_importer *im,
+ 			     struct erofs_inode *inode);
+ int erofs_write_compress_dir(struct erofs_inode *inode, struct erofs_vfile *vf);
+-- 
+2.43.0
+

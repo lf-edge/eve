@@ -113,6 +113,16 @@ accepts public-key login only. The App-Tracker listens in plain HTTP on
 TCP and UDP port of each node's management address and cluster IP, and checks
 this list. nmap does not report the VXLAN port as open, since VXLAN sends no reply.
 
+## Container image delivery
+
+The control-plane images ship inside the EVE image and are mounted as EROFS
+rather than unpacked. On the first boot after an upgrade from a release that did
+neither, `kube-init` converts the images it finds before k3s starts. It first
+waits until EVE commits the update, so that a fallback finds the old release
+untouched. The node's apps are down for that wait, the update test window
+(`timer.test.baseimage.update`); for a cluster upgrade, lower it first. See
+[EVE-K Container Image Delivery and EROFS](EVE-K-IMAGE-DELIVERY.md).
+
 ## Upgrades
 
 Upgrades of `HV=k` EVE-OS are supported through the existing interfaces.

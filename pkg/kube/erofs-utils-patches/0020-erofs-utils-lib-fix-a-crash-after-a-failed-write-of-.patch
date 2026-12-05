@@ -1,0 +1,51 @@
+From 7ee0e2d9e88d2ba6ebdfaca57973ce1c5357a8a8 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 16:21:47 +0000
+Subject: [PATCH 20/41] erofs-utils: lib: fix a crash after a failed write of
+ long xattr prefixes
+
+erofs_xattr_flush_name_prefixes() allocates a buffer head for the long
+xattr prefixes, writes them through the device, and only then sets the
+buffer's op.  If a write fails, it returns with the op unset, and the
+teardown after the error flushes every buffer through its op: with any
+long prefix (--xattr-inode-digest, for one), a write error there, a
+full disk say, crashes mkfs instead of failing it.
+
+Set the op as soon as the buffer head is allocated: the prefixes are
+written right away, so the buffer never needs a flush.  The two later
+assignments of the same op, before and after the balloon, go.
+
+Fixes: 0cf1039782b2 ("erofs-utils: mkfs: fix location of xattr long prefixes")
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/xattr.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/lib/xattr.c b/lib/xattr.c
+index 95158e5..bde65e4 100644
+--- a/lib/xattr.c
++++ b/lib/xattr.c
+@@ -959,6 +959,8 @@ int erofs_xattr_flush_name_prefixes(struct erofs_importer *im, bool plain)
+ 		bh = erofs_balloc(bmgr, XATTR, 0, 0);
+ 		if (IS_ERR(bh))
+ 			return PTR_ERR(bh);
++		/* the prefixes are written below: a flush only drops it */
++		bh->op = &erofs_drop_directly_bhops;
+ 		(void)erofs_mapbh(bmgr, bh->block);
+ 		offset = erofs_btell(bh, false);
+ 	}
+@@ -997,11 +999,9 @@ int erofs_xattr_flush_name_prefixes(struct erofs_importer *im, bool plain)
+ 	}
+ 
+ 	if (bh) {
+-		bh->op = &erofs_drop_directly_bhops;
+ 		err = erofs_bh_balloon(bh, offset - start);
+ 		if (err < 0)
+ 			return err;
+-		bh->op = &erofs_drop_directly_bhops;
+ 		erofs_bdrop(bh, false);
+ 	} else {
+ 		DBG_BUGON(bmgr);
+-- 
+2.43.0
+

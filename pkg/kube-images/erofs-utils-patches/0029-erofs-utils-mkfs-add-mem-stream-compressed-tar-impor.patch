@@ -1,0 +1,1222 @@
+From 3aeadf9471f96842ec0b313283ecba69be74bd08 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 16:37:00 +0000
+Subject: [PATCH 29/41] erofs-utils: mkfs: add --mem-stream: compressed tar
+ import with no spool
+
+With compression on, mkfs copies the data of every file of a tar stream
+to a spool first (the image's sparse tail or a temporary file) and only
+compresses it once the whole stream is parsed, so at its peak the disk
+holds an uncompressed copy of all the data.  --sort=none avoids the
+spool, but only without compression.
+
+--mem-stream[=<cap>] reads each regular file's data from the stream
+straight into a memory arena of at most <cap> bytes (K/M/G, default
+256M), in segments of --mem-stream-segment bytes (default 4M, a multiple
+of the block size) at fixed file offsets, compresses it from there and
+lays it out in tar order, as --sort=none does.  Nothing is spooled.
+--mem-stream-alloc picks the arena's allocator, ring (default) or buddy.
+The defaults are provisional.  --mem-stream-segment and
+--mem-stream-alloc without --mem-stream are refused.
+
+Each regular file becomes a job.  The reader, the tar parser, queues it
+for the writer before reading its data, then reads it segment by segment
+and queues each segment once it is compressed; the writer commits the
+jobs in tar order, segment by segment, and is the only one to allocate
+blocks while the stream runs.  A job holds a reference to its inode until
+it is committed, so a path replaced or whited out meanwhile keeps its
+data, as with --sort=none.  For now the reader compresses each segment
+itself and runs the writer's step after each segment and before the next
+file, so the arena holds one file at a time; the first error stops the
+pipeline and is the one reported.
+
+A compressed file of at most M = max(1, cap / (16 x segment)) segments is
+handled in whole-file mode: its data stays in memory until it is decided
+whether compression saves space, and if not, it is written unencoded
+from memory.  Its extents are those of the default multi-threaded path
+at the same segment size.  M depends on the options only, never on the
+allocator, so the image does too; such a file holds at most a quarter of
+the arena.  A longer compressed file fails with EFBIG for now.  A file
+that is not compressed (one block or less, no -z, compress hints) is
+written as it is read, in whole FLAT_PLAIN blocks, its last block
+zero-padded, whatever its size.
+
+The arena must hold 9 segments: four in flight, an input and an output
+each, and one of slack.  Otherwise mkfs refuses, with the other option
+checks and before it creates the image, and names the least cap that
+works for the chosen allocator.
+
+--mem-stream needs a tar source and -E^inline_data: whether a raw file's
+tail goes inline is only decided in the dump phase, and once later
+files' data follows, a tail that does not fit can no longer get a block
+of its own.  It cannot be used with a source other than a tar stream,
+fragments, dedupe, ztailpacking, index or headerball tars (named as
+given: --tar=i, --tar=0, --tar=headerball), rvsp, --gzinfo, --blobdev
+or --chunksize, nor, for now, with --xattr-inode-digest.
+
+The layout of compressed indexes depends on the size of the inline
+xattrs, so the reader applies a file's pax xattrs before reading its
+data and sets its xattr_isize; the dump phase must keep that size and
+may only pad the inline xattrs to it (--ovlfs-strip may drop some).
+
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ include/erofs/internal.h |   2 +
+ include/erofs/tar.h      |   4 +
+ lib/Makefile.am          |   4 +-
+ lib/inode.c              |  14 +-
+ lib/liberofs_inode.h     |  11 +
+ lib/liberofs_memstream.h |  67 +++++
+ lib/memstream.c          | 625 +++++++++++++++++++++++++++++++++++++++
+ lib/tar.c                |  41 ++-
+ mkfs/main.c              | 154 +++++++++-
+ 9 files changed, 911 insertions(+), 11 deletions(-)
+ create mode 100644 lib/liberofs_inode.h
+ create mode 100644 lib/liberofs_memstream.h
+ create mode 100644 lib/memstream.c
+
+diff --git a/include/erofs/internal.h b/include/erofs/internal.h
+index 87c7b9a..483bc26 100644
+--- a/include/erofs/internal.h
++++ b/include/erofs/internal.h
+@@ -273,6 +273,8 @@ struct erofs_inode {
+ 	/* OVL: non-merge dir that may contain whiteout entries */
+ 	bool whiteouts;
+ 	bool dot_omitted;
++	/* (mkfs.erofs) data laid out for xattr_isize, which must keep it */
++	bool xattr_isize_fixed;
+ 
+ 	unsigned int xattr_isize;
+ 	unsigned int extent_isize;
+diff --git a/include/erofs/tar.h b/include/erofs/tar.h
+index aa939de..5e6f50c 100644
+--- a/include/erofs/tar.h
++++ b/include/erofs/tar.h
+@@ -47,10 +47,14 @@ struct erofs_iostream {
+ 	bool feof;
+ };
+ 
++struct erofs_memstream;
++
+ struct erofs_tarfile {
+ 	struct erofs_pax_header global;
+ 	struct erofs_iostream ios;
+ 	char *mapfile, *dumpfile;
++	/* lays out regular files' data as it is read: see --mem-stream */
++	struct erofs_memstream *ms;
+ 
+ 	u32 dev;
+ 	int fd;
+diff --git a/lib/Makefile.am b/lib/Makefile.am
+index 117719b..2772f49 100644
+--- a/lib/Makefile.am
++++ b/lib/Makefile.am
+@@ -34,7 +34,9 @@ noinst_HEADERS = $(top_srcdir)/include/erofs_fs.h \
+       $(top_srcdir)/lib/liberofs_rebuild.h \
+       $(top_srcdir)/lib/liberofs_xxhash.h \
+       $(top_srcdir)/lib/liberofs_gzran.h \
++      $(top_srcdir)/lib/liberofs_inode.h \
+       $(top_srcdir)/lib/liberofs_memalloc.h \
++      $(top_srcdir)/lib/liberofs_memstream.h \
+       $(top_srcdir)/lib/liberofs_metabox.h \
+       $(top_srcdir)/lib/liberofs_nbd.h \
+       $(top_srcdir)/lib/liberofs_s3.h \
+@@ -52,7 +54,7 @@ liberofs_la_SOURCES = config.c io.c cache.c super.c inode.c xattr.c exclude.c \
+ 		      block_list.c rebuild.c diskbuf.c bitops.c dedupe_ext.c \
+ 		      vmdk.c metabox.c global.c importer.c base64.c manifest.c \
+ 		      deltas/dm_persistent.c memalloc.c memalloc_ring.c \
+-		      memalloc_buddy.c
++		      memalloc_buddy.c memstream.c
+ 
+ liberofs_la_CFLAGS = -Wall ${libuuid_CFLAGS} -I$(top_srcdir)/include
+ liberofs_la_LIBADD = $(LIBEROFS_LIBS)
+diff --git a/lib/inode.c b/lib/inode.c
+index 652257c..013cd2a 100644
+--- a/lib/inode.c
++++ b/lib/inode.c
+@@ -28,6 +28,7 @@
+ #include "liberofs_chunk.h"
+ #include "liberofs_compress.h"
+ #include "liberofs_fragments.h"
++#include "liberofs_inode.h"
+ #include "liberofs_metabox.h"
+ #include "liberofs_private.h"
+ #include "liberofs_rebuild.h"
+@@ -619,8 +620,8 @@ int erofs_write_file_from_buffer(struct erofs_inode *inode, char *buf)
+ }
+ 
+ /* rules to decide whether a file could be compressed or not */
+-static bool erofs_file_is_compressible(struct erofs_importer *im,
+-				       struct erofs_inode *inode)
++bool erofs_file_is_compressible(struct erofs_importer *im,
++				struct erofs_inode *inode)
+ {
+ 	if (erofs_is_metabox_inode(inode) &&
+ 	    !im->params->pclusterblks_metabox)
+@@ -1594,10 +1595,19 @@ static int erofs_mkfs_handle_nondirectory(const struct erofs_mkfs_btctx *btctx,
+ 					  struct erofs_mkfs_job_ndir_ctx *ctx)
+ {
+ 	struct erofs_inode *inode = ctx->inode;
++	unsigned int xattr_isize = inode->xattr_isize;
+ 	int ret;
+ 
+ 	ret = erofs_prepare_xattr_ibody(inode,
+ 					btctx->incremental && IS_ROOT(inode));
++	/* its data is laid out for this xattr_isize, which must be kept */
++	if (!ret && inode->xattr_isize_fixed &&
++	    inode->xattr_isize != xattr_isize) {
++		erofs_err("inline xattrs of %s changed from %u to %u bytes after its data was laid out: they must keep their size",
++			  inode->i_srcpath, xattr_isize, inode->xattr_isize);
++		DBG_BUGON(1);
++		ret = -EINVAL;
++	}
+ 	if (ret) {
+ 		erofs_mkfs_ndir_release(ctx);
+ 		return ret;
+diff --git a/lib/liberofs_inode.h b/lib/liberofs_inode.h
+new file mode 100644
+index 0000000..da790d8
+--- /dev/null
++++ b/lib/liberofs_inode.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0+ OR MIT */
++#ifndef __EROFS_LIB_LIBEROFS_INODE_H
++#define __EROFS_LIB_LIBEROFS_INODE_H
++
++#include "erofs/importer.h"
++
++/* whether @inode's data may be stored compressed (compress hints etc.) */
++bool erofs_file_is_compressible(struct erofs_importer *im,
++				struct erofs_inode *inode);
++
++#endif
+diff --git a/lib/liberofs_memstream.h b/lib/liberofs_memstream.h
+new file mode 100644
+index 0000000..afe096b
+--- /dev/null
++++ b/lib/liberofs_memstream.h
+@@ -0,0 +1,67 @@
++/* SPDX-License-Identifier: GPL-2.0+ OR MIT */
++#ifndef __EROFS_LIB_LIBEROFS_MEMSTREAM_H
++#define __EROFS_LIB_LIBEROFS_MEMSTREAM_H
++
++#include "erofs/importer.h"
++#include "erofs/tar.h"
++#include "liberofs_memalloc.h"
++
++/*
++ * Tar import without a spool (mkfs --mem-stream): the data of each regular
++ * file is read from the tar stream straight into a memory arena of a fixed
++ * cap, compressed from there and laid out in the image in tar order, so no
++ * copy of it is ever written to disk.
++ *
++ * A file is cut into segments of segsz bytes at fixed file offsets, the
++ * segments the compressor works on, so its extents are the same as on the
++ * default multi-threaded path at that segment size.  Each segment takes two
++ * allocations: its input, and when the file is compressed, room for its
++ * compressed data.
++ *
++ * The layout depends only on the file sizes and the options.  With
++ * M = max(1, cap / (16 x segsz)), a compressed file of at most M segments
++ * is handled in whole-file mode: its data stays in the arena until it is
++ * decided whether compression saves space, as on the default path.  A
++ * longer one fails with -EFBIG for now.  A file that is not compressed is
++ * written as it is read.
++ */
++struct erofs_memstream_cfg {
++	u64 cap;			/* --mem-stream=<cap> */
++	u32 segsz;			/* --mem-stream-segment */
++	enum erofs_memalloc_kind alloc;	/* --mem-stream-alloc */
++};
++
++struct erofs_memstream;
++
++/*
++ * Sets up the arena once compression is set up (z_erofs_compress_init()).
++ * ERR_PTR(-EINVAL) for a segment size that is not a multiple of the block
++ * size, ERR_PTR(-ENOSPC) for a cap with room for fewer than 9 segments
++ * (erofs_memstream_min_cap() gives the least that works), or the arena's
++ * error (erofs_memalloc_create()).
++ */
++struct erofs_memstream *erofs_memstream_init(struct erofs_importer *im,
++				const struct erofs_memstream_cfg *mscfg);
++/* the least cap erofs_memstream_init() accepts with @mscfg, or 0 */
++u64 erofs_memstream_min_cap(const struct erofs_memstream_cfg *mscfg,
++			    unsigned int blksz);
++/*
++ * Reads the next inode->i_size bytes (> 0) of @ios, the data of @inode, a
++ * regular file, and queues them to be laid out, at the latest by
++ * erofs_memstream_finish(); the inode needs no data source afterwards, and
++ * the pipeline holds a reference to it until then.  Its inline xattrs must
++ * be final (inode->xattr_isize, see erofs_prepare_xattr_ibody()): the
++ * compressed indexes go after them at an 8-byte boundary, and their layout
++ * depends on that position modulo 32.  The inode size is settled later, in
++ * the dump phase, but 32 and 64 bytes are both multiples of 32.  The first
++ * error stops the stream: this and later calls return it.
++ */
++int erofs_memstream_add_file(struct erofs_memstream *ms,
++			     struct erofs_inode *inode,
++			     struct erofs_iostream *ios);
++/* after the last file: lays out everything queued; the first error */
++int erofs_memstream_finish(struct erofs_memstream *ms);
++/* also after an error, finished or not: drops whatever is still queued */
++void erofs_memstream_exit(struct erofs_memstream *ms);
++
++#endif
+diff --git a/lib/memstream.c b/lib/memstream.c
+new file mode 100644
+index 0000000..5adfa15
+--- /dev/null
++++ b/lib/memstream.c
+@@ -0,0 +1,625 @@
++// SPDX-License-Identifier: GPL-2.0+ OR MIT
++/*
++ * Tar import without a spool (mkfs --mem-stream), see liberofs_memstream.h.
++ *
++ * Each regular file becomes a job.  The reader, the caller of
++ * erofs_memstream_add_file(), puts the job on the writer's list before it
++ * reads any data, then reads the file into the arena segment by segment and
++ * queues each segment: it is compressed (if the file is) and then ready for
++ * the writer.  The writer commits the jobs in tar order, each segment once
++ * it is ready, and is the only one to allocate blocks of the image while
++ * the stream runs.
++ *
++ * For now everything runs on the reader's thread: a segment is compressed
++ * as it is queued, and the writer is a step the reader runs after queueing
++ * each segment and before it starts the next file, so a file's commit ends
++ * when the next file starts or in erofs_memstream_finish().
++ */
++#include <stdlib.h>
++#include <string.h>
++#include "erofs/print.h"
++#include "erofs/inode.h"
++#include "erofs/io.h"
++#include "liberofs_cache.h"
++#include "liberofs_compress.h"
++#include "liberofs_inode.h"
++#include "liberofs_memstream.h"
++
++/*
++ * The arena must hold this many segment-sized allocations, the room the
++ * parallel pipeline needs: four segments in flight, an input and an output
++ * each, and one of slack (a ring whose live data starts mid-region can lose
++ * one at its end).  Single-threaded, a whole-mode file takes at most a
++ * quarter of the arena (see max_whole_segs).
++ */
++#define EROFS_MEMSTREAM_MIN_ALLOCS	9
++
++/* how a file's data is laid out */
++enum erofs_memstream_kind {
++	EROFS_MEMSTREAM_PLAIN,		/* not compressed: written as read */
++	EROFS_MEMSTREAM_WHOLE,		/* compressed, all in memory first */
++};
++
++/* the reader's side of a job */
++enum erofs_memstream_state {
++	EROFS_MEMSTREAM_FILLING,	/* segments are still being queued */
++	EROFS_MEMSTREAM_CLOSED,		/* every segment is queued */
++	EROFS_MEMSTREAM_FAILED,		/* the reader stopped early */
++};
++
++/* a segment of a compressed file */
++struct erofs_memstream_seg {
++	u8 *out;			/* room for its compressed data */
++	u32 out_len;
++	bool done;			/* compressed: ready for the writer */
++};
++
++/* a regular file in the pipeline, from its header to its commit */
++struct erofs_memstream_job {
++	struct list_head list;		/* the writer's, in tar order */
++	enum erofs_memstream_kind kind;
++	enum erofs_memstream_state state;
++	struct erofs_inode *inode;	/* a reference, till the job is put */
++	unsigned int nsegs;
++	unsigned int nqueued;		/* segments read and queued */
++	unsigned int ncommitted;	/* segments committed by the writer */
++	bool begun;			/* the writer has begun the commit */
++
++	/* the compressed kinds: the compressor reads in[] through vf */
++	struct z_erofs_compress_ictx *ictx;	/* until the commit ends */
++	struct erofs_memfile mf;
++	struct erofs_vfile vf;
++	struct erofs_memstream_seg *seg;
++
++	/* PLAIN, and a whole-mode file written unencoded */
++	struct erofs_buffer_head *bh;	/* its blocks, till the commit ends */
++	erofs_off_t pos;		/* where they start */
++
++	void *in[];			/* in[k]: segment k's data */
++};
++
++struct erofs_memstream {
++	struct erofs_importer *im;
++	struct erofs_memalloc *ma;
++	u32 segsz;
++	/* M: the longest compressed file in whole-file mode, in segments */
++	u64 max_whole_segs;
++	struct list_head jobs;		/* the writer's, in tar order */
++	int err;			/* see erofs_memstream_set_err() */
++};
++
++/*
++ * Records the first error of any stage and stops the pipeline: the reader
++ * queues nothing more (an allocation waiting for room fails), and the
++ * writer drops the jobs left without writing.  Returns that first error,
++ * the root cause, which callers report instead of their own (-ECANCELED
++ * from the arena, say).
++ */
++static int erofs_memstream_set_err(struct erofs_memstream *ms, int err)
++{
++	DBG_BUGON(err >= 0);
++	if (!ms->err) {
++		ms->err = err;
++		erofs_memalloc_abort(ms->ma);
++	}
++	return ms->err;
++}
++
++static u64 erofs_memstream_capacity(const struct erofs_memstream_cfg *mscfg,
++				    u64 cap, unsigned int blksz)
++{
++	struct erofs_memalloc *ma;
++	u64 n;
++
++	ma = erofs_memalloc_create(mscfg->alloc, cap, blksz);
++	if (IS_ERR(ma))
++		return 0;
++	n = erofs_memalloc_capacity(ma, round_up(mscfg->segsz, blksz));
++	erofs_memalloc_destroy(ma);
++	return n;
++}
++
++u64 erofs_memstream_min_cap(const struct erofs_memstream_cfg *mscfg,
++			    unsigned int blksz)
++{
++	u64 lo, hi;
++
++	if (!mscfg->segsz || !blksz)
++		return 0;
++	/* nothing smaller holds them; the capacity grows with the cap */
++	lo = EROFS_MEMSTREAM_MIN_ALLOCS * (u64)round_up(mscfg->segsz, blksz);
++	for (hi = lo; erofs_memstream_capacity(mscfg, hi, blksz) <
++			EROFS_MEMSTREAM_MIN_ALLOCS; hi *= 2)
++		if (hi > UINT64_MAX / 4)
++			return 0;
++	while (lo < hi) {
++		u64 mid = lo + (hi - lo) / 2;
++
++		if (erofs_memstream_capacity(mscfg, mid, blksz) >=
++		    EROFS_MEMSTREAM_MIN_ALLOCS)
++			hi = mid;
++		else
++			lo = mid + 1;
++	}
++	return hi;
++}
++
++struct erofs_memstream *erofs_memstream_init(struct erofs_importer *im,
++				const struct erofs_memstream_cfg *mscfg)
++{
++	unsigned int blksz = erofs_blksiz(im->sbi);
++	struct erofs_memstream *ms;
++	u64 n;
++
++	if (!mscfg->segsz || mscfg->segsz % blksz)
++		return ERR_PTR(-EINVAL);
++	/* no smaller arena holds them (some cannot even be created) */
++	if (mscfg->cap < EROFS_MEMSTREAM_MIN_ALLOCS * (u64)mscfg->segsz)
++		return ERR_PTR(-ENOSPC);
++	ms = calloc(1, sizeof(*ms));
++	if (!ms)
++		return ERR_PTR(-ENOMEM);
++	ms->ma = erofs_memalloc_create(mscfg->alloc, mscfg->cap, blksz);
++	if (IS_ERR(ms->ma)) {
++		void *err = ms->ma;
++
++		free(ms);
++		return err;
++	}
++	n = erofs_memalloc_capacity(ms->ma, mscfg->segsz);
++	if (n < EROFS_MEMSTREAM_MIN_ALLOCS) {
++		erofs_memalloc_destroy(ms->ma);
++		free(ms);
++		return ERR_PTR(-ENOSPC);
++	}
++	ms->im = im;
++	ms->segsz = mscfg->segsz;
++	init_list_head(&ms->jobs);
++	/*
++	 * M depends on the options only, never on the allocator, so the
++	 * image is the same for every backend.  A whole-mode file holds 2M
++	 * allocations: at most a quarter of what the arena holds, whichever
++	 * the backend (an allocation costs it less than two segments).
++	 */
++	ms->max_whole_segs = max_t(u64, 1, mscfg->cap / (16ULL * ms->segsz));
++	if (8 * ms->max_whole_segs > n) {
++		erofs_err("--mem-stream=%llu holds only %llu allocations of --mem-stream-segment=%u, fewer than 8 x %llu",
++			  mscfg->cap | 0ULL, n | 0ULL, ms->segsz,
++			  ms->max_whole_segs | 0ULL);
++		DBG_BUGON(1);
++		erofs_memalloc_destroy(ms->ma);
++		free(ms);
++		return ERR_PTR(-EINVAL);
++	}
++	erofs_dbg("mem-stream: cap %llu, %u-byte segments, %llu of them at once, whole files of up to %llu",
++		  mscfg->cap | 0ULL, ms->segsz, n | 0ULL,
++		  ms->max_whole_segs | 0ULL);
++	return ms;
++}
++
++static u32 erofs_memstream_seglen(struct erofs_memstream *ms,
++				  struct erofs_memstream_job *job,
++				  unsigned int k)
++{
++	return min_t(u64, ms->segsz, job->inode->i_size - (u64)k * ms->segsz);
++}
++
++/* the job of @inode, of @nsegs segments, before any of its data is read */
++static struct erofs_memstream_job *
++erofs_memstream_new_job(struct erofs_memstream *ms, struct erofs_inode *inode,
++			unsigned int nsegs)
++{
++	const unsigned int blksz = erofs_blksiz(inode->sbi);
++	struct erofs_memstream_job *job;
++	int ret;
++
++	if (nsegs > (SIZE_MAX - sizeof(*job)) / sizeof(job->in[0]))
++		return ERR_PTR(-EFBIG);
++	job = calloc(1, sizeof(*job) + nsegs * sizeof(job->in[0]));
++	if (!job)
++		return ERR_PTR(-ENOMEM);
++	job->inode = erofs_igrab(inode);
++	job->nsegs = nsegs;
++	job->state = EROFS_MEMSTREAM_FILLING;
++	job->kind = EROFS_MEMSTREAM_PLAIN;
++	/* a file of one block or less is never stored compressed */
++	if (inode->i_size <= blksz || !inode->sbi->available_compr_algs ||
++	    !erofs_file_is_compressible(ms->im, inode))
++		return job;
++
++	/* a longer file needs streaming mode, which is not supported yet */
++	if (nsegs > ms->max_whole_segs) {
++		ret = -EFBIG;
++		goto err_out;
++	}
++	job->kind = EROFS_MEMSTREAM_WHOLE;
++	job->seg = calloc(nsegs, sizeof(*job->seg));
++	if (!job->seg) {
++		ret = -ENOMEM;
++		goto err_out;
++	}
++	job->mf = (struct erofs_memfile) {
++		.size = inode->i_size,
++		.segsz = ms->segsz,
++		.nsegs = nsegs,
++		.seg = job->in,
++	};
++	ret = erofs_io_open_memfile(&job->vf, &job->mf);
++	if (ret)
++		goto err_out;
++	job->ictx = z_erofs_mem_prepare(ms->im, inode, &job->vf, &job->mf);
++	if (IS_ERR(job->ictx)) {
++		ret = PTR_ERR(job->ictx);
++		job->ictx = NULL;
++		goto err_out;
++	}
++	return job;
++err_out:
++	free(job->seg);
++	erofs_iput(job->inode);
++	free(job);
++	return ERR_PTR(ret);
++}
++
++/*
++ * Releases @job, which its reader is done with: drops what was not
++ * committed (no segment of it is being compressed), frees its memory and
++ * its inode reference.
++ */
++static void erofs_memstream_put_job(struct erofs_memstream *ms,
++				    struct erofs_memstream_job *job)
++{
++	unsigned int k;
++
++	DBG_BUGON(job->state == EROFS_MEMSTREAM_FILLING);
++	if (job->ictx)
++		erofs_abort_compressed_file(job->ictx);
++	if (job->bh)
++		erofs_bdrop(job->bh, true);	/* revoke buffer */
++	for (k = 0; k < job->nsegs; ++k) {
++		erofs_memalloc_free(ms->ma, job->in[k]);
++		if (job->seg)
++			erofs_memalloc_free(ms->ma, job->seg[k].out);
++	}
++	free(job->seg);
++	erofs_iput(job->inode);
++	free(job);
++}
++
++static void *erofs_memstream_alloc(struct erofs_memstream *ms,
++				   struct erofs_memstream_job *job, u32 size)
++{
++	void *ptr = erofs_memalloc_alloc(ms->ma, size);
++
++	/* -ECANCELED: an error elsewhere stopped the pipeline */
++	if (IS_ERR(ptr) && PTR_ERR(ptr) != -ECANCELED)
++		erofs_err("--mem-stream: failed to allocate %u bytes for %s: %s",
++			  size, job->inode->i_srcpath,
++			  erofs_strerror(PTR_ERR(ptr)));
++	return ptr;
++}
++
++/*
++ * Reads segment @k of @job's file into the arena, zero-padded to the block
++ * size (a raw write takes whole blocks), with room for its compressed data
++ * if the file is compressed.
++ */
++static int erofs_memstream_fill(struct erofs_memstream *ms,
++				struct erofs_memstream_job *job,
++				unsigned int k, struct erofs_iostream *ios)
++{
++	const u32 len = erofs_memstream_seglen(ms, job, k);
++	const u32 size = round_up(len, erofs_blksiz(job->inode->sbi));
++	void *ptr;
++	int ret;
++
++	ptr = erofs_memstream_alloc(ms, job, size);
++	if (IS_ERR(ptr))
++		return PTR_ERR(ptr);
++	ret = erofs_iostream_read_to(ios, ptr, len);
++	if (ret) {
++		erofs_err("--mem-stream: failed to read the data of %s: %s",
++			  job->inode->i_srcpath, erofs_strerror(ret));
++		erofs_memalloc_free(ms->ma, ptr);
++		return ret;
++	}
++	memset((u8 *)ptr + len, 0, size - len);
++	job->in[k] = ptr;
++	if (job->kind == EROFS_MEMSTREAM_PLAIN)
++		return 0;
++
++	ptr = erofs_memstream_alloc(ms, job, size);
++	if (IS_ERR(ptr))
++		return PTR_ERR(ptr);
++	job->seg[k].out = ptr;
++	return 0;
++}
++
++/*
++ * Hands segment @k on, in order: a compressed file's is compressed (inline
++ * for now), then it is ready for the writer.
++ */
++static int erofs_memstream_queue(struct erofs_memstream *ms,
++				 struct erofs_memstream_job *job,
++				 unsigned int k)
++{
++	const u32 len = erofs_memstream_seglen(ms, job, k);
++	struct erofs_memstream_seg *seg;
++	int ret;
++
++	DBG_BUGON(k != job->nqueued || !job->in[k]);
++	if (job->kind != EROFS_MEMSTREAM_PLAIN) {
++		seg = &job->seg[k];
++		ret = z_erofs_mem_compress_segment(job->ictx, k, seg->out,
++				round_up(len, erofs_blksiz(job->inode->sbi)),
++				&seg->out_len);
++		if (ret)
++			return ret;
++		seg->done = true;
++	}
++	++job->nqueued;
++	return 0;
++}
++
++/* the blocks of a file stored unencoded, all mapped at once */
++static int erofs_memstream_plain_begin(struct erofs_memstream *ms,
++				       struct erofs_memstream_job *job)
++{
++	struct erofs_inode *inode = job->inode;
++	int ret;
++
++	ret = erofs_allocate_inode_bh_data(inode,
++				BLK_ROUND_UP(inode->sbi, inode->i_size),
++				ms->im->params->ddev_id_def);
++	if (ret) {
++		erofs_err("--mem-stream: failed to allocate the data of %s: %s",
++			  inode->i_srcpath, erofs_strerror(ret));
++		return ret;
++	}
++	job->bh = inode->bh_data;
++	inode->bh_data = NULL;
++	job->pos = erofs_btell(job->bh, false);
++	return 0;
++}
++
++/* writes segment @k unencoded, its last block zero-padded, and frees it */
++static int erofs_memstream_plain_segment(struct erofs_memstream *ms,
++					 struct erofs_memstream_job *job,
++					 unsigned int k)
++{
++	struct erofs_inode *inode = job->inode;
++	const u32 len = erofs_memstream_seglen(ms, job, k);
++	int ret;
++
++	ret = erofs_dev_write(inode->sbi, ms->im->params->ddev_id_def,
++			      job->in[k], job->pos + (u64)k * ms->segsz,
++			      round_up(len, erofs_blksiz(inode->sbi)));
++	if (ret)
++		erofs_err("--mem-stream: failed to write the data of %s: %s",
++			  inode->i_srcpath, erofs_strerror(ret));
++	erofs_memalloc_free(ms->ma, job->in[k]);
++	job->in[k] = NULL;
++	return ret;
++}
++
++/* FLAT_PLAIN, whole blocks and no tail: nothing left for the dump phase */
++static void erofs_memstream_plain_end(struct erofs_memstream_job *job)
++{
++	erofs_bdrop(job->bh, false);
++	job->bh = NULL;
++	job->inode->datalayout = EROFS_INODE_FLAT_PLAIN;
++	job->inode->idata_size = 0;
++}
++
++/* whole-file mode, compression saves nothing: written unencoded from memory */
++static int erofs_memstream_write_raw(struct erofs_memstream *ms,
++				     struct erofs_memstream_job *job)
++{
++	unsigned int k;
++	int ret;
++
++	ret = erofs_memstream_plain_begin(ms, job);
++	for (k = 0; !ret && k < job->nsegs; ++k)
++		ret = erofs_memstream_plain_segment(ms, job, k);
++	if (!ret)
++		erofs_memstream_plain_end(job);
++	return ret;
++}
++
++static int erofs_memstream_begin(struct erofs_memstream *ms,
++				 struct erofs_memstream_job *job)
++{
++	if (job->kind == EROFS_MEMSTREAM_PLAIN)
++		return erofs_memstream_plain_begin(ms, job);
++	return z_erofs_mem_commit_begin(job->ictx);
++}
++
++static int erofs_memstream_commit_segment(struct erofs_memstream *ms,
++					  struct erofs_memstream_job *job,
++					  unsigned int k)
++{
++	if (job->kind == EROFS_MEMSTREAM_PLAIN)
++		return erofs_memstream_plain_segment(ms, job, k);
++	return z_erofs_mem_commit_segment(job->ictx, k);
++}
++
++static int erofs_memstream_end(struct erofs_memstream *ms,
++			       struct erofs_memstream_job *job)
++{
++	struct erofs_inode *inode = job->inode;
++	int ret;
++
++	if (job->kind == EROFS_MEMSTREAM_PLAIN) {
++		erofs_memstream_plain_end(job);
++		return 0;
++	}
++	ret = z_erofs_mem_commit_end(job->ictx);
++	job->ictx = NULL;			/* released */
++	if (!ret) {
++		/* the indexes are laid out for this xattr_isize */
++		inode->xattr_isize_fixed = true;
++		return 0;
++	}
++	if (ret != EROFS_RETVAL_FALLBACK) {
++		if (ret > 0) {
++			erofs_err("--mem-stream: unexpected result %d of the commit of %s (internal error)",
++				  ret, inode->i_srcpath);
++			DBG_BUGON(1);
++			ret = -EFAULT;
++		}
++		return ret;
++	}
++	return erofs_memstream_write_raw(ms, job);
++}
++
++/*
++ * The writer's work on @job: commits each segment that is ready, in order,
++ * and ends the commit once every segment is committed and the reader has
++ * closed the job.  1: the job is laid out; 0: it waits for its reader (a
++ * segment not ready yet, or the close); or an error.
++ */
++static int erofs_memstream_commit(struct erofs_memstream *ms,
++				  struct erofs_memstream_job *job)
++{
++	int ret;
++
++	if (!job->begun) {
++		ret = erofs_memstream_begin(ms, job);
++		if (ret)
++			return ret;
++		job->begun = true;
++	}
++	while (job->ncommitted < job->nqueued) {
++		/* never past nqueued: a segment there may never come */
++		if (job->seg && !job->seg[job->ncommitted].done)
++			return 0;
++		ret = erofs_memstream_commit_segment(ms, job,
++						     job->ncommitted);
++		if (ret)
++			return ret;
++		++job->ncommitted;
++	}
++	if (job->state != EROFS_MEMSTREAM_CLOSED)
++		return 0;
++	/* closed: every segment is queued, so every one is committed */
++	if (job->ncommitted != job->nsegs) {
++		erofs_err("--mem-stream: %s ends with %u of %u segments (internal error)",
++			  job->inode->i_srcpath, job->ncommitted, job->nsegs);
++		DBG_BUGON(1);
++		return -EFAULT;
++	}
++	ret = erofs_memstream_end(ms, job);
++	return ret ? ret : 1;
++}
++
++/*
++ * The writer: commits the jobs in tar order, as far as their readers have
++ * got, and puts each one laid out.  After an error it puts every job its
++ * reader is done with, without writing.  It stops at a job that waits for
++ * its reader; it never waits for a segment of a job whose reader failed.
++ * Inline for now: the reader runs it, and it returns where a writer thread
++ * would wait.
++ */
++static void erofs_memstream_write(struct erofs_memstream *ms)
++{
++	struct erofs_memstream_job *job, *n;
++	int ret;
++
++	list_for_each_entry_safe(job, n, &ms->jobs, list) {
++		if (!ms->err) {
++			ret = erofs_memstream_commit(ms, job);
++			if (!ret)
++				return;
++			if (ret < 0)
++				erofs_memstream_set_err(ms, ret);
++		}
++		/* its reader is still on it: it marks the job failed */
++		if (job->state == EROFS_MEMSTREAM_FILLING)
++			return;
++		list_del(&job->list);
++		erofs_memstream_put_job(ms, job);
++	}
++}
++
++int erofs_memstream_add_file(struct erofs_memstream *ms,
++			     struct erofs_inode *inode,
++			     struct erofs_iostream *ios)
++{
++	const u64 nsegs = DIV_ROUND_UP(inode->i_size, ms->segsz);
++	struct erofs_memstream_job *job;
++	unsigned int k;
++	int ret;
++
++	/* the file before may still hold memory: let the writer end it */
++	erofs_memstream_write(ms);
++	if (ms->err)
++		return ms->err;
++	if (!inode->i_size) {
++		erofs_err("--mem-stream: %s has no data (internal error)",
++			  inode->i_srcpath);
++		DBG_BUGON(1);
++		return erofs_memstream_set_err(ms, -EFAULT);
++	}
++	if (nsegs > INT_MAX) {
++		erofs_err("--mem-stream: %s is too large for %u-byte segments",
++			  inode->i_srcpath, ms->segsz);
++		return erofs_memstream_set_err(ms, -EFBIG);
++	}
++	job = erofs_memstream_new_job(ms, inode, nsegs);
++	if (IS_ERR(job)) {
++		erofs_err("--mem-stream: failed to set up %s: %s",
++			  inode->i_srcpath, erofs_strerror(PTR_ERR(job)));
++		return erofs_memstream_set_err(ms, PTR_ERR(job));
++	}
++	/*
++	 * The writer may commit the file's first segments before its last is
++	 * read, so the job is on its list first.  The inode needs no data
++	 * source: its data never leaves the pipeline.
++	 */
++	list_add_tail(&job->list, &ms->jobs);
++	inode->datasource = EROFS_INODE_DATA_SOURCE_NONE;
++	for (k = 0; k < nsegs; ++k) {
++		ret = erofs_memstream_fill(ms, job, k, ios);
++		if (!ret)
++			ret = erofs_memstream_queue(ms, job, k);
++		if (ret) {
++			erofs_memstream_set_err(ms, ret);
++			break;
++		}
++		erofs_memstream_write(ms);
++		if (ms->err)		/* the writer failed */
++			break;
++	}
++	/* the writer never waits for segments past nqueued of a failed job */
++	job->state = ms->err ? EROFS_MEMSTREAM_FAILED : EROFS_MEMSTREAM_CLOSED;
++	if (ms->err)
++		erofs_memstream_write(ms);	/* drops it */
++	return ms->err;
++}
++
++int erofs_memstream_finish(struct erofs_memstream *ms)
++{
++	/* the writer ends the last file's commit */
++	erofs_memstream_write(ms);
++	if (!ms->err && !list_empty(&ms->jobs)) {
++		erofs_err("--mem-stream: a file is left uncommitted (internal error)");
++		DBG_BUGON(1);
++		return erofs_memstream_set_err(ms, -EFAULT);
++	}
++	return ms->err;
++}
++
++void erofs_memstream_exit(struct erofs_memstream *ms)
++{
++	struct erofs_memstream_job *job, *n;
++
++	if (!ms)
++		return;
++	/* if finish never ran (an error stopped the import), drop the rest */
++	list_for_each_entry_safe(job, n, &ms->jobs, list) {
++		list_del(&job->list);
++		erofs_memstream_put_job(ms, job);
++	}
++	erofs_memalloc_destroy(ms->ma);
++	free(ms);
++}
+diff --git a/lib/tar.c b/lib/tar.c
+index 697a036..16d6564 100644
+--- a/lib/tar.c
++++ b/lib/tar.c
+@@ -20,6 +20,7 @@
+ #include "liberofs_cache.h"
+ #include "liberofs_chunk.h"
+ #include "liberofs_gzran.h"
++#include "liberofs_memstream.h"
+ #include "liberofs_rebuild.h"
+ #include "liberofs_sha256.h"
+ 
+@@ -941,6 +942,29 @@ static int tarerofs_write_file_data(struct erofs_inode *inode,
+ 	return nread < 0 ? nread : 0;
+ }
+ 
++/*
++ * --mem-stream: the data of @inode is laid out as it is read, and the layout
++ * of compressed data depends on the size of the inline xattrs, so they come
++ * first: those of its pax header and the global ones.
++ */
++static int tarerofs_mem_stream_file(struct erofs_tarfile *tar,
++				    struct erofs_inode *inode,
++				    struct list_head *xattrs)
++{
++	int ret;
++
++	ret = tarerofs_merge_xattrs(xattrs, &tar->global.xattrs);
++	if (ret)
++		return ret;
++	ret = tarerofs_apply_xattrs(inode, xattrs);
++	if (ret)
++		return ret;
++	ret = erofs_prepare_xattr_ibody(inode, false);
++	if (ret)
++		return ret;
++	return erofs_memstream_add_file(tar->ms, inode, &tar->ios);
++}
++
+ /* skip the data of an entry that nothing reads */
+ static int tarerofs_skip_data(struct erofs_tarfile *tar, u64 size,
+ 			      const char *path)
+@@ -963,7 +987,7 @@ int tarerofs_parse_tar(struct erofs_importer *im, struct erofs_tarfile *tar)
+ 	struct erofs_importer_params *params = im->params;
+ 	struct erofs_sb_info *sbi = im->sbi;
+ 	struct erofs_inode *root = im->root;
+-	bool whout, opq, e = false;
++	bool whout, opq, e = false, xattrs_applied = false;
+ 	char _path[PATH_MAX + 1], *path = _path + 1;
+ 	erofs_os_stat_t st;
+ 	mode_t mode;
+@@ -1414,6 +1438,10 @@ new_inode:
+ 				if (!ret)
+ 					ret = erofs_iostream_lskip(&tar->ios,
+ 							inode->i_size);
++			} else if (tar->ms && S_ISREG(inode->i_mode)) {
++				ret = tarerofs_mem_stream_file(tar, inode,
++							       &eh.xattrs);
++				xattrs_applied = true;
+ 			} else if (tar->try_no_reorder &&
+ 				   !sbi->available_compr_algs &&
+ 				   params->no_datainline) {
+@@ -1429,11 +1457,12 @@ new_inode:
+ 		inode->i_nlink = 2;
+ 	}
+ 
+-	ret = tarerofs_merge_xattrs(&eh.xattrs, &tar->global.xattrs);
+-	if (ret)
+-		goto out;
+-
+-	ret = tarerofs_apply_xattrs(inode, &eh.xattrs);
++	if (!xattrs_applied) {
++		ret = tarerofs_merge_xattrs(&eh.xattrs, &tar->global.xattrs);
++		if (ret)
++			goto out;
++		ret = tarerofs_apply_xattrs(inode, &eh.xattrs);
++	}
+ 
+ out:
+ 	if (eh.path != path)
+diff --git a/mkfs/main.c b/mkfs/main.c
+index df696ec..f555787 100644
+--- a/mkfs/main.c
++++ b/mkfs/main.c
+@@ -29,6 +29,7 @@
+ #include "../lib/liberofs_chunk.h"
+ #include "../lib/liberofs_file_delta.h"
+ #include "../lib/liberofs_gzran.h"
++#include "../lib/liberofs_memstream.h"
+ #include "../lib/liberofs_metabox.h"
+ #include "../lib/liberofs_oci.h"
+ #include "../lib/liberofs_private.h"
+@@ -109,6 +110,9 @@ static struct option long_options[] = {
+ 	{"xattr-inode-digest", optional_argument, NULL, 539},
+ 	{"manifest", required_argument, NULL, 540},
+ 	{"omit-fsmeta", no_argument, NULL, 541},
++	{"mem-stream", optional_argument, NULL, 542},
++	{"mem-stream-segment", required_argument, NULL, 543},
++	{"mem-stream-alloc", required_argument, NULL, 544},
+ 	{0, 0, 0, 0},
+ };
+ 
+@@ -217,6 +221,14 @@ static void usage(int argc, char **argv)
+ 		" --ignore-mtime         use build time instead of strict per-file modification time\n"
+ 		" --max-extent-bytes=#   set maximum decompressed extent size # in bytes\n"
+ 		" --manifest=X           build from manifest X and DATADIR, optionally with base images\n"
++		" --mem-stream[=#]       import a tar stream (--tar=f) with no spool: file data\n"
++		"                        is laid out as it is read, with at most # bytes (K/M/G)\n"
++		"                        of it in memory (default 256M, room for nine\n"
++		"                        segment-sized allocations);\n"
++		"                        needs -E^inline_data\n"
++		" --mem-stream-alloc=X   --mem-stream allocator, X=ring|buddy (default ring)\n"
++		" --mem-stream-segment=# cut --mem-stream files into #-byte segments (K/M/G),\n"
++		"                        a multiple of the block size (default 4M)\n"
+ 		" --mount-point=X        X=prefix of target fs path (default: /)\n"
+ 		" --omit-fsmeta          omit source fsmeta devices in blob-index rebuilds\n"
+ 		" --preserve-mtime       keep per-file modification time strictly\n"
+@@ -333,6 +345,17 @@ static enum {
+ 	EROFS_MKFS_SOURCE_REBUILD,
+ } source_mode;
+ 
++static bool mkfs_mem_stream;
++/* the --mem-stream-* option given last, which needs --mem-stream */
++static const char *mkfs_mem_stream_opt;
++static struct erofs_memstream_cfg mkfs_mscfg = {
++	.cap = 256ULL << 20,
++	.segsz = 4U << 20,
++	.alloc = EROFS_MEMALLOC_RING,
++};
++static const char *mkfs_mem_stream_alloc = "ring";
++/* the --tar= mode that set erofstar.index_mode, for messages */
++static char mkfs_tar_index_opt[sizeof("--tar=headerball")];
+ static const char *manifest_file;
+ static unsigned int rebuild_src_count;
+ static LIST_HEAD(rebuild_src_list);
+@@ -642,8 +665,11 @@ static void mkfs_parse_tar_cfg(char *cfg)
+ 		erofstar.headeronly_mode = true;
+ 
+ 	if (erofstar.headeronly_mode || !strcmp(optarg, "i") ||
+-	    !strcmp(optarg, "0"))
++	    !strcmp(optarg, "0")) {
+ 		erofstar.index_mode = true;
++		snprintf(mkfs_tar_index_opt, sizeof(mkfs_tar_index_opt),
++			 "--tar=%s", cfg);
++	}
+ }
+ 
+ #ifdef S3EROFS_ENABLED
+@@ -1099,6 +1125,70 @@ out_datadir:
+ 	return 0;
+ }
+ 
++/* what --mem-stream needs, and what it cannot work with */
++static int mkfs_check_mem_stream(struct erofs_importer_params *params)
++{
++	const char *conflict = NULL;
++	u64 min;
++
++	if (source_mode != EROFS_MKFS_SOURCE_TAR)
++		conflict = "a source other than a tar stream";
++	else if (erofstar.index_mode)	/* headerball, i or 0 */
++		conflict = mkfs_tar_index_opt;
++	else if (dataimport_mode == EROFS_MKFS_DATA_IMPORT_RVSP)
++		conflict = incremental_mode ? "--incremental=rvsp" :
++					      "--clean=rvsp";
++	else if (tarerofs_decoder == EROFS_IOS_DECODER_GZRAN)
++		conflict = "--gzinfo";
++	else if (mkfscfg.blobdev_path)
++		conflict = "--blobdev";
++	else if (mkfscfg.chunkbits)
++		conflict = "--chunksize";
++	else if (params->all_fragments)
++		conflict = "-Eall-fragments";
++	else if (params->fragments)
++		conflict = "-Efragments";
++	else if (params->dedupe == EROFS_DEDUPE_FORCE_ON)
++		conflict = "-Ededupe";
++	else if (params->ztailpacking)
++		conflict = "-Eztailpacking";
++	else if (erofs_sb_has_ishare_xattrs(&g_sbi))
++		conflict = "--xattr-inode-digest (not supported yet)";
++	if (conflict) {
++		erofs_err("--mem-stream cannot be used with %s", conflict);
++		return -EINVAL;
++	}
++	/*
++	 * Inline data puts a file's tail next to its inode if it fits there,
++	 * which only the dump phase knows; if it does not, the dump phase adds
++	 * a block after the file's data (erofs_bh_balloon()), which fails once
++	 * later files' data follows it.  --mem-stream lays out data before
++	 * the dump phase, in whole blocks.
++	 */
++	if (!mkfs_no_datainline) {
++		erofs_err("--mem-stream requires -E^inline_data");
++		return -EINVAL;
++	}
++	if (mkfs_mscfg.segsz % (1U << mkfs_blkszbits)) {
++		erofs_err("--mem-stream-segment=%u is not a multiple of the block size (%u)",
++			  mkfs_mscfg.segsz, 1U << mkfs_blkszbits);
++		return -EINVAL;
++	}
++	/*
++	 * The arena must hold nine segments: refuse here, where nothing has
++	 * been created yet, not when erofs_memstream_init() finds out, with
++	 * the image already opened.
++	 */
++	min = erofs_memstream_min_cap(&mkfs_mscfg, 1U << mkfs_blkszbits);
++	if (mkfs_mscfg.cap < min) {
++		erofs_err("--mem-stream=%llu is too small for --mem-stream-segment=%u with the %s allocator: it must be at least %llu",
++			  mkfs_mscfg.cap | 0ULL, mkfs_mscfg.segsz,
++			  mkfs_mem_stream_alloc, min | 0ULL);
++		return -EINVAL;
++	}
++	return 0;
++}
++
+ static int mkfs_parse_options_cfg(struct erofs_importer_params *params,
+ 				  int argc, char *argv[])
+ {
+@@ -1534,6 +1624,42 @@ static int mkfs_parse_options_cfg(struct erofs_importer_params *params,
+ 		case 541:
+ 			mkfscfg.omit_fsmeta = true;
+ 			break;
++		case 542: {
++			unsigned long long cap;
++
++			mkfs_mem_stream = true;
++			if (!optarg)
++				break;
++			err = erofs_mkfs_strtoull(optarg, &endptr, &cap, 0);
++			if (err || *endptr != '\0' || !cap) {
++				erofs_err("invalid --mem-stream memory cap %s",
++					  optarg);
++				return -EINVAL;
++			}
++			mkfs_mscfg.cap = cap;
++			break;
++		}
++		case 543:
++			err = erofs_mkfs_strtou32(optarg, &endptr,
++						  &mkfs_mscfg.segsz, 0);
++			if (err || *endptr != '\0' || !mkfs_mscfg.segsz) {
++				erofs_err("invalid --mem-stream-segment %s",
++					  optarg);
++				return -EINVAL;
++			}
++			mkfs_mem_stream_opt = "--mem-stream-segment";
++			break;
++		case 544:
++			err = erofs_memalloc_kind_from_name(optarg);
++			if (err < 0) {
++				erofs_err("invalid --mem-stream-alloc %s (ring or buddy)",
++					  optarg);
++				return -EINVAL;
++			}
++			mkfs_mscfg.alloc = err;
++			mkfs_mem_stream_alloc = optarg;
++			mkfs_mem_stream_opt = "--mem-stream-alloc";
++			break;
+ 		case 'V':
+ 			version();
+ 			exit(0);
+@@ -1670,6 +1796,12 @@ static int mkfs_parse_options_cfg(struct erofs_importer_params *params,
+ 
+ 	if (has_timestamp && cfg.c_timeinherit == TIMESTAMP_UNSPECIFIED)
+ 		cfg.c_timeinherit = TIMESTAMP_FIXED;
++	if (mkfs_mem_stream)
++		return mkfs_check_mem_stream(params);
++	if (mkfs_mem_stream_opt) {
++		erofs_err("%s requires --mem-stream", mkfs_mem_stream_opt);
++		return -EINVAL;
++	}
+ 	return 0;
+ }
+ 
+@@ -1952,7 +2084,8 @@ int main(int argc, char **argv)
+ 	else if (!incremental_mode)
+ 		erofs_uuid_generate(g_sbi.uuid);
+ 
+-	if ((source_mode == EROFS_MKFS_SOURCE_TAR && !erofstar.index_mode) ||
++	if ((source_mode == EROFS_MKFS_SOURCE_TAR && !erofstar.index_mode &&
++	     !mkfs_mem_stream) ||
+ 	    (source_mode == EROFS_MKFS_SOURCE_S3) ||
+ 	    (source_mode == EROFS_MKFS_SOURCE_OCI)) {
+ 		err = erofs_diskbuf_init(1);
+@@ -1988,6 +2121,19 @@ int main(int argc, char **argv)
+ 	if (err)
+ 		goto exit;
+ 
++	if (mkfs_mem_stream) {
++		struct erofs_memstream *ms;
++
++		ms = erofs_memstream_init(&importer, &mkfs_mscfg);
++		if (IS_ERR(ms)) {
++			err = PTR_ERR(ms);
++			erofs_err("failed to set up --mem-stream: %s",
++				  erofs_strerror(err));
++			goto exit;
++		}
++		erofstar.ms = ms;
++	}
++
+ 	if (importer_params.dedupe == EROFS_DEDUPE_FORCE_ON &&
+ 	    g_sbi.available_compr_algs) {
+ 		err = z_erofs_dedupe_init(erofs_blksiz(&g_sbi));
+@@ -2079,6 +2225,8 @@ int main(int argc, char **argv)
+ 	if (source_mode == EROFS_MKFS_SOURCE_TAR) {
+ 		while (!(err = tarerofs_parse_tar(&importer, &erofstar)))
+ 			;
++		if (err >= 0 && erofstar.ms)
++			err = erofs_memstream_finish(erofstar.ms);
+ 	} else if (source_mode == EROFS_MKFS_SOURCE_REBUILD) {
+ 		err = erofs_mkfs_rebuild_load_trees(root);
+ #ifdef S3EROFS_ENABLED
+@@ -2186,6 +2334,8 @@ int main(int argc, char **argv)
+ 		fclose(vmdk_dcf);
+ 	}
+ exit:
++	/* before the tree goes: queued files hold references into it */
++	erofs_memstream_exit(erofstar.ms);
+ 	if (root)
+ 		erofs_iput(root);
+ 	z_erofs_dedupe_exit();
+-- 
+2.43.0
+

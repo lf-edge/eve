@@ -115,3 +115,12 @@ func TestGetSnapshotID(t *testing.T) {
 		})
 	}
 }
+
+func TestSnapshotterFor(t *testing.T) {
+	if got := snapshotterFor(true); got != "erofs" {
+		t.Fatalf("kube: %q", got)
+	}
+	if got := snapshotterFor(false); got != "overlayfs" {
+		t.Fatalf("kvm: %q", got)
+	}
+}

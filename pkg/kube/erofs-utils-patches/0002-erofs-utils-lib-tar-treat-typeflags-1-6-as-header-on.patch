@@ -1,0 +1,134 @@
+From 9721ce946fc3331951f17cc73f6856ceff0ab5f0 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 22:15:39 +0000
+Subject: [PATCH 02/41] erofs-utils: lib: tar: treat typeflags 1-6 as
+ header-only
+
+POSIX stores no data blocks for hard links, symlinks, character and
+block devices, directories and FIFOs (typeflags '1' to '6'), whatever
+their size field says: "No data logical records are stored for types
+1, 2, or 5", and for 3, 4 and 6 none "shall be stored on the medium".
+Older writers put 4096 in directory sizes, and some put a symlink's
+target length or a hard link target's size there.  GNU tar, busybox,
+Python's tarfile and Go's archive/tar (isHeaderOnlyType) read no data
+for these entries; libarchive reads none either, except for a hard
+link (see below).
+
+tarerofs_parse_tar() added the size of every entry to tar->offset,
+and then:
+
+ - for hard links, symlinks and directories it read nothing, so the
+   stream stayed at the next header while tar->offset ran ahead.  A
+   size that is not a multiple of 512, such as a symlink's target
+   length, made the block alignment skip into the next header: mkfs
+   failed with "invalid chksum", or, when the misaligned blocks began
+   with zeros, took them for the end of the archive and exited 0
+   without the remaining entries.  In index mode (--tar=i), each
+   file's data offset comes from tar->offset, so after a directory of
+   size 4096 every later file pointed 4096 bytes past its data: the
+   image passed fsck.erofs and read the wrong bytes;
+ - for character and block devices and FIFOs it read the size as file
+   data, taking that many bytes of the next header.
+
+For example, a symlink whose size field holds its target's length:
+
+  python3 -c 'if 1:
+      import io, tarfile
+      t = tarfile.open("sl.tar", "w", format=tarfile.USTAR_FORMAT)
+      s = tarfile.TarInfo("sl"); s.type = tarfile.SYMTYPE
+      s.linkname = "target"; s.size = len(s.linkname); t.addfile(s)
+      f = tarfile.TarInfo("f"); f.size = 6
+      t.addfile(f, io.BytesIO(b"hello\n")); t.close()'
+  mkfs.erofs --tar=f sl.erofs sl.tar
+
+exits 0 with an image that has no "f" ("Filesystem total inodes: 2").
+
+Zero the size of these entries, so that nothing reads or counts it.
+
+The pax format allows data blocks for hard links ("pax -o linkdata").
+As GNU tar does, take a pax size record on a hard link as the size of
+that data, and skip it: the link shares its target's content.  Never
+trust the ustar size field of a hard link, which old writers set to
+the target's size; a pax archive without extended headers cannot be
+told apart from ustar.  (libarchive obeys the ustar size of a hard
+link once it has seen a pax header; Go, Python and busybox never read
+hard link data.)
+
+A regular file named .wh..wh..opq may carry data as well, which
+nothing reads (with --aufs it only marks its directory opaque), and
+which was not read either: skip it.
+
+Fixes: 95d315fd7958 ("erofs-utils: introduce tarerofs")
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/tar.c | 33 +++++++++++++++++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+
+diff --git a/lib/tar.c b/lib/tar.c
+index dd59646..cabdf01 100644
+--- a/lib/tar.c
++++ b/lib/tar.c
+@@ -784,6 +784,22 @@ static int tarerofs_write_file_data(struct erofs_inode *inode,
+ 	return nread < 0 ? nread : 0;
+ }
+ 
++/* skip the data of an entry that nothing reads */
++static int tarerofs_skip_data(struct erofs_tarfile *tar, u64 size,
++			      const char *path)
++{
++	int ret;
++
++	/* header-only and ddtaridx streams contain no data blocks to skip */
++	if (!size || tar->headeronly_mode || tar->ddtaridx_mode)
++		return 0;
++	ret = erofs_iostream_lskip(&tar->ios, size);
++	if (ret)
++		erofs_err("failed to skip %llu bytes of data of %s: %s",
++			  (unsigned long long)size, path, erofs_strerror(ret));
++	return ret;
++}
++
+ int tarerofs_parse_tar(struct erofs_importer *im, struct erofs_tarfile *tar)
+ {
+ 	struct erofs_pax_header eh = tar->global;
+@@ -905,6 +921,15 @@ out_eot:
+ 		goto out;
+ 	}
+ 
++	/*
++	 * POSIX stores no data blocks for typeflags '1'-'6', whatever the
++	 * size field says.  Only pax lets a hard link carry data: trust a pax
++	 * size record there (as GNU tar does), never the ustar size field.
++	 */
++	if (th->typeflag >= '1' && th->typeflag <= '6' &&
++	    (th->typeflag != '1' || !eh.use_size))
++		st.st_size = 0;
++
+ 	if (th->typeflag <= '7' && !eh.path) {
+ 		eh.path = path;
+ 		j = 0;
+@@ -1092,6 +1117,10 @@ out_eot:
+ 	} else if (opq) {
+ 		DBG_BUGON(d->type == EROFS_FT_UNKNOWN);
+ 		DBG_BUGON(!d->inode);
++		/* an opaque marker only sets an xattr: skip any data it has */
++		ret = tarerofs_skip_data(tar, st.st_size, eh.path);
++		if (ret)
++			goto out;
+ 		/*
+ 		 * needed if the tar tree is used soon, thus we have no chance
+ 		 * to generate it from xattrs.  No impact to mergefs.
+@@ -1102,6 +1131,10 @@ out_eot:
+ 		struct erofs_dentry *d2;
+ 		bool dumb;
+ 
++		/* the link shares its target's data: skip any data it has */
++		ret = tarerofs_skip_data(tar, st.st_size, eh.path);
++		if (ret)
++			goto out;
+ 		if (S_ISDIR(st.st_mode)) {
+ 			ret = -EISDIR;
+ 			goto out;
+-- 
+2.43.0
+

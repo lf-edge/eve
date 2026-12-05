@@ -1,0 +1,134 @@
+From 96ba304f5e634ea2397eca890bb7d74045cd31d9 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 22:16:47 +0000
+Subject: [PATCH 03/41] erofs-utils: lib: tar: fix xz decoding of short reads
+
+erofs_iostream_read() decodes xz input with one lzma_code() call per
+refill, and takes a short read() of the compressed input for its end:
+
+ - It passes LZMA_FINISH for that call, and LZMA_RUN again on the next
+   one while input is left.  liblzma requires the action to stay
+   LZMA_FINISH once given and fails with LZMA_PROG_ERROR, reported as
+   -EIO.  A regular file hits this at its last read() whenever the data
+   decoded after it exceeds the free part of the 32 KiB buffer, which is
+   almost any real archive.  A pipe hits it at any short read.
+
+ - One lzma_code() call may decode less than asked for, or nothing at
+   all, once the input it has is used up.  The tar parser takes a short
+   header read for a failure ("failed to read header block @ 0"), and a
+   data read of 0 bytes for an I/O error, so a pipe that delivers the
+   stream in small pieces fails as well.
+
+Even the few hundred bytes of xz of a tar of one 1 MiB file of zeros
+fail with "Input/output error":
+
+  mkdir dir && head -c 1M /dev/zero >dir/zeros
+  tar cf - dir | xz >dir.tar.xz
+  mkfs.erofs --tar=f --unxz dir.erofs dir.tar.xz
+
+Treat only a read of 0 as the end of the input and keep passing
+LZMA_FINISH from then on, and decode until the buffer is full or the
+stream ends, as erofs_io_read() and gzread() do for the other input
+types.  A failed read() of the input is logged.
+
+While here, free the decoder state when lzma_auto_decoder() fails in
+erofs_iostream_open(), and return -ENOMEM for a memory error.
+
+Fixes: 0266f3a45cc5 ("erofs-utils: support xz/lzma/lzip streams for tarerofs")
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/tar.c | 56 ++++++++++++++++++++++++++++++++++++++++---------------
+ 1 file changed, 41 insertions(+), 15 deletions(-)
+
+diff --git a/lib/tar.c b/lib/tar.c
+index cabdf01..250ddc7 100644
+--- a/lib/tar.c
++++ b/lib/tar.c
+@@ -52,7 +52,36 @@ struct erofs_iostream_liblzma {
+ 	u8 inbuf[32768];
+ 	lzma_stream strm;
+ 	int fd;
++	bool inend;	/* the input hit EOF: LZMA_FINISH from now on */
+ };
++
++/*
++ * Refill the compressed input when it is used up.  Returns the action for
++ * the next lzma_code(), or -errno.  Short reads (pipes) are not the end of
++ * the input: only a read of 0 is, and LZMA_FINISH must then be passed on
++ * every later call (liblzma fails with LZMA_PROG_ERROR if the action goes
++ * back to LZMA_RUN).
++ */
++static int erofs_iostream_lzma_input(struct erofs_iostream_liblzma *lzma)
++{
++	if (!lzma->strm.avail_in && !lzma->inend) {
++		ssize_t ret;
++
++		lzma->strm.next_in = lzma->inbuf;
++		do {
++			ret = read(lzma->fd, lzma->inbuf, sizeof(lzma->inbuf));
++		} while (ret < 0 && errno == EINTR);
++		if (ret < 0) {
++			ret = -errno;
++			erofs_err("failed to read the xz input: %s",
++				  erofs_strerror(ret));
++			return ret;
++		}
++		lzma->strm.avail_in = ret;
++		lzma->inend = !ret;
++	}
++	return lzma->inend ? LZMA_FINISH : LZMA_RUN;
++}
+ #endif
+ 
+ void erofs_iostream_close(struct erofs_iostream *ios)
+@@ -103,11 +132,14 @@ int erofs_iostream_open(struct erofs_iostream *ios, int fd, int decoder)
+ 		if (!ios->lzma)
+ 			return -ENOMEM;
+ 		ios->lzma->fd = fd;
++		ios->lzma->inend = false;
+ 		ios->lzma->strm = (lzma_stream)LZMA_STREAM_INIT;
+ 		ret = lzma_auto_decoder(&ios->lzma->strm,
+ 					UINT64_MAX, LZMA_CONCATENATED);
+-		if (ret != LZMA_OK)
+-			return -EFAULT;
++		if (ret != LZMA_OK) {
++			free(ios->lzma);
++			return ret == LZMA_MEM_ERROR ? -ENOMEM : -EFAULT;
++		}
+ 		ios->sz = fsz = 0;
+ 		ios->bufsize = 32768;
+ #else
+@@ -193,23 +225,17 @@ int erofs_iostream_read(struct erofs_iostream *ios, void **buf, u64 bytes)
+ 		} else if (ios->decoder == EROFS_IOS_DECODER_LIBLZMA) {
+ #ifdef HAVE_LIBLZMA
+ 			struct erofs_iostream_liblzma *lzma = ios->lzma;
+-			lzma_action action = LZMA_RUN;
+ 			lzma_ret ret2;
+ 
+-			if (!lzma->strm.avail_in) {
+-				lzma->strm.next_in = lzma->inbuf;
+-				ret = read(lzma->fd, lzma->inbuf,
+-					   sizeof(lzma->inbuf));
+-				if (ret < 0)
+-					return -errno;
+-				lzma->strm.avail_in = ret;
+-				if (ret < sizeof(lzma->inbuf))
+-					action = LZMA_FINISH;
+-			}
+ 			lzma->strm.next_out = (u8 *)ios->buffer + rabytes;
+ 			lzma->strm.avail_out = ios->bufsize - rabytes;
+-
+-			ret2 = lzma_code(&lzma->strm, action);
++			/* fill the buffer, as erofs_io_read() does */
++			do {
++				ret = erofs_iostream_lzma_input(lzma);
++				if (ret < 0)
++					return ret;
++				ret2 = lzma_code(&lzma->strm, ret);
++			} while (ret2 == LZMA_OK && lzma->strm.avail_out);
+ 			if (ret2 != LZMA_OK) {
+ 				if (ret2 == LZMA_STREAM_END)
+ 					ios->feof = true;
+-- 
+2.43.0
+

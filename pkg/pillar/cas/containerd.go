@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -517,7 +518,7 @@ func (c *containerdCAS) CreateImage(reference, mediaType, blobHash string) error
 
 	image := images.Image{
 		Name:   reference,
-		Labels: getEVEDownloadedLabel(),
+		Labels: getImageLabels(),
 		Target: ocispec.Descriptor{
 			MediaType: mediaType,
 			Digest:    digest.Digest(blobHash),
@@ -650,14 +651,14 @@ func (c *containerdCAS) ReplaceImage(reference, mediaType, blobHash string) erro
 	}
 	image := images.Image{
 		Name:   reference,
-		Labels: getEVEDownloadedLabel(),
+		Labels: getImageLabels(),
 		Target: ocispec.Descriptor{
 			MediaType: mediaType,
 			Digest:    digest.Digest(blobHash),
 			Size:      size,
 		},
 	}
-	if _, err := c.ctrdClient.CtrUpdateImage(ctrdCtx, image, "target"); err != nil {
+	if _, err := c.ctrdClient.CtrUpdateImage(ctrdCtx, image, replaceImageFieldpaths()...); err != nil {
 		return fmt.Errorf("ReplaceImage: Exception while updating reference: %s. %s", reference, err.Error())
 	}
 	return nil
@@ -1092,7 +1093,7 @@ func (c *containerdCAS) IngestOCILayoutAndCreateImage(reference, archivePath, ar
 			len(toLoad), archivePath)
 	}
 
-	labels := getEVEDownloadedLabel()
+	labels := getImageLabels()
 	labels[types.EVEOCIArchiveLabel] = strings.ToLower(archiveSha256)
 	labels[types.EVEOCIArchiveManifestLabel] = img.Manifest.Digest.String()
 	image := images.Image{
@@ -1309,4 +1310,32 @@ func getEVEDownloadedLabel() map[string]string {
 	label[types.EVEDownloadedLabel] = types.EVEDownloadedValue
 
 	return label
+}
+
+const (
+	// criPinnedLabel makes CRI report an image as pinned, which kubelet's
+	// image garbage collection never deletes. Pillar starts app pods with
+	// imagePullPolicy Never, so a collected image would not come back.
+	// Inert outside CRI's namespace.
+	criPinnedLabel = "io.cri-containerd.pinned"
+	criPinnedValue = "pinned"
+)
+
+// getImageLabels returns the labels on the records of images pillar creates.
+func getImageLabels() map[string]string {
+	labels := getEVEDownloadedLabel()
+	labels[criPinnedLabel] = criPinnedValue
+	return labels
+}
+
+// replaceImageFieldpaths lists the fields ReplaceImage updates: the target and
+// each of our labels by key, so that labels other writers set on the record
+// (CRI's io.cri-containerd.image) survive.
+func replaceImageFieldpaths() []string {
+	paths := []string{"target"}
+	for key := range getImageLabels() {
+		paths = append(paths, "labels."+key)
+	}
+	sort.Strings(paths[1:])
+	return paths
 }

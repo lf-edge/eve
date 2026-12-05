@@ -1,0 +1,346 @@
+From 1af19d8c4df8f3591fb266726daa269c2293bb2c Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 16:37:00 +0000
+Subject: [PATCH 30/41] erofs-utils: lib: stream large files through
+ --mem-stream
+
+A compressed file of more than M segments (M = max(1, cap / (16 x
+segment)), the longest file in whole-file mode) failed with EFBIG.
+Stream it instead: each segment is written as soon as it is compressed
+and its memory goes back to the arena, so a file larger than the memory
+cap still flows.
+
+The commit API gets its streaming mode, which z_erofs_mem_commit_begin()
+now takes: z_erofs_mem_commit_segment() writes the segment's output at
+once.  At the end the data is already on
+disk, so there is no fallback to an unencoded copy:
+
+ - if every extent is a raw block, one after another from the first
+   (the exact rule is z_erofs_mem_is_flat()), those blocks are the
+   file's data as FLAT_PLAIN lays it out, and the file becomes
+   FLAT_PLAIN in place: raw blocks never save space, so this is what
+   the default path stores too;
+
+ - otherwise the file stays compressed, even when compression saves no
+   space overall (a few compressed blocks among raw ones), where the
+   default path would store it unencoded.
+
+z_erofs_mem_commit_end() returns Z_EROFS_MEM_FLAT for the former, which
+the caller turns into success: a positive value reaching the tar
+parser's caller would read as the end of the archive.
+
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/compress.c           | 85 +++++++++++++++++++++++++++++++++++++---
+ lib/liberofs_compress.h  | 29 +++++++++-----
+ lib/liberofs_memstream.h |  6 ++-
+ lib/memstream.c          | 33 ++++++++++------
+ 4 files changed, 125 insertions(+), 28 deletions(-)
+
+diff --git a/lib/compress.c b/lib/compress.c
+index 11ca929..77cb7a6 100644
+--- a/lib/compress.c
++++ b/lib/compress.c
+@@ -37,6 +37,7 @@ struct z_erofs_extent_item {
+ };
+ 
+ struct z_erofs_mem_file;
++static bool z_erofs_mem_streaming(const struct z_erofs_compress_ictx *ictx);
+ 
+ struct z_erofs_compress_ictx {		/* inode context */
+ 	struct erofs_vfile _vf, *vf;
+@@ -1528,8 +1529,8 @@ int erofs_commit_compressed_file(struct z_erofs_compress_ictx *ictx,
+ 		goto err_free_idata;
+ 
+ 	/* estimate if data compression saves space or not */
+-	if (!inode->fragment_size && ptotal + inode->idata_size +
+-	    inode->extent_isize >= inode->i_size) {
++	if (!inode->fragment_size && !z_erofs_mem_streaming(ictx) &&
++	    ptotal + inode->idata_size + inode->extent_isize >= inode->i_size) {
+ 		z_erofs_dedupe_ext_commit(true);
+ 		z_erofs_dedupe_commit(true);
+ 		ret = EROFS_RETVAL_FALLBACK;
+@@ -2356,6 +2357,7 @@ struct z_erofs_mem_seg {
+ enum z_erofs_mem_mode {
+ 	Z_EROFS_MEM_UNCOMMITTED,	/* before z_erofs_mem_commit_begin() */
+ 	Z_EROFS_MEM_WHOLE,		/* written once the file is decided */
++	Z_EROFS_MEM_STREAMING,		/* written segment by segment */
+ };
+ 
+ struct z_erofs_mem_file {
+@@ -2371,6 +2373,11 @@ struct z_erofs_mem_file {
+ 	struct z_erofs_mem_seg seg[];
+ };
+ 
++static bool z_erofs_mem_streaming(const struct z_erofs_compress_ictx *ictx)
++{
++	return ictx->mem && ictx->mem->mode == Z_EROFS_MEM_STREAMING;
++}
++
+ /* an internal error of --mem-stream on @inode */
+ static int z_erofs_mem_bug(struct erofs_inode *inode, const char *what)
+ {
+@@ -2516,7 +2523,8 @@ int z_erofs_mem_compress_segment(struct z_erofs_compress_ictx *ictx,
+ 	return ret;
+ }
+ 
+-int z_erofs_mem_commit_begin(struct z_erofs_compress_ictx *ictx)
++int z_erofs_mem_commit_begin(struct z_erofs_compress_ictx *ictx,
++			     bool streaming)
+ {
+ 	struct erofs_inode *inode = ictx->inode;
+ 	struct erofs_sb_info *sbi = inode->sbi;
+@@ -2537,7 +2545,7 @@ int z_erofs_mem_commit_begin(struct z_erofs_compress_ictx *ictx)
+ 	mf->bh = bh;
+ 	mf->pstart = erofs_pos(sbi, erofs_mapbh(NULL, bh->block));
+ 	mf->pos = mf->pstart;
+-	mf->mode = Z_EROFS_MEM_WHOLE;
++	mf->mode = streaming ? Z_EROFS_MEM_STREAMING : Z_EROFS_MEM_WHOLE;
+ 	return 0;
+ }
+ 
+@@ -2577,12 +2585,69 @@ int z_erofs_mem_commit_segment(struct z_erofs_compress_ictx *ictx,
+ 	ret = erofs_bh_balloon(mf->bh, seg->out_len);
+ 	if (ret < 0)
+ 		return z_erofs_mem_bug(inode, "data mapped during the commit");
++	if (mf->mode == Z_EROFS_MEM_STREAMING) {
++		ret = erofs_dev_write(inode->sbi, ictx->device_id, seg->out,
++				      mf->pos, seg->out_len);
++		if (ret) {
++			erofs_err("--mem-stream: failed to write the data of %s: %s",
++				  inode->i_srcpath, erofs_strerror(ret));
++			return ret;
++		}
++		seg->out = NULL;	/* the caller may free it now */
++	}
+ 	seg->state = Z_EROFS_MEM_SEG_COMMITTED;
+ 	mf->pos = pos;
+ 	++mf->next;
+ 	return 0;
+ }
+ 
++/*
++ * Streaming mode: whether the file's data as written is the file itself, as
++ * FLAT_PLAIN lays it out.  It is when every extent was stored raw: whole
++ * blocks, one after another from the first, each holding the next block of
++ * the file (the last one zero-padded).  Raw blocks never save space, so the
++ * default path would have stored this file unencoded too.
++ */
++static bool z_erofs_mem_is_flat(struct z_erofs_compress_ictx *ictx,
++				erofs_off_t pstart)
++{
++	struct erofs_inode *inode = ictx->inode;
++	const unsigned int blksz = erofs_blksiz(inode->sbi);
++	struct z_erofs_extent_item *ei;
++	erofs_off_t pos = pstart;
++	u64 len = 0;
++
++	/* interlaced raw blocks are stored rotated */
++	if (inode->z_advise & Z_EROFS_ADVISE_INTERLACED_PCLUSTER)
++		return false;
++	list_for_each_entry(ei, &ictx->extents, list) {
++		if (!ei->e.raw || ei->e.pstart != pos || ei->e.plen != blksz)
++			return false;
++		if (ei->e.length != blksz && ei->list.next != &ictx->extents)
++			return false;
++		pos += blksz;
++		len += ei->e.length;
++	}
++	return len == inode->i_size;
++}
++
++/* the file becomes FLAT_PLAIN where streaming mode wrote it */
++static int z_erofs_mem_commit_flat(struct z_erofs_compress_ictx *ictx,
++				   struct erofs_buffer_head *bh,
++				   erofs_off_t pstart)
++{
++	struct erofs_inode *inode = ictx->inode;
++
++	z_erofs_free_extents(&ictx->extents);
++	erofs_bdrop(bh, false);		/* its blocks are mapped */
++	inode->datalayout = EROFS_INODE_FLAT_PLAIN;
++	inode->u.i_blkaddr = erofs_blknr(inode->sbi, pstart) |
++		((u64)ictx->device_id << EROFS_I_BLKADDR_DEV_ID_BIT);
++	erofs_dbg("compression of %s saves nothing: stored unencoded",
++		  inode->i_srcpath);
++	return Z_EROFS_MEM_FLAT;
++}
++
+ int z_erofs_mem_commit_end(struct z_erofs_compress_ictx *ictx)
+ {
+ 	struct erofs_inode *inode = ictx->inode;
+@@ -2606,12 +2671,20 @@ int z_erofs_mem_commit_end(struct z_erofs_compress_ictx *ictx)
+ 	mf->bh = NULL;
+ 	ptotal = mf->pos - mf->pstart;
+ 
++	if (mf->mode == Z_EROFS_MEM_STREAMING &&
++	    z_erofs_mem_is_flat(ictx, mf->pstart)) {
++		/* written already: only raw blocks make it FLAT_PLAIN */
++		ret = z_erofs_mem_commit_flat(ictx, bh, mf->pstart);
++		goto out;
++	}
++	/* streaming mode keeps it compressed (erofs_commit_compressed_file) */
+ 	ret = erofs_commit_compressed_file(ictx, bh, mf->pstart, ptotal);
+ 	if (ret < 0)
+ 		erofs_err("--mem-stream: failed to commit %s: %s",
+ 			  inode->i_srcpath, erofs_strerror(ret));
+-	/* nothing is written for a file stored unencoded */
+-	for (i = 0, pos = mf->pstart; !ret && i < mf->nsegs; ++i) {
++	/* whole-file mode: nothing is written for a file stored unencoded */
++	for (i = 0, pos = mf->pstart; !ret && mf->mode == Z_EROFS_MEM_WHOLE &&
++	     i < mf->nsegs; ++i) {
+ 		ret = erofs_dev_write(inode->sbi, ictx->device_id,
+ 				      mf->seg[i].out, pos, mf->seg[i].out_len);
+ 		if (ret)
+diff --git a/lib/liberofs_compress.h b/lib/liberofs_compress.h
+index 4f13e72..447f6d8 100644
+--- a/lib/liberofs_compress.h
++++ b/lib/liberofs_compress.h
+@@ -43,11 +43,18 @@ int erofs_write_compressed_file(struct z_erofs_compress_ictx *ictx);
+  * z_erofs_mem_commit_end().  The file's data goes after everything mapped so
+  * far, and its blocks are mapped as its segments are committed, so between
+  * begin and end no other buffer may be allocated: the commit fails if one
+- * was.  The file is committed in whole-file mode: nothing is written before
+- * the end has decided whether compression saves space, so @out must stay
+- * valid until then.  If it saves nothing, the caller writes the file
+- * unencoded.  Until z_erofs_mem_commit_end(), erofs_abort_compressed_file()
+- * drops the file, once no segment of it is being compressed.
++ * was.
++ * - Whole-file mode (@streaming false): nothing is written before the end has
++ *   decided whether compression saves space, so @out must stay valid until
++ *   then.  If it saves nothing, the caller writes the file unencoded.
++ * - Streaming mode (@streaming true), for a file too long to keep in memory:
++ *   each segment's output is written when it is committed and may be freed
++ *   at once.  If every extent ends up raw, the blocks written are the file's
++ *   data in order and the file becomes FLAT_PLAIN in place, as the default
++ *   path would store it (z_erofs_mem_is_flat() has the exact rule);
++ *   otherwise it stays compressed even if compression saves no space.
++ * Until z_erofs_mem_commit_end(), erofs_abort_compressed_file() drops the
++ * file, once no segment of it is being compressed.
+  */
+ struct erofs_memfile;
+ /* ERR_PTR on errors; @vf is a vfile on @mf, borrowed as by binding it */
+@@ -58,15 +65,19 @@ z_erofs_mem_prepare(struct erofs_importer *im, struct erofs_inode *inode,
+ int z_erofs_mem_compress_segment(struct z_erofs_compress_ictx *ictx,
+ 				 unsigned int idx, u8 *out, u32 out_cap,
+ 				 u32 *out_len);
+-int z_erofs_mem_commit_begin(struct z_erofs_compress_ictx *ictx);
++int z_erofs_mem_commit_begin(struct z_erofs_compress_ictx *ictx,
++			     bool streaming);
+ int z_erofs_mem_commit_segment(struct z_erofs_compress_ictx *ictx,
+ 			       unsigned int idx);
+ /*
+- * 0: the file is stored compressed; EROFS_RETVAL_FALLBACK: compression saves
+- * no space and nothing was written, so the caller writes the file
+- * unencoded; or a -errno.  It releases @ictx in every case.
++ * 0: the file is stored compressed; Z_EROFS_MEM_FLAT (streaming mode): its
++ * data was written and it became FLAT_PLAIN; EROFS_RETVAL_FALLBACK
++ * (whole-file mode): compression saves no space and nothing was written, so
++ * the caller writes the file unencoded; or a -errno.  It releases @ictx in
++ * every case.
+  */
+ int z_erofs_mem_commit_end(struct z_erofs_compress_ictx *ictx);
++#define Z_EROFS_MEM_FLAT	1
+ 
+ int erofs_begin_compress_dir(struct erofs_importer *im,
+ 			     struct erofs_inode *inode);
+diff --git a/lib/liberofs_memstream.h b/lib/liberofs_memstream.h
+index afe096b..8c6a901 100644
+--- a/lib/liberofs_memstream.h
++++ b/lib/liberofs_memstream.h
+@@ -22,8 +22,10 @@
+  * M = max(1, cap / (16 x segsz)), a compressed file of at most M segments
+  * is handled in whole-file mode: its data stays in the arena until it is
+  * decided whether compression saves space, as on the default path.  A
+- * longer one fails with -EFBIG for now.  A file that is not compressed is
+- * written as it is read.
++ * longer one is streamed: each segment is written once it is compressed,
++ * and the file becomes FLAT_PLAIN if every extent was stored raw
++ * (z_erofs_mem_is_flat() has the exact rule).  A file that is not
++ * compressed is written as it is read.
+  */
+ struct erofs_memstream_cfg {
+ 	u64 cap;			/* --mem-stream=<cap> */
+diff --git a/lib/memstream.c b/lib/memstream.c
+index 5adfa15..d4ba65b 100644
+--- a/lib/memstream.c
++++ b/lib/memstream.c
+@@ -29,8 +29,8 @@
+  * The arena must hold this many segment-sized allocations, the room the
+  * parallel pipeline needs: four segments in flight, an input and an output
+  * each, and one of slack (a ring whose live data starts mid-region can lose
+- * one at its end).  Single-threaded, a whole-mode file takes at most a
+- * quarter of the arena (see max_whole_segs).
++ * one at its end).  Single-threaded, a streamed file takes two at a time,
++ * and a whole-mode file at most a quarter of the arena (see max_whole_segs).
+  */
+ #define EROFS_MEMSTREAM_MIN_ALLOCS	9
+ 
+@@ -38,6 +38,7 @@
+ enum erofs_memstream_kind {
+ 	EROFS_MEMSTREAM_PLAIN,		/* not compressed: written as read */
+ 	EROFS_MEMSTREAM_WHOLE,		/* compressed, all in memory first */
++	EROFS_MEMSTREAM_STREAMING,	/* compressed, written by segment */
+ };
+ 
+ /* the reader's side of a job */
+@@ -227,12 +228,8 @@ erofs_memstream_new_job(struct erofs_memstream *ms, struct erofs_inode *inode,
+ 	    !erofs_file_is_compressible(ms->im, inode))
+ 		return job;
+ 
+-	/* a longer file needs streaming mode, which is not supported yet */
+-	if (nsegs > ms->max_whole_segs) {
+-		ret = -EFBIG;
+-		goto err_out;
+-	}
+-	job->kind = EROFS_MEMSTREAM_WHOLE;
++	job->kind = nsegs > ms->max_whole_segs ? EROFS_MEMSTREAM_STREAMING :
++						 EROFS_MEMSTREAM_WHOLE;
+ 	job->seg = calloc(nsegs, sizeof(*job->seg));
+ 	if (!job->seg) {
+ 		ret = -ENOMEM;
+@@ -431,16 +428,27 @@ static int erofs_memstream_begin(struct erofs_memstream *ms,
+ {
+ 	if (job->kind == EROFS_MEMSTREAM_PLAIN)
+ 		return erofs_memstream_plain_begin(ms, job);
+-	return z_erofs_mem_commit_begin(job->ictx);
++	return z_erofs_mem_commit_begin(job->ictx,
++				job->kind == EROFS_MEMSTREAM_STREAMING);
+ }
+ 
+ static int erofs_memstream_commit_segment(struct erofs_memstream *ms,
+ 					  struct erofs_memstream_job *job,
+ 					  unsigned int k)
+ {
++	int ret;
++
+ 	if (job->kind == EROFS_MEMSTREAM_PLAIN)
+ 		return erofs_memstream_plain_segment(ms, job, k);
+-	return z_erofs_mem_commit_segment(job->ictx, k);
++	ret = z_erofs_mem_commit_segment(job->ictx, k);
++	if (ret || job->kind != EROFS_MEMSTREAM_STREAMING)
++		return ret;
++	/* written: its memory goes back to the arena at once */
++	erofs_memalloc_free(ms->ma, job->seg[k].out);
++	job->seg[k].out = NULL;
++	erofs_memalloc_free(ms->ma, job->in[k]);
++	job->in[k] = NULL;
++	return 0;
+ }
+ 
+ static int erofs_memstream_end(struct erofs_memstream *ms,
+@@ -460,7 +468,10 @@ static int erofs_memstream_end(struct erofs_memstream *ms,
+ 		inode->xattr_isize_fixed = true;
+ 		return 0;
+ 	}
+-	if (ret != EROFS_RETVAL_FALLBACK) {
++	if (ret == Z_EROFS_MEM_FLAT)
++		return 0;
++	if (ret != EROFS_RETVAL_FALLBACK ||
++	    job->kind != EROFS_MEMSTREAM_WHOLE) {
+ 		if (ret > 0) {
+ 			erofs_err("--mem-stream: unexpected result %d of the commit of %s (internal error)",
+ 				  ret, inode->i_srcpath);
+-- 
+2.43.0
+

@@ -1,0 +1,142 @@
+From 7244f3f1ceaf26cf443b8436a3a96b6130e3a196 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 22:35:01 +0000
+Subject: [PATCH 10/41] erofs-utils: lib: drop the jobs of a dead mkfs worker
+
+When a job fails, the job worker of erofs_mkfs_build_tree() exits and
+leaves the jobs still in its queue behind.  Since commit 93badc027964
+("erofs-utils: mkfs: handle early exit of the dfops worker"), the main
+thread notices that when the queue is full; until then it keeps
+queueing jobs that will never run, and two of its waits never end:
+
+ - without compression workers (--workers=0) or with -Eall-fragments,
+   a queued job may hold the shared compression context, which the
+   next erofs_prepare_compressed_file() then waits for forever;
+ - erofs_mkfs_flushjobs() waits for the worker to run every queued
+   job, which a dead worker never does.
+
+The first one is easy to reach: with --workers=0, when the output
+filesystem fills up while an incompressible file is being rewritten as
+uncompressed data, mkfs.erofs hangs instead of failing.
+
+So the worker drops the jobs left in its queue when it exits,
+erofs_mkfs_go() refuses new jobs as soon as the worker has exited, not
+only when the queue is full, and erofs_mkfs_flushjobs() returns
+-ECHILD for a dead worker.  erofs_mkfs_dump_tree() returns that error
+rather than fixing up a root whose directory job never ran;
+erofs_mkfs_build_tree() reports the worker's own error instead, as for
+any -ECHILD.
+
+Fixes: 0943f2d46387 ("erofs-utils: mkfs: enable inter-file multi-threaded compression")
+Fixes: 37e5abcd8720 ("erofs-utils: mkfs: assign root NID in the main thread")
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/inode.c | 47 +++++++++++++++++++++++++++++++++--------------
+ 1 file changed, 33 insertions(+), 14 deletions(-)
+
+diff --git a/lib/inode.c b/lib/inode.c
+index 8004384..8f96dba 100644
+--- a/lib/inode.c
++++ b/lib/inode.c
+@@ -1719,14 +1719,18 @@ struct erofs_mkfs_dfops {
+ 	bool exited;
+ };
+ 
+-static void erofs_mkfs_flushjobs(struct erofs_sb_info *sbi)
++/* wait until the worker has run every queued job; -ECHILD if it died */
++static int erofs_mkfs_flushjobs(struct erofs_sb_info *sbi)
+ {
+ 	struct erofs_mkfs_dfops *q = sbi->mkfs_dfops;
++	int ret;
+ 
+ 	pthread_mutex_lock(&q->lock);
+-	if (!q->idle)
++	while (!q->idle && !q->exited)
+ 		pthread_cond_wait(&q->drain, &q->lock);
++	ret = q->exited ? -ECHILD : 0;
+ 	pthread_mutex_unlock(&q->lock);
++	return ret;
+ }
+ 
+ static void *erofs_mkfs_top_jobitem(struct erofs_mkfs_dfops *q)
+@@ -1768,19 +1772,31 @@ static void *z_erofs_mt_dfops_worker(void *arg)
+ 	const struct erofs_mkfs_btctx *ctx = arg;
+ 	struct erofs_sb_info *sbi = ctx->im->sbi;
+ 	struct erofs_mkfs_dfops *dfops = sbi->mkfs_dfops;
++	struct erofs_mkfs_jobitem *item;
+ 	int ret;
+ 
+ 	do {
+-		struct erofs_mkfs_jobitem *item;
+-
+ 		item = erofs_mkfs_top_jobitem(dfops);
+ 		ret = erofs_mkfs_jobfn(ctx, item);
+ 		erofs_mkfs_pop_jobitem(dfops);
+ 	} while (!ret);
+ 
++	/*
++	 * Nothing is queued once exited is set, so drop the jobs that will
++	 * never run: one may hold the compression context that the next
++	 * erofs_prepare_compressed_file() waits for.
++	 */
++	pthread_mutex_lock(&dfops->lock);
+ 	dfops->exited = true;
+-	if (ret < 0)
+-		pthread_cond_signal(&dfops->full);
++	pthread_cond_signal(&dfops->full);
++	pthread_cond_signal(&dfops->drain);
++	while (dfops->head != dfops->tail) {
++		item = dfops->queue + (dfops->head++ & (dfops->entries - 1));
++		pthread_mutex_unlock(&dfops->lock);
++		erofs_mkfs_drop_jobitem(item->type, &item->u);
++		pthread_mutex_lock(&dfops->lock);
++	}
++	pthread_mutex_unlock(&dfops->lock);
+ 	return (void *)(intptr_t)(ret < 0 ? ret : 0);
+ }
+ 
+@@ -1793,13 +1809,12 @@ static int erofs_mkfs_go(const struct erofs_mkfs_btctx *ctx,
+ 
+ 	pthread_mutex_lock(&q->lock);
+ 
+-	while (q->tail - q->head >= q->entries) {
+-		if (q->exited) {
+-			pthread_mutex_unlock(&q->lock);
+-			erofs_mkfs_drop_jobitem(type, elem);
+-			return -ECHILD;
+-		}
++	while (!q->exited && q->tail - q->head >= q->entries)
+ 		pthread_cond_wait(&q->full, &q->lock);
++	if (q->exited) {
++		pthread_mutex_unlock(&q->lock);
++		erofs_mkfs_drop_jobitem(type, elem);
++		return -ECHILD;
+ 	}
+ 
+ 	item = q->queue + (q->tail++ & (q->entries - 1));
+@@ -1822,8 +1837,9 @@ static int erofs_mkfs_go(const struct erofs_mkfs_btctx *ctx,
+ 	memcpy(&item.u, elem, size);
+ 	return erofs_mkfs_jobfn(ctx, &item);
+ }
+-static void erofs_mkfs_flushjobs(struct erofs_sb_info *sbi)
++static int erofs_mkfs_flushjobs(struct erofs_sb_info *sbi)
+ {
++	return 0;
+ }
+ #endif
+ 
+@@ -2250,7 +2266,10 @@ static int erofs_mkfs_dump_tree(const struct erofs_mkfs_btctx *ctx)
+ 
+ 	/* assign root NID immediately for non-incremental builds */
+ 	if (!ctx->incremental) {
+-		erofs_mkfs_flushjobs(sbi);
++		/* -ECHILD: the caller reports the worker's own error */
++		err = erofs_mkfs_flushjobs(sbi);
++		if (err)
++			return err;
+ 		erofs_fixup_meta_blkaddr(root);
+ 		sbi->root_nid = root->nid;
+ 	}
+-- 
+2.43.0
+
