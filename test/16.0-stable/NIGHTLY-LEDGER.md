@@ -2,6 +2,26 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-05 -- 0.0.0-16.0-stable-e2e8fca2 (run #104)](https://github.com/lf-edge/eve/actions/runs/47470735940)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/104/)
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000209355s (excluding download) waiting for app "103d443e-da2e-4138-9002-e3d04d168aa9" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Host is healthy (4% CPU, plenty of memory/swap headroom), ruling out broker overcommit as a cause here.
+
+**Root cause:** `acl-app-1` is stuck in `RESOLVING_TAG`; live inspection of `edge-dev` shows the zedbox process (pid 2889) holding two TCP connections to the test registry `192.168.170.2:5000` that are `ESTABLISHED` but black-holed — `tx_queue=0x10F` with 10 retransmits each and no progress — while a fresh `curl` to that same registry from the same device succeeds instantly (200 in 2.8ms). This is the exact same signature documented repeatedly in the ledger (first seen 2026-11-23, recurring 2026-11-26, 2026-11-29, 2026-11-30, and again last night 2026-12-04 on this very test `TestLocalNetInstanceACLsWithFlowLog`/`TestSwitchNetInstanceACLsWithFlowLog`): a specific TCP connection silently stalls against the registry (an SDN connection-tracking/NAT black hole) while new connections succeed, and pillar's OCI resolve path (`manifestsDescImg`/`remote.Get()`) has no end-to-end timeout, so the app hangs in `RESOLVING_TAG` forever instead of retrying. The broker host is not overcommitted (4% CPU, healthy memory/swap), ruling out host contention. This is a known, long-recurring infrastructure/network issue (not a new product or test-logic bug), ongoing since at least 2026-11-23 and seen on consecutive nights including last night.
+
 ## [2026-12-04 -- 0.0.0-16.0-stable-e2e8fca2 (run #99)](https://github.com/lf-edge/eve/actions/runs/47255836038)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/99/)
