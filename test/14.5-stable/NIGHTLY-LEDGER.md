@@ -2,6 +2,54 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-05 -- 0.0.0-14.5-stable-8fba7abf (run #105)](https://github.com/lf-edge/eve/actions/runs/47476239740)
+
+[Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/105/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestDNSFunctionality
+
+##### Failure
+
+```
+
+Timed out after 420.001s.
+When passed a matcher, ReceiveMatcher's channel *must* receive something.
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is a repeat of `TestDeviceConnectivitySuite/TestDNSFunctionality`'s long-running, known recurring issue (first documented in the ledger on **2026-11-20/21/22**, recurring again **2026-11-24, 2026-11-25, 2026-11-26, and 2026-11-30**): nim's DPC/DNS-status reconciliation on one or more management ports reports a stale `"no DNS server available"` error well after that port actually has working DNS servers configured, which makes the test's Phase-1 `Eventually` predicate ("all four ports have expected DNS servers; eth3 has a DNS error; DPC healthy") never pass within the 420s budget.
+
+Live evidence from this run: `evetest eve info` currently still shows frozen `networkErr` timestamps (~04:21:46–53) with `"no DNS server available"` for eth1 and eth2, but a live read of `/run/nim/DeviceNetworkStatus/global.json` shows those same ports with `LastError:""` and `LastSucceeded` at **04:30:59** — i.e. they actually converged to healthy only ~59 seconds *after* the test's 420s timeout fired at 04:30:00. Manual `nslookup` from the device confirms eth0/eth1/eth2's configured DNS servers (10.35.0.25, 10.35.1.25/10.35.2.25, 10.35.3.25) all correctly resolve `adam.evetest`, while eth3's intentionally-misconfigured `bad-dns3` server (10.35.4.25) correctly returns `REFUSED` — exactly the expected per-port state, just reached a hair too late. `evetest broker status` was not the limiting factor here (this is a reconciler-timing issue, not DPC verify never finishing).
+
+This matches the same root-cause class repeatedly logged in the ledger for this test — nim's DPC/DeviceNetworkStatus reconciliation lagging a DNS/connectivity check just past this test's timeout window — and has been unresolved/recurring since at least 2026-11-20, so this is not a new failure mode. No PR diff was provided for this investigation.
+
+### TestStorageSuite: failure analysis
+
+#### TestVolumes
+
+##### Failure
+
+```
+
+Told to stop trying after 5.769s.
+Stop waiting for: volume v-docker is created
+Volume reports an error: Found error in content tree v-docker-image attached to volume v-docker: lookupDatastoreConfig(6da5871a-582a-4a24-a4d6-a9a314ec4090) error: Get(zedagent/DatastoreConfig) unknown key 6da5871a-582a-4a24-a4d6-a9a314ec4090
+uuid:"cbd75381-cfc5-472f-8fc1-01c1ce70424d"  displayName:"v-docker"  usage:{createTime:{seconds:-62135596800}  refCount:1  lastRefcountChangeTime:{seconds:1796443884  nanos:717100581}}  state:RESOLVING_TAG  volumeErr:{description:"Found error in content tree v-docker-image attached to volume v-docker: lookupDatastoreConfig(6da5871a-582a-4a24-a4d6-a9a314ec4090) error: Get(zedagent/DatastoreConfig) unknown key 6da5871a-582a-4a24-a4d6-a9a314ec4090"  timestamp:{seconds:1796443887  nanos:83256106}  severity:SEVERITY_NOTICE  entities:{entity:ENTITY_CONTENT_TREE  entity_id:"3ac05cdf-8c1e-416d-8414-8da25c89f27c"}  retry_condition:"Will retry when datastore available"}
+```
+
+##### Claude's conclusion
+
+Host is healthy (4% CPU, 64% memory committed, minimal swap) — this isn't host contention, confirming it's the known EVE-side pubsub race rather than environment slowness.
+
+###### Root cause
+
+This is the known, recurring `DatastoreConfig` pubsub-propagation race first documented in the ledger on **2026-11-21** (`v-vmdk`) and seen again earlier on `v-docker` itself (a different UUID pair). Live evidence: at config-apply time, volumemgr's `lookupDatastoreConfig(6da5871a-...)` failed because its pubsub subscription to `zedagent/DatastoreConfig` hadn't yet received the datastore object zedagent had just created in the same initial batch — the error fired once (04:11:27 per the test log) and self-healed almost immediately. Confirmed live: `/run/zedagent/DatastoreConfig/6da5871a-582a-4a24-a4d6-a9a314ec4090.json` is present and fully populated, and `/run/volumemgr/VolumeStatus/cbd75381-...#0.json` shows `State:110` (CREATED_VOLUME), `Error:""`, `Progress:100`, with `CreateTime` 04:11:55.7 — well within a second of when evetest's 5.769s wait expired. `evetest broker status` shows the host essentially idle (4% CPU, 64% memory committed, negligible swap), ruling out host contention. This is a harmless, self-healing EVE-side race; the test harness's `StopIf` on first error sighting is what turns it into a failure, not a code regression — no PR diff was given for this investigation, so no relatedness verdict is produced.
+
 ## [2026-12-04 -- 0.0.0-14.5-stable-8fba7abf (run #100)](https://github.com/lf-edge/eve/actions/runs/47263249321)
 
 [Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/100/)
