@@ -1,0 +1,1 @@
+del(.services[] | select(.name == "kube" or .name == "witness"))
