@@ -1373,26 +1373,33 @@ images/out:
 # the $1 contains the target name in following format:
 # $(HV)-$(PLATFORM)
 # NOTE: PLATFORM may contains dashes, so we read platform from $(PLATFORM) variable
-# the rules are following:
-# 1. if the file <HV>.yq exists in the images/modifiers/hv directory, it will be added to the list
-# of the files we return
-# 2. if the file installer.yq exists in the images/modifiers/platform directory, it will be added to the list
-# 3. if the file $(PLATFORM).yq exists in the images/modifiers/platform directory, it will be added to the list
+# The installer takes the modifiers of the rootfs, each followed by its
+# installer-only counterpart. Each counterpart is applied after its shared
+# modifier, so it can also remove what that modifier added. The files, in the
+# order they are applied (a file that does not exist is skipped):
+# 1. images/modifiers/hv/<HV>.yq
+# 2. images/modifiers/hv/<HV>-installer.yq
+# 3. images/modifiers/platform/$(PLATFORM)/$(PLATFORM).yq
+# 4. images/modifiers/platform/$(PLATFORM)/installer.yq
 define find-modifiers-installer
 $(foreach hv,$(firstword $(subst -, ,$1)), \
     $(if $(wildcard images/modifiers/hv/$(hv).yq), \
        	$(info [INFO] Found hv modifier file images/modifiers/hv/$(hv).yq) \
 		images/modifiers/hv/$(hv).yq \
 	) \
+    $(if $(wildcard images/modifiers/hv/$(hv)-installer.yq), \
+       	$(info [INFO] Found hv installer modifier file images/modifiers/hv/$(hv)-installer.yq) \
+		images/modifiers/hv/$(hv)-installer.yq \
+	) \
     $(if $(wildcard images/modifiers/platform/$(PLATFORM)/), \
    		$(info [INFO] Found platform directory images/modifiers/platform/$(PLATFORM)) \
-        $(if $(wildcard images/modifiers/platform/$(PLATFORM)/installer.yq), \
-           	$(info [INFO] Found installer modifier file images/modifiers/platform/$(PLATFORM)/installer.yq) \
-			images/modifiers/platform/$(PLATFORM)/installer.yq \
-		) \
 		$(if $(wildcard images/modifiers/platform/$(PLATFORM)/$(PLATFORM).yq), \
 			$(info [INFO] Found platform modifier file images/modifiers/platform/$(PLATFORM)/$(PLATFORM).yq) \
 			images/modifiers/platform/$(PLATFORM)/$(PLATFORM).yq \
+		) \
+        $(if $(wildcard images/modifiers/platform/$(PLATFORM)/installer.yq), \
+           	$(info [INFO] Found platform installer modifier file images/modifiers/platform/$(PLATFORM)/installer.yq) \
+			images/modifiers/platform/$(PLATFORM)/installer.yq \
 		) \
     , \
     	$(info [INFO] platform directory images/modifiers/platform/$(PLATFORM)/ doesn't exist)
@@ -1404,10 +1411,9 @@ endef
 # the $1 contains the target name in following format:
 # <HV>-<PLATFORM>
 # NOTE: PLATFORM may contains dashes, so we read platform from $(PLATFORM) variable
-# the rules are following:
-# 1. if the file <HV>.yq exists in the images/modifiers/hv directory, it will be added to the list
-# of the files we return
-# 2. if the file $(PLATFORM).yq exists in the images/modifiers/platform directory, it will be added to the list
+# The files, in the order they are applied (a file that does not exist is skipped):
+# 1. images/modifiers/hv/<HV>.yq
+# 2. images/modifiers/platform/$(PLATFORM)/$(PLATFORM).yq
 define find-modifiers-rootfs
 $(eval _hv := $(firstword $(subst -, ,$1))) \
 $(info [INFO] HV=$(_hv)) \
