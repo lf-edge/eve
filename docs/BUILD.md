@@ -339,8 +339,9 @@ in [images](../images/). Rather, the checked-in files in this directory are temp
 * templates: `rootfs.yml.in`, `installer.yml.in` and `version.yml.in`
 * modifiers are located in `images/modifiers` and structured as following:
   * `images/modifiers/hv/<HV>.yq` - hypervisor-specific modifiers
-  * `images/modifiers/platform/<platform name>/` - platform-specific modifiers. A platform may require separate modifiers to be applied to `rootfs.yml.in` and `installer.yml.in`. In this case the platform-specific modifiers are located in `images/modifiers/platform/<platform name>/installer.yq` (applied to the installer) while the rootfs uses `images/modifiers/platform/<platform name>/<platform name>.yq`. If rootfs and installer share the same modifiers, the `images/modifiers/platform/<platform name>/` directory may contain only a single file, e.g. `images/modifiers/platform/<platform name>/<platform name>.yq`.
-  *If the platform doesn't require any specific modifiers, the `images/modifiers/platform/<platform name>/` directory may not exist at all.
+  * `images/modifiers/platform/<platform name>/<platform name>.yq` - platform-specific modifiers. If the platform doesn't require any, the `images/modifiers/platform/<platform name>/` directory may not exist at all.
+  * `images/modifiers/hv/<HV>-installer.yq` and `images/modifiers/platform/<platform name>/installer.yq` - installer-only modifiers, for when the installer needs something different from the rootfs.
+* modifiers are applied in a fixed order, and a file that does not exist is skipped. The rootfs applies `hv/<HV>.yq`, then `platform/<platform name>/<platform name>.yq`. The installer applies the same two, each followed by its installer-only counterpart: `hv/<HV>.yq`, `hv/<HV>-installer.yq`, `platform/<platform name>/<platform name>.yq`, `platform/<platform name>/installer.yq`. Each counterpart is applied after its shared modifier, so it can also remove what that modifier added: `hv/k-installer.yq` removes the `kube` and `witness` services that `hv/k.yq` adds, since the installer runs neither. `tools/compose-image-yml.sh` prints each modifier as it applies it.
 
 All intermediate files generated in `images/out/` can be inspected to debug modifiers.
 
@@ -348,12 +349,13 @@ When you run `make rootfs.tar`, or any target that depends upon it, the followin
 
 1. The Makefile includes [kernel-version.mk](../kernel-version.mk). This sets the variable `KERNEL_TAG` inside the make process to a specific docker image tag, based on the `ZARCH` and, if set, `PLATFORM`
 1. The Makefile sees a dependency on `images/out/rootfs-$(HV)-$(PLATFORM).yml`
-1. The Makefile runs `tools/compose-image-yml.sh -b images/rootfs.yml.in -v "$(ROOTFS_VERSION)-$(HV)-$(ZARCH)" -h $(HV) -o images/out/rootfs-$(HV)-$(PLATFORM).yml.in images/modifiers/hv/$(HV).yq images/modifiers/platform/$(PLATFORM)/[installer | <platform-name>].yq`, i.e. the utility [compose-image-yml.sh](../tools/compose-image-yml.sh), passing it:
+1. The Makefile runs `tools/compose-image-yml.sh -b images/rootfs.yml.in -v "$(ROOTFS_VERSION)-$(HV)-$(PLATFORM)-$(ZARCH)" -o images/out/rootfs-$(HV)-$(PLATFORM).yml.in -h $(HV) -p $(PLATFORM) images/modifiers/hv/$(HV).yq images/modifiers/platform/$(PLATFORM)/$(PLATFORM).yq`, i.e. the utility [compose-image-yml.sh](../tools/compose-image-yml.sh), passing it:
    * the base template `images/rootfs.yml.in`, i.e. input file
-   * the version string, which is the `ROOTFS_VERSION`, hypervisor, and architecture
+   * the version string, which is the `ROOTFS_VERSION`, hypervisor, platform and architecture
    * the hypervisor
-   * the output file, specifically `images/out/rootfs-$(HV)-$(PLATFORM).yml`
-   * one or more modifiers: from `images/modifiers/hv/*` and/or `images/modifiers/$(PLATFORM)/*`
+   * the platform
+   * the output file, specifically `images/out/rootfs-$(HV)-$(PLATFORM).yml.in`
+   * the modifiers that exist, in the order given above: from `images/modifiers/hv/` and `images/modifiers/platform/$(PLATFORM)/`
 1. `compose-image-yml.sh` does the following:
    1. For each modifier, if any, apply it to the base template, and save the result to the provided output file.
    1. Search through the output file for the string `EVE_HV` and, if found, replace it with the hypervisor.
