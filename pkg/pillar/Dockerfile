@@ -8,10 +8,10 @@ ARG BUILD_PKGS_BASE="git gcc linux-headers libc-dev make linux-pam-dev m4 findut
                      libintl libuuid libtirpc libblkid libcrypto3 zlib tar"
 
 # we use the same image in several places
-ARG EVE_ALPINE_IMAGE=lfedge/eve-alpine:ce3d0be803cf6912083f71ec01761123faf9144f
+ARG EVE_ALPINE_IMAGE=lfedge/eve-alpine:9377951436789a28cc7e8dfc0ab8b02e89b7c86f
 
-FROM lfedge/eve-uefi:6fdb7a85081dea8c134ae108308d4e7855da62fe AS uefi-build
-FROM lfedge/eve-dom0-ztools:8320277a03fac54fc94d0497ef867ee05519ba1f  AS zfs
+FROM lfedge/eve-uefi:64b66a0f41dceca3664177ffac402c79346ef58d AS uefi-build
+FROM lfedge/eve-dom0-ztools:fe43c3ddf34f5822a089b8ab6801dbe2340c1280  AS zfs
 RUN mkdir /out
 # copy zfs-related files from dom0-ztools using prepared list of files
 RUN while read -r x; do \
@@ -169,9 +169,9 @@ RUN --mount=type=cache,target=/root/.cache/go-build if [ "${TEST_TOOLS}" = "y" ]
     GOBIN=/final/opt/ GOFLAGS="" go install gotest.tools/gotestsum@v1.7.0; \
 fi
 
-FROM lfedge/eve-fscrypt:9d12dc9cf3a165a980131d60a251c51ac7fddfc2 AS fscrypt
-FROM lfedge/eve-gpt-tools:a94a7c1303e6e6caff6c5097e22c2c7bf58f98c2 AS gpttools
-FROM lfedge/eve-storage-resizer:8a0279d26ed3fc71fd667be00e4b319c2d9a1581 AS storage-resizer
+FROM lfedge/eve-fscrypt:06676ba8ba4e87d22b0b0468bc835f4e2235e6d3 AS fscrypt
+FROM lfedge/eve-gpt-tools:be262bca1af1565707cf3fbf69d1ac391da3b378 AS gpttools
+FROM lfedge/eve-storage-resizer:180cc781f210b06fb171fe8829fb13a01fc0387b AS storage-resizer
 
 # dhcpcd: Alpine 3.21+ ships a sufficiently up-to-date version (10.x with required IPv6 fixes).
 # No --platform means Docker BuildKit uses the target platform, giving us the correct binary arch.
