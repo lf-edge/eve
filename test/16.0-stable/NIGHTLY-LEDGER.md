@@ -2,6 +2,33 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-06 -- 0.0.0-16.0-stable-e2e8fca2 (run #109)](https://github.com/lf-edge/eve/actions/runs/47600989359)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/109/)
+
+### TestDatastoreSuite: failure analysis
+
+#### TestDownloadBurstWithDeadMgmtPorts
+
+##### Failure
+
+```
+
+Timed out after 300.001s.
+the downloader did not report a transport with 1 worker(s) after the reboot, so the downloader.transport.handlers property did not take effect
+Expected
+    <[]evetest.LogMsg | len:0, cap:0>: nil
+not to be empty
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence shows this is a genuine device-side log-pipeline stall, not merely a slow controller as previously diagnosed. On `edge-dev`, `newlogd` began logging `"writelogFile: keepSockWriter dropped ... buffer full, dropping log"` and the matching `uploadSockWriter` error starting at `03:19:50` (90s after the test's reboot completed at 03:18:23), with drop counts doubling (512→1024→2048→4096) — a sign the downstream consumer stopped draining. Confirming this, `/persist/newlog/collect/` has not rotated/created a new log file since `03:19` even though `memlogd`/`logread` shows agents (including `downloader`) actively still logging past `03:28`, and `/proc/net/unix` shows vector's `devKeep_sink.sock`/`devUpload_sink.sock` (where the final, post-filter log stream should be consumed) sitting unconnected — nothing is reading from them. Adam's own access log for this device corroborates it precisely: `/newlogs` POSTs arrive steadily every few seconds through `03:19:53` and then stop completely, while `/config`, `/metrics`, and `/info` requests continue normally through `03:30+` — i.e., only the log-upload path is wedged, not general device↔controller connectivity (which the test's one surviving "live" management port, eth4, keeps healthy throughout). This means the `downloader`'s `"zedUpload transport handlers: 1"` log line (which `pkg/pillar/cmd/downloader/downloader.go:578` emits unconditionally on every agent start) is very likely stuck/dropped locally and will never reach Adam, rather than merely arriving late.
+
+This is the same test/failure signature recorded in the ledger once before, on **2026-11-25** (run #53), but that entry attributed it to slow Adam-side log ingestion during a post-reboot burst. Tonight's live evidence points to a different, more specific device-side mechanism — a stalled newlogd↔vector socket pipeline causing outright local log loss shortly after this test's reboot — so while it's a recurring test failure, the underlying trigger looks distinct (and arguably more serious) than what was concluded last time.
+
 ## [2026-12-05 -- 0.0.0-16.0-stable-e2e8fca2 (run #104)](https://github.com/lf-edge/eve/actions/runs/47470735940)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/104/)
