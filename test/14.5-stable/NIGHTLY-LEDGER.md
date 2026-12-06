@@ -2,6 +2,56 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-06 -- 0.0.0-14.5-stable-8fba7abf (run #110)](https://github.com/lf-edge/eve/actions/runs/47605995345)
+
+[Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/110/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestDNSFunctionality
+
+##### Failure
+
+```
+
+Timed out after 420.001s.
+When passed a matcher, ReceiveMatcher's channel *must* receive something.
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The device itself converged correctly and on time: by **04:18:06.545** (literally the DPC-verify cycle right after config was confirmed), `zedagent` had already published a `ZInfoDevice` showing eth0/eth1/eth2 with their correct merged DNS sets and no error, and eth3 with exactly the expected `"no DNS server available"` error (confirmed live via `/run/nim/DeviceNetworkStatus/global.json` and `evetest eve info`, which match the test's expectations perfectly, including right now, 9 minutes later).
+
+The problem is a race in the test itself: `device.WatchDeviceInfo()` only delivers *future* `ZInfoDevice` publishes (`evetest/edgedevice.go:2367`, no replay of cached state), and the test doesn't call it until the `config-applied` checkpoint at **04:18:07** — one second after that last relevant publish. After that, nim did its periodic 5-minute re-verify at 04:23:06 (confirmed in logs, `TestConnectivity`/`DeviceNetworkStatus port modify` events), but `zedagent`'s `handleDNSImpl` → `dnsHasRealChange` (`pkg/pillar/cmd/zedagent/zedagent.go:2468-2472`) deliberately ignores timestamp-only (`LastFailed`/`LastSucceeded`) changes, so no new `PublishDeviceInfoToZedCloud` was triggered (confirmed: zero `PublishDeviceInfoToZedCloud` log lines after 04:18:06 for the entire 420s window). With nothing ever arriving on the watch channel, `Eventually(devUpdates, ...).Should(Receive(matcher))` times out with Gomega's "channel must receive something" — not because anything is wrong on the device, but because the correct, stable state was never re-announced after the subscription began.
+
+This is a different failure mode than every prior `TestDNSFunctionality` ledger entry (2026-11-20 through 2026-11-30 and later), which all involved a genuinely stale/incorrect `"no DNS server available"` error persisting on a port that actually had valid DNS, or a DHCP lease that never came up. Here, by contrast, the live state has never been wrong — it's a check-then-watch gap in the test's `WatchDeviceInfo` usage racing against `zedagent`'s intentional de-duplication of cosmetic DeviceNetworkStatus changes. So while `TestDNSFunctionality` hanging in Phase 1 is a known, recurring flaky area, this specific trigger (test subscribes after the last real info push and no "real" change ever republishes it) hasn't been documented before and looks like a distinct, new root cause rather than a repeat.
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+
+Timed out after 180.001s.
+EVE should get device metrics through to the controller via the app-routed management path (mgmt path migrated to the gateway app)
+Expected
+    <<-chan *metrics.DeviceMetric | len:0, cap:100>: 0x3400cceae70
+to receive something.
+```
+
+##### Claude's conclusion
+
+This confirms the exact same stall mechanism nim is currently stuck in a DPC_IPDNS_WAIT → DPC_FAIL loop on eth1, continuously failing with "interface eth1: no DNS server available" nearly 4 minutes after the migration at 04:54:08, while nim is unable to fall back to the old DPC (index 0) either, since eth0 reports "link not up."
+
+Based on all the evidence gathered, I have enough to write the root cause.
+
+###### Root cause
+
+This is the **known, recurring `TestMgmtTrafficRoutedViaApp` DPC-reconciler-stall issue**, documented in `live-ledger.md` continuously since **2026-11-20 (run #29)**, recurring again on **2026-11-30, 2026-12-01, and most recently 2026-12-03 (run #95)**. Live evidence matches the pattern precisely: Phase 4 submitted the new DPC at 04:54:08 migrating eth1 to a static config (`10.60.20.5/24`, gateway `10.60.20.150`, DNS `10.16.16.25`), but `/persist/status/nim/DevicePortConfigList/global.json` still shows this DPC's eth1 status carrying `"LastError":"no DNS server available"` over 4 minutes later, and live SSH confirms `/etc/resolv.conf` has no `nameserver` line while `eth1` remains bound to its old DHCP lease (`10.60.20.127/24 scope dynamic`) rather than the configured static address — nim never actually tore down/recreated the `DHCP-Client/eth1` item to apply the new DNS config. Live logs show nim cycling endlessly through `DPC verify: Received status DPC_IPDNS_WAIT` → `DPC_FAIL` every ~10s with no progress, and unable to fall back to the previous working DPC either, since `eth0` concurrently reports `"link not up for interface eth0"` (both management ports effectively down at once), so no metrics could reach the controller before the 180s budget expired.
+
+This is the same root cause as the earlier `TestDNSFunctionality` entry in this same artifact run only in the sense that both involve nim's DPC/DNS reconciliation lagging behind config — but the investigation there (`live-investigation.md`) concluded that case was actually a benign test-harness race (state was correct, just not re-announced), whereas here the live device state genuinely never converges within the test window, matching the ledger's established recurring failure mode rather than that other investigation's distinct conclusion. This is a known, unresolved issue first logged 2026-11-20 and recurring on multiple nights since.
+
 ## [2026-12-05 -- 0.0.0-14.5-stable-8fba7abf (run #105)](https://github.com/lf-edge/eve/actions/runs/47476239740)
 
 [Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/105/)
