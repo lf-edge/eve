@@ -2,6 +2,87 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-06 -- 17.0.2-rc1 (run #108)](https://github.com/lf-edge/eve/actions/runs/47590746685)
+
+[Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/108/)
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000055674s (excluding download) waiting for app "445023a3-9ff7-4d54-9eba-39b493add369" (flowlog-test-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Host at 92% of RAM assigned to VMs with 26% CPU used and some swap — not obviously starved, consistent with a code-level hang rather than infra contention, matching the ledger's prior conclusion.
+
+Root cause: Content tree `113690d3-3151-42c5-922b-354d9738f307` for image `lfedge/evetest-ubuntu-ctr:1.0` is stuck in `State:101` (RESOLVING_TAG) with empty `ContentSha256`/`Error`, and `/run/downloader/ResolveStatus/` on the device has no live entry for it (only a stale `restarted` marker) — the resolver goroutine hung before ever publishing a `ResolveStatus`. `zedbox` (pid 2890) is alive and not watchdog-tripped, and `resolveimg.go`/`syncop.go`/`resolveconfig.go` on `17.0-stable` still lack a `"context"` import, so the OCI tag-resolve HTTP call still has no deadline — the exact signature documented repeatedly in the ledger. The broker host shows 92% of RAM committed to VMs but moderate CPU/swap, so this doesn't look like environment starvation. This is a well-known, long-recurring issue on `17.0-stable`, first logged 2026-11-15 and recurring on at least six subsequent nights (most recently 2026-12-05) — today's failure matches that same root cause exactly, not a new regression.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.000s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+Broker host is healthy (17% CPU, no swap pressure), so this isn't an infra flake.
+
+###### Root cause
+
+This is the same long-standing `zedkube`/`zedmanager` failover-detection deadlock that has recurred in `TestVMAppPurgeDuringFailover` on nearly every nightly run since it was first identified on 2026-11-15/2026-11-19. Live evidence on `edge-dev3` confirms it exactly: after DNID node `edge-dev1` was powered off (02:35:57) and the purge issued (02:45:21), `kubectl get vmirs,vmi,pods -n eve-kube-app` returns zero resources on both `edge-dev2` and `edge-dev3`, while `zedbox` (pid 2986) is still looping live, well past the 900s timeout — `zedkube.checkAppsStatus` permanently reports `IsDNidNode:false ScheduledOnThisNode:false AppKubeStatus:NotInCluster` for app `ec795e0c-3562-4ce2-9f27-8c3046991450`, `zedmanager.getKubeAppActivateStatus` logs `not designated, onTheDevice false`, and `publishAppInstanceStatus` is permanently "suppressed" — so no new-generation domain config is ever handed to `domainmgr` and no VMIRS is ever created, exactly matching the test's "found []" assertion. `evetest broker status` shows the host healthy (17% CPU, no swap in use), ruling out infra/resource contention. The other two tests in this run (`TestDNIDandBackupDNID`, `TestVMIRSStrandedReplicasRecovery`) are unrelated and not implicated here. This is a known, unfixed, recurring issue — not a new regression.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestEVEUpgradeKubevirtToKubevirt
+
+##### Failure
+
+```
+timed out after 10m0.000410962s (excluding download) waiting for app "481db997-36c7-41b8-bf9c-cebe9e3125c8" (upgrade-test-app) on device "edge-dev" to reach RUNNING state (last state: CREATING_VOLUME)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The failing device shows the app actually recovering just after the test gave up. `evetest eve app-info` shows `upgrade-test-app` state went `CREATING_VOLUME` at 02:24:50 (confirmed in `gotest.json`), the test's 10‑minute wait expired at 02:27:14, and live inspection moments later (~02:28) shows the node's kubelet only restarted ~2m51s earlier ("Starting kubelet" event), i.e. the post-baseos-upgrade reboot. Nearly every control-plane pod across `cdi`, `kubevirt`, and `longhorn-system` namespaces shows exactly one restart ~2m40s ago (the same reboot), and the PVC → Longhorn volume → CDI-upload → VMI chain for this app only finished provisioning in the last 13–93 seconds, with the app's VMI now `Running` and `virt-launcher` pod `Ready`. So the whole kubevirt/CDI/longhorn stack had to re-converge after the post-upgrade reboot, and that re-convergence finished only a little over a minute past the 10-minute deadline — the app wasn't actually stuck, it was just slow to come back up.
+
+`evetest broker status` shows the Proxmox host (`pve-kratos`) at only 8% CPU, no swap use, and plenty of free memory, so this doesn't look like gross host starvation, though 53/60 VMs are running concurrently which is typical nightly contention on this single-node k3s re-bootstrap path.
+
+This is a well-known, long-recurring issue for exactly this test: the ledger documents the identical pattern (`TestEVEUpgradeKubevirtToKubevirt` timing out at the 10-minute `RUNNING` wait right after a post-upgrade reboot, with the app recovering shortly afterward) going back to first occurrence on 2026-11-19, and recurring repeatedly since (e.g. 2026-11-20, 24, 25, 29, 30, and multiple nights in early December) — the specific stalled component varies night to night (virt-api webhook unreachable, longhorn engine/CSI convergence, CDI-uploadproxy 503s), but the underlying mechanism is the same: the kubevirt/CDI/longhorn stack doesn't reliably finish reconverging within 10 minutes after the device's post-upgrade reboot. This failure does not share a cause with the other two tests in this run (`TestEVEUpgradeKVMtoKVM` and `TestEVEUpgradeKVMtoKVMWithOCIDatastore`), which both passed cleanly.
+#### TestThreeNodesUpgrade
+
+##### Failure
+
+```
+Timed out waiting for app "c17d9176-f2e7-4969-b2a6-822c1bc3c8b7" to be scheduled in cluster "test-cluster"
+```
+
+##### Claude's conclusion
+
+Host is healthy (20% CPU, no swap, 78% VM memory assigned) — not a resource-contention issue.
+
+###### Root cause
+
+The volume-rollout failure for `upgrade-app` is caused by a stalled Longhorn engine, not the CSI/attach layer itself. Both Longhorn engine CRs (`pvc-1360e1e0...-e-0` and `pvc-2b84ab39...-e-0`) are sitting in state `stopped` with no `INSTANCEMANAGER` assigned despite healthy, provisioned `instance-manager` pods now running on all three nodes, and all six underlying replicas are likewise `stopped`. Because the engines never start, `attachdetach-controller` keeps retrying every ~40s with `AttachVolume.Attach failed ... rpc error: code = DeadlineExceeded`, the `cdi-upload-...-pvc-0` pod stays permanently `ContainerCreating` on edge-dev2, and `baseosmgr`/volumemgr surfaces the matching `appErr`: `RolloutDiskToPVC ... attempts to upload image failed`. The `pve-kratos` broker host is healthy (20% CPU, no swap, 78% VM memory assigned), ruling out resource contention.
+
+This is the same "Longhorn engine never starts despite CSI attach retries" root cause already recorded for `TestThreeNodesUpgrade` in `live-investigation.md` for an earlier failure in this very run (app `c459cca0...`), and it matches the identical `FailedAttachVolume: ... DeadlineExceeded` signature the ledger shows as a known, recurring variant for this test (first logged against app `f34d0440...`, recurring again on 2026-12-05 against `c459cca0...`). Tonight's failure is a further recurrence of that same unfixed Longhorn engine-stall issue, not a new regression.
+
 ## [2026-12-05 -- 17.0.2-rc1 (run #103)](https://github.com/lf-edge/eve/actions/runs/47458363325)
 
 [Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/103/)
