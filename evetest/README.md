@@ -1101,7 +1101,7 @@ A claim lapses after 60 minutes if the upload does not start (time to fetch the
 image) and after 10 minutes without upload progress once it runs, so a job that
 died cannot block the others for long. A test that needs the image on the
 runner's own Docker (an EVE upgrade target) loads it from the broker when it
-cannot pull it.
+cannot pull it; a broker that does not have the image yet pulls it first.
 
 ## Configuration
 

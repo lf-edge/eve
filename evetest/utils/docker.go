@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -205,15 +206,21 @@ func LoadDockerImageFromReader(ctx context.Context, log *logrus.Entry, r io.Read
 	}
 	defer resp.Close()
 
-	if err := logDockerResp(log, resp, imageName); err != nil {
-		log.Warnf("failed to log ImageLoad response: %v", err)
+	if err := logDockerResp(log, resp, imageName, nil); err != nil {
+		return fmt.Errorf("failed to load Docker image %q: %w", imageName, err)
 	}
 	return nil
 }
 
+// PullProgressFunc is told how far a pull has got: current of total bytes
+// downloaded, over all layers that need a download.
+type PullProgressFunc func(current, total int64)
+
 // PullDockerImage ensures a Docker image is available locally by pulling it if necessary.
-// If the image already exists, the function returns immediately.
-func PullDockerImage(ctx context.Context, log *logrus.Entry, imageName string) error {
+// If the image already exists, the function returns immediately. A non-nil
+// progress is called as the download goes on (see logDockerResp).
+func PullDockerImage(ctx context.Context, log *logrus.Entry, imageName string,
+	progress PullProgressFunc) error {
 	dockerClient, err := client.New(client.FromEnv)
 	if err != nil {
 		return fmt.Errorf("failed to create docker client: %w", err)
@@ -237,8 +244,8 @@ func PullDockerImage(ctx context.Context, log *logrus.Entry, imageName string) e
 	}
 	defer func() { _ = resp.Close() }()
 
-	if err = logDockerResp(log, resp, imageName); err != nil {
-		log.Warnf("Failed to log ImagePull response: %v", err)
+	if err = logDockerResp(log, resp, imageName, progress); err != nil {
+		return fmt.Errorf("failed to pull Docker image %q: %w", imageName, err)
 	}
 	return nil
 }
@@ -518,11 +525,15 @@ func getEncodedAuth(log *logrus.Entry, image string) (string, error) {
 // log.Debug. Docker reports per-layer pull/push/extract progress as one JSON
 // line per layer per update, which is far too noisy to log individually (many
 // lines a second); those are aggregated into a single overall percentage for
-// imageName, logged at most once per second. Any other line (status messages
-// without progress detail) is logged as-is.
+// imageName, logged at most once per second, and passed to a non-nil progress
+// on every update. Any other line (status messages without progress detail) is
+// logged as-is.
 // Ensures the response body is closed when done.
-// Returns an error if reading fails.
-func logDockerResp(log *logrus.Entry, resp io.ReadCloser, imageName string) error {
+// Returns an error if reading fails or if Docker reports one in the stream: an
+// error that occurs once the response has started (e.g. a layer download that
+// breaks off) arrives as a JSON line, not as the API call's error.
+func logDockerResp(log *logrus.Entry, resp io.ReadCloser, imageName string,
+	progress PullProgressFunc) error {
 	defer resp.Close()
 
 	type layerProgress struct {
@@ -533,6 +544,7 @@ func logDockerResp(log *logrus.Entry, resp io.ReadCloser, imageName string) erro
 		ID       string         `json:"id,omitempty"`
 		Status   string         `json:"status,omitempty"`
 		Progress *layerProgress `json:"progressDetail,omitempty"`
+		Error    string         `json:"error,omitempty"`
 	}
 
 	const logInterval = time.Second
@@ -565,11 +577,15 @@ func logDockerResp(log *logrus.Entry, resp io.ReadCloser, imageName string) erro
 		}
 
 		var msg dockerMsg
+		jsonErr := json.Unmarshal(n, &msg)
+		if jsonErr == nil && msg.Error != "" {
+			return errors.New(msg.Error)
+		}
 		// The very first line of any pull is a repo-level status ("Pulling
 		// from <repo>") whose "id" is actually the tag being pulled, not a
 		// layer digest -- it never gets a matching progressDetail, so it must
 		// not be tracked as a layer or seenLayerIDs would never be satisfied.
-		if jsonErr := json.Unmarshal(n, &msg); jsonErr != nil || msg.ID == "" ||
+		if jsonErr != nil || msg.ID == "" ||
 			strings.HasPrefix(msg.Status, "Pulling from ") {
 			log.Debug(string(n))
 			continue
@@ -603,7 +619,13 @@ func logDockerResp(log *logrus.Entry, resp io.ReadCloser, imageName string) erro
 			current += p.Current
 			total += p.Total
 		}
-		if total == 0 || loggedFinal {
+		if total == 0 {
+			continue
+		}
+		if progress != nil {
+			progress(current, total)
+		}
+		if loggedFinal {
 			continue
 		}
 		if done := current >= total; done || time.Since(lastLogged) >= logInterval {

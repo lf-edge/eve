@@ -136,6 +136,7 @@ func TestEVEImageClaimAndUpload(t *testing.T) {
 	}
 	const name = "evetest-claimtest/eve:0.0.0-pr1-abcd1234-kvm-amd64"
 	t.Cleanup(func() { _ = exec.Command("docker", "image", "rm", "-f", name).Run() })
+	useDockerConfig(t, "") // the absent image's pull below must not use the caller's credentials
 
 	b := &broker{
 		globalLog:      logrus.New(),
@@ -143,6 +144,7 @@ func TestEVEImageClaimAndUpload(t *testing.T) {
 		imageUsage:     newImageUsageTracker(t.TempDir()),
 		imageClaims:    newImageClaims(imageClaimStartLease, imageClaimProgressLease),
 		imageUploads:   make(map[string]chan struct{}),
+		eveImagePulls:  make(map[string]*eveImagePull),
 		sessions: map[string]*session{
 			"c1": {clientID: "c1", log: logrus.NewEntry(logrus.New())},
 		},
@@ -193,7 +195,8 @@ func TestEVEImageClaimAndUpload(t *testing.T) {
 	if got := claim(); got.State != api.ImageUploadClaimState_IMAGE_UPLOAD_CLAIM_PRESENT {
 		t.Fatalf("claim after the upload: %+v", got)
 	}
-	// The image can be pulled back, and an absent one reports NotFound.
+	// The image can be pulled back, and one that is absent and cannot be
+	// pulled from its registry (nothing listens there) reports NotFound.
 	pulled := &fakePullStream{}
 	if err := b.PullEVEContainerImage(
 		&api.PullEVEImageRequest{ClientId: "c1", Image: ref}, pulled); err != nil {
@@ -204,7 +207,7 @@ func TestEVEImageClaimAndUpload(t *testing.T) {
 	} else if n, err := io.Copy(io.Discard, zr); err != nil || n == 0 {
 		t.Fatalf("pulled archive: %d bytes, %v", n, err)
 	}
-	absent := &api.ImageRef{Repo: ref.Repo, Version: "absent",
+	absent := &api.ImageRef{Repo: "127.0.0.1:1/" + ref.Repo, Version: "absent",
 		Hypervisor: ref.Hypervisor, Arch: ref.Arch}
 	err := b.PullEVEContainerImage(&api.PullEVEImageRequest{ClientId: "c1", Image: absent}, &fakePullStream{})
 	if status.Code(err) != codes.NotFound {
@@ -265,6 +268,7 @@ func TestEVEImageUploadTakeoverOfStalledHolder(t *testing.T) {
 		imageUsage:     newImageUsageTracker(t.TempDir()),
 		imageClaims:    claims,
 		imageUploads:   make(map[string]chan struct{}),
+		eveImagePulls:  make(map[string]*eveImagePull),
 		sessions:       make(map[string]*session),
 	}
 	ctx := context.Background()

@@ -399,7 +399,7 @@ func (th *TestHarness) prepareImageForEVEDevice(dev *deviceState) {
 
 	if buildResp.MissingEveContainerImage {
 		th.log.Warn("Broker is missing EVE container image — pushing it now...")
-		th.pushEVEImageToBroker(dev.imageRef)
+		th.pushEVEImageToBroker(dev.imageRef, buildResp.GetMissingEveContainerImageReason())
 
 		// Retry build
 		ctx, cancel = context.WithTimeout(th.ctx, brokerBuildImageTimeout)
@@ -444,14 +444,17 @@ func (th *TestHarness) prepareImageForEVEDevice(dev *deviceState) {
 
 // pushEVEImageToBroker streams a pre-built EVE container image to the broker
 // (see pushDockerImageToBroker).
-func (th *TestHarness) pushEVEImageToBroker(imageRef *api.ImageRef) {
+func (th *TestHarness) pushEVEImageToBroker(imageRef *api.ImageRef, brokerPullErr string) {
 	dockerImageName, err := utils.EVEDockerImageName(imageRef)
 	if err != nil {
 		th.t.Fatalf("invalid EVE image reference: %v", err)
 	}
-	th.pushDockerImageToBroker(dockerImageName, "EVE",
-		"If running against the current HEAD (EVETEST_EVE_VERSION not explicitly set), "+
-			"build the image first with: make eve",
+	notFoundHint := "If running against the current HEAD (EVETEST_EVE_VERSION not explicitly set), " +
+		"build the image first with: make eve"
+	if brokerPullErr != "" {
+		notFoundHint = fmt.Sprintf("The broker could not pull it either: %s. %s", brokerPullErr, notFoundHint)
+	}
+	th.pushDockerImageToBroker(dockerImageName, "EVE", notFoundHint,
 		func(ctx context.Context) (dockerImagePushStream, error) {
 			stream, err := th.brokerClient.PushEVEContainerImage(ctx)
 			if err != nil {
@@ -478,28 +481,26 @@ func (th *TestHarness) pushEVEImageToBroker(imageRef *api.ImageRef) {
 		})
 }
 
-// pullEVEImageFromBroker loads an EVE container image that the broker has into
-// the local Docker daemon. It reports false if the broker does not have it.
+// pullEVEImageFromBroker loads an EVE container image from the broker, which
+// pulls it first if it does not have it, into the local Docker daemon.
 func (th *TestHarness) pullEVEImageFromBroker(
-	ctx context.Context, log *logrus.Entry, imageRef *api.ImageRef) (bool, error) {
+	ctx context.Context, log *logrus.Entry, imageRef *api.ImageRef) error {
 	dockerImageName, err := utils.EVEDockerImageName(imageRef)
 	if err != nil {
-		return false, err
+		return err
 	}
 	stream, err := th.brokerClient.PullEVEContainerImage(ctx, &api.PullEVEImageRequest{
 		ClientId: th.brokerClientID,
 		Image:    imageRef,
 	})
 	if err != nil {
-		return false, err
+		return err
 	}
-	// The first message tells whether the broker has the image at all.
+	// The first message tells whether the broker has the image: NotFound,
+	// with the broker's pull error, if it neither has it nor could pull it.
 	first, err := stream.Recv()
-	if status.Code(err) == codes.NotFound {
-		return false, nil
-	}
 	if err != nil {
-		return false, err
+		return err
 	}
 	pr, pw := io.Pipe()
 	go func() {
@@ -523,33 +524,27 @@ func (th *TestHarness) pullEVEImageFromBroker(
 			log.Warnf("failed to close the pipe of image %s: %v", dockerImageName, closeErr)
 		}
 	}()
-	if err := utils.LoadDockerImageFromReader(ctx, log, pr, dockerImageName, nil); err != nil {
-		return false, err
-	}
-	return true, nil
+	return utils.LoadDockerImageFromReader(ctx, log, pr, dockerImageName, nil)
 }
 
 // pullEVEImage makes an EVE container image available in the local Docker
-// daemon: pulled from its registry, or, if that fails (a PR build is published
-// nowhere), loaded from the broker, which has the image the tests run.
+// daemon: pulled from its registry, or, if that fails (e.g. a PR build, which
+// is published nowhere the runner can read), loaded from the broker, which
+// pulls it with its own registry credentials if it does not have it.
 func (th *TestHarness) pullEVEImage(
 	ctx context.Context, log *logrus.Entry, imageRef *api.ImageRef) error {
 	dockerImageName, err := utils.EVEDockerImageName(imageRef)
 	if err != nil {
 		return err
 	}
-	pullErr := utils.PullDockerImage(ctx, log, dockerImageName)
+	pullErr := utils.PullDockerImage(ctx, log, dockerImageName, nil)
 	if pullErr == nil {
 		return nil
 	}
 	log.Infof("Could not pull %s (%v), trying the broker", dockerImageName, pullErr)
-	found, err := th.pullEVEImageFromBroker(ctx, log, imageRef)
-	if err != nil {
+	if err := th.pullEVEImageFromBroker(ctx, log, imageRef); err != nil {
 		return fmt.Errorf("failed to pull %s: %w; and to get it from the broker: %v",
 			dockerImageName, pullErr, err)
-	}
-	if !found {
-		return pullErr
 	}
 	return nil
 }

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -51,7 +53,17 @@ const (
 	// the tunnel stream itself.
 	sdnConnectTimeout       = 5 * time.Minute
 	sdnConnectRetryInterval = 3 * time.Second
+	// eveImagePullTimeout bounds the broker's pull of an EVE container image
+	// from its registry. The pull is not tied to the request that started it,
+	// so a client that gives up before a large image arrives does not abandon
+	// it: a later request finds the image, or joins the pull still under way.
+	eveImagePullTimeout = 60 * time.Minute
 )
+
+// eveImagePullReportInterval is how often a client that waits for the
+// broker's pull of an EVE container image is told how far the pull has got.
+// A variable for the tests.
+var eveImagePullReportInterval = 15 * time.Second
 
 type broker struct {
 	api.UnimplementedBrokerServer
@@ -79,8 +91,8 @@ type broker struct {
 	tmplDiskThresholdPct int
 	tmplMinFreeGiB       int // 0 disables the free-space floor
 
-	// mutex protects only broker-global state: sessions, imageUploads
-	// and usedSDNUplinkMACs. It is always held briefly. Per-session state
+	// mutex protects only broker-global state: sessions, imageUploads,
+	// eveImagePulls and usedSDNUplinkMACs. It is always held briefly. Per-session state
 	// (session.eveDevices, session.sdnDevice) is protected by that session's
 	// own mutex instead, so slow work for one client never blocks unrelated clients.
 	//
@@ -93,6 +105,7 @@ type broker struct {
 	closingSessions   map[string]*session      // removed from sessions, devices being torn down
 	imageUploads      map[string]chan struct{} // key: docker image name; closed on completion
 	imageClaims       *imageClaims             // internally synchronized, not guarded by mutex
+	eveImagePulls     map[string]*eveImagePull // key: docker image name; the pulls under way
 	usedSDNUplinkMACs map[string]struct{}      // key: MAC address
 }
 
@@ -237,6 +250,7 @@ func newBroker(log *logrus.Logger, provider provider.DeviceProvider,
 		sessions:             make(map[string]*session),
 		closingSessions:      make(map[string]*session),
 		imageUploads:         make(map[string]chan struct{}),
+		eveImagePulls:        make(map[string]*eveImagePull),
 		imageClaims:          newImageClaims(imageClaimStartLease, imageClaimProgressLease),
 		usedSDNUplinkMACs:    make(map[string]struct{}),
 	}
@@ -669,21 +683,16 @@ func (b *broker) BuildImage(
 			}
 		}
 	} else {
-		// Check if the Docker image exists locally
-		haveImage, err := utils.HaveDockerImage(ctx, log, dockerImageName)
-		if err != nil {
-			err = fmt.Errorf("failed to check for image %q presence: %w",
-				dockerImageName, err)
+		if err := b.ensureEVEImage(ctx, log, dockerImageName); err != nil {
+			var unavailable *eveImageUnavailableError
+			if errors.As(err, &unavailable) {
+				return &api.BuildImageResponse{
+					MissingEveContainerImage:       true,
+					MissingEveContainerImageReason: unavailable.pullErr.Error(),
+				}, nil
+			}
 			log.Error(err)
 			return nil, err
-		}
-		if !haveImage {
-			log.Infof("Docker image %q not found locally, trying to pull...", dockerImageName)
-			err = utils.PullDockerImage(ctx, log, dockerImageName)
-			if err != nil {
-				log.Warnf("Failed to pull Docker image %q: %v", dockerImageName, err)
-				return &api.BuildImageResponse{MissingEveContainerImage: true}, nil
-			}
 		}
 		b.imageUsage.touch(dockerImageName)
 	}
@@ -989,8 +998,126 @@ func (b *broker) ReleaseEVEImageUploadClaim(
 	return &api.ReleaseEVEImageUploadClaimResponse{}, nil
 }
 
+// eveImageUnavailableError reports an EVE container image that the broker
+// does not have and could not pull.
+type eveImageUnavailableError struct {
+	image   string
+	pullErr error
+}
+
+func (e *eveImageUnavailableError) Error() string {
+	return fmt.Sprintf("image %q is not on the broker and could not be pulled: %v", e.image, e.pullErr)
+}
+
+func (e *eveImageUnavailableError) Unwrap() error { return e.pullErr }
+
+// ensureEVEImage makes sure that the broker's Docker has an EVE container
+// image, pulling it from its registry if it does not: the broker holds the
+// registry credentials (its Docker config), which evetest clients may lack.
+// Requests for the same image share one pull (see startEVEImagePull). It
+// returns an *eveImageUnavailableError if the pull fails, and the context's
+// error if ctx ends first.
+func (b *broker) ensureEVEImage(ctx context.Context, log *logrus.Entry, dockerImageName string) error {
+	haveImage, err := utils.HaveDockerImage(ctx, log, dockerImageName)
+	if err != nil {
+		return fmt.Errorf("failed to check for image %q presence: %w", dockerImageName, err)
+	}
+	if haveImage {
+		return nil
+	}
+	log.Infof("Docker image %q not found locally, waiting for the broker to pull it", dockerImageName)
+	return waitForEVEImagePull(ctx, log, dockerImageName, b.startEVEImagePull(dockerImageName))
+}
+
+// eveImagePull is the broker's pull of an EVE container image that it does
+// not have, which every client that needs the image meanwhile waits for.
+type eveImagePull struct {
+	started  time.Time
+	done     chan struct{} // closed when the pull has ended, after err is set
+	err      error
+	progress atomic.Pointer[eveImagePullProgress] // nil until Docker has reported every layer
+}
+
+// eveImagePullProgress is how many bytes of an image pull have been
+// downloaded, of how many (see utils.PullProgressFunc).
+type eveImagePullProgress struct {
+	current, total int64
+}
+
+// report tells how far the pull of dockerImageName has got.
+func (p *eveImagePull) report(dockerImageName string) string {
+	elapsed := time.Since(p.started).Round(time.Second)
+	progress := p.progress.Load()
+	if progress == nil {
+		return fmt.Sprintf("Pull of Docker image %q: no download progress yet after %s",
+			dockerImageName, elapsed)
+	}
+	const mb = 1000 * 1000
+	return fmt.Sprintf("Pull of Docker image %q: %.1f%% downloaded (%d of %d MB) after %s",
+		dockerImageName, float64(progress.current)/float64(progress.total)*100,
+		progress.current/mb, progress.total/mb, elapsed)
+}
+
+// startEVEImagePull returns the broker's pull of an EVE container image,
+// started now unless one is under way. The pull is bound to no client's
+// request (see eveImagePullTimeout) and logs to the broker's own log, since
+// the client that started it may be gone before it ends.
+func (b *broker) startEVEImagePull(dockerImageName string) *eveImagePull {
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+	if pull, underway := b.eveImagePulls[dockerImageName]; underway {
+		return pull
+	}
+	pull := &eveImagePull{started: time.Now(), done: make(chan struct{})}
+	b.eveImagePulls[dockerImageName] = pull
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), eveImagePullTimeout)
+		defer cancel()
+		log := b.globalLog.WithField("image", dockerImageName)
+		log.Info("Pulling the EVE container image for the clients that need it")
+		pull.err = utils.PullDockerImage(ctx, log, dockerImageName, func(current, total int64) {
+			pull.progress.Store(&eveImagePullProgress{current: current, total: total})
+		})
+		b.mutex.Lock()
+		delete(b.eveImagePulls, dockerImageName)
+		b.mutex.Unlock()
+		close(pull.done)
+	}()
+	return pull
+}
+
+// waitForEVEImagePull waits for the broker's pull of an EVE container image,
+// and tells the client how far it has got every eveImagePullReportInterval.
+// It returns an *eveImageUnavailableError if the pull fails, and the
+// context's error as a gRPC status if ctx ends first; the pull goes on then.
+func waitForEVEImagePull(ctx context.Context, log *logrus.Entry, dockerImageName string,
+	pull *eveImagePull) error {
+	ticker := time.NewTicker(eveImagePullReportInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-pull.done:
+			if pull.err != nil {
+				log.Warnf("Failed to pull Docker image %q: %v", dockerImageName, pull.err)
+				return &eveImageUnavailableError{image: dockerImageName, pullErr: pull.err}
+			}
+			log.Infof("Docker image %q pulled in %s", dockerImageName,
+				time.Since(pull.started).Round(time.Second))
+			return nil
+		case <-ticker.C:
+			log.Info(pull.report(dockerImageName))
+		case <-ctx.Done():
+			log.Warnf("Gave up waiting for the pull of Docker image %q, which goes on: %v",
+				dockerImageName, ctx.Err())
+			return status.FromContextError(ctx.Err()).Err()
+		}
+	}
+}
+
 // PullEVEContainerImage streams an EVE container image from the broker's
 // Docker image store to the client, the reverse of PushEVEContainerImage.
+// An image the broker does not have yet (e.g. an upgrade target no device
+// was built from) is pulled from its registry first.
 func (b *broker) PullEVEContainerImage(
 	req *api.PullEVEImageRequest, stream grpc.ServerStreamingServer[api.PullImageChunk]) error {
 	ctx := stream.Context()
@@ -1007,14 +1134,13 @@ func (b *broker) PullEVEContainerImage(
 	if err != nil {
 		return status.Errorf(codes.InvalidArgument, "invalid image reference: %v", err)
 	}
-	haveImage, err := utils.HaveDockerImage(ctx, log, dockerImageName)
-	if err != nil {
-		err = fmt.Errorf("failed to check for image %q presence: %w", dockerImageName, err)
+	if err := b.ensureEVEImage(ctx, log, dockerImageName); err != nil {
+		var unavailable *eveImageUnavailableError
+		if errors.As(err, &unavailable) {
+			return status.Error(codes.NotFound, unavailable.Error())
+		}
 		log.Error(err)
 		return err
-	}
-	if !haveImage {
-		return status.Errorf(codes.NotFound, "image %q is not on the broker", dockerImageName)
 	}
 	b.imageUsage.touch(dockerImageName)
 
@@ -1391,7 +1517,7 @@ func (b *broker) SetupDevices(
 	if !haveImage {
 		log.Infof("Docker image %q not found locally, trying to pull...",
 			sdnDockerImageName)
-		err = utils.PullDockerImage(ctx, log, sdnDockerImageName)
+		err = utils.PullDockerImage(ctx, log, sdnDockerImageName, nil)
 		if err != nil {
 			// Not published (e.g. built from an unmerged change). Nothing has been
 			// provisioned yet, so a client able to push the image can upload its

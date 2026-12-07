@@ -4,10 +4,15 @@
 package utils
 
 import (
+	"encoding/base64"
+	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/docker/cli/cli/config"
 	"github.com/sirupsen/logrus"
 )
 
@@ -31,7 +36,7 @@ func runLogDockerResp(t *testing.T, lines []string) []string {
 	entry := log.WithField("t", "x")
 
 	r := nopCloser{strings.NewReader(strings.Join(lines, "\n") + "\n")}
-	if err := logDockerResp(entry, r, "test-image"); err != nil {
+	if err := logDockerResp(entry, r, "test-image", nil); err != nil {
 		t.Fatalf("logDockerResp: %v", err)
 	}
 	return hook.messages
@@ -133,6 +138,83 @@ func TestLogDockerRespIgnoresExtractingPhase(t *testing.T) {
 	for _, msg := range msgs {
 		if strings.Contains(msg, "Pull progress") && strings.Contains(msg, "50000000") {
 			t.Errorf("Extracting-phase bytes leaked into the download aggregate: %q", msg)
+		}
+	}
+}
+
+// An error that Docker reports once the response has started arrives as a
+// JSON line; it must fail the pull rather than be logged and dropped.
+func TestLogDockerRespReturnsStreamError(t *testing.T) {
+	lines := []string{
+		`{"status":"Pulling from lfedge/eve","id":"0.0.0-master-abc"}`,
+		`{"status":"Pulling fs layer","id":"layer1"}`,
+		`{"status":"Downloading","id":"layer1","progressDetail":{"current":100,"total":1000}}`,
+		`{"errorDetail":{"message":"read: connection reset by peer"},"error":"read: connection reset by peer"}`,
+	}
+	r := nopCloser{strings.NewReader(strings.Join(lines, "\n") + "\n")}
+	err := logDockerResp(logrus.NewEntry(logrus.New()), r, "test-image", nil)
+	if err == nil || !strings.Contains(err.Error(), "connection reset by peer") {
+		t.Fatalf("expected the stream's error, got %v", err)
+	}
+}
+
+// The progress callback gets the download aggregate on every update, but only
+// once Docker has reported every layer, like the logged percentage.
+func TestLogDockerRespReportsProgress(t *testing.T) {
+	lines := []string{
+		`{"status":"Pulling from lfedge/eve","id":"0.0.0-master-abc"}`,
+		`{"status":"Pulling fs layer","id":"layer1"}`,
+		`{"status":"Pulling fs layer","id":"layer2"}`,
+		`{"status":"Pulling fs layer","id":"layer3"}`,
+		`{"status":"Downloading","id":"layer1","progressDetail":{"current":10,"total":100}}`,
+		`{"status":"Already exists","id":"layer3"}`,
+		`{"status":"Downloading","id":"layer2","progressDetail":{"current":50,"total":300}}`,
+		`{"status":"Downloading","id":"layer1","progressDetail":{"current":100,"total":100}}`,
+		`{"status":"Extracting","id":"layer1","progressDetail":{"current":999,"total":999}}`,
+		`{"status":"Downloading","id":"layer2","progressDetail":{"current":300,"total":300}}`,
+	}
+	var got [][2]int64
+	r := nopCloser{strings.NewReader(strings.Join(lines, "\n") + "\n")}
+	err := logDockerResp(logrus.NewEntry(logrus.New()), r, "test-image", func(current, total int64) {
+		got = append(got, [2]int64{current, total})
+	})
+	if err != nil {
+		t.Fatalf("logDockerResp: %v", err)
+	}
+	want := [][2]int64{{60, 400}, {150, 400}, {400, 400}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("progress reported %v, want %v", got, want)
+	}
+}
+
+// The broker pulls with the credentials of the image's registry, from a Docker
+// config as the broker installer writes it: a Docker Hub entry and one more
+// per --docker-auth.
+func TestGetRegistryAuthPicksTheImagesRegistry(t *testing.T) {
+	dir := t.TempDir()
+	prev := config.Dir()
+	config.SetDir(dir)
+	t.Cleanup(func() { config.SetDir(prev) })
+	auth := func(user, password string) string {
+		return base64.StdEncoding.EncodeToString([]byte(user + ":" + password))
+	}
+	cfg := fmt.Sprintf(`{"auths":{"https://index.docker.io/v1/":{"auth":%q},"ghcr.io":{"auth":%q}}}`,
+		auth("hubuser", "hubtoken"), auth("ghcruser", "ghcr:token"))
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ image, user, password string }{
+		{"ghcr.io/lf-edge/eve-pr:0.0.0-pr1-abcd1234-kvm-amd64", "ghcruser", "ghcr:token"},
+		{"lfedge/eve:16.0.0-kvm-amd64", "hubuser", "hubtoken"},
+		{"docker.io/lfedge/eve:16.0.0-kvm-amd64", "hubuser", "hubtoken"},
+		{"127.0.0.1:5000/eve:0.0.0-kvm-amd64", "", ""},
+	} {
+		got, err := getRegistryAuth(logrus.NewEntry(logrus.New()), tc.image)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.image, err)
+		}
+		if got.Username != tc.user || got.Password != tc.password {
+			t.Errorf("%s: got %q:%q, want %q:%q", tc.image, got.Username, got.Password, tc.user, tc.password)
 		}
 	}
 }

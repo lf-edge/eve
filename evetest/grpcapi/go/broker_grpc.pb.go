@@ -85,10 +85,12 @@ type BrokerClient interface {
 	// over without waiting for the lease to lapse. It does not need a client
 	// session and succeeds for an already released or superseded claim.
 	ReleaseEVEImageUploadClaim(ctx context.Context, in *ReleaseEVEImageUploadClaimRequest, opts ...grpc.CallOption) (*ReleaseEVEImageUploadClaimResponse, error)
-	// PullEVEContainerImage streams an EVE container image that the broker has to
-	// the client, for tests that need the image on the client's side (e.g. as an
-	// upgrade target) when it is not published anywhere the client could pull it
-	// from. Fails with NotFound if the broker does not have the image.
+	// PullEVEContainerImage streams an EVE container image to the client, for
+	// tests that need the image on the client's side (e.g. as an upgrade target)
+	// when the client cannot pull it from its registry. A broker that does not
+	// have the image pulls it first, with the broker's registry credentials.
+	// Fails with NotFound, giving the reason, if the broker neither has the
+	// image nor can pull it.
 	PullEVEContainerImage(ctx context.Context, in *PullEVEImageRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[PullImageChunk], error)
 	// PushSDNContainerImage streams a locally available SDN container image to the
 	// broker, for when the broker can neither find nor pull it (e.g. an SDN image
@@ -460,10 +462,12 @@ type BrokerServer interface {
 	// over without waiting for the lease to lapse. It does not need a client
 	// session and succeeds for an already released or superseded claim.
 	ReleaseEVEImageUploadClaim(context.Context, *ReleaseEVEImageUploadClaimRequest) (*ReleaseEVEImageUploadClaimResponse, error)
-	// PullEVEContainerImage streams an EVE container image that the broker has to
-	// the client, for tests that need the image on the client's side (e.g. as an
-	// upgrade target) when it is not published anywhere the client could pull it
-	// from. Fails with NotFound if the broker does not have the image.
+	// PullEVEContainerImage streams an EVE container image to the client, for
+	// tests that need the image on the client's side (e.g. as an upgrade target)
+	// when the client cannot pull it from its registry. A broker that does not
+	// have the image pulls it first, with the broker's registry credentials.
+	// Fails with NotFound, giving the reason, if the broker neither has the
+	// image nor can pull it.
 	PullEVEContainerImage(*PullEVEImageRequest, grpc.ServerStreamingServer[PullImageChunk]) error
 	// PushSDNContainerImage streams a locally available SDN container image to the
 	// broker, for when the broker can neither find nor pull it (e.g. an SDN image
