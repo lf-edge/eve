@@ -2,6 +2,85 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-07 -- 0.0.0-master-6ca408bb (run #112)](https://github.com/lf-edge/eve/actions/runs/47707304398)
+
+[Full report](https://lf-edge.github.io/eve/test/master/runs/112/)
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestDNIDandBackupDNID
+
+##### Failure
+
+```
+timed out after 6m0.001031719s (excluding download) waiting for app "45572d3b-0f1f-46c3-becc-6aade8856412" () on device "edge-dev1" to reach RUNNING state (last state: INVALID)
+```
+
+##### Claude's conclusion
+
+**Root cause:** `vm2` (app `45572d3b-...`) was deactivated on edge-dev3 before edge-dev3 was hard-powered-off (checkpoint `edge-dev3-powered-off` at 23:23:57), so reactivating it on a backup node requires zedmanager's `isCurrentlyBackupDNIDForApp` gate, which depends on `ctx.isAppOpLeader`. Live evidence on edge-dev1 confirms that flag never came true: `kubectl get lease -n eve-kube-app eve-app-op` shows `holderIdentity: edge-dev1`, continuously renewed since `acquireTime: 23:06:02`, but `/run/zedkube/KubeLeaderElectInfo/global.json` on edge-dev1 shows `"IsAppOpLeader":false,"AppOpLeaderIdentity":"edge-dev1"` with `LatestChange` frozen at `23:06:02.740998429Z` — 16ms after the lease's own `acquireTime` and never republished since. Both `edge-dev1` and `edge-dev2`'s `ENClusterAppStatus` for this app show `IsDNidNode:false`, so no node is ever recognized as backup DNID and the app stays stuck at `HALTED`/`Activated:false`, exactly matching the 6-minute timeout.
+
+This is the exact `OnStartedLeading`/`OnNewLeader` callback race in zedkube's leader-election code (the published `IsAppOpLeader` flag flips true→false immediately on self-acquiring the lease and is never republished) already documented in `live-ledger.md`: first seen 2026-11-05 (run #8), confirmed recurring 2026-11-13/14 (run #16) for this same test, and not seen again in the ledger since — so it's a known, long-standing but infrequent recurring bug, now reproducing again tonight after roughly a 3-week gap. No PR diff was supplied for this investigation, so no relatedness verdict is given.
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.000s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+Broker host is healthy (9% CPU, no swap used), ruling out infra contention as the cause.
+
+**Root cause:** `edge-dev1` (the app's designated node) is in `EVE_DEVICE_STATE_SUSPECT` after being powered off for the failover test, and `kubectl get vmirs,vmi,vm,pod -A` on surviving node `edge-dev2` shows zero workload objects (only infra pods in `cdi`/`kube-system`/`kubevirt`/`longhorn-system`). The surviving node's `/run/zedkube/ENClusterAppStatus/7f37d911-2297-4069-9a34-ebafe5ee081d.json` shows `IsDNidNode:false, ScheduledOnThisNode:false, AppKubeStatus:2 (NotInCluster)` — no surviving node ever reclaims designated-node status, so no VMIRS is ever (re)created and the test's `Eventually` finds `[]` forever, exactly matching "expected exactly one VMIRS for the app, found []". The broker is healthy, ruling out environmental causes.
+
+This is the same long-standing `zedkube` designated-node deadlock recorded in the ledger for this exact test (first seen 2026-10-29, introduced by commit `98acf1411`, recurring 2026-11-29/30 and 2026-12-04/05) — tonight's failure is simply the next recurrence of that known, unresolved bug, not a new issue. It does not appear related to today's investigated `TestDNIDandBackupDNID` failure earlier in this run, which stemmed from a different leader-election flag-publishing bug in zedkube rather than this designated-node reclamation failure, though both live in the same zedkube cluster-membership subsystem.
+#### TestClusterPVCRedownload
+
+##### Failure
+
+```
+
+vm1's content tree is in state LOADED, not REMOTELOADED -- it was re-downloaded despite the PVC already being complete
+Expected
+    <types.SwState>: 108
+to equal
+    <types.SwState>: 125
+```
+
+##### Claude's conclusion
+
+Broker host is healthy (21% CPU, no swap, plenty of free RAM/storage), ruling out infra contention.
+
+**Root cause:** This is the identical, well-known `contentTreeSatisfiedByPVCs`/`doUpdateContentTree` PVC-adoption-timing race in `pkg/pillar/cmd/volumemgr`. Live logs on `edge-dev1` confirm it precisely: at 01:21:38.918 and again at 01:21:47.863, `contentTreeSatisfiedByPVCs(7a90d9db-...)` logs "no local volumes reference this content tree" for `vm1-image` (the matching VolumeConfig/PVC hadn't been republished to volumemgr yet), so `doUpdateContentTree` falls through the ordinary non-PVC path — finding all three blobs already present/verified in local CAS — and self-completes `INITIAL → VERIFIED → LOADING → LOADED` by 01:21:49.160, logging "image ... exists in CAS, Content Tree load is completely LOADED." This lands the content tree on `LOADED` (108) rather than `REMOTELOADED` (125), exactly matching the live `/run/volumemgr/ContentTreeStatus/7a90d9db-....json` (`"State":108`, still present on disk) and the failing assertion.
+
+This does not share a root cause with this run's earlier `TestVMAppPurgeDuringFailover` investigation (an unrelated zedkube/VMIRS designated-node deadlock). Per `live-ledger.md`, this is an extremely well-known, long-recurring issue specific to `TestClusterPVCRedownload`, first seen 2026-10-30 (run #2) and reproducing in the large majority of nightly runs since (dozens of logged occurrences through 12-04/12-05) — tonight's failure is simply the next instance of that unbroken, still-unfixed streak, not a new bug. No PR diff was supplied for this investigation, so no relatedness verdict is given.
+
+### TestNodeClusterSuite: failure analysis
+
+#### TestTwoNodeHACluster
+
+##### Failure
+
+```
+Timed out waiting for app "60a528ff-7451-4ea5-a611-b681504be4ae" to be scheduled in cluster "test-two-node-ha-cluster"
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The app `60a528ff-7451-4ea5-a611-b681504be4ae` is stuck in `CREATING_VOLUME` on `edge-dev2`: `evetest eve app-info` shows it progressed normally through `INITIAL`→`RESOLVING_TAG`→`DOWNLOAD_STARTED`→`LOADING`→`CREATING_VOLUME` but never reached `RUNNING`, and live SSH confirms `copy-image-to-qcow.sh`'s `rsync` subprocess (PID 31384, in `D`/uninterruptible-I/O state since 00:52) is still making real forward progress — the output `.img` grew from 61.4MB to 64.0MB over ~20s — just too slowly to finish within the test's fixed 10-minute scheduling timeout. `vmstat` on the device shows 15-24% iowait with a load average of 7.03 on an 8-vCPU VM, and `evetest broker status` shows the shared Proxmox host at 85% of its memory committed to 18/23 running VMs across 6 concurrent client sessions — consistent with, though not definitive proof of, I/O contention from a busy shared host.
+
+This is the exact same mechanism documented repeatedly in `live-ledger.md` for `TestTwoNodeHACluster` specifically (at least 5-6 prior instances across different nights), part of a broader "host storage/iowait contention stalling cluster/volume work past fixed test timeouts" pattern known and recurring since at least 2026-10-29 across many other tests (`TestEVEUpgradeKubevirtToKubevirt`, `TestApplicationGateway`, `TestSwitchNIPortConfigRace`, `TestAppInstancePurge`, etc.). This is a well-established, known, recurring infrastructure-capacity issue rather than a new pillar/EVE regression. No other failures have been investigated in this run yet, so there's nothing to compare a shared root cause against.
+
 ## [2026-12-06 -- 0.0.0-master-7766cc7c (run #107)](https://github.com/lf-edge/eve/actions/runs/47574318754)
 
 [Full report](https://lf-edge.github.io/eve/test/master/runs/107/)
