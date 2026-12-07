@@ -24,8 +24,10 @@ RUN if [ "${TARGETARCH}" = "riscv64" ]; then \
     fi
 
 # Register util-linux in the APK DB, mandatory for it to be included in the SBOM.
+# The DB is a new one in /sbom-out: the one in /out lists the Alpine base
+# packages, which this image does not ship.
 RUN if [ "${TARGETARCH}" = "riscv64" ]; then \
-      register-sbom-pkg.sh -n util-linux -v 2.41 -l GPL-2.0-only -u https://github.com/util-linux/util-linux; \
+      register-sbom-pkg.sh -o /sbom-out -n util-linux -v 2.41 -l GPL-2.0-only -u https://github.com/util-linux/util-linux; \
     fi
 
 #
@@ -61,7 +63,7 @@ RUN strip sgdisk
 RUN cp sgdisk /out/sgdisk
 
 # Register gptfdisk in the APK DB, mandatory for it to be included in the SBOM.
-RUN register-sbom-pkg.sh -n gptfdisk -v "${GPTFDISK_VERSION}" -l GPL-2.0-only -u https://sourceforge.net/projects/gptfdisk
+RUN register-sbom-pkg.sh -o /sbom-out -n gptfdisk -v "${GPTFDISK_VERSION}" -l GPL-2.0-only -u https://sourceforge.net/projects/gptfdisk
 
 
 #
@@ -77,10 +79,10 @@ RUN make cgpt -j "$(getconf _NPROCESSORS_ONLN)" USE_FLASHROM=0 LDFLAGS=-static
 RUN cp build/cgpt/cgpt /out/cgpt
 
 # Register vboot in the APK DB, mandatory for it to be included in the SBOM.
-RUN register-sbom-pkg.sh -n vboot -v "${VBOOT_COMMIT:0:8}" -l GPL-3.0-only -u https://github.com/coreboot/vboot
+RUN register-sbom-pkg.sh -o /sbom-out -n vboot -v "${VBOOT_COMMIT:0:8}" -l GPL-3.0-only -u https://github.com/coreboot/vboot
 
 FROM scratch
 COPY --from=build /out/sgdisk /usr/bin/sgdisk
 COPY --from=build /out/cgpt /usr/bin/cgpt
-COPY --from=build /out/lib/apk/db/installed /lib/apk/db/installed
+COPY --from=build /sbom-out/lib/apk/db/installed /lib/apk/db/installed
 COPY files/zboot /usr/bin/zboot
