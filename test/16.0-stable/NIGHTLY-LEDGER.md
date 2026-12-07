@@ -2,6 +2,34 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-07 -- 0.0.0-16.0-stable-e2e8fca2 (run #114)](https://github.com/lf-edge/eve/actions/runs/47739309006)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/114/)
+
+### TestAppsSuite: failure analysis
+
+#### TestVMAppPurgeAfterPowerCycle
+
+##### Failure
+
+```
+
+Timed out after 960.951s.
+The function passed to Eventually failed at /evetest/tests/apps/purge_helpers_test.go:136 with:
+expected a published AppInstanceStatus for the app
+Expected
+    <bool>: false
+to be true
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The app itself recovered fine from the second reboot — `gotest.json` shows `purge-app` already back in `RUNNING` by 03:53:57, and Adam's access log confirms `edge-dev` kept exchanging `/config`, `/metrics`, `/info`, and `/newlogs` with the controller every few seconds continuously from 03:54:00 through 04:09:58, the exact second the test finally gave up — so the device, pillar and its network stack were alive and healthy the whole time. The failure is isolated to the harness's own SSH path: two SSH connects to `172.20.20.123:22` succeeded right after the reboot at 03:53:58, and then the harness's attempt to read `/run/zedmanager/AppInstanceStatus/<uuid>.json` over that session simply never returned any further "Connected to endpoint" log line until the whole 960.951s `Eventually` budget expired and the stuck ssh/cat process was killed (`ReadFile: ... signal: killed: ... Operation timed out`) — i.e. a single SSH data connection silently black-holed while everything else (HTTPS traffic to the controller) kept flowing normally. Device logs show nothing abnormal in that window besides the routine, quickly-resolved post-reboot "Device integrity token mismatch" retries (resolved by 03:54:12) — no panic, watchdog reset, OOM, or further reboot. SSH works fine right now live on the device, and the broker host is not overcommitted (19% CPU, 77% memory assigned, no swap), ruling out host contention.
+
+This looks like the same class of issue the ledger has repeatedly documented — a specific TCP connection getting silently black-holed (likely an SDN connection-tracking/NAT issue) while new/other connections on the same device keep working — previously seen against the test registry (`192.168.170.2:5000`) across many nights (2026-11-23 through 2026-12-05). However, `TestVMAppPurgeAfterPowerCycle` and this SSH/port-22 manifestation of the black-hole have no prior entries in `live-ledger.md`, so this specific test/connection is a new occurrence of a recurring infrastructure pattern, not a previously confirmed instance of this exact failure.
+
 ## [2026-12-06 -- 0.0.0-16.0-stable-e2e8fca2 (run #109)](https://github.com/lf-edge/eve/actions/runs/47600989359)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/109/)
