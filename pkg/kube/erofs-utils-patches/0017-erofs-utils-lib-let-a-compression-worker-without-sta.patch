@@ -1,0 +1,56 @@
+From 8e6f4c0553ca3a2f0c7c4e95b101b4cfda62c6a4 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 22:38:17 +0000
+Subject: [PATCH 17/41] erofs-utils: lib: let a compression worker without
+ state fail its work
+
+A worker of the compression workqueue gets the state that
+z_erofs_mt_wq_tls_alloc() returns, NULL when one of its allocations
+failed, and runs with it: __z_erofs_mt_workfn() dereferences that NULL
+state on the first segment the worker is given, and so does
+z_erofs_mt_wq_tls_free() when the worker exits, even if it never got
+any work.  Either way mkfs dies with SIGSEGV instead of failing when
+memory runs out as the workers start.
+
+Fail the works of such a worker with -ENOMEM, which the reaper of the
+file reports as its error, and return early from
+z_erofs_mt_wq_tls_free(): there is nothing to free.
+
+Fixes: 830b27bc2334 ("erofs-utils: mkfs: introduce inner-file multi-threaded compression")
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/compress.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/lib/compress.c b/lib/compress.c
+index 67fb4dc..76375cb 100644
+--- a/lib/compress.c
++++ b/lib/compress.c
+@@ -1645,6 +1645,9 @@ void *z_erofs_mt_wq_tls_free(struct erofs_workqueue *wq, void *priv)
+ 	struct erofs_compress_wq_tls *tls = priv;
+ 	int i;
+ 
++	/* the worker's z_erofs_mt_wq_tls_alloc() failed */
++	if (!tls)
++		return NULL;
+ 	for (i = 0; i < EROFS_MAX_COMPR_CFGS; i++) {
+ 		if (!tls->ccfg[i].enable)
+ 			continue;
+@@ -1666,9 +1669,13 @@ static int __z_erofs_mt_workfn(struct erofs_compress_work *cwork, void *tlsp)
+ 	struct erofs_sb_info *sbi = inode->sbi;
+ 	int zsetno = container_of(cwork->zset, struct erofs_compress_cfg, zset)
+ 			- sbi->zmgr->ccfg;
+-	struct erofs_compress_cfg *lc = &tls->ccfg[zsetno];
++	struct erofs_compress_cfg *lc;
+ 	int ret;
+ 
++	/* the worker's z_erofs_mt_wq_tls_alloc() failed: fail its works */
++	if (!tls)
++		return -ENOMEM;
++	lc = &tls->ccfg[zsetno];
+ 	if (__erofs_unlikely(!lc->enable)) {
+ 		unsigned int pclustersize_max =
+ 			ictx->im->params->pclusterblks_max << sbi->blkszbits;
+-- 
+2.43.0
+

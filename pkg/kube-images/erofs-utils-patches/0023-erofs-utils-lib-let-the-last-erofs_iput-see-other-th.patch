@@ -1,0 +1,68 @@
+From 1da09596de44f4cec193254462da8b93635b2681 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 22:45:39 +0000
+Subject: [PATCH 23/41] erofs-utils: lib: let the last erofs_iput() see other
+ threads' changes
+
+erofs_iput() drops a reference with a relaxed atomic decrement, which
+orders nothing else.  When the last reference is dropped on another
+thread than the one that last changed the inode, the freeing thread may
+not see those changes: erofs_iput() reads datasource and datalayout,
+and z_erofs_free_metadata() frees compressmeta.
+
+No caller drops the last reference on another thread yet: the buffer
+heads of an inode hold references that go in the main thread's final
+flush.  The --mem-stream import added later in this series does: an
+inode that its writer thread laid out can lose its last reference on
+the reader's thread, when a later entry of the tar replaces it.
+
+Make every drop acquire and release, with a new helper,
+erofs_atomic_dec_return_acq_rel(), as the erofs_atomic_* decrement
+helpers are relaxed: each drop then publishes what its thread wrote to
+the inode, and the drop that reaches zero sees what every earlier drop
+published.  That costs the same as the relaxed decrement on x86, and a
+barrier per drop on weakly ordered machines.  The usual alternative, a
+release decrement and an acquire fence on the last drop only, is
+cheaper there, but ThreadSanitizer does not model fences and would
+still report the free.
+
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ include/erofs/atomic.h | 8 ++++++++
+ lib/inode.c            | 3 ++-
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/include/erofs/atomic.h b/include/erofs/atomic.h
+index 3aa19f6..0b455b5 100644
+--- a/include/erofs/atomic.h
++++ b/include/erofs/atomic.h
+@@ -40,4 +40,12 @@ __n;})
+ 
+ #define erofs_atomic_dec_return(ptr) erofs_atomic_sub_return(ptr, 1)
+ 
++/*
++ * As erofs_atomic_dec_return(), but acquire and release: for a reference
++ * count, so that the thread that drops the last reference sees everything
++ * the other threads did before they dropped theirs.
++ */
++#define erofs_atomic_dec_return_acq_rel(ptr) \
++	__atomic_sub_fetch(ptr, 1, __ATOMIC_ACQ_REL)
++
+ #endif
+diff --git a/lib/inode.c b/lib/inode.c
+index acc6475..652257c 100644
+--- a/lib/inode.c
++++ b/lib/inode.c
+@@ -123,7 +123,8 @@ struct erofs_inode *erofs_iget(dev_t dev, ino_t ino)
+ unsigned int erofs_iput(struct erofs_inode *inode)
+ {
+ 	struct erofs_dentry *d, *t;
+-	unsigned long got = erofs_atomic_dec_return(&inode->i_count);
++	/* the last drop sees what other threads wrote to the inode */
++	unsigned long got = erofs_atomic_dec_return_acq_rel(&inode->i_count);
+ 
+ 	if (got >= 1)
+ 		return got;
+-- 
+2.43.0
+

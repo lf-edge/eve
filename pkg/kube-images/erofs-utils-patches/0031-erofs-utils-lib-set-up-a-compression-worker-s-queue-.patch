@@ -1,0 +1,144 @@
+From d51a3873dccf87c77afe962a81e74d649f5c492f Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 16:37:00 +0000
+Subject: [PATCH 31/41] erofs-utils: lib: set up a compression worker's queue
+ on first use
+
+Each worker of the compression workqueue allocates the queue that
+compressing from a file needs (Z_EROFS_COMPR_QUEUE_SZ, 7.8 MiB) when it
+starts.  A worker that is given only memory to compress in place, which
+--mem-stream is about to do, never uses it.
+
+Allocate the queue when the first work that needs it runs instead, and
+split the set-up of the worker's own compressor out of the work function
+as z_erofs_mt_tls_compressor(), so that other work can use it.  As
+before, a worker whose state could not be allocated fails such work
+with -ENOMEM.
+
+The default path writes the same image: only when the memory is taken
+changes.
+
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/compress.c | 61 +++++++++++++++++++++++++++++++++-----------------
+ 1 file changed, 41 insertions(+), 20 deletions(-)
+
+diff --git a/lib/compress.c b/lib/compress.c
+index 77cb7a6..88829fc 100644
+--- a/lib/compress.c
++++ b/lib/compress.c
+@@ -1656,6 +1656,10 @@ out:
+ }
+ 
+ #ifdef EROFS_MT_ENABLED
++/*
++ * The queue is allocated by the first segment that needs it: a worker that
++ * compresses only memory a source lends (--mem-stream) never does.
++ */
+ void *z_erofs_mt_wq_tls_alloc(struct erofs_workqueue *wq, void *ptr)
+ {
+ 	struct erofs_compress_wq_tls *tls;
+@@ -1664,13 +1668,9 @@ void *z_erofs_mt_wq_tls_alloc(struct erofs_workqueue *wq, void *ptr)
+ 	if (!tls)
+ 		return NULL;
+ 
+-	tls->queue = malloc(Z_EROFS_COMPR_QUEUE_SZ);
+-	if (!tls->queue)
+-		goto err_free_priv;
+-
+ 	tls->destbuf = calloc(1, Z_EROFS_DESTBUF_SZ);
+ 	if (!tls->destbuf)
+-		goto err_free_queue;
++		goto err_free_priv;
+ 
+ 	tls->ccfg = calloc(EROFS_MAX_COMPR_CFGS, sizeof(*tls->ccfg));
+ 	if (!tls->ccfg)
+@@ -1679,8 +1679,6 @@ void *z_erofs_mt_wq_tls_alloc(struct erofs_workqueue *wq, void *ptr)
+ 
+ err_free_destbuf:
+ 	free(tls->destbuf);
+-err_free_queue:
+-	free(tls->queue);
+ err_free_priv:
+ 	free(tls);
+ 	return NULL;
+@@ -1706,27 +1704,28 @@ void *z_erofs_mt_wq_tls_free(struct erofs_workqueue *wq, void *priv)
+ 	return NULL;
+ }
+ 
+-static int __z_erofs_mt_workfn(struct erofs_compress_work *cwork, void *tlsp)
++/*
++ * The worker's own compressor for the configuration @ccfg (one of the
++ * superblock's), set up on first use; -ENOMEM if the worker has no state
++ * (its z_erofs_mt_wq_tls_alloc() failed).
++ */
++static int z_erofs_mt_tls_compressor(struct erofs_compress_wq_tls *tls,
++				     struct z_erofs_compress_ictx *ictx,
++				     const struct erofs_compress_cfg *ccfg,
++				     struct erofs_compress **chandle)
+ {
+-	struct erofs_compress_wq_tls *tls = tlsp;
+-	struct z_erofs_compress_sctx *sctx = &cwork->ctx;
+-	struct z_erofs_compress_ictx *ictx = sctx->ictx;
+-	struct erofs_inode *inode = ictx->inode;
+-	struct erofs_sb_info *sbi = inode->sbi;
+-	int zsetno = container_of(cwork->zset, struct erofs_compress_cfg, zset)
+-			- sbi->zmgr->ccfg;
++	struct erofs_sb_info *sbi = ictx->inode->sbi;
+ 	struct erofs_compress_cfg *lc;
+ 	int ret;
+ 
+-	/* the worker's z_erofs_mt_wq_tls_alloc() failed: fail its works */
+-	if (!tls)
++	if (__erofs_unlikely(!tls))
+ 		return -ENOMEM;
+-	lc = &tls->ccfg[zsetno];
++	lc = &tls->ccfg[ccfg - sbi->zmgr->ccfg];
+ 	if (__erofs_unlikely(!lc->enable)) {
+ 		unsigned int pclustersize_max =
+ 			ictx->im->params->pclusterblks_max << sbi->blkszbits;
+ 
+-		lc->zset = *cwork->zset;
++		lc->zset = ccfg->zset;
+ 		ret = erofs_compressor_init(sbi, &lc->handle, &lc->zset,
+ 					    pclustersize_max);
+ 		if (ret)
+@@ -1735,12 +1734,34 @@ static int __z_erofs_mt_workfn(struct erofs_compress_work *cwork, void *tlsp)
+ 			z_erofs_get_compress_algorithm_id(&lc->handle);
+ 		lc->enable = true;
+ 	}
++	*chandle = &lc->handle;
++	return 0;
++}
++
++static int __z_erofs_mt_workfn(struct erofs_compress_work *cwork, void *tlsp)
++{
++	struct erofs_compress_wq_tls *tls = tlsp;
++	struct z_erofs_compress_sctx *sctx = &cwork->ctx;
++	struct z_erofs_compress_ictx *ictx = sctx->ictx;
++	struct erofs_inode *inode = ictx->inode;
++	struct erofs_sb_info *sbi = inode->sbi;
++	int ret;
++
++	ret = z_erofs_mt_tls_compressor(tls, ictx,
++			container_of(cwork->zset, struct erofs_compress_cfg,
++				     zset), &sctx->chandle);
++	if (ret)
++		return ret;
++	if (!tls->queue) {
++		tls->queue = malloc(Z_EROFS_COMPR_QUEUE_SZ);
++		if (!tls->queue)
++			return -ENOMEM;
++	}
+ 
+ 	sctx->pclustersize = z_erofs_get_pclustersize(ictx);
+ 	DBG_BUGON(sctx->pclustersize > Z_EROFS_PCLUSTER_MAX_SIZE);
+ 	sctx->queue = tls->queue;
+ 	sctx->destbuf = tls->destbuf;
+-	sctx->chandle = &lc->handle;
+ 	erofs_compressor_reset(sctx->chandle);
+ 	sctx->membuf_size = round_up(sctx->remaining, erofs_blksiz(sbi));
+ 	sctx->membuf = malloc(sctx->membuf_size);
+-- 
+2.43.0
+

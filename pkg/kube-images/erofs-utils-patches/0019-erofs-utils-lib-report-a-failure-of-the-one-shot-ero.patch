@@ -1,0 +1,138 @@
+From 91f097d02919f936990c5a5fbe74f5586ce5b9ed Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 22:39:28 +0000
+Subject: [PATCH 19/41] erofs-utils: lib: report a failure of the one-shot
+ erofs_sha256()
+
+With OpenSSL, the one-shot erofs_sha256() can fail (EVP_Digest() does
+when it cannot allocate its context, for one), which it only checks
+with DBG_BUGON(): the digest is then whatever the caller's buffer
+held.  Its callers key deduplication on that digest: chunk
+deduplication (erofs_get_chunk(), and the zero chunk of
+erofs_insert_zerochunk()) and the deduplication of compressed data
+(z_erofs_dedupe_match() and z_erofs_dedupe_insert()).  A garbage
+digest can match another chunk or extent, and mkfs then points a file
+at unrelated data: with every EVP_Digest() failing, --chunksize=4096
+stores two files of 64 KiB of random data as one 4 KiB chunk repeated,
+in an image that fsck.erofs accepts.
+
+Return -1 from erofs_sha256() when it fails, as erofs_sha256_done()
+does.  A chunk whose digest cannot be computed fails the file with
+-EIO, and the zero chunk the set-up; a compressed extent without a
+digest is neither matched nor recorded for deduplication.
+
+Fixes: 26ea086bf721 ("erofs-utils: prefer using OpenSSL for SHA256")
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/blobchunk.c       |  7 +++++--
+ lib/dedupe.c          | 11 ++++++++---
+ lib/liberofs_sha256.h |  4 ++--
+ lib/sha256.c          | 14 ++++++++------
+ 4 files changed, 23 insertions(+), 13 deletions(-)
+
+diff --git a/lib/blobchunk.c b/lib/blobchunk.c
+index 5b51d93..b178ae6 100644
+--- a/lib/blobchunk.c
++++ b/lib/blobchunk.c
+@@ -95,7 +95,8 @@ static struct erofs_chunkitem *erofs_get_chunk(struct erofs_sb_info *sbi,
+ 	u8 sha256[32];
+ 	int ret;
+ 
+-	erofs_sha256(buf, size, sha256);
++	if (erofs_sha256(buf, size, sha256))
++		return ERR_PTR(-EIO);
+ 	hash = memhash(sha256, sizeof(sha256));
+ 	head = &chunkmgr->chunks[hash & (EROFS_CHUNK_NR_BUCKETS - 1)];
+ 	if (cfg.c_dedupe != EROFS_DEDUPE_FORCE_OFF) {
+@@ -698,8 +699,10 @@ static int erofs_insert_zerochunk(struct erofs_chunkmgr *cmgr,
+ 	if (!zeros)
+ 		return -ENOMEM;
+ 
+-	erofs_sha256(zeros, chunksize, sha256);
++	ret = erofs_sha256(zeros, chunksize, sha256);
+ 	free(zeros);
++	if (ret)
++		return -EIO;
+ 	hash = memhash(sha256, sizeof(sha256));
+ 	chunk = malloc(sizeof(*chunk));
+ 	if (!chunk)
+diff --git a/lib/dedupe.c b/lib/dedupe.c
+index b242f7d..2d7b953 100644
+--- a/lib/dedupe.c
++++ b/lib/dedupe.c
+@@ -127,8 +127,9 @@ int z_erofs_dedupe_match(struct z_erofs_dedupe_ctx *ctx)
+ 		if (&e->list == p)
+ 			continue;
+ 
+-		erofs_sha256(cur, window_size, sha256);
+-		if (memcmp(sha256, e->prefix_sha256, sizeof(sha256)))
++		/* a digest that cannot be computed matches nothing */
++		if (erofs_sha256(cur, window_size, sha256) ||
++		    memcmp(sha256, e->prefix_sha256, sizeof(sha256)))
+ 			continue;
+ 
+ 		extra = min_t(unsigned int, ctx->end - cur - window_size,
+@@ -177,7 +178,11 @@ int z_erofs_dedupe_insert(struct z_erofs_inmem_extent *e,
+ 	}
+ 
+ 	di->original_length = e->length;
+-	erofs_sha256(original_data, window_size, di->prefix_sha256);
++	/* without its digest, the extent is not recorded for dedupe */
++	if (erofs_sha256(original_data, window_size, di->prefix_sha256)) {
++		free(di);
++		return 0;
++	}
+ 	memcpy(di->extra_data, original_data + window_size,
+ 	       e->length - window_size);
+ 	di->pstart = e->pstart;
+diff --git a/lib/liberofs_sha256.h b/lib/liberofs_sha256.h
+index 6bcf03c..484ae42 100644
+--- a/lib/liberofs_sha256.h
++++ b/lib/liberofs_sha256.h
+@@ -23,7 +23,7 @@ int erofs_sha256_process(struct sha256_state *md,
+ 		const unsigned char *in, unsigned long inlen);
+ int erofs_sha256_done(struct sha256_state *md, unsigned char *out);
+ 
+-void erofs_sha256(const unsigned char *in, unsigned long in_size,
+-		  unsigned char out[32]);
++int erofs_sha256(const unsigned char *in, unsigned long in_size,
++		 unsigned char out[32]);
+ 
+ #endif
+diff --git a/lib/sha256.c b/lib/sha256.c
+index cf14c3c..af46536 100644
+--- a/lib/sha256.c
++++ b/lib/sha256.c
+@@ -225,21 +225,23 @@ int erofs_sha256_done(struct sha256_state *md, unsigned char *out)
+ }
+ #endif
+ 
+-void erofs_sha256(const unsigned char *in, unsigned long in_size,
+-		  unsigned char out[32])
++int erofs_sha256(const unsigned char *in, unsigned long in_size,
++		 unsigned char out[32])
+ {
+ #ifdef __USE_OPENSSL_SHA256
+ 	unsigned int mdsize;
+-	int ret = EVP_Digest(in, in_size, out, &mdsize, EVP_sha256(), NULL);
+ 
+-	DBG_BUGON(ret != 1);
++	if (EVP_Digest(in, in_size, out, &mdsize, EVP_sha256(), NULL) != 1)
++		return -1;
+ #else
+ 	struct sha256_state md;
+ 
+ 	erofs_sha256_init(&md);
+-	erofs_sha256_process(&md, in, in_size);
+-	erofs_sha256_done(&md, out);
++	if (erofs_sha256_process(&md, in, in_size) ||
++	    erofs_sha256_done(&md, out))
++		return -1;
+ #endif
++	return 0;
+ }
+ 
+ #ifdef UNITTEST
+-- 
+2.43.0
+

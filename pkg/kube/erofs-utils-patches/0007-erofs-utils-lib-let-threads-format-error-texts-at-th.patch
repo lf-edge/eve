@@ -1,0 +1,62 @@
+From 7f74fe27e06255b7d60a634b51d9671c055178d3 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 22:21:20 +0000
+Subject: [PATCH 07/41] erofs-utils: lib: let threads format error texts at the
+ same time
+
+erofs_strerror() formats into one static buffer, of which every
+translation unit that includes erofs/err.h has its own copy, and
+returns it.  The compression workers report their errors with it
+(__z_erofs_compress_one(), for one), so two workers failing at once,
+or a worker and the main thread, write the same buffer, and a message
+may come out with another thread's error text, or garbled.
+ThreadSanitizer reports the race when the compressions of a
+multi-threaded run fail at the same time.
+
+Format into a buffer of the caller's instead: erofs_strerror() becomes
+a macro that passes a C99 compound literal, which lasts until the end
+of the caller's block, so every call has its own.  The text no longer
+lasts for the rest of the run, which no caller needs: every one uses
+it within the statement that prints it.
+
+Fixes: 830b27bc2334 ("erofs-utils: mkfs: introduce inner-file multi-threaded compression")
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ include/erofs/err.h | 17 +++++++++++++----
+ 1 file changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/include/erofs/err.h b/include/erofs/err.h
+index 708a7b9..dfa23a8 100644
+--- a/include/erofs/err.h
++++ b/include/erofs/err.h
+@@ -21,14 +21,23 @@ extern "C"
+ #define ENODATA ENOATTR
+ #endif
+ 
+-static inline const char *erofs_strerror(int err)
+-{
+-	static char msg[256];
++#define EROFS_STRERROR_BUFSZ	256
+ 
+-	sprintf(msg, "[Error %d] %s", -err, strerror(-err));
++static inline const char *__erofs_strerror(int err, char *msg, size_t size)
++{
++	snprintf(msg, size, "[Error %d] %s", -err, strerror(-err));
+ 	return msg;
+ }
+ 
++/*
++ * The text of the error @err (a negative errno), formatted into a buffer of
++ * the caller's, a C99 compound literal that lasts until the end of the
++ * enclosing block, so that threads may call it at the same time.  Use it
++ * only as an argument of the call that prints it: never keep the result.
++ */
++#define erofs_strerror(err)	__erofs_strerror(err,			\
++		(char [EROFS_STRERROR_BUFSZ]){ 0 }, EROFS_STRERROR_BUFSZ)
++
+ #define MAX_ERRNO (4095)
+ #define IS_ERR_VALUE(x)                                                        \
+ 	((uintptr_t)(void *)(x) >= (uintptr_t)-MAX_ERRNO)
+-- 
+2.43.0
+

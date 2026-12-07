@@ -1,0 +1,334 @@
+From 1c1b5cdee8369a0a2b06e15a74a9040e6626ee4a Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 16:37:00 +0000
+Subject: [PATCH 35/41] erofs-utils: lib: bound how many files --mem-stream
+ holds at once
+
+The cap bounds the file data in flight, but each file in flight also
+holds up to about 0.6 KiB outside the arena: its job, its compression
+context and its segment state.  With a writer thread the reader runs
+ahead as long as the arena has room, and with small files that is as
+many files as the arena has blocks: 64K files at a 256 MiB cap with
+4 KiB blocks, eight times more with 512-byte blocks.
+
+Hold at most one file per 32 KiB of the cap, and at least 64: the files
+in flight then cost about 2 % of the cap on top of it.  At the limit the
+reader waits until the writer has laid out half of them.  The run-ahead
+is not cut further, because it pays: while the writer waits for a large
+file to be compressed, the workers compress the files after it.  Without
+a writer thread there is at most one file in flight anyway.
+
+At -d3 the stream also reports the limit and how often the reader
+waited for it.
+
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/liberofs_memstream.h |   4 +-
+ lib/memstream.c          | 139 ++++++++++++++++++++++++++++++---------
+ 2 files changed, 112 insertions(+), 31 deletions(-)
+
+diff --git a/lib/liberofs_memstream.h b/lib/liberofs_memstream.h
+index 4a54b1d..d13cbc5 100644
+--- a/lib/liberofs_memstream.h
++++ b/lib/liberofs_memstream.h
+@@ -58,7 +58,9 @@ u64 erofs_memstream_min_cap(const struct erofs_memstream_cfg *mscfg,
+  * be final (inode->xattr_isize, see erofs_prepare_xattr_ibody()): the
+  * compressed indexes go after them at an 8-byte boundary, and their layout
+  * depends on that position modulo 32.  The inode size is settled later, in
+- * the dump phase, but 32 and 64 bytes are both multiples of 32.  The first
++ * the dump phase, but 32 and 64 bytes are both multiples of 32.  It waits
++ * while the arena has no room, and while the pipeline holds as many files
++ * as it takes at once (one per 32 KiB of the cap, at least 64).  The first
+  * error stops the stream: this and later calls return it.
+  */
+ int erofs_memstream_add_file(struct erofs_memstream *ms,
+diff --git a/lib/memstream.c b/lib/memstream.c
+index b621b08..8416564 100644
+--- a/lib/memstream.c
++++ b/lib/memstream.c
+@@ -14,10 +14,11 @@
+  * With compression workers (z_erofs_mem_workers()), segments are compressed
+  * on them and the writer is a thread of its own, so reading, compressing
+  * and writing overlap; only the reader allocates arena memory, so only it
+- * waits for room.  Otherwise everything runs on the reader's thread: a
+- * segment is compressed as it is queued, and the writer is a step the
+- * reader runs after queueing each segment and before it starts the next
+- * file, so a file's commit ends when the next file starts or in
++ * waits for room, and it stays at most max_jobs files ahead of the writer
++ * (erofs_memstream_admit()).  Otherwise everything runs on the reader's
++ * thread: a segment is compressed as it is queued, and the writer is a step
++ * the reader runs after queueing each segment and before it starts the
++ * next file, so a file's commit ends when the next file starts or in
+  * erofs_memstream_finish().  The image is the same either way: the writer
+  * does the same work in the same order.
+  */
+@@ -44,6 +45,19 @@
+  */
+ #define EROFS_MEMSTREAM_MIN_ALLOCS	9
+ 
++/*
++ * With a writer thread, the pipeline holds at most one file per this many
++ * bytes of the cap at once, and at least EROFS_MEMSTREAM_MIN_JOBS (see
++ * erofs_memstream_admit()).  Each file listed holds memory outside the
++ * arena (its job, its compression context and its segments' state), a
++ * small fraction of the cap at this ratio, where the arena alone would let
++ * the reader run ahead by as many files as it has blocks.  The run-ahead
++ * is worth keeping: while the writer waits for a large file to be
++ * compressed, the workers compress the files after it.
++ */
++#define EROFS_MEMSTREAM_CAP_PER_JOB	(32 * 1024)
++#define EROFS_MEMSTREAM_MIN_JOBS	64
++
+ /* how a file's data is laid out */
+ enum erofs_memstream_kind {
+ 	EROFS_MEMSTREAM_PLAIN,		/* not compressed: written as read */
+@@ -120,6 +134,8 @@ struct erofs_memstream {
+ 	erofs_mutex_t lock;
+ 	struct list_head jobs;		/* the writer's, in tar order */
+ 	unsigned int njobs, peak_jobs;	/* listed now, and at most so far */
++	unsigned int max_jobs;		/* see erofs_memstream_admit() */
++	u64 job_waits;			/* the reader's waits for max_jobs */
+ 	/*
+ 	 * The first error, the one stop signal of the pipeline (see
+ 	 * erofs_memstream_set_err_locked()); and whether the writer has
+@@ -133,7 +149,8 @@ struct erofs_memstream {
+ 	bool stop;			/* exit: the writer ends when idle */
+ 	pthread_t writer;
+ 	pthread_cond_t wake;		/* for the writer: something changed */
+-	pthread_cond_t idle;		/* for finish: the list is empty */
++	/* for the reader: the list is empty, or down to max_jobs / 2 */
++	pthread_cond_t left;
+ #endif
+ };
+ 
+@@ -167,6 +184,11 @@ static int erofs_memstream_set_err_locked(struct erofs_memstream *ms,
+ 		ms->err = err;
+ 		erofs_memalloc_abort(ms->ma);
+ 		erofs_memstream_wake(ms);
++#ifdef EROFS_MT_ENABLED
++		/* admit() and finish() wait on it: wake whoever waits */
++		if (ms->threaded)
++			pthread_cond_broadcast(&ms->left);
++#endif
+ 	}
+ 	return ms->err;
+ }
+@@ -292,17 +314,20 @@ struct erofs_memstream *erofs_memstream_init(struct erofs_importer *im,
+ 	err = z_erofs_mem_init(im->sbi);
+ 	if (err)
+ 		goto err_out;
++	ms->max_jobs = min_t(u64, UINT_MAX,
++			     max_t(u64, EROFS_MEMSTREAM_MIN_JOBS,
++				   mscfg->cap / EROFS_MEMSTREAM_CAP_PER_JOB));
+ #ifdef EROFS_MT_ENABLED
+ 	/* compression on workers: the writer is a thread of its own */
+ 	if (z_erofs_mem_workers()) {
+ 		pthread_cond_init(&ms->wake, NULL);
+-		pthread_cond_init(&ms->idle, NULL);
++		pthread_cond_init(&ms->left, NULL);
+ 		ms->threaded = true;
+ 		err = -pthread_create(&ms->writer, NULL, erofs_memstream_writer,
+ 				      ms);
+ 		if (err) {
+ 			pthread_cond_destroy(&ms->wake);
+-			pthread_cond_destroy(&ms->idle);
++			pthread_cond_destroy(&ms->left);
+ 			goto err_out;
+ 		}
+ 	}
+@@ -719,6 +744,33 @@ static void erofs_memstream_cancel(struct erofs_memstream *ms)
+ 	ms->cancelled = true;
+ }
+ 
++/* the only places the list changes, so that njobs counts it; locked */
++static void erofs_memstream_list(struct erofs_memstream *ms,
++				 struct erofs_memstream_job *job)
++{
++	list_add_tail(&job->list, &ms->jobs);
++	if (++ms->njobs > ms->peak_jobs)
++		ms->peak_jobs = ms->njobs;
++	erofs_memstream_wake(ms);
++}
++
++static void erofs_memstream_unlist(struct erofs_memstream *ms,
++				   struct erofs_memstream_job *job)
++{
++	DBG_BUGON(!ms->njobs);
++	list_del(&job->list);
++	--ms->njobs;
++	DBG_BUGON((ms->njobs == 0) != list_empty(&ms->jobs));
++#ifdef EROFS_MT_ENABLED
++	/*
++	 * The reader may wait for this (erofs_memstream_admit()); jobs leave
++	 * one at a time, but any count at or below the mark wakes it.
++	 */
++	if (ms->threaded && ms->njobs <= ms->max_jobs / 2)
++		pthread_cond_signal(&ms->left);
++#endif
++}
++
+ /*
+  * One step of the writer, on the first job in tar order: it begins the
+  * job's commit, commits its next segment once that is ready, or ends the
+@@ -737,7 +789,7 @@ static bool erofs_memstream_step(struct erofs_memstream *ms)
+ 	unsigned int k;
+ 	int ret = 0;
+ 
+-	if (list_empty(&ms->jobs))
++	if (!ms->njobs)
+ 		return false;
+ #if defined(EROFS_MT_ENABLED) && !defined(NDEBUG)
+ 	/* only the writer allocates blocks of the image while it has jobs */
+@@ -790,8 +842,7 @@ static bool erofs_memstream_step(struct erofs_memstream *ms)
+ 		erofs_mutex_unlock(&ms->lock);
+ 		erofs_memstream_release_job(ms, job);
+ 		erofs_mutex_lock(&ms->lock);
+-		list_del(&job->list);
+-		--ms->njobs;
++		erofs_memstream_unlist(ms, job);
+ 		free(job);
+ 	}
+ 	return true;
+@@ -827,8 +878,8 @@ static void *erofs_memstream_writer(void *arg)
+ 	while (1) {
+ 		if (erofs_memstream_step(ms))
+ 			continue;
+-		if (list_empty(&ms->jobs)) {
+-			pthread_cond_broadcast(&ms->idle);
++		if (!ms->njobs) {
++			pthread_cond_broadcast(&ms->left);
+ 			if (ms->stop)
+ 				break;
+ 		}
+@@ -839,6 +890,32 @@ static void *erofs_memstream_writer(void *arg)
+ }
+ #endif
+ 
++/*
++ * Before the reader lists another file.  With a writer thread, at most
++ * max_jobs files are listed at once (EROFS_MEMSTREAM_CAP_PER_JOB): at the
++ * limit the reader waits until the writer has put half of them, so that
++ * it does not wake up for each.  Without one, the reader has run the
++ * writer's steps itself, and at most one file is listed.  Returns the
++ * first error, if any.
++ */
++static int erofs_memstream_admit(struct erofs_memstream *ms)
++{
++	int err;
++
++	erofs_mutex_lock(&ms->lock);
++#ifdef EROFS_MT_ENABLED
++	if (ms->threaded && ms->njobs >= ms->max_jobs && !ms->err) {
++		++ms->job_waits;
++		do
++			pthread_cond_wait(&ms->left, &ms->lock);
++		while (ms->njobs > ms->max_jobs / 2 && !ms->err);
++	}
++#endif
++	err = ms->err;
++	erofs_mutex_unlock(&ms->lock);
++	return err;
++}
++
+ int erofs_memstream_add_file(struct erofs_memstream *ms,
+ 			     struct erofs_inode *inode,
+ 			     struct erofs_iostream *ios)
+@@ -850,7 +927,7 @@ int erofs_memstream_add_file(struct erofs_memstream *ms,
+ 
+ 	/* the file before may still hold memory: let the writer end it */
+ 	erofs_memstream_write(ms);
+-	ret = erofs_memstream_err(ms);
++	ret = erofs_memstream_admit(ms);
+ 	if (ret)
+ 		return ret;
+ 	if (!inode->i_size) {
+@@ -889,10 +966,7 @@ int erofs_memstream_add_file(struct erofs_memstream *ms,
+ 		return ret;
+ 	}
+ 	inode->datasource = EROFS_INODE_DATA_SOURCE_NONE;
+-	list_add_tail(&job->list, &ms->jobs);
+-	if (++ms->njobs > ms->peak_jobs)
+-		ms->peak_jobs = ms->njobs;
+-	erofs_memstream_wake(ms);
++	erofs_memstream_list(ms, job);
+ 	erofs_mutex_unlock(&ms->lock);
+ 	for (k = 0; k < nsegs; ++k) {
+ 		ret = erofs_memstream_fill(ms, job, k, ios);
+@@ -926,10 +1000,10 @@ int erofs_memstream_finish(struct erofs_memstream *ms)
+ 	erofs_mutex_lock(&ms->lock);
+ #ifdef EROFS_MT_ENABLED
+ 	/* the writer allocates blocks until every job is off its list */
+-	while (ms->threaded && !list_empty(&ms->jobs))
+-		pthread_cond_wait(&ms->idle, &ms->lock);
++	while (ms->threaded && ms->njobs)
++		pthread_cond_wait(&ms->left, &ms->lock);
+ #endif
+-	if (!ms->err && !list_empty(&ms->jobs)) {
++	if (!ms->err && ms->njobs) {
+ 		erofs_err("--mem-stream: a file is left uncommitted (internal error)");
+ 		DBG_BUGON(1);
+ 		erofs_memstream_set_err_locked(ms, -EFAULT);
+@@ -942,21 +1016,23 @@ int erofs_memstream_finish(struct erofs_memstream *ms)
+ /*
+  * At -d3: the arena's size, the most of it in use at once, its waste, how
+  * many allocations had to wait for room and for how long in all, the most
+- * files in the pipeline at once, then what is still in use (0 once every
+- * job is released), and the workers and the most of them compressing at
+- * once.  After the writer thread has ended.
++ * files in the pipeline at once, how often the reader waited for that
++ * limit, then what is still in use (0 once every job is released), the
++ * workers and the most of them compressing at once, and the limit of files
++ * in the pipeline at once.  After the writer thread has ended.
+  */
+ static void erofs_memstream_report(struct erofs_memstream *ms)
+ {
+ 	struct erofs_memalloc_stats st;
+ 
+ 	erofs_memalloc_stats(ms->ma, &st);
+-	erofs_info("mem-stream: cap %llu high_water %llu waste %llu allocs %llu waits %llu wait_ms %llu jobs %u in_use %llu workers %u busy_peak %u",
++	erofs_info("mem-stream: cap %llu high_water %llu waste %llu allocs %llu waits %llu wait_ms %llu jobs %u job_waits %llu in_use %llu workers %u busy_peak %u max_jobs %u",
+ 		   st.cap | 0ULL, st.high_water | 0ULL, st.waste | 0ULL,
+ 		   st.allocs | 0ULL, st.waits | 0ULL,
+ 		   (st.wait_ns / 1000000) | 0ULL, ms->peak_jobs,
+-		   st.in_use | 0ULL, z_erofs_mem_workers(),
+-		   z_erofs_mem_peak_workers());
++		   ms->job_waits | 0ULL, st.in_use | 0ULL,
++		   z_erofs_mem_workers(), z_erofs_mem_peak_workers(),
++		   ms->max_jobs);
+ }
+ 
+ void erofs_memstream_exit(struct erofs_memstream *ms)
+@@ -969,23 +1045,26 @@ void erofs_memstream_exit(struct erofs_memstream *ms)
+ 	if (ms->threaded) {
+ 		erofs_mutex_lock(&ms->lock);
+ 		/* no finish (an error stopped the import): drop the rest */
+-		if (!list_empty(&ms->jobs))
++		if (ms->njobs)
+ 			erofs_memstream_set_err_locked(ms, -ECANCELED);
+ 		ms->stop = true;
+ 		pthread_cond_signal(&ms->wake);
+ 		erofs_mutex_unlock(&ms->lock);
+ 		pthread_join(ms->writer, NULL);
+ 		pthread_cond_destroy(&ms->wake);
+-		pthread_cond_destroy(&ms->idle);
++		pthread_cond_destroy(&ms->left);
+ 	}
+ #endif
+ 	/* without a writer thread, if finish never ran, drop the rest here */
++	erofs_mutex_lock(&ms->lock);
+ 	list_for_each_entry_safe(job, n, &ms->jobs, list) {
+-		list_del(&job->list);
+-		--ms->njobs;
++		erofs_memstream_unlist(ms, job);
++		erofs_mutex_unlock(&ms->lock);
+ 		erofs_memstream_release_job(ms, job);
+ 		free(job);
++		erofs_mutex_lock(&ms->lock);
+ 	}
++	erofs_mutex_unlock(&ms->lock);
+ 	erofs_memstream_report(ms);
+ 	erofs_memstream_free(ms);
+ }
+-- 
+2.43.0
+

@@ -59,6 +59,82 @@ func NoteJoinProgress(stage string) {
 	log.Printf("cluster join progress: reached %s", stage)
 }
 
+// commitHold counts the holds kube-init has in effect while it waits for
+// the update commit (WAITING_COMMIT). It is a count, not a flag: a
+// cancelled hold ends a moment after the next one has begun.
+var commitHold struct {
+	mu sync.Mutex
+	n  int
+	// logged records that the join watchdog has said it is paused by
+	// the holds in effect, so it says so once, not on every tick.
+	logged bool
+}
+
+// HoldForCommit starts a hold and returns the function that ends it; a
+// second call of that function does nothing. While a hold is in effect
+// the join watchdog counts no stall: it would reboot, and a reboot before
+// the commit falls back to the release the update replaced. When the last
+// hold ends, the stall clock starts again, so the time held does not
+// count. (The cluster-config monitor needs no hold: it defers its
+// transitions until the commit on its own.)
+func HoldForCommit() (release func()) {
+	commitHold.mu.Lock()
+	commitHold.n++
+	if commitHold.n == 1 {
+		commitHold.logged = false
+	}
+	commitHold.mu.Unlock()
+	var once sync.Once
+	return func() { once.Do(endCommitHold) }
+}
+
+func endCommitHold() {
+	commitHold.mu.Lock()
+	commitHold.n--
+	last := commitHold.n == 0
+	commitHold.mu.Unlock()
+	if !last {
+		return
+	}
+	if joinWatchdogActive.Load() {
+		joinProgress.mu.Lock()
+		joinProgress.at = time.Now()
+		joinProgress.mu.Unlock()
+	}
+}
+
+// CommitHeld reports whether a hold for the update commit is in effect.
+func CommitHeld() bool {
+	commitHold.mu.Lock()
+	defer commitHold.mu.Unlock()
+	return commitHold.n > 0
+}
+
+// joinStalled reports whether the join has made no progress for
+// joinStallTimeout since it last advanced, or since markerWritten if it
+// has not this boot, and logs what it found. A join is not stalled while
+// kube-init holds for the update commit.
+func joinStalled(markerWritten time.Time) bool {
+	commitHold.mu.Lock()
+	held, logged := commitHold.n > 0, commitHold.logged
+	commitHold.logged = held
+	commitHold.mu.Unlock()
+	if held {
+		if !logged {
+			log.Printf("cluster join paused while kube-init waits for the update commit")
+		}
+		return false
+	}
+	since := sinceJoinProgress(markerWritten)
+	if since < joinStallTimeout {
+		log.Printf("cluster join still advancing: %v since last progress (stall limit: %v)",
+			since.Truncate(time.Second), joinStallTimeout)
+		return false
+	}
+	log.Printf("cluster join stalled: no progress for %v", since.Truncate(time.Second))
+	return true
+}
+
 // MarkJoinComplete is the success event: the node reached RUNNING after
 // a join, so WaitReady succeeded and this node is Ready in the cluster.
 // Clears the marker, which retires the watchdog on its next tick. Safe
@@ -203,13 +279,9 @@ func CheckClusterTransitionDone(ctx context.Context) bool {
 	// promptly. A crash loop does not count: it revisits stages rather
 	// than advancing, which is why "the state changed recently" is not
 	// the same question.
-	since := sinceJoinProgress(time.Unix(transitionTS, 0))
-	if since < joinStallTimeout {
-		log.Printf("cluster join still advancing: %v since last progress (stall limit: %v)",
-			since.Truncate(time.Second), joinStallTimeout)
+	if !joinStalled(time.Unix(transitionTS, 0)) {
 		return true
 	}
-	log.Printf("cluster join stalled: no progress for %v", since.Truncate(time.Second))
 
 	rebootCount++
 	if rebootCount > transitionMaxReboots {

@@ -84,16 +84,45 @@ func SizeFromDir(log *base.LogObject, dirname string, tick func()) (uint64, erro
 	return sizeFromDir(log, dirname, newWalkHeartbeat(tick))
 }
 
+// deviceOf returns the device a file lives on; a variable so tests can
+// simulate a mount.
+var deviceOf = func(fi os.FileInfo) (uint64, bool) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return uint64(st.Dev), true //nolint:unconvert // Dev is not uint64 on every arch
+}
+
+// isKube reports whether this is EVE-K; a variable so tests can choose.
+var isKube = base.IsHVTypeKube
+
+// sizeFromDir stays on the starting directory's filesystem under EVE-K,
+// like du -x: the layers containerd's EROFS snapshotter mounts under
+// /persist/vault/containerd are visible here, and counting their files
+// would report their uncompressed size.
 func sizeFromDir(log *base.LogObject, dirname string, hb *walkHeartbeat) (uint64, error) {
-	var totalUsed uint64
 	fileInfo, err := os.Stat(dirname)
 	if err != nil {
 		err = fmt.Errorf("Stat %s: %v", dirname, err)
-		return totalUsed, err
+		return 0, err
 	}
 	if !fileInfo.IsDir() {
 		return uint64(fileInfo.Size()), nil
 	}
+	var (
+		dev     uint64
+		haveDev bool
+	)
+	if isKube() {
+		dev, haveDev = deviceOf(fileInfo)
+	}
+	return sizeFromDirOnDevice(log, dirname, hb, dev, haveDev)
+}
+
+func sizeFromDirOnDevice(log *base.LogObject, dirname string, hb *walkHeartbeat,
+	dev uint64, haveDev bool) (uint64, error) {
+	var totalUsed uint64
 	f, err := os.Open(dirname)
 	if err != nil {
 		err = fmt.Errorf("Exception while opening %s: %v", dirname, err)
@@ -117,7 +146,13 @@ func sizeFromDir(log *base.LogObject, dirname string, hb *walkHeartbeat) (uint64
 			filename := dirname + "/" + location.Name()
 			log.Tracef("Looking in %s\n", filename)
 			if location.IsDir() {
-				size, _ := sizeFromDir(log, filename, hb)
+				if haveDev {
+					if d, ok := deviceOf(location); ok && d != dev {
+						log.Tracef("Skipping %s on another filesystem\n", filename)
+						continue
+					}
+				}
+				size, _ := sizeFromDirOnDevice(log, filename, hb, dev, haveDev)
 				log.Tracef("Dir %s size %d\n", filename, size)
 				totalUsed += size
 			} else {

@@ -16,8 +16,28 @@ import (
 // before the big rewrite of kube-init from shell scripts to Go.
 const initialEVEVersionForKubevirt = "0.0.0-master-66475696"
 
+// TestSnapshotterUpgrade starts from a release, the upgrade devices in the
+// field take. 17.0.1-lts is the only EVE-K release that still runs the shell
+// kube service (Go kube-init came with 17.3.0, and to 17.0-stable after
+// 17.0.1) and carries github.com/lf-edge/eve/pull/6209 (backported to
+// 17.0-stable); its images are on the overlayfs snapshotter.
+const initialEVEVersionForSnapshotter = "17.0.1-lts"
+
+// Package layout
+// --------------
+//   - upgrade_test.go / snapshotter_upgrade_test.go: one test each.
+//   - snapshotter_helpers_test.go: helpers observing the containerd
+//     snapshotter stores and the /persist free space they compete for, and
+//     kube-init's log of the commit wait and the migration, plus the shared
+//     k3sNodeIsReady predicate and the app/NI fixtures.
+//   - update_helpers_test.go: helpers observing a base OS update as the
+//     controller sees it, and cutting the device off from the controller.
+//
 // TestUpgradeSuite runs TestEVEUpgrade across multiple hypervisor combinations,
-// then TestThreeNodesUpgrade and TestDeviceAddressesAcrossUpgrade.
+// then TestThreeNodesUpgrade and TestDeviceAddressesAcrossUpgrade, then
+// TestSnapshotterUpgrade across the two eve-k app modes, the forced
+// rollback, the out-of-space path, a rollback followed by a second upgrade
+// and a revert during the update test window.
 func TestUpgradeSuite(test *testing.T) {
 	evetest.Init(test)
 	defer evetest.Close()
@@ -87,6 +107,86 @@ func TestUpgradeSuite(test *testing.T) {
 		},
 		evetest.TestCase{
 			Test: TestDeviceAddressesAcrossUpgrade,
+		},
+		evetest.TestCase{
+			Test: TestSnapshotterUpgrade,
+			Variants: []evetest.TestVariant{
+				{
+					// The path the overlayfs->erofs switch actually changes:
+					// a plain k8s pod whose image kube-init converts to EROFS
+					// before k3s starts.
+					Name: "TestSnapshotterUpgradeNativeContainer",
+					Parameters: []evetest.TestParameterValue{
+						{Key: initialEVEVersionParamKey, Value: initialEVEVersionForSnapshotter},
+						{Key: evetest.HypervisorParameterKey, Value: evetest.HypervisorKubevirt},
+						{Key: appVirtModeParamKey, Value: appVirtModeNoHyper},
+					},
+				},
+				{
+					// Control: a VMIRS-backed app off a PVC, which never
+					// reaches the CRI snapshotter. The migration still runs
+					// before k3s starts and converts the system images.
+					Name: "TestSnapshotterUpgradeVMBackedApp",
+					Parameters: []evetest.TestParameterValue{
+						{Key: initialEVEVersionParamKey, Value: initialEVEVersionForSnapshotter},
+						{Key: evetest.HypervisorParameterKey, Value: evetest.HypervisorKubevirt},
+						{Key: appVirtModeParamKey, Value: appVirtModeHVM},
+					},
+				},
+				{
+					// Once kube-init has converted the images and removed the
+					// overlayfs snapshots, an operator-forced rollback must
+					// still land on a working app.
+					Name: "TestSnapshotterUpgradeForcedRollback",
+					Parameters: []evetest.TestParameterValue{
+						{Key: initialEVEVersionParamKey, Value: initialEVEVersionForSnapshotter},
+						{Key: evetest.HypervisorParameterKey, Value: evetest.HypervisorKubevirt},
+						{Key: appVirtModeParamKey, Value: appVirtModeNoHyper},
+						{Key: verifyRollbackParamKey, Value: true},
+					},
+				},
+				{
+					// The upgrade starts from a constrained /persist, 15% free
+					// plus room for the two staged copies of the rootfs:
+					// kubelet must not evict pods after the upgrade boot, and
+					// the migration's headroom is logged. The old release's
+					// 85% image GC line keeps the migration itself off full.
+					Name: "TestSnapshotterUpgradeOutOfSpace",
+					Parameters: []evetest.TestParameterValue{
+						{Key: initialEVEVersionParamKey, Value: initialEVEVersionForSnapshotter},
+						{Key: evetest.HypervisorParameterKey, Value: evetest.HypervisorKubevirt},
+						{Key: appVirtModeParamKey, Value: appVirtModeNoHyper},
+						{Key: constrainPersistParamKey, Value: true},
+					},
+				},
+				{
+					// After the rollback, upgrade again: the second migration
+					// must leave exactly the payload's images.
+					Name: "TestSnapshotterUpgradeRollbackUpgrade",
+					Parameters: []evetest.TestParameterValue{
+						{Key: initialEVEVersionParamKey, Value: initialEVEVersionForSnapshotter},
+						{Key: evetest.HypervisorParameterKey, Value: evetest.HypervisorKubevirt},
+						{Key: appVirtModeParamKey, Value: appVirtModeNoHyper},
+						{Key: verifyRollbackParamKey, Value: true},
+						{Key: upgradeAgainParamKey, Value: true},
+					},
+				},
+				{
+					// The new release loses its controller and EVE falls back
+					// before committing it: kube-init must have held without
+					// moving an image, so the initial release, apps and
+					// control plane, runs on as it left them. Excludes the
+					// rollback, upgrade-again and out-of-space flags, which
+					// need a committed upgrade.
+					Name: "TestSnapshotterUpgradeRevertBeforeCommit",
+					Parameters: []evetest.TestParameterValue{
+						{Key: initialEVEVersionParamKey, Value: initialEVEVersionForSnapshotter},
+						{Key: evetest.HypervisorParameterKey, Value: evetest.HypervisorKubevirt},
+						{Key: appVirtModeParamKey, Value: appVirtModeNoHyper},
+						{Key: revertBeforeCommitParamKey, Value: true},
+					},
+				},
+			},
 		},
 	)
 }

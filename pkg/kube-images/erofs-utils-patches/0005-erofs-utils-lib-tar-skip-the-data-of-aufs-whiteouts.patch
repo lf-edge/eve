@@ -1,0 +1,48 @@
+From d67ccbd4867eb5c777ba147f7090cd45b80700c0 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 22:18:05 +0000
+Subject: [PATCH 05/41] erofs-utils: lib: tar: skip the data of aufs whiteouts
+
+With --aufs, a file named .wh.<name> becomes a whiteout of <name>: a
+character device 0:0.  Its size was kept, and its data read and stored
+as the content of that character device, which nothing can read:
+
+  python3 -c 'if 1:
+      import io, tarfile
+      t = tarfile.open("wh.tar", "w")
+      w = tarfile.TarInfo("d/.wh.gone"); w.size = 100
+      t.addfile(w, io.BytesIO(b"W" * 100)); t.close()'
+  mkfs.erofs --tar=f --aufs wh.erofs wh.tar
+  dump.erofs --path=/d/gone wh.erofs
+
+shows "Size: 100  On-disk size: 100  char dev".  OCI whiteouts are
+empty files, but nothing keeps a writer from giving one data.
+
+Skip that data, as for an opaque marker, and give the whiteout a size
+of 0.
+
+Fixes: 95d315fd7958 ("erofs-utils: introduce tarerofs")
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/tar.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/lib/tar.c b/lib/tar.c
+index 9db4985..84cea94 100644
+--- a/lib/tar.c
++++ b/lib/tar.c
+@@ -1228,6 +1228,11 @@ new_inode:
+ 	}
+ 
+ 	if (whout) {
++		/* a whiteout is a 0:0 character device: skip any data it has */
++		ret = tarerofs_skip_data(tar, st.st_size, eh.path);
++		if (ret)
++			goto out;
++		st.st_size = 0;
+ 		inode->i_mode = (inode->i_mode & ~S_IFMT) | S_IFCHR;
+ 		inode->u.i_rdev = EROFS_WHITEOUT_DEV;
+ 		d->type = EROFS_FT_CHRDEV;
+-- 
+2.43.0
+

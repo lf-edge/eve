@@ -1,0 +1,244 @@
+From 625bfc719c1bf1de28b7ba679c6d6bd5bc5cd856 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 16:37:00 +0000
+Subject: [PATCH 38/41] erofs-utils: lib: support --xattr-inode-digest with
+ --mem-stream
+
+--mem-stream refused --xattr-inode-digest: the default path hashes a
+file's spooled data before it lays the file out, and a streamed file has
+no spool to read again.
+
+Hash each segment as it is read into the arena instead, before it is
+queued and may be freed, and record the digest once the last segment is
+queued, before the file's job is closed.  The size of the inline xattrs,
+which the compressed indexes are laid out after, is settled right after
+that, digest included, so erofs_memstream_add_file() settles it now and
+tarerofs_mem_stream_file() no longer calls erofs_prepare_xattr_ibody():
+the caller only applies the pax and global xattrs.  The writer reads
+that size only to end a file's commit, once it has seen the job closed
+under the pipeline's lock, and never reads the xattrs; the reader stays
+the only thread that sets xattrs, whose items are shared between inodes
+without a lock.  No placeholder is ever set, and each file gets the
+xattr the default path gives it, inline and of the same size: one per
+inode with data, shared by its hard links, and none for an empty file.
+mkfs no longer refuses the combination.
+
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/liberofs_memstream.h | 19 +++++++----
+ lib/memstream.c          | 71 ++++++++++++++++++++++++++++++++++++----
+ lib/tar.c                |  6 ++--
+ mkfs/main.c              |  2 --
+ 4 files changed, 78 insertions(+), 20 deletions(-)
+
+diff --git a/lib/liberofs_memstream.h b/lib/liberofs_memstream.h
+index d13cbc5..12b52fd 100644
+--- a/lib/liberofs_memstream.h
++++ b/lib/liberofs_memstream.h
+@@ -54,14 +54,19 @@ u64 erofs_memstream_min_cap(const struct erofs_memstream_cfg *mscfg,
+  * Reads the next inode->i_size bytes (> 0) of @ios, the data of @inode, a
+  * regular file, and queues them to be laid out, at the latest by
+  * erofs_memstream_finish(); the inode needs no data source afterwards, and
+- * the pipeline holds a reference to it until then.  Its inline xattrs must
+- * be final (inode->xattr_isize, see erofs_prepare_xattr_ibody()): the
++ * the pipeline holds a reference to it until then.  The caller sets the
++ * xattrs of its tar entry first (its pax header's and the global ones) and
++ * does not call erofs_prepare_xattr_ibody(): once the data is read, this
++ * records the digest of the data if asked (--xattr-inode-digest; hashed as
++ * it is read) and settles the size of the inline xattrs (inode->xattr_isize,
++ * see erofs_prepare_xattr_ibody()), which the dump phase must keep: the
+  * compressed indexes go after them at an 8-byte boundary, and their layout
+- * depends on that position modulo 32.  The inode size is settled later, in
+- * the dump phase, but 32 and 64 bytes are both multiples of 32.  It waits
+- * while the arena has no room, and while the pipeline holds as many files
+- * as it takes at once (one per 32 KiB of the cap, at least 64).  The first
+- * error stops the stream: this and later calls return it.
++ * depends on that position modulo 32.
++ * The inode size is settled later, in the dump phase, but 32 and 64 bytes
++ * are both multiples of 32.  It waits while the arena has no room, and
++ * while the pipeline holds as many files as it takes at once (one per
++ * 32 KiB of the cap, at least 64).  The first error stops the stream: this
++ * and later calls return it.
+  */
+ int erofs_memstream_add_file(struct erofs_memstream *ms,
+ 			     struct erofs_inode *inode,
+diff --git a/lib/memstream.c b/lib/memstream.c
+index 88dcd62..828db49 100644
+--- a/lib/memstream.c
++++ b/lib/memstream.c
+@@ -6,10 +6,12 @@
+  * erofs_memstream_add_file(), puts the job on the writer's list before it
+  * reads any data, then reads the file into the arena segment by segment and
+  * queues each segment: it is compressed (if the file is) and then ready for
+- * the writer.  The writer commits the jobs in tar order, each segment once
+- * it is ready, and is the only one to allocate blocks of the image while
+- * the stream runs.  Memory a segment no longer needs goes back to the
+- * arena at once (erofs_memstream_done()).
++ * the writer.  Once the last segment is queued, the reader settles the
++ * file's xattrs (erofs_memstream_settle_xattrs()) and closes the job.  The
++ * writer commits the jobs in tar order, each segment once it is ready, and
++ * is the only one to allocate blocks of the image while the stream runs.
++ * Memory a segment no longer needs goes back to the arena at once
++ * (erofs_memstream_done()).
+  *
+  * With compression workers (z_erofs_mem_workers()), segments are compressed
+  * on them and the writer is a thread of its own, so reading, compressing
+@@ -31,10 +33,12 @@
+ #include "erofs/print.h"
+ #include "erofs/inode.h"
+ #include "erofs/io.h"
++#include "erofs/xattr.h"
+ #include "liberofs_cache.h"
+ #include "liberofs_compress.h"
+ #include "liberofs_inode.h"
+ #include "liberofs_memstream.h"
++#include "liberofs_sha256.h"
+ 
+ /*
+  * The arena must hold this many segment-sized allocations, the room the
+@@ -534,11 +538,14 @@ static void *erofs_memstream_alloc(struct erofs_memstream *ms,
+ /*
+  * Reads segment @k of @job's file into the arena, zero-padded to the block
+  * size (a raw write takes whole blocks), with room for its compressed data
+- * if the file is compressed.
++ * if the file is compressed.  With @md, the file's digest is being taken:
++ * the segment's data goes into it, before the segment is queued and may be
++ * freed.
+  */
+ static int erofs_memstream_fill(struct erofs_memstream *ms,
+ 				struct erofs_memstream_job *job,
+-				unsigned int k, struct erofs_iostream *ios)
++				unsigned int k, struct erofs_iostream *ios,
++				struct sha256_state *md)
+ {
+ 	const u32 len = erofs_memstream_seglen(ms, job, k);
+ 	const u32 size = round_up(len, erofs_blksiz(job->inode->sbi));
+@@ -555,6 +562,13 @@ static int erofs_memstream_fill(struct erofs_memstream *ms,
+ 		erofs_memalloc_free(ms->ma, ptr);
+ 		return ret;
+ 	}
++	if (md && erofs_sha256_process(md, ptr, len)) {
++		/* the caller still ends the hash, which frees its state */
++		erofs_err("--mem-stream: failed to compute the digest of %s",
++			  job->inode->i_srcpath);
++		erofs_memalloc_free(ms->ma, ptr);
++		return -EIO;
++	}
+ 	memset((u8 *)ptr + len, 0, size - len);
+ 	job->in[k] = ptr;
+ 	if (job->kind == EROFS_MEMSTREAM_PLAIN)
+@@ -1016,6 +1030,34 @@ static void *erofs_memstream_writer(void *arg)
+ }
+ #endif
+ 
++/*
++ * Once the reader has queued the last segment of @inode's data, before it
++ * closes the job: records the digest of the data (@digest; NULL without
++ * --xattr-inode-digest) as the default path does
++ * (erofs_set_inode_fingerprint()), then settles the size of the inline
++ * xattrs, which the compressed indexes are laid out after.  Only the reader
++ * sets xattrs while the stream runs: xattr items are shared between inodes,
++ * unlocked (get_xattritem()).  The reader then closes the job under the
++ * pipeline's lock, and the writer reads xattr_isize only once it has seen
++ * the job closed, to end the commit (erofs_memstream_end()); it never reads
++ * the xattrs, which the dump phase reads after erofs_memstream_finish().
++ */
++static int erofs_memstream_settle_xattrs(struct erofs_inode *inode,
++					 const u8 *digest)
++{
++	int ret;
++
++	if (digest) {
++		ret = erofs_inode_set_digest(inode, digest);
++		if (ret) {
++			erofs_err("--mem-stream: failed to record the digest of %s: %s",
++				  inode->i_srcpath, erofs_strerror(ret));
++			return ret;
++		}
++	}
++	return erofs_prepare_xattr_ibody(inode, false);
++}
++
+ /*
+  * Before the reader lists another file.  With a writer thread, at most
+  * max_jobs files are listed at once (EROFS_MEMSTREAM_CAP_PER_JOB): at the
+@@ -1047,7 +1089,9 @@ int erofs_memstream_add_file(struct erofs_memstream *ms,
+ 			     struct erofs_iostream *ios)
+ {
+ 	const u64 nsegs = DIV_ROUND_UP(inode->i_size, ms->segsz);
++	struct sha256_state md, *mdp = NULL;
+ 	struct erofs_memstream_job *job;
++	u8 digest[32];
+ 	unsigned int k;
+ 	int ret;
+ 
+@@ -1094,8 +1138,13 @@ int erofs_memstream_add_file(struct erofs_memstream *ms,
+ 	inode->datasource = EROFS_INODE_DATA_SOURCE_NONE;
+ 	erofs_memstream_list(ms, job);
+ 	erofs_mutex_unlock(&ms->lock);
++	/* --xattr-inode-digest: the data is hashed as it is read */
++	if (inode->sbi->ishare_xattr_prefix_id) {
++		erofs_sha256_init(&md);
++		mdp = &md;
++	}
+ 	for (k = 0; k < nsegs; ++k) {
+-		ret = erofs_memstream_fill(ms, job, k, ios);
++		ret = erofs_memstream_fill(ms, job, k, ios, mdp);
+ 		if (!ret)
+ 			ret = erofs_memstream_queue(ms, job, k);
+ 		if (ret)
+@@ -1104,6 +1153,14 @@ int erofs_memstream_add_file(struct erofs_memstream *ms,
+ 		if (erofs_memstream_err(ms))	/* the writer or a compressor */
+ 			break;
+ 	}
++	/* ended even if the loop stopped early: this frees the hash's state */
++	if (mdp && erofs_sha256_done(mdp, digest) && k == nsegs) {
++		erofs_err("--mem-stream: failed to compute the digest of %s",
++			  inode->i_srcpath);
++		ret = -EIO;
++	}
++	if (!ret && k == nsegs)
++		ret = erofs_memstream_settle_xattrs(inode, mdp ? digest : NULL);
+ 	erofs_mutex_lock(&ms->lock);
+ 	if (ret)
+ 		erofs_memstream_set_err_locked(ms, ret);
+diff --git a/lib/tar.c b/lib/tar.c
+index 6e01f72..d54e45e 100644
+--- a/lib/tar.c
++++ b/lib/tar.c
+@@ -943,7 +943,8 @@ static int tarerofs_write_file_data(struct erofs_inode *inode,
+ /*
+  * --mem-stream: the data of @inode is laid out as it is read, and the layout
+  * of compressed data depends on the size of the inline xattrs, so they come
+- * first: those of its pax header and the global ones.
++ * first: those of its pax header and the global ones.  The stream adds the
++ * digest of the data, if asked, and settles their size once it has read it.
+  */
+ static int tarerofs_mem_stream_file(struct erofs_tarfile *tar,
+ 				    struct erofs_inode *inode,
+@@ -955,9 +956,6 @@ static int tarerofs_mem_stream_file(struct erofs_tarfile *tar,
+ 	if (ret)
+ 		return ret;
+ 	ret = tarerofs_apply_xattrs(inode, xattrs);
+-	if (ret)
+-		return ret;
+-	ret = erofs_prepare_xattr_ibody(inode, false);
+ 	if (ret)
+ 		return ret;
+ 	return erofs_memstream_add_file(tar->ms, inode, &tar->ios);
+diff --git a/mkfs/main.c b/mkfs/main.c
+index f555787..94b1cc9 100644
+--- a/mkfs/main.c
++++ b/mkfs/main.c
+@@ -1152,8 +1152,6 @@ static int mkfs_check_mem_stream(struct erofs_importer_params *params)
+ 		conflict = "-Ededupe";
+ 	else if (params->ztailpacking)
+ 		conflict = "-Eztailpacking";
+-	else if (erofs_sb_has_ishare_xattrs(&g_sbi))
+-		conflict = "--xattr-inode-digest (not supported yet)";
+ 	if (conflict) {
+ 		erofs_err("--mem-stream cannot be used with %s", conflict);
+ 		return -EINVAL;
+-- 
+2.43.0
+

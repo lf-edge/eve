@@ -1,0 +1,140 @@
+From 3a62cae4611c546e06fd85813f9bd4cc340a2873 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 16:37:00 +0000
+Subject: [PATCH 40/41] erofs-utils: man: document --mem-stream
+
+Document --mem-stream, --mem-stream-segment and --mem-stream-alloc:
+
+ - what the arena bounds (the file data in flight, not the inode tree
+   and the extent records, which grow outside it) and the cap's rule:
+   room for nine segment-sized allocations, a little more than nine
+   segments with the ring allocator and more with the buddy one when the
+   segment size is not a power of two, refused before the image is
+   created, with the least cap that works;
+ - what it cannot be combined with (a source other than a tar stream,
+   the tar index modes, rvsp, --gzinfo, --blobdev, --chunksize,
+   -Efragments, -Eall-fragments, -Ededupe and -Eztailpacking), and that
+   it needs -E^inline_data, because file data is laid out before the
+   inodes are;
+ - how a file is cut into segments, when it is held whole and when it is
+   streamed, and the one difference in layout: a streamed file with some
+   incompressible segments stays compressed, where the default path
+   stores it uncompressed if compression saves less than the extent
+   index costs, with an example and the cap that reproduces it;
+ - that the image also differs from one made without --mem-stream in
+   where the compressor starts afresh (4M segments here, 16M without it),
+   and is the same with --mem-stream-segment=16M for every file but the
+   mixed ones;
+ - that the image does not depend on --workers or the allocator, and
+   that --sort is ignored.
+
+The defaults (a 256M cap, 4M segments, the ring allocator) are
+provisional, as in the commit that adds the options.
+
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ man/mkfs.erofs.1 | 81 ++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 81 insertions(+)
+
+diff --git a/man/mkfs.erofs.1 b/man/mkfs.erofs.1
+index b8b2fec..31cf2d4 100644
+--- a/man/mkfs.erofs.1
++++ b/man/mkfs.erofs.1
+@@ -342,6 +342,85 @@ Only \fBrvsp\fR is supported.
+ .BI "\-\-max-extent-bytes=" #
+ Specify maximum decompressed extent size in bytes. The default is unlimited.
+ .TP
++.BI "\-\-mem-stream\fR[\fP=" #\fR]\fP
++Import a tarball (\fB\-\-tar=f\fR) without a temporary spool file.  File data is
++read into a memory arena, compressed on all workers, and laid out in the image
++in tar order as soon as it is ready, so the file data held in memory is bounded
++by the arena, however large the layer is (see below for what else mkfs.erofs
++keeps).
++# is the size of the arena in bytes, with an optional
++.BR K ,
++.B M
++or
++.B G
++suffix (powers of 1024).  The default is 256M.  The arena must have room for
++nine segment-sized allocations (see \fB\-\-mem-stream-segment\fR): a little more
++than nine segments with the \fBring\fR allocator, which puts a small header
++before each allocation, and more with the \fBbuddy\fR allocator when the segment
++size is not a power of two, because it rounds each allocation up to one.
++mkfs.erofs fails otherwise, before it creates the image, and names the smallest
++cap that works.
++
++\fB\-\-mem-stream\fR requires \fB\-E^inline_data\fR, because file data is laid
++out before the inodes are, in whole blocks.  It applies only to \fB\-\-tar\fR
++or \fB\-\-tar=f\fR and is refused with any other source, with the tarball index
++modes \fB\-\-tar=i\fR and \fB\-\-tar=headerball\fR, with
++\fB\-\-incremental=rvsp\fR, \fB\-\-clean=rvsp\fR, \fB\-\-gzinfo\fR,
++\fB\-\-blobdev\fR, \fB\-\-chunksize\fR, \fB\-Efragments\fR,
++\fB\-Eall-fragments\fR, \fB\-Ededupe\fR and \fB\-Eztailpacking\fR.  Data is
++always laid out in tar order, whatever \fB\-\-sort\fR says.
++\fB\-\-xattr-inode-digest\fR works with it.
++
++A file of more than one block is cut into segments of
++\fB\-\-mem-stream-segment\fR bytes, each compressed on its own.  A file of at
++most max(1, cap / (16 * segment)) segments is held in memory until it is known
++whether compression saves any space, as without \fB\-\-mem-stream\fR, and is
++stored uncompressed if it does not.  A longer file is written segment by
++segment, so that it can be larger than the arena.  If every segment of it turns
++out to be incompressible, it is stored uncompressed.  If some segments are
++compressed, it stays compressed, with the incompressible segments stored as raw
++extents.  Its layout can therefore differ from the one mkfs.erofs chooses
++without \fB\-\-mem-stream\fR, which stores the whole file uncompressed if
++compression saves less than the extent index of the compressed layout costs.
++For example, take a 40 MiB file of random data with 16 KiB of zeros in it, with
++4M segments.  With \fB\-\-mem-stream=1G\fR it is held whole and stored
++uncompressed, as without \fB\-\-mem-stream\fR.  With the default cap it is
++streamed and stays compressed, and the image is a little larger.
++
++The image also differs from one made without \fB\-\-mem-stream\fR in where the
++compressor starts afresh: at every segment boundary, which is every 4M by
++default here and every 16M without \fB\-\-mem-stream\fR.  With
++\fB\-\-mem-stream-segment=16M\fR the compressed extents are the same, except
++for the mixed files described above.
++
++The image is the same for any \fB\-\-workers\fR and either allocator, if the
++options (the cap and the segment size included), the input, \fB\-T\fR and
++\fB\-U\fR are the same.
++
++The arena holds only file data in flight.  It is not all the memory mkfs.erofs
++uses.  Outside of the arena it also needs the state of each worker thread,
++the metadata that mkfs.erofs always keeps (the inode tree and one record per
++compressed extent until the image is finished), and bookkeeping for the files in
++flight.  At most max(64, cap / 32 KiB) files are held at once, which adds about
++2% of the cap.
++.TP
++.BI "\-\-mem-stream-alloc=" ring | buddy
++Choose how \fB\-\-mem-stream\fR manages its arena (default:
++.BR ring ).
++\fBring\fR hands out memory in tar order and takes it back as the data is
++written.  \fBbuddy\fR hands out power-of-two blocks of at least one block of
++the filesystem and merges them back when they are freed.  Since it rounds
++every allocation up to a power of two, the same cap holds less data with
++\fBbuddy\fR, and it keeps about 0.6% of the cap in bookkeeping outside the
++arena (at 4 KiB blocks).  It needs \fB\-\-mem-stream\fR.
++.TP
++.BI "\-\-mem-stream-segment=" #
++Cut the files of \fB\-\-mem-stream\fR into segments of # bytes (K, M or G
++suffix allowed; default: 4M).  # must be a multiple of the filesystem block
++size.  A segment is the unit of compression work and of memory: the arena must
++have room for nine allocations of this size (see \fB\-\-mem-stream\fR).
++It needs \fB\-\-mem-stream\fR.
++.TP
+ .B \-\-mkfs-time
+ (used together with \fB-T\fR) the given timestamp is only applied to the build
+ time.
+@@ -424,6 +503,8 @@ avoid unnecessary overhead; Currently, it takes effect if `-E^inline_data` is
+ specified and no compression is applied.
+ 
+ \fBpath\fR: Data order strictly follows the tree generation order. (default)
++
++Ignored with \fB\-\-mem-stream\fR, which always lays data out in tar order.
+ .TP
+ .BI "\-\-tar, \-\-tar=" MODE
+ Treat \fISOURCE\fR as a tarball or tarball-like "headerball" rather than as a
+-- 
+2.43.0
+

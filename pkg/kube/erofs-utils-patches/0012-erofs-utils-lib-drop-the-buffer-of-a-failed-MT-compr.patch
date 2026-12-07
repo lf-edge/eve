@@ -1,0 +1,46 @@
+From 06b4eef6d96dbbf241a6c7e4a5124977fd7ab248 Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 22:36:41 +0000
+Subject: [PATCH 12/41] erofs-utils: lib: drop the buffer of a failed MT
+ compressed write
+
+erofs_mt_write_compressed_file() allocates the data buffer head before
+merging the compressed segments.  When a segment or its write failed,
+it returned without dropping that buffer head, whose ->op erofs_balloc()
+never sets, so the final erofs_buffer_exit() flushed it through an
+uninitialized pointer.  With compression workers, a write error while a
+compressed file is written (a full disk, say) then ended in a crash
+instead of an error exit: always under AddressSanitizer, and in some
+runs without it.
+
+Revoke the buffer and free the tail data on that path, as the
+single-threaded erofs_write_compressed_file() does.
+
+Fixes: 40f7c477fdd8 ("erofs-utils: lib: split up z_erofs_mt_compress()")
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ lib/compress.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/lib/compress.c b/lib/compress.c
+index c62540e..2685648 100644
+--- a/lib/compress.c
++++ b/lib/compress.c
+@@ -1919,8 +1919,13 @@ int erofs_mt_write_compressed_file(struct z_erofs_compress_ictx *ictx)
+ 		pthread_mutex_unlock(&z_erofs_mt_ctrl.mutex);
+ 	} while (head);
+ 
+-	if (ret)
++	if (ret) {
++		/* as erofs_write_compressed_file() does on errors */
++		erofs_bdrop(bh, true);	/* revoke buffer */
++		free(ictx->inode->idata);
++		ictx->inode->idata = NULL;
+ 		goto out;
++	}
+ 	ret = erofs_commit_compressed_file(ictx, bh, pstart - ptotal, ptotal);
+ 
+ out:
+-- 
+2.43.0
+

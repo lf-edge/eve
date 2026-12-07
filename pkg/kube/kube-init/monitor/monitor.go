@@ -36,6 +36,7 @@ import (
 	"github.com/lf-edge/eve/pkg/kube/kube-init/state"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/tiebreaker"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/vnc"
+	"github.com/lf-edge/eve/pkg/kube/kube-init/zbootstatus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -317,33 +318,55 @@ func (m *Monitor) RunHealthChecks(ctx context.Context) {
 	}
 }
 
-// CheckContainerd verifies the user-containerd socket is still
-// present and restarts containerd if it isn't. Image-import,
-// ctr, and crictl calls all target this socket; a missing socket
-// silently breaks all of them.
+// CheckContainerd restarts the user containerd when it has exited or its
+// socket is missing. Image-import, ctr, and crictl calls all target this
+// socket; a missing socket silently breaks all of them.
 //
 // containerd is started once at boot (prereqs.StartContainerd)
 // with no per-process supervisor — if it dies, nothing else
 // brings it back. This watchdog is the recovery path: call it
 // from the health-worker tick and it auto-recovers within one
-// 15s interval.
-func (m *Monitor) CheckContainerd() {
-	if _, err := os.Stat(state.ContainerdSocket); err == nil {
-		return
-	} else if !errors.Is(err, os.ErrNotExist) {
-		log.Printf("WARNING: containerd watchdog: stat %s: %v",
-			state.ContainerdSocket, err)
+// 15s interval. A containerd that is alive without its socket is
+// stopped and started again, unless it was launched recently
+// enough to still be bringing the socket up: then the restart
+// waits for it (prereqs.RestartContainerd).
+//
+// ctx is the health worker's: the restart ends with RUNNING.
+func (m *Monitor) CheckContainerd(ctx context.Context) {
+	if ctx.Err() != nil {
 		return
 	}
-	log.Printf("WARNING: containerd socket %s missing — restarting containerd",
-		state.ContainerdSocket)
-	// StartContainerd is idempotent; on success it returns when
-	// the socket is back. Bound with a short context: a hanging
-	// restart should not block the next health tick.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	_, sockErr := os.Stat(state.ContainerdSocket)
+	reason := containerdRestartReason(prereqs.ContainerdExited(), sockErr)
+	if reason == "" {
+		return
+	}
+	log.Printf("WARNING: containerd watchdog: %s, restarting it", reason)
+	// On success RestartContainerd returns when the socket is back.
+	// Bounded, so a hanging restart does not block the next health
+	// tick for long: up to two stop graces, then the socket wait.
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	if err := prereqs.StartContainerd(ctx); err != nil {
+	if err := prereqs.RestartContainerd(ctx); err != nil {
 		log.Printf("WARNING: containerd restart failed: %v", err)
+	}
+}
+
+// containerdRestartReason says why the watchdog restarts the user
+// containerd, or "" to leave it be. exited counts on its own: a containerd
+// that crashed leaves its socket file. A stat error other than a missing
+// socket is logged and leaves it be.
+func containerdRestartReason(exited bool, sockErr error) string {
+	switch {
+	case exited:
+		return "the user containerd has exited"
+	case sockErr == nil:
+		return ""
+	case errors.Is(sockErr, os.ErrNotExist):
+		return fmt.Sprintf("socket %s missing", state.ContainerdSocket)
+	default:
+		log.Printf("WARNING: containerd watchdog: %v", sockErr)
+		return ""
 	}
 }
 
@@ -362,9 +385,12 @@ func (m *Monitor) CheckContainerd() {
 //     AllComponentsInitialized goes true. No polling.
 //
 //   - Steady state: wakes only on EdgeNodeClusterStatus pubsub
-//     edges. Progressing an in-flight join is not this loop's job —
-//     StartJoinWatchdog owns that, because it has to keep running in
-//     states this monitor never reaches.
+//     edges, and on ZbootStatus ones: until the running partition is
+//     committed it defers every transition (nextClusterChange), and
+//     the commit is what lets a deferred one through. Progressing an
+//     in-flight join is not this loop's job — StartJoinWatchdog owns
+//     that, because it has to keep running in states this monitor
+//     never reaches.
 //
 // EdgeNodeClusterMode is read once from the on-disk marker at
 // startup; from then on the loop tracks its own in-memory copy
@@ -378,6 +404,8 @@ func ClusterConfig(ctx context.Context, restartCh chan<- RestartReason) error {
 
 	encCh, cancelEnc := encstatus.Subscribe()
 	defer cancelEnc()
+	commitCh, cancelCommit := zbootstatus.Subscribe()
+	defer cancelCommit()
 
 	inClusterMode, err := state.IsMarked(state.EdgeNodeClusterMode)
 	if err != nil {
@@ -385,58 +413,139 @@ func ClusterConfig(ctx context.Context, restartCh chan<- RestartReason) error {
 		// it would otherwise mis-fire either transition direction.
 		return fmt.Errorf("check cluster-mode marker: %w", err)
 	}
-
-	evaluate := func() {
-		// ClusterStatusPresent folds file-missing and zero-UUID
-		// delete into a single "no live cluster" answer. See its
-		// doc for why os.Stat alone is wrong here.
-		encExists, encErr := k3s.ClusterStatusPresent()
-		if encErr != nil {
-			log.Printf("warning: check EdgeNodeClusterStatus: %v", encErr)
-			return
-		}
-		switch {
-		case !encExists && inClusterMode:
-			// zedagent publishes EdgeNodeClusterConfig and zedkube
-			// derives EdgeNodeClusterStatus from it; on a reboot the
-			// two can be seconds apart. Config still present means
-			// the controller wants this node clustered and the status
-			// is merely late — converting here would throw away a
-			// live cluster membership and restore the pre-cluster
-			// /var/lib. Only a config that is gone (or zeroed) is a
-			// real withdrawal.
-			if encconfig.Present() {
-				log.Printf("EdgeNodeClusterStatus missing but " +
-					"EdgeNodeClusterConfig still present — waiting for zedkube")
-				return
+	w := &clusterWatch{
+		inClusterMode: inClusterMode,
+		setMode: func(on bool) error {
+			if on {
+				return state.Mark(state.EdgeNodeClusterMode)
 			}
-			log.Printf("EdgeNodeClusterStatus missing while in cluster mode — " +
-				"signalling cluster→single transition")
-			if err := state.Unmark(state.EdgeNodeClusterMode); err != nil {
-				log.Printf("warning: unmark cluster mode: %v", err)
-			}
-			inClusterMode = false
-			trySend(restartCh, RestartClusterToSingle, "cluster→single")
-		case encExists && !inClusterMode:
-			log.Printf("EdgeNodeClusterStatus found, node not in cluster mode — " +
-				"signalling single→cluster transition")
-			if err := state.Mark(state.EdgeNodeClusterMode); err != nil {
-				log.Printf("warning: mark cluster mode: %v", err)
-			}
-			inClusterMode = true
-			trySend(restartCh, RestartSingleToCluster, "single→cluster")
-		}
+			return state.Unmark(state.EdgeNodeClusterMode)
+		},
+		signal: func(reason RestartReason, label string) {
+			trySend(restartCh, reason, label)
+		},
 	}
+	return w.run(ctx, encCh, commitCh)
+}
 
-	evaluate()
+// clusterWatch is ClusterConfig's loop: it looks at the cluster status on
+// every change of it and of ZbootStatus, persists the cluster-mode marker
+// through setMode and signals the transition. It is the marker's sole
+// writer, so it tracks the marker in inClusterMode.
+type clusterWatch struct {
+	inClusterMode bool
+	// deferLogged keeps a pending deferred change to one log line.
+	deferLogged bool
+	setMode     func(on bool) error
+	signal      func(reason RestartReason, label string)
+}
+
+func (w *clusterWatch) run(ctx context.Context, encCh, commitCh <-chan struct{}) error {
+	w.evaluate()
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-encCh:
-			evaluate()
+			w.evaluate()
+		case <-commitCh:
+			w.evaluate()
 		}
 	}
+}
+
+func (w *clusterWatch) evaluate() {
+	// ClusterStatusPresent folds file-missing and zero-UUID
+	// delete into a single "no live cluster" answer. See its
+	// doc for why os.Stat alone is wrong here.
+	encExists, encErr := k3s.ClusterStatusPresent()
+	if encErr != nil {
+		log.Printf("warning: check EdgeNodeClusterStatus: %v", encErr)
+		return
+	}
+	change := nextClusterChange(encExists, encconfig.Present(), w.inClusterMode,
+		zbootstatus.CurrentPartitionCommitted())
+	if change != clusterChangeDeferred {
+		w.deferLogged = false
+	}
+	switch change {
+	case clusterChangeDeferred:
+		if !w.deferLogged {
+			log.Printf("cluster config changed while the running partition is " +
+				"not committed (or its state is not known yet) — acting on it once it is")
+			w.deferLogged = true
+		}
+	case clusterWaitForZedkube:
+		log.Printf("EdgeNodeClusterStatus missing but " +
+			"EdgeNodeClusterConfig still present — waiting for zedkube")
+	case clusterToSingle:
+		log.Printf("EdgeNodeClusterStatus missing while in cluster mode — " +
+			"signalling cluster→single transition")
+		if err := w.setMode(false); err != nil {
+			log.Printf("warning: unmark cluster mode: %v", err)
+		}
+		w.inClusterMode = false
+		w.signal(RestartClusterToSingle, "cluster→single")
+	case clusterToCluster:
+		log.Printf("EdgeNodeClusterStatus found, node not in cluster mode — " +
+			"signalling single→cluster transition")
+		if err := w.setMode(true); err != nil {
+			log.Printf("warning: mark cluster mode: %v", err)
+		}
+		w.inClusterMode = true
+		w.signal(RestartSingleToCluster, "single→cluster")
+	}
+}
+
+// clusterChange is what ClusterConfig makes of one look at the cluster
+// status.
+type clusterChange int
+
+const (
+	clusterNoChange clusterChange = iota
+	// clusterChangeDeferred is a transition put off until the running
+	// partition is committed.
+	clusterChangeDeferred
+	clusterWaitForZedkube
+	clusterToSingle
+	clusterToCluster
+)
+
+// nextClusterChange decides what ClusterConfig does, from whether a live
+// EdgeNodeClusterStatus exists, whether EdgeNodeClusterConfig is still
+// present, whether the node is in cluster mode, and whether the running
+// partition is committed.
+//
+// zedagent publishes EdgeNodeClusterConfig and zedkube derives
+// EdgeNodeClusterStatus from it; on a reboot the two can be seconds
+// apart. Config still present means the controller wants this node
+// clustered and the status is merely late — converting then would throw
+// away a live cluster membership and restore the pre-cluster /var/lib.
+// Only a config that is gone (or zeroed) is a real withdrawal.
+//
+// Both transitions persist the cluster-mode marker, and until the running
+// partition is committed EVE can fall back to the release the update
+// replaced, which finds it: with the marker set and no transition run, a
+// 17.x release crash-loops. So until the commit, from boot on and in every
+// update test window, a transition waits; ClusterConfig looks again on
+// the ZbootStatus change that reports the commit. No ZbootStatus yet
+// counts as not committed.
+func nextClusterChange(encExists, configPresent, inClusterMode, committed bool) clusterChange {
+	var change clusterChange
+	switch {
+	case !encExists && inClusterMode && configPresent:
+		return clusterWaitForZedkube
+	case !encExists && inClusterMode:
+		change = clusterToSingle
+	case encExists && !inClusterMode:
+		change = clusterToCluster
+	default:
+		return clusterNoChange
+	}
+	if !committed {
+		return clusterChangeDeferred
+	}
+	return change
 }
 
 // waitForInitialized blocks until kubeinitstatus reports
@@ -857,13 +966,18 @@ func (m *Monitor) reimportImages(ctx context.Context) {
 // getContainerd returns the Monitor's shared containerd client,
 // dialling it on first use. Callers must NOT Close it — Monitor.Stop
 // owns the lifecycle.
+//
+// The dial is bounded: it runs in the health worker's tick, whose ctx
+// has no deadline, before CheckContainerd, so a containerd that died
+// before the first dial would otherwise block the watchdog that
+// restarts it.
 func (m *Monitor) getContainerd(ctx context.Context) (*kubectlx.ContainerdClient, error) {
 	m.containerdMu.Lock()
 	defer m.containerdMu.Unlock()
 	if m.containerd != nil {
 		return m.containerd, nil
 	}
-	cc, err := kubectlx.NewContainerd(ctx, state.ContainerdSocket)
+	cc, err := images.DialContainerd(ctx, state.ContainerdSocket)
 	if err != nil {
 		return nil, err
 	}

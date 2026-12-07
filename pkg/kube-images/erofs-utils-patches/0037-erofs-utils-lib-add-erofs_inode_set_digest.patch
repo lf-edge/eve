@@ -1,0 +1,143 @@
+From 688bfc9bed17cf9a070ab75bb28f5e778d04dd3b Mon Sep 17 00:00:00 2001
+From: Mikhail Malyshev <mike.malyshev@gmail.com>
+Date: Thu, 3 Dec 2026 16:37:00 +0000
+Subject: [PATCH 37/41] erofs-utils: lib: add erofs_inode_set_digest()
+
+erofs_set_inode_fingerprint() and tarerofs_write_uncompressed_file()
+both build the --xattr-inode-digest value, "sha256:" followed by the 32
+bytes of the digest, in the buffer the digest is computed into, and
+record it with erofs_setxattr().  --mem-stream is about to record
+digests as well, so move that into one helper, erofs_inode_set_digest(),
+which takes the 32-byte digest.  It refuses to record one when the
+option is off: there is no name to record it under then.
+
+No functional change.
+
+Signed-off-by: Mikhail Malyshev <mike.malyshev@gmail.com>
+---
+ include/erofs/xattr.h |  1 +
+ lib/inode.c           | 10 ++++------
+ lib/tar.c             |  8 +++-----
+ lib/xattr.c           | 19 +++++++++++++++++++
+ 4 files changed, 27 insertions(+), 11 deletions(-)
+
+diff --git a/include/erofs/xattr.h b/include/erofs/xattr.h
+index d46d9cc..25a10ad 100644
+--- a/include/erofs/xattr.h
++++ b/include/erofs/xattr.h
+@@ -35,6 +35,7 @@ int erofs_xattr_init(struct erofs_sb_info *sbi);
+ int erofs_scan_file_xattrs(struct erofs_inode *inode);
+ void erofs_inode_clear_xattrs(struct erofs_inode *inode);
+ void erofs_inode_clear_digest(struct erofs_inode *inode);
++int erofs_inode_set_digest(struct erofs_inode *inode, const u8 *sha256);
+ int erofs_prepare_xattr_ibody(struct erofs_inode *inode, bool noroom);
+ char *erofs_export_xattr_ibody(struct erofs_inode *inode);
+ int erofs_load_shared_xattrs_from_path(struct erofs_sb_info *sbi, const char *path,
+diff --git a/lib/inode.c b/lib/inode.c
+index 013cd2a..b7f57fd 100644
+--- a/lib/inode.c
++++ b/lib/inode.c
+@@ -2092,7 +2092,7 @@ static int erofs_set_inode_fingerprint(struct erofs_inode *inode, int fd,
+ 	erofs_off_t remaining = inode->i_size;
+ 	struct erofs_vfile vf = { .fd = fd };
+ 	struct sha256_state md;
+-	u8 out[32 + sizeof("sha256:") - 1];
++	u8 out[32];
+ 	off_t ret;
+ 
+ 	if (!ishare_xattr_prefix_id)
+@@ -2105,7 +2105,7 @@ static int erofs_set_inode_fingerprint(struct erofs_inode *inode, int fd,
+ 				     min_t(u64, remaining, sizeof(buf)), pos);
+ 		if (ret <= 0) {
+ 			/* always end the hash: OpenSSL allocates a context */
+-			erofs_sha256_done(&md, out + sizeof("sha256:") - 1);
++			erofs_sha256_done(&md, out);
+ 			return ret < 0 ? ret : -EIO;
+ 		}
+ 		if (erofs_sha256_process(&md, buf, ret))
+@@ -2114,7 +2114,7 @@ static int erofs_set_inode_fingerprint(struct erofs_inode *inode, int fd,
+ 		pos += ret;
+ 	}
+ 	/* never record the digest of part of the data, or garbage */
+-	if (erofs_sha256_done(&md, out + sizeof("sha256:") - 1) || remaining) {
++	if (erofs_sha256_done(&md, out) || remaining) {
+ 		erofs_err("failed to compute the digest of %s",
+ 			  inode->i_srcpath);
+ 		return -EIO;
+@@ -2124,9 +2124,7 @@ static int erofs_set_inode_fingerprint(struct erofs_inode *inode, int fd,
+ 	if (ret < 0)
+ 		return ret;
+ #endif
+-	memcpy(out, "sha256:", sizeof("sha256:") - 1);
+-	return erofs_setxattr(inode, ishare_xattr_prefix_id, "",
+-			      out, sizeof(out));
++	return erofs_inode_set_digest(inode, out);
+ }
+ 
+ static int erofs_mkfs_begin_nondirectory(const struct erofs_mkfs_btctx *btctx,
+diff --git a/lib/tar.c b/lib/tar.c
+index 16d6564..6e01f72 100644
+--- a/lib/tar.c
++++ b/lib/tar.c
+@@ -846,7 +846,7 @@ static int tarerofs_write_uncompressed_file(struct erofs_inode *inode,
+ 	void *buf;
+ 	int ret;
+ 	struct sha256_state md;
+-	u8 out[32 + sizeof("sha256:") - 1];
++	u8 out[32];
+ 
+ 	inode->datalayout = EROFS_INODE_FLAT_PLAIN;
+ 	nblocks = DIV_ROUND_UP(inode->i_size, 1U << sbi->blkszbits);
+@@ -883,7 +883,7 @@ static int tarerofs_write_uncompressed_file(struct erofs_inode *inode,
+ 	inode->datasource = EROFS_INODE_DATA_SOURCE_NONE;
+ 	/* always end the hash: OpenSSL allocates a context */
+ 	if (ishare_xattr_prefix_id &&
+-	    erofs_sha256_done(&md, out + sizeof("sha256:") - 1) && ret >= 0) {
++	    erofs_sha256_done(&md, out) && ret >= 0) {
+ 		erofs_err("failed to compute the digest of %s",
+ 			  inode->i_srcpath);
+ 		ret = -EIO;
+@@ -892,9 +892,7 @@ static int tarerofs_write_uncompressed_file(struct erofs_inode *inode,
+ 		return ret;
+ 
+ 	if (ishare_xattr_prefix_id) {
+-		memcpy(out, "sha256:", sizeof("sha256:") - 1);
+-		ret = erofs_setxattr(inode, ishare_xattr_prefix_id, "",
+-				     out, sizeof(out));
++		ret = erofs_inode_set_digest(inode, out);
+ 		if (ret < 0)
+ 			return ret;
+ 	}
+diff --git a/lib/xattr.c b/lib/xattr.c
+index bde65e4..f9e01e3 100644
+--- a/lib/xattr.c
++++ b/lib/xattr.c
+@@ -614,6 +614,25 @@ void erofs_inode_clear_digest(struct erofs_inode *inode)
+ 	}
+ }
+ 
++/*
++ * --xattr-inode-digest: records @sha256, the 32-byte sha256 of @inode's
++ * data, as "sha256:" and those bytes, under the configured name.
++ */
++int erofs_inode_set_digest(struct erofs_inode *inode, const u8 *sha256)
++{
++	u8 prefix = inode->sbi->ishare_xattr_prefix_id;
++	u8 v[sizeof("sha256:") - 1 + 32];
++
++	/* without the option there is no name to record it under */
++	if (!prefix) {
++		DBG_BUGON(1);
++		return -EINVAL;
++	}
++	memcpy(v, "sha256:", sizeof("sha256:") - 1);
++	memcpy(v + sizeof("sha256:") - 1, sha256, 32);
++	return erofs_setxattr(inode, prefix, "", v, sizeof(v));
++}
++
+ static const char * const erofs_ovl_xattr_names[] = {
+ 	[EROFS_OVL_XATTR_OPAQUE] = OVL_XATTR_OPAQUE,
+ 	[EROFS_OVL_XATTR_ORIGIN] = OVL_XATTR_ORIGIN,
+-- 
+2.43.0
+
