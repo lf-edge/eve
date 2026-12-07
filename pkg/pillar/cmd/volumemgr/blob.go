@@ -57,8 +57,8 @@ func downloadBlob(ctx *volumemgrContext, blob *types.BlobStatus) bool {
 	}
 
 	// we have a valid & non-expired & refcounted DownloadStatus
-	// make sure the blob path matches the target path
-	if ds.Target != "" && blob.Path == "" {
+	// target is URL-derived; it can change when a content tree is recreated for a new URL
+	if ds.Target != "" && blob.Path != ds.Target {
 		blob.Path = ds.Target
 		changed = true
 		log.Functionf("From ds set FileLocation to %s for blob %s",

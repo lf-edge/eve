@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/lf-edge/eve/pkg/pillar/agentlog"
+	"github.com/lf-edge/eve/pkg/pillar/base"
 	"github.com/lf-edge/eve/pkg/pillar/cas"
 	"github.com/lf-edge/eve/pkg/pillar/pubsub"
 	"github.com/lf-edge/eve/pkg/pillar/pubsub/socketdriver"
@@ -179,4 +180,68 @@ func TestTransitivelyEVEDownloaded_NoFalsePositiveFromForeignManifest(t *testing
 		blobInfo("sha256:shared", nil),
 	})
 	assert.Empty(t, got, "neither blob carries eve-downloaded → none owned")
+}
+
+// TestDownloadBlobFollowsTarget checks that downloadBlob keeps the blob's
+// path equal to the DownloaderStatus target, including when the blob holds
+// the path of an earlier download for a different URL.
+func TestDownloadBlobFollowsTarget(t *testing.T) {
+	const (
+		sha       = "aabbcc"
+		oldTarget = "/persist/downloads/pending/old-url"
+		newTarget = "/persist/downloads/pending/new-url"
+	)
+	log = base.NewSourceLogObject(logrus.StandardLogger(), "test-volumemgr", 0)
+	for _, tc := range []struct {
+		name        string
+		path        string
+		wantChanged bool
+	}{
+		{"empty path", "", true},
+		{"stale path", oldTarget, true},
+		{"current path", newTarget, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ps := pubsub.New(pubsub.NewMemoryDriver(), logrus.StandardLogger(), log)
+			pub, err := ps.NewPublication(pubsub.PublicationOptions{
+				AgentName: "downloader",
+				TopicType: types.DownloaderStatus{},
+			})
+			if err != nil {
+				t.Fatalf("NewPublication(DownloaderStatus): %v", err)
+			}
+			sub, err := ps.NewSubscription(pubsub.SubscriptionOptions{
+				AgentName:   "downloader",
+				MyAgentName: agentName,
+				TopicImpl:   types.DownloaderStatus{},
+			})
+			if err != nil {
+				t.Fatalf("NewSubscription(DownloaderStatus): %v", err)
+			}
+			if err := sub.Activate(); err != nil {
+				t.Fatalf("Activate(DownloaderStatus): %v", err)
+			}
+			ds := types.DownloaderStatus{
+				ImageSha256: sha,
+				Target:      newTarget,
+				RefCount:    1,
+				State:       types.DOWNLOADING,
+			}
+			if err := pub.Publish(ds.Key(), ds); err != nil {
+				t.Fatalf("Publish(DownloaderStatus): %v", err)
+			}
+			sub.ProcessChange(<-sub.MsgChan())
+
+			ctx := volumemgrContext{subDownloaderStatus: sub}
+			blob := types.BlobStatus{
+				Sha256:           sha,
+				Path:             tc.path,
+				State:            types.DOWNLOADING,
+				HasDownloaderRef: true,
+			}
+			changed := downloadBlob(&ctx, &blob)
+			assert.Equal(t, newTarget, blob.Path)
+			assert.Equal(t, tc.wantChanged, changed)
+		})
+	}
 }
