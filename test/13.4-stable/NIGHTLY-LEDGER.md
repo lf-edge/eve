@@ -2,6 +2,30 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-07 -- 0.0.0-13.4-stable-89d22b17 (run #116)](https://github.com/lf-edge/eve/actions/runs/47753089067)
+
+[Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/116/)
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000035762s (excluding download) waiting for app "c70ef232-ea4b-4b2d-8f4c-d95bb25793d1" (flowlog-test-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Broker host is healthy (2% CPU, low swap, not oversubscribed), confirming this is not a resource-contention issue like the CREATING_VOLUME class.
+
+###### Root cause
+
+This is a hung OCI tag-resolve call, not a dead device/registry/host. Device logs show `downloader` created the resolve config for `lfedge/evetest-ubuntu-ctr:1.0` at 05:21:44.039 and `zedbox` logged `manifestsDescImg(192.168.170.2:5000/lfedge/evetest-ubuntu-ctr:1.0) getting image ref` at 05:21:44.040 — and then never logged again for that request through the 5-minute timeout and up to my live check (~05:27, over 5 minutes later), leaving the app stuck in `RESOLVING_TAG`. Live checks show the device itself is healthy and idle (load 0.07-0.11, `uptime`/`nproc` show no pressure), and a manual `curl` from the device to the exact same registry/manifest endpoint (`192.168.170.2:5000`) returns `200` in 0.27s — so the registry was reachable and fast, but the specific resolve goroutine simply stalled and never returned, retried, or logged again. `evetest broker status` also shows a healthy, non-oversubscribed host (2% CPU, no swap pressure), ruling out environment contention as the cause here.
+
+This is a known, recurring issue per `live-ledger.md`: this exact `RESOLVING_TAG` hang against the same registry `192.168.170.2:5000` for the `TestFlowLog`/`TestSwitchNetInstanceACLsWithFlowLog` family has been documented twice already in this run's ledger (both attributed to the same mechanism — `downloader`'s stall-detector, `maxStalledTime` default 600s, can never fire before the test's fixed 5-minute timeout), tracing back to 2026-11-20 (run #30). This is at least the fourth recorded occurrence of this specific `RESOLVING_TAG` signature, distinct from the much more common `CREATING_VOLUME`-under-host-oversubscription failure class that otherwise dominates this suite's failures.
+
 ## [2026-12-06 -- 0.0.0-13.4-stable-89d22b17 (run #111)](https://github.com/lf-edge/eve/actions/runs/47610881183)
 
 [Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/111/)
