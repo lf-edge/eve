@@ -86,8 +86,8 @@ runs:
           IMAGE=lfedge/eve:$VERSION-${{ inputs.hv }} \
           OUTFILE=eve-${{ inputs.hv }}-${{ inputs.arch }}-${{ inputs.platform }}.tar \
           IMAGE_NAME=$VERSIONED_TAG-${{ inputs.hv }}-${{ inputs.arch }}
-    # evetest-pr.yml names the image to stage on the brokers from this, before
-    # it downloads anything.
+    # evetest-pr.yml names the image to relay to the registry from this,
+    # before it downloads anything.
     - name: Upload EVE version
       shell: bash
       run: echo "$VERSION" > eve-version.txt

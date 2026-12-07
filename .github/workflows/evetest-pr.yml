@@ -12,6 +12,11 @@ permissions:
   actions: read
   statuses: write
 
+env:
+  # The public container package the brokers pull the EVE images of a PR build
+  # from, see "Registry for PR images" in docs/CI-CD.md.
+  EVE_IMAGE_REPO: ghcr.io/${{ github.repository_owner }}/eve-pr
+
 # No workflow-level concurrency group: head_branch of the triggering PR Gate run
 # is the PR branch for a review-triggered gate but the default branch for a
 # workflow_run-triggered one, so any group built from it either misses duplicates
@@ -563,10 +568,69 @@ jobs:
               });
             }
 
+  # The brokers pull the EVE images of the build from a container registry,
+  # since GitHub serves the build artifacts at a few MB/s per connection (about
+  # 1 MB/s measured on a broker host). This job copies each flavor there, one
+  # leg per flavor, as <EVE_IMAGE_REPO>:<version>-<hv>-<arch>, then deletes the
+  # PR's images of earlier commits, whose evetest runs the dedupe step has
+  # cancelled; evetest-pr-images-cleanup.yml deletes the rest once the PR is
+  # closed or idle. It only reads the artifacts and never runs the PR's code.
+  # The suites run only if both legs succeed.
+  relay-eve-images:
+    name: Relay the EVE ${{ matrix.hypervisor }} image to the registry
+    needs: discover-suites
+    if: needs.discover-suites.outputs.skip-run == 'false' && needs.discover-suites.outputs.suites != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read  # the build artifacts
+      packages: write  # to push the images and delete superseded ones
+      pull-requests: read  # the PR's head, before deleting its images
+    strategy:
+      fail-fast: false
+      matrix:
+        hypervisor: [kvm, k]
+    env:
+      EVE_VERSION: ${{ needs.discover-suites.outputs.eve-version }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          sparse-checkout: |
+            .github/actions/evetest-relay-eve-image
+            tools/evetest-pr-images-cleanup.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - uses: ./.github/actions/evetest-relay-eve-image
+        with:
+          hypervisor: ${{ matrix.hypervisor }}
+          arch: amd64
+          platform: generic
+          repo: ${{ env.EVE_IMAGE_REPO }}
+          version: ${{ env.EVE_VERSION }}
+          source-run-id: ${{ needs.discover-suites.outputs.build-run-id }}
+
+      # Once per run, in either leg: it never touches this run's version. After
+      # every relay attempt, successful or not, since the dedupe step has
+      # cancelled the runs of earlier commits either way. The script deletes
+      # nothing if the PR has moved on since this run started (e.g. this is a
+      # re-run of an older run).
+      - name: Delete the PR's images of earlier commits
+        if: ${{ !cancelled() && matrix.hypervisor == 'kvm' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          IMAGE_REPO: ${{ env.EVE_IMAGE_REPO }}
+          PR: ${{ needs.discover-suites.outputs.pr-number }}
+          HEAD_SHA: ${{ needs.discover-suites.outputs.head-sha }}
+        run: tools/evetest-pr-images-cleanup.sh superseded "$PR" "$EVE_VERSION" "$HEAD_SHA"
+
   evetest:
     name: Run suite ${{ matrix.test-suite }}
-    needs: discover-suites
-    if: needs.discover-suites.outputs.skip-run == 'false'
+    needs: [discover-suites, relay-eve-images]
+    if: ${{ !cancelled() && needs.discover-suites.result == 'success' && needs.discover-suites.outputs.skip-run == 'false' && needs.relay-eve-images.result == 'success' }}
     runs-on: ${{ fromJSON(contains(fromJSON(needs.discover-suites.outputs.heavy-suites || '[]'), matrix.test-suite) && '["self-hosted","evetest-runner"]' || '["self-hosted","evetest-runner-light"]') }}
     permissions:
       contents: read
@@ -622,7 +686,7 @@ jobs:
           test-suite: ${{ matrix.test-suite }}
           head-sha: ${{ needs.discover-suites.outputs.head-sha }}
           eve-version: ${{ needs.discover-suites.outputs.eve-version }}
-          source-run-id: ${{ needs.discover-suites.outputs.build-run-id }}
+          eve-repo: ${{ env.EVE_IMAGE_REPO }}
           skip: ${{ needs.discover-suites.outputs.skip }}
           post-status: 'true'
           analyze-failures: 'true'
@@ -631,21 +695,27 @@ jobs:
           ledger-branch: ${{ needs.discover-suites.outputs.base-branch }}
 
   # The suite action posts the final status itself, but only from jobs that got a
-  # runner. After a cancel (e.g. a newer push superseding this run) or a timeout,
-  # the suites that never started keep the "Queued" status posted by
-  # discover-suites; mark whatever of this run is still pending.
+  # runner. After a cancel (e.g. a newer push superseding this run), a timeout or
+  # a failed relay of the EVE images, the suites that never started keep the
+  # "Queued" status posted by discover-suites; mark whatever of this run is
+  # still pending.
   cleanup:
     name: Close pending suite statuses
-    needs: [discover-suites, evetest]
+    needs: [discover-suites, relay-eve-images, evetest]
     if: ${{ always() && needs.discover-suites.outputs.skip-run == 'false' }}
     runs-on: ubuntu-latest
     permissions:
       statuses: write
     steps:
       - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd  # v8.0.0
+        env:
+          RELAY_RESULT: ${{ needs.relay-eve-images.result }}
         with:
           script: |
             const sha = '${{ needs.discover-suites.outputs.head-sha }}';
+            const description = process.env.RELAY_RESULT === 'failure'
+              ? 'Not run: the EVE images could not be copied to the registry.'
+              : 'Cancelled or timed out before this suite finished.';
             const runUrl = '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}';
             const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
               owner: context.repo.owner,
@@ -667,7 +737,7 @@ jobs:
                 sha,
                 state: 'error',
                 context: ctx,
-                description: 'Cancelled or timed out before this suite finished.',
+                description,
                 target_url: runUrl,
               });
             }
