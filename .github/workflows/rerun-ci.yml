@@ -82,8 +82,18 @@ jobs:
           REPO: ${{ github.repository }}
           MODE: ${{ steps.mode.outputs.mode }}
         run: |
+          # evetest-pr runs are triggered by workflow_run, so they belong to the
+          # default branch and its SHA, not to the PR. Find them through the
+          # per-suite "Evetest / <suite>" commit statuses they post instead,
+          # taking only the newest status of each suite (the API lists newest first).
+          EVETEST_RUNS=$(gh api --paginate "repos/$REPO/commits/$SHA/statuses" \
+            --jq '.[] | select(.context | startswith("Evetest / ")) | [.context, .target_url // ""] | @tsv' \
+            | awk -F'\t' '!seen[$1]++ {print $2}' \
+            | grep -oE '/actions/runs/[0-9]+' | cut -d/ -f4 | sort -u || true)
+          echo "evetest runs for $SHA: ${EVETEST_RUNS:-none}"
+
           # Get all runs for the branch (could be for old commits, so we'll filter below)
-          RUNS=$(gh run list --repo "$REPO" --branch "$BRANCH" --json databaseId,status,conclusion,headSha,workflowName,displayTitle,event)
+          RUNS=$(gh run list --repo "$REPO" --branch "$BRANCH" --limit 200 --json databaseId,status,conclusion,headSha,workflowName,displayTitle,event)
 
           # Cancel all in-progress runs for this commit if requested
           if [[ "$MODE" == "yellow" ]]; then
@@ -95,18 +105,29 @@ jobs:
                 gh run cancel "$run_id" --repo "$REPO"
               done
 
+            for run_id in $EVETEST_RUNS; do
+              if [ "$(gh run view "$run_id" --repo "$REPO" --json status -q .status)" != "completed" ]; then
+                echo "Canceling evetest run $run_id"
+                gh run cancel "$run_id" --repo "$REPO" || echo "::warning::Could not cancel evetest run $run_id"
+              fi
+            done
+
             # Poll (with short backoff) until all in-progress/queued runs for this commit are done
             # Max 15 iterations, summing to 120 seconds
             for i in {1..15}; do
               sleep $((i))
-              RUNS_LEFT=$(gh run list --repo "$REPO" --branch "$BRANCH" --json databaseId,status,headSha | jq \
+              RUNS_LEFT=$(gh run list --repo "$REPO" --branch "$BRANCH" --limit 200 --json databaseId,status,headSha | jq \
                 '[.[] | select(.headSha == env.SHA and .status != "completed")] | length')
+              for run_id in $EVETEST_RUNS; do
+                [ "$(gh run view "$run_id" --repo "$REPO" --json status -q .status)" = "completed" ] \
+                  || RUNS_LEFT=$((RUNS_LEFT + 1))
+              done
               echo "Still running: $RUNS_LEFT"
               [ "$RUNS_LEFT" -eq 0 ] && break
             done
 
             # Refresh RUNS after cancellation!
-            RUNS=$(gh run list --repo "$REPO" --branch "$BRANCH" --json databaseId,status,conclusion,headSha,workflowName,displayTitle,event)
+            RUNS=$(gh run list --repo "$REPO" --branch "$BRANCH" --limit 200 --json databaseId,status,conclusion,headSha,workflowName,displayTitle,event)
           fi
 
           # Now rerun all runs for this commit that are completed and not successful
@@ -117,6 +138,18 @@ jobs:
                 echo "Re-running failed/canceled run $run_id"
                 gh run rerun "$run_id" --repo "$REPO"
               done
+
+          # Only the failed or cancelled suites of an evetest run are re-run;
+          # the passed ones keep their result.
+          for run_id in $EVETEST_RUNS; do
+            read -r status conclusion < <(gh run view "$run_id" --repo "$REPO" --json status,conclusion -q '"\(.status) \(.conclusion)"') \
+              || { echo "::warning::Could not get the state of evetest run $run_id"; continue; }
+            if [ "$status" = "completed" ] && [ "$conclusion" != "success" ] && [ "$conclusion" != "skipped" ]; then
+              echo "Re-running failed jobs of evetest run $run_id"
+              gh run rerun "$run_id" --failed --repo "$REPO" \
+                || echo "::warning::Could not re-run evetest run $run_id"
+            fi
+          done
 
       # "/evetest [all | <name> ...]": re-run the PR Gate, which finds the
       # comment, decides whether evetest may start (build done, and approved
