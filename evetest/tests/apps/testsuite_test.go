@@ -77,6 +77,9 @@ import (
 //   - TestPurgeNeverActivatedApp -- regression test for a zedmanager bug
 //     where purging an app that never activated (failed image download)
 //     would leave it stuck instead of recovering.
+//   - TestURLFixRestartsFailedDownload -- an application whose image failed
+//     to download recovers, without a purge and before the next download
+//     retry, once the controller corrects only its image URL.
 //   - TestVNC -- VNC access to a VM app, a container app, and the container
 //     app's shim VM console.
 //   - TestAppInstanceMetadata -- app posts metadata to the link-local
@@ -195,6 +198,9 @@ func TestAppsSuite(test *testing.T) {
 	evetest.RunTestSuite(
 		evetest.TestCase{
 			Test: TestPurgeNeverActivatedApp,
+		},
+		evetest.TestCase{
+			Test: TestURLFixRestartsFailedDownload,
 		},
 		evetest.TestCase{
 			Test: TestVNC,
