@@ -500,6 +500,53 @@ func TestFillPURLs(t *testing.T) {
 	}
 }
 
+func TestFillPURLsOwnRelease(t *testing.T) {
+	pkg := func(id, name, version, purl string) json.RawMessage {
+		refs := ""
+		if purl != "" {
+			refs = `{"referenceCategory":"PACKAGE-MANAGER","referenceType":"purl","referenceLocator":"` + purl + `"}`
+		}
+		return json.RawMessage(`{"name":"` + name + `","SPDXID":"` + id + `","versionInfo":"` + version +
+			`","externalRefs":[` + refs + `]}`)
+	}
+	apk := func(name, version, distro string) string {
+		return "pkg:apk/alpine/" + name + "@" + version + "?arch=x86_64&distro=" + distro
+	}
+	pkgs := []json.RawMessage{
+		// grub lists alpine-release 3.22.6 and no purls.
+		0: pkg("SPDXRef-grub-Package-apk-release-1", "alpine-release", "3.22.6-r0", ""),
+		1: pkg("SPDXRef-grub-Package-apk-busybox-1", "busybox", "1.37.0-r20", ""),
+		2: pkg("SPDXRef-grub-Package-apk-zlib-1", "zlib", "1.4-r0", ""),
+		3: pkg("SPDXRef-grub-Package-apk-vendored-1", "vendored", "1.0", ""),
+		// Images on 3.22.6 and 3.22.8 carry their own purls.
+		4: pkg("SPDXRef-a-Package-apk-release-1", "alpine-release", "3.22.6-r0", apk("alpine-release", "3.22.6-r0", "alpine-3.22.6")),
+		5: pkg("SPDXRef-a-Package-apk-busybox-1", "busybox", "1.37.0-r20", apk("busybox", "1.37.0-r20", "alpine-3.22.6")),
+		6: pkg("SPDXRef-init-Package-apk-busybox-1", "busybox", "1.37.0-r20", apk("busybox", "1.37.0-r20", "alpine-3.22.8")),
+		7: pkg("SPDXRef-init-Package-apk-zlib-1", "zlib", "1.4-r0", apk("zlib", "1.4-r0", "alpine-3.22.8")),
+		8: pkg("SPDXRef-a-Package-apk-vendored-1", "vendored", "1.0", "pkg:generic/vendored@1.0"),
+		// An image that lists no release keeps the all-agree rule.
+		9: pkg("SPDXRef-bare-Package-apk-busybox-1", "busybox", "1.37.0-r20", ""),
+	}
+	n, err := fillPURLs(pkgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 3 {
+		t.Errorf("filled %d, want 3", n)
+	}
+	for i, want := range map[int]string{
+		0: apk("alpine-release", "3.22.6-r0", "alpine-3.22.6"), // the image's own release
+		1: apk("busybox", "1.37.0-r20", "alpine-3.22.6"),       // not the 3.22.8 copy
+		2: "",                                                  // only a 3.22.8 copy exists
+		3: "pkg:generic/vendored@1.0",                          // no distro to contradict
+		9: "",                                                  // copies disagree, release unknown
+	} {
+		if got := (pkgInfo{ExternalRefs: refsOf(t, pkgs[i])}).purl(); got != want {
+			t.Errorf("package %d purl %q, want %q", i, got, want)
+		}
+	}
+}
+
 func refsOf(t *testing.T, raw json.RawMessage) []externalRef {
 	t.Helper()
 	var p pkgInfo
