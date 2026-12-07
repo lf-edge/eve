@@ -207,6 +207,10 @@ func TestCollectInfoUpload(t *testing.T) {
 		t.Fatalf("authorization header wrong or not set - was %+v", req.Header["Authorization"])
 	}
 
+	if ct := req.Header.Get("Content-Type"); ct != "application/octet-stream" {
+		t.Fatalf("expected Content-Type application/octet-stream, got '%s'", ct)
+	}
+
 	if req.Body == nil {
 		t.Fatalf("request body empty")
 	}
