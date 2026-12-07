@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/google/go-tpm/legacy/tpm2"
+	"github.com/google/go-tpm/tpmutil"
 	"github.com/lf-edge/eve/pkg/pillar/base"
 	etpm "github.com/lf-edge/eve/pkg/pillar/evetpm"
 	"github.com/lf-edge/eve/pkg/pillar/types"
@@ -59,10 +60,13 @@ type instanceLock struct {
 var (
 	maxPidWaitTime = 5  // seconds; overridden in tests
 	maxInstances   = 32 // overridden in tests
-	liveInstances  int
-	m              sync.Mutex
-	log            *base.LogObject
-	instances      = make(map[uuid.UUID]*swtpmInstance)
+	// Retries of a TPM read whose failure would cost the app its vTPM.
+	tpmReadAttempts   = 2
+	tpmReadRetryDelay = time.Second // overridden in tests
+	liveInstances     int
+	m                 sync.Mutex
+	log               *base.LogObject
+	instances         = make(map[uuid.UUID]*swtpmInstance)
 	// idLocks serializes launch/terminate/purge for a single id without blocking other ids
 	idMu    sync.Mutex
 	idLocks = make(map[uuid.UUID]*instanceLock)
@@ -81,14 +85,49 @@ var (
 		_, err := os.Stat(etpm.TpmDevicePath)
 		return err == nil
 	}
-	sha256PCRAvailable = func() (bool, error) { return etpm.PCRBankSHA256Supported(log) }
+	// bankProbe shares a bank probe in progress among concurrent launches, so
+	// launches queued behind a failing probe get its error instead of each
+	// running the retries again past domainmgr's request timeout. It also keeps
+	// calls into the vendored evetpm, whose cached answer is unlocked, one at a
+	// time.
+	// TODO: drop bankProbe after the next bump-eve-pillar, which brings an
+	// evetpm that does both.
+	bankProbe          sharedProbe
+	pcrBankSupported   = etpm.PCRBankSHA256Supported
+	sha256PCRAvailable = func() (bool, error) {
+		return bankProbe.do(func() (bool, error) { return pcrBankSupported(log) })
+	}
+	getSealedEncryptionKey = func() ([]byte, error) {
+		pcrSelection := etpm.GetDiskKeyPolicyPcrOrDefault(types.PolicyPcrFile)
+		return etpm.UnsealDiskKeyWithRecovery(log, pcrSelection)
+	}
+	// FetchLegacyVaultKey refuses on a TPM that holds a sealed disk key, and
+	// creates the legacy key when the TPM holds neither.
+	getLegacyVaultKey = func() ([]byte, error) { return etpm.FetchLegacyVaultKey(log) }
+	// sealedDiskKeyPresent reads only NV metadata.
+	sealedDiskKeyPresent = func() (bool, error) {
+		rw, err := tpm2.OpenTPM(etpm.TpmDevicePath)
+		if err != nil {
+			return false, err
+		}
+		defer func() { _ = rw.Close() }()
+		return nvIndexWritten(rw, etpm.TpmSealedDiskPrivHdl)
+	}
 	// Read the legacy key without FetchVaultKey's generate-on-miss behavior.
+	// A TPM without the key returns errNoLegacyKey.
 	getLegacyEncryptionKey = func() ([]byte, error) {
 		rw, err := tpm2.OpenTPM(etpm.TpmDevicePath)
 		if err != nil {
 			return nil, err
 		}
 		defer func() { _ = rw.Close() }()
+		written, err := nvIndexWritten(rw, etpm.TpmDiskKeyHdl)
+		if err != nil {
+			return nil, err
+		}
+		if !written {
+			return nil, errNoLegacyKey
+		}
 		return tpm2.NVReadEx(rw, etpm.TpmDiskKeyHdl, tpm2.HandleOwner, etpm.EmptyPassword, 0)
 	}
 	invokeSwtpmIoctl     = swtpmIoctl
@@ -109,15 +148,123 @@ func fetchEncryptionKey() ([]byte, error) {
 		return nil, err
 	}
 	if sha256Bank {
-		pcrSelection := etpm.GetDiskKeyPolicyPcrOrDefault(types.PolicyPcrFile)
-		return etpm.UnsealDiskKeyWithRecovery(log, pcrSelection)
+		return getSealedEncryptionKey()
 	}
+	return getLegacyVaultKey()
+}
 
-	// call FetchLegacyVaultKey directly, we can just call FetchSealedVaultKey
-	// and be happy and not care about the SHA256 banks, but FetchSealedVaultKey
-	// creates the missing keys if not exist, and we don't want vTPM mess
-	// with the keys and TPM state even if the chance is close to zero.
-	return etpm.FetchLegacyVaultKey(log)
+// errNoLegacyKey is the TPM's definite answer that it holds no legacy key.
+var errNoLegacyKey = errors.New("the TPM holds no legacy key")
+
+// nvIndexWritten reports whether the NV index exists and has been written,
+// reading only its metadata. An index defined but never written counts as
+// absent, as in evetpm.
+func nvIndexWritten(rw io.ReadWriter, index tpmutil.Handle) (bool, error) {
+	pub, err := tpm2.NVReadPublic(rw, index)
+	var handleErr tpm2.HandleError
+	if errors.As(err, &handleErr) && handleErr.Code == tpm2.RCHandle {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return pub.Attributes&tpm2.AttrWritten != 0, nil
+}
+
+// keyWithoutBankAnswer picks the state key after a failed bank probe, without
+// writing to the TPM. Only a TPM with the SHA-256 bank can hold a sealed disk
+// key, so a sealed key settles the question: the state is PCR-protected and
+// takes it. Otherwise the state takes the legacy key if the TPM holds one. A
+// failed TPM read is retried, since domainmgr boots the app without a vTPM when
+// the launch fails; a TPM without the legacy key is not.
+func keyWithoutBankAnswer() (protected bool, key []byte, err error) {
+	for attempt := 1; attempt <= tpmReadAttempts; attempt++ {
+		if attempt > 1 {
+			log.Errorf("reading the SWTPM key, attempt %d of %d: %v", attempt-1, tpmReadAttempts, err)
+			time.Sleep(tpmReadRetryDelay)
+		}
+		var sealed bool
+		if sealed, err = sealedDiskKeyPresent(); err != nil {
+			err = fmt.Errorf("checking for a sealed disk key: %w", err)
+			continue
+		}
+		if sealed {
+			key, err = getSealedEncryptionKey()
+			return true, key, err
+		}
+		if key, err = getLegacyEncryptionKey(); err == nil || errors.Is(err, errNoLegacyKey) {
+			return false, key, err
+		}
+	}
+	return false, nil, err
+}
+
+// selectStateKey decides whether a launch uses PCR-protected state and returns
+// the key to run swtpm with, or nil when runSwtpm picks it. A failed SHA-256
+// bank probe is settled without writing to the TPM: PCR-protected state was
+// sealed on this TPM, so it takes the sealed key; any other state is settled by
+// keyWithoutBankAnswer.
+func selectStateKey(id uuid.UUID, protectedBefore bool) (protectedMode bool, key []byte, err error) {
+	if !isTPMAvailable() {
+		return false, nil, nil
+	}
+	sha256Bank, probeErr := sha256PCRAvailable()
+	switch {
+	case probeErr == nil && sha256Bank:
+		if key, err = getEncryptionKey(); err != nil {
+			return true, nil, fmt.Errorf("failed to get PCR-protected SWTPM key: %w", err)
+		}
+		return true, key, nil
+	case probeErr == nil:
+		return false, nil, nil
+	case protectedBefore:
+		log.Warnf("vTPM: SHA-256 PCR bank check failed for %s: %v; its state is PCR-protected, using the sealed key", id, probeErr)
+		if key, err = getSealedEncryptionKey(); err != nil {
+			return true, nil, fmt.Errorf("SHA-256 PCR bank check failed (%v), and the PCR-protected SWTPM key: %w", probeErr, err)
+		}
+		return true, key, nil
+	default:
+		log.Warnf("vTPM: SHA-256 PCR bank check failed for %s: %v; choosing the key from the TPM's disk keys", id, probeErr)
+		if protectedMode, key, err = keyWithoutBankAnswer(); err != nil {
+			return protectedMode, nil, fmt.Errorf("SHA-256 PCR bank check failed (%v), and the SWTPM key: %w", probeErr, err)
+		}
+		return protectedMode, key, nil
+	}
+}
+
+// sharedProbe runs one probe at a time and gives callers that arrive while it
+// runs the same answer, error included.
+type sharedProbe struct {
+	mu   sync.Mutex
+	call *probeCall
+}
+
+type probeCall struct {
+	done    chan struct{}
+	answer  bool
+	err     error
+	waiters int
+}
+
+func (s *sharedProbe) do(probe func() (bool, error)) (bool, error) {
+	s.mu.Lock()
+	if c := s.call; c != nil {
+		c.waiters++
+		s.mu.Unlock()
+		<-c.done
+		return c.answer, c.err
+	}
+	c := &probeCall{done: make(chan struct{})}
+	s.call = c
+	s.mu.Unlock()
+
+	c.answer, c.err = probe()
+
+	s.mu.Lock()
+	s.call = nil
+	s.mu.Unlock()
+	close(c.done)
+	return c.answer, c.err
 }
 
 // isSwtpm reports whether pid is a live swtpm serving this id. A stale pid
@@ -965,14 +1112,6 @@ func handleLaunch(w http.ResponseWriter, r *http.Request) {
 			m.Unlock()
 		}
 	}()
-	protectedMode := false
-	if isTPMAvailable() {
-		var err error
-		if protectedMode, err = sha256PCRAvailable(); err != nil {
-			http.Error(w, fmt.Sprintf("failed to check for the SHA-256 PCR bank: %v", err), http.StatusFailedDependency)
-			return
-		}
-	}
 	statePath := fmt.Sprintf(workDir, id.String())
 	_, markerErr := os.Stat(filepath.Join(statePath, protectedStateMarker))
 	if markerErr != nil && !errors.Is(markerErr, os.ErrNotExist) {
@@ -980,22 +1119,18 @@ func handleLaunch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	protectedBefore := markerErr == nil
+	protectedMode, stateKey, keyErr := selectStateKey(id, protectedBefore)
+	if keyErr != nil {
+		http.Error(w, keyErr.Error(), http.StatusFailedDependency)
+		return
+	}
 	if protectedBefore && !protectedMode {
 		http.Error(w, "PCR-protected SWTPM state requires the protected TPM key", http.StatusFailedDependency)
 		return
 	}
-	var protectedKey []byte
-	if protectedMode {
-		var err error
-		protectedKey, err = getEncryptionKey()
-		if err != nil {
-			http.Error(w, fmt.Sprintf("failed to get PCR-protected SWTPM key: %v", err), http.StatusFailedDependency)
-			return
-		}
-	}
 	launch := func() (int, *logForwarder, error) {
-		if protectedMode {
-			return runSwtpmWithKey(id, protectedKey)
+		if stateKey != nil {
+			return runSwtpmWithKey(id, stateKey)
 		}
 		return runSwtpm(id)
 	}
@@ -1040,8 +1175,8 @@ func handleLaunch(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, fmt.Sprintf("failed to read legacy SWTPM key; state preserved: %v", err), http.StatusFailedDependency)
 				return
 			}
-			if !bytes.Equal(legacyKey, protectedKey) {
-				loaded, err := tryLegacyAndMigrate(id, legacyKey, protectedKey)
+			if !bytes.Equal(legacyKey, stateKey) {
+				loaded, err := tryLegacyAndMigrate(id, legacyKey, stateKey)
 				if err != nil {
 					http.Error(w, fmt.Sprintf("failed to migrate legacy SWTPM state; state preserved: %v", err), http.StatusFailedDependency)
 					return

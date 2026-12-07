@@ -26,6 +26,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -120,8 +121,13 @@ var (
 	//on devices without a TPM. It is not a constant due to test usage
 	EcdhKeyFile = types.CertificateDirname + "/ecdh.key.pem"
 
-	tpmHwInfo        = ""
+	tpmHwInfo = ""
+
+	// pcrBank256Mu guards pcrBank256Status and pcrBank256Probe, the probe in
+	// progress.
+	pcrBank256Mu     sync.Mutex
 	pcrBank256Status = PCRBank256StatusUnknown
+	pcrBank256Probe  *pcrBankProbeCall
 
 	//DefaultDiskKeySealingPCRs represents PCRs default selection for sealing disk encryption
 	DefaultDiskKeySealingPCRs = func() tpm2.PCRSelection {
@@ -1563,14 +1569,60 @@ func PCRBankSHA256Enabled() bool {
 
 // PCRBankSHA256Supported reports whether the TPM has a SHA-256 PCR bank,
 // retrying a failed read. It returns an error when the TPM cannot be read. A
-// definite answer is cached for the life of the process; an error is not.
+// definite answer is cached for the life of the process; an error is not, but
+// callers that arrive while a probe is running wait for it and share its
+// answer, error included. It is safe for concurrent use.
 func PCRBankSHA256Supported(log *base.LogObject) (bool, error) {
+	pcrBank256Mu.Lock()
 	switch pcrBank256Status {
 	case PCRBank256StatusSupported:
+		pcrBank256Mu.Unlock()
 		return true, nil
 	case PCRBank256StatusNotSupported:
+		pcrBank256Mu.Unlock()
 		return false, nil
 	}
+	if call := pcrBank256Probe; call != nil {
+		call.waiters++
+		pcrBank256Mu.Unlock()
+		<-call.done
+		return call.supported, call.err
+	}
+	call := &pcrBankProbeCall{done: make(chan struct{})}
+	pcrBank256Probe = call
+	pcrBank256Mu.Unlock()
+
+	call.supported, call.err = pcrBankSHA256Probe(log)
+
+	pcrBank256Mu.Lock()
+	pcrBank256Probe = nil
+	switch {
+	case call.err != nil:
+		if call.waiters > 0 {
+			probeLogf(log, logrus.WarnLevel, "SHA-256 PCR bank probe failed; sharing the error with %d waiting callers",
+				call.waiters)
+		}
+	case call.supported:
+		pcrBank256Status = PCRBank256StatusSupported
+	default:
+		pcrBank256Status = PCRBank256StatusNotSupported
+	}
+	pcrBank256Mu.Unlock()
+	close(call.done)
+	return call.supported, call.err
+}
+
+// pcrBankProbeCall is a probe in progress, shared by the callers waiting on it.
+type pcrBankProbeCall struct {
+	done      chan struct{}
+	supported bool
+	err       error
+	waiters   int
+}
+
+// pcrBankSHA256Probe answers the bank question for PCRBankSHA256Supported;
+// tests replace it.
+var pcrBankSHA256Probe = func(log *base.LogObject) (bool, error) {
 	tpmEnabled := IsTpmEnabled()
 	supported := false
 	if tpmEnabled {
@@ -1583,11 +1635,6 @@ func PCRBankSHA256Supported(log *base.LogObject) (bool, error) {
 	}
 	probeLogf(log, logrus.InfoLevel, "SHA-256 PCR bank supported: %t (TPM enabled: %t)",
 		supported, tpmEnabled)
-	if supported {
-		pcrBank256Status = PCRBank256StatusSupported
-	} else {
-		pcrBank256Status = PCRBank256StatusNotSupported
-	}
 	return supported, nil
 }
 
