@@ -45,10 +45,12 @@ service Broker {
   // over without waiting for the lease to lapse. It does not need a client
   // session and succeeds for an already released or superseded claim.
   rpc ReleaseEVEImageUploadClaim(ReleaseEVEImageUploadClaimRequest) returns (ReleaseEVEImageUploadClaimResponse);
-  // PullEVEContainerImage streams an EVE container image that the broker has to
-  // the client, for tests that need the image on the client's side (e.g. as an
-  // upgrade target) when it is not published anywhere the client could pull it
-  // from. Fails with NotFound if the broker does not have the image.
+  // PullEVEContainerImage streams an EVE container image to the client, for
+  // tests that need the image on the client's side (e.g. as an upgrade target)
+  // when the client cannot pull it from its registry. A broker that does not
+  // have the image pulls it first, with the broker's registry credentials.
+  // Fails with NotFound, giving the reason, if the broker neither has the
+  // image nor can pull it.
   rpc PullEVEContainerImage(PullEVEImageRequest) returns (stream PullImageChunk);
   // PushSDNContainerImage streams a locally available SDN container image to the
   // broker, for when the broker can neither find nor pull it (e.g. an SDN image
@@ -354,8 +356,13 @@ message LocalLiveImageSource {
 
 // Response to a BuildImageRequest, indicating if broker is missing the EVE container image.
 message BuildImageResponse {
+  // The broker neither has the EVE container image nor could pull it from its
+  // registry; the client may upload it with PushEVEContainerImage.
   bool missing_eve_container_image = 1;
   bool missing_eve_live_image = 2;
+  // Why the broker could not pull the EVE container image, with
+  // missing_eve_container_image.
+  string missing_eve_container_image_reason = 3;
 }
 
 // PushImageChunk represents a single message in the EVE docker image upload stream.

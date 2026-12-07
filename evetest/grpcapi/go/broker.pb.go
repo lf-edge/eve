@@ -1613,11 +1613,16 @@ func (x *LocalLiveImageSource) GetFirmwareDir() string {
 
 // Response to a BuildImageRequest, indicating if broker is missing the EVE container image.
 type BuildImageResponse struct {
-	state                    protoimpl.MessageState `protogen:"open.v1"`
-	MissingEveContainerImage bool                   `protobuf:"varint,1,opt,name=missing_eve_container_image,json=missingEveContainerImage,proto3" json:"missing_eve_container_image,omitempty"`
-	MissingEveLiveImage      bool                   `protobuf:"varint,2,opt,name=missing_eve_live_image,json=missingEveLiveImage,proto3" json:"missing_eve_live_image,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The broker neither has the EVE container image nor could pull it from its
+	// registry; the client may upload it with PushEVEContainerImage.
+	MissingEveContainerImage bool `protobuf:"varint,1,opt,name=missing_eve_container_image,json=missingEveContainerImage,proto3" json:"missing_eve_container_image,omitempty"`
+	MissingEveLiveImage      bool `protobuf:"varint,2,opt,name=missing_eve_live_image,json=missingEveLiveImage,proto3" json:"missing_eve_live_image,omitempty"`
+	// Why the broker could not pull the EVE container image, with
+	// missing_eve_container_image.
+	MissingEveContainerImageReason string `protobuf:"bytes,3,opt,name=missing_eve_container_image_reason,json=missingEveContainerImageReason,proto3" json:"missing_eve_container_image_reason,omitempty"`
+	unknownFields                  protoimpl.UnknownFields
+	sizeCache                      protoimpl.SizeCache
 }
 
 func (x *BuildImageResponse) Reset() {
@@ -1662,6 +1667,13 @@ func (x *BuildImageResponse) GetMissingEveLiveImage() bool {
 		return x.MissingEveLiveImage
 	}
 	return false
+}
+
+func (x *BuildImageResponse) GetMissingEveContainerImageReason() string {
+	if x != nil {
+		return x.MissingEveContainerImageReason
+	}
+	return ""
 }
 
 // PushImageChunk represents a single message in the EVE docker image upload stream.
@@ -3796,10 +3808,11 @@ const file_broker_proto_rawDesc = "" +
 	"\n" +
 	"disk_bytes\x18\x02 \x01(\x04R\tdiskBytes\x12&\n" +
 	"\x0fconfig_img_path\x18\x03 \x01(\tR\rconfigImgPath\x12!\n" +
-	"\ffirmware_dir\x18\x04 \x01(\tR\vfirmwareDir\"\x88\x01\n" +
+	"\ffirmware_dir\x18\x04 \x01(\tR\vfirmwareDir\"\xd4\x01\n" +
 	"\x12BuildImageResponse\x12=\n" +
 	"\x1bmissing_eve_container_image\x18\x01 \x01(\bR\x18missingEveContainerImage\x123\n" +
-	"\x16missing_eve_live_image\x18\x02 \x01(\bR\x13missingEveLiveImage\"\x87\x01\n" +
+	"\x16missing_eve_live_image\x18\x02 \x01(\bR\x13missingEveLiveImage\x12J\n" +
+	"\"missing_eve_container_image_reason\x18\x03 \x01(\tR\x1emissingEveContainerImageReason\"\x87\x01\n" +
 	"\x0ePushImageChunk\x12@\n" +
 	"\arequest\x18\x01 \x01(\v2$.org.lfedge.evetest.PushImageRequestH\x00R\arequest\x12(\n" +
 	"\x0fdata_gzip_chunk\x18\x02 \x01(\fH\x00R\rdataGzipChunkB\t\n" +

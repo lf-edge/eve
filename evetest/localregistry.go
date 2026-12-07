@@ -141,7 +141,7 @@ func PushDockerImageToLocalRegistry(imageName string) (DockerContainer, error) {
 	}
 	repo := srcTag.Context().RepositoryStr()
 	tag := srcTag.TagStr()
-	if err := utils.PullDockerImage(th.ctx, log, imageName); err != nil {
+	if err := utils.PullDockerImage(th.ctx, log, imageName, nil); err != nil {
 		return DockerContainer{}, fmt.Errorf(
 			"failed to obtain docker image %q: %w", imageName, err)
 	}
