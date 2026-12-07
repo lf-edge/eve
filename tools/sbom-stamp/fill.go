@@ -391,11 +391,34 @@ func scannerID(id string) string {
 	return id
 }
 
+// imageScope returns the image scope linuxkit puts in front of a package ID,
+// or "" for an ID without one.
+func imageScope(id string) string {
+	if i := strings.Index(id, "-Package-"); i >= 0 {
+		return id[:i]
+	}
+	return ""
+}
+
+// purlDistro returns the distro qualifier of a purl, or "" if it has none.
+func purlDistro(purl string) string {
+	_, q, _ := strings.Cut(purl, "?")
+	for _, kv := range strings.Split(q, "&") {
+		if v, ok := strings.CutPrefix(kv, "distro="); ok {
+			return v
+		}
+	}
+	return ""
+}
+
 // fillPURLs gives a package without a purl the purl of the other copies of
 // it, the packages with the same scanner ID, name and version, when they all
 // agree on one. The images in the rootfs each carry their own copy of a
-// shared package, and the scanner leaves the purl off some of them. It
-// returns how many copies it filled.
+// shared package, and the scanner leaves the purl off some of them. An image
+// whose apk database lists one alpine-release package is on that release, so
+// only the copies whose distro qualifier is "alpine-<release>" or absent
+// count for its packages: a copy from an image on another point release is
+// the same package under another label. It returns how many copies it filled.
 func fillPURLs(pkgs []json.RawMessage) (int, error) {
 	type key struct{ id, name, version string }
 	keyOf := func(raw json.RawMessage) (key, pkgInfo, error) {
@@ -404,6 +427,7 @@ func fillPURLs(pkgs []json.RawMessage) (int, error) {
 		return key{scannerID(p.SPDXID), p.Name, p.VersionInfo}, p, err
 	}
 	purls := map[key]map[string]bool{}
+	releases := map[string]map[string]bool{}
 	for _, raw := range pkgs {
 		k, p, err := keyOf(raw)
 		if err != nil {
@@ -415,6 +439,13 @@ func fillPURLs(pkgs []json.RawMessage) (int, error) {
 			}
 			purls[k][purl] = true
 		}
+		if scope := imageScope(p.SPDXID); scope != "" && p.Name == "alpine-release" {
+			if releases[scope] == nil {
+				releases[scope] = map[string]bool{}
+			}
+			v, _, _ := strings.Cut(p.VersionInfo, "-r")
+			releases[scope]["alpine-"+v] = true
+		}
 	}
 	n := 0
 	for i, raw := range pkgs {
@@ -422,11 +453,24 @@ func fillPURLs(pkgs []json.RawMessage) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		if p.purl() != "" || len(purls[k]) != 1 {
+		if p.purl() != "" {
+			continue
+		}
+		candidates := purls[k]
+		if r := releases[imageScope(p.SPDXID)]; len(r) == 1 {
+			own := map[string]bool{}
+			for c := range candidates {
+				if d := purlDistro(c); d == "" || r[d] {
+					own[c] = true
+				}
+			}
+			candidates = own
+		}
+		if len(candidates) != 1 {
 			continue
 		}
 		var purl string
-		for p := range purls[k] {
+		for p := range candidates {
 			purl = p
 		}
 		var obj object
