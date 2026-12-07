@@ -2,6 +2,114 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-07 -- 17.0.2-rc1 (run #113)](https://github.com/lf-edge/eve/actions/runs/47726076003)
+
+[Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/113/)
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000794763s (excluding download) waiting for app "86469883-525b-494c-965a-bd94da0a4c14" (flowlog-test-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Host is healthy (21% CPU, no swap, 76% VM memory assigned — normal nightly load), ruling out infra contention.
+
+**Root cause:** The content tree for `flowlog-test-app`'s image (`lfedge/evetest-ubuntu-ctr:1.0`, content ID `9556b038-a45a-4c82-831b-40fbd84eec88`) is permanently stuck at `State:101` (RESOLVING_TAG) with empty `ContentSha256`/`Error`, and `/run/downloader/ResolveStatus/` on `edge-dev` has no live entry for it (only a stale `restarted` marker) — the resolver goroutine hung before ever publishing a `ResolveStatus`. `zedbox` (pid 2910) is alive and not watchdog-tripped, confirming a hang rather than a crash, and `resolveimg.go`/`syncop.go`/`resolveconfig.go` on `17.0-stable` still lack a `"context"` import, so the OCI tag-resolve HTTP call still has no deadline — the exact signature already documented repeatedly in the ledger. This is a well-known, long-recurring issue on `17.0-stable` for this test, first logged 2026-11-15 and recurring on at least seven subsequent nights (most recently 2026-12-05 and 2026-12-06); tonight's failure matches that same unfixed root cause exactly, not a new regression. The broker host is healthy, so this isn't infra starvation either.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMIRSStrandedReplicasRecovery
+
+##### Failure
+
+```
+timed out after 20m0.000270834s (excluding download) waiting for app "3e928b53-19a3-42e6-b667-a70a0b6653b8" (vmirs-chaos-app) on device "edge-dev" to reach RUNNING state (last state: BOOTING)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The test's own `edge-dev` device suffered an **unplanned mid-deployment reboot**: the harness log shows the device flip `ONLINE → SUSPECT` at 01:18:46 while the app config was still sitting in `INITIAL` (i.e. the device had gone silent), then `SUSPECT → ONLINE` at 01:25:35 with a new boot time of 2026‑12‑07T01:24:43Z — a full, unplanned reboot in the middle of the 20‑minute wait. Live `evetest eve info` confirms `lastRebootReason: "Unknown reboot reason - power failure or crash - at 2026-12-07T01:25:24Z"`, and the console log shows no kernel panic/softlockup message at all — it simply shows hundreds of `mdev invoked oom-killer` / `Out of memory: Killed process … (mdev)` cycles during early-boot udev/mdev coldplug (kernel uptime ~20–114s), then the console goes straight back to UEFI/GRUB with no shutdown trace, i.e. the box went silent mid-OOM-storm and hard-reset. Because of that reboot, the app's whole install pipeline (RESOLVING_TAG → DOWNLOAD → LOADING → CREATING_VOLUME → INSTALLED → BOOTING) only started over again at 01:27:01, leaving no margin before the 20‑minute deadline at 01:28:39; live `kubectl`/`app-info` show the VMIRS/VMI/pod actually came up fine and the app reached `RUNNING` about 14 seconds after the test gave up, so this was a timing casualty of the reboot, not a stuck app. Broker host is only 17% CPU with no swap (77% VM memory assigned, 67/72 VMs running), so this isn't an infra-overcommit cause.
+
+This does **not** match the one prior ledger entry for this exact test (2026-12-03, run #93), which was a genuine `switchdev_deferred_process_work` IOMMU/virtio-net kernel softlockup panic — a different, explicit panic signature. It does, however, match the mechanism the ledger separately documented for `TestClusterPVCRedownload` on 2026-12-05: a "chronic early-boot mdev/udev-coldplug OOM-killer storm" (noted since 2026-12-03 as usually self-resolving background noise) that occasionally becomes fatal on a normal boot with the same `"Unknown reboot reason - power failure or crash"` signature and no panic trace. So this is a recurrence of that known, still-unfixed boot-time OOM-storm issue (first flagged 2026-12-03, confirmed fatal once before on 2026-12-05 against a different test) — this is its first observed fatal occurrence against `TestVMIRSStrandedReplicasRecovery` specifically, not a brand-new bug.
+#### TestDNIDandBackupDNID
+
+##### Failure
+
+```
+Timed out waiting for cluster nodes to become ready in cluster "test-cluster" (device "edge-dev2")
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+`edge-dev2` suffered a genuine kernel-level softlockup panic during its first-boot cluster bootstrap: console output shows CPU#3 stuck for the watchdog interval inside an IOMMU TLB-flush path under virtio-net RX processing (`cache_tag_flush_range` → `intel_iommu_tlb_sync` → `__iommu_dma_unmap` → `vring_unmap_one_split` → `virtnet_poll`, with `kube-init` as the victim comm), escalating to `Kernel panic - not syncing: softlockup: hung tasks` at kernel uptime ~348s, followed by a kdump capture and hard reboot (confirmed: fresh kernel boot at 01:43:02, `uptime -s` matching, no OOM-killer involvement this time). That reboot forced `kube-init` to restart the entire first-boot sequence from scratch at 01:43:29. On the retry, KubeVirt and Longhorn pods never stabilized (`kubevirt` restarts climbing to 26+, Longhorn's instance-manager permanently stuck "starting", explicit "no progress for 5m0s" log lines), so `edge-dev2` never reached the point where `kube-init` fires the single→cluster transition that `edge-dev1`/`edge-dev3` both completed successfully around 01:46 — `evetest cluster info` confirms only `edge-dev1` and `edge-dev3` ever appear in any node's cluster view, `edge-dev2` is absent from both, exactly matching the test's "device edge-dev2" timeout.
+
+This is **not** the same root cause as the earlier failure already investigated in this run (`TestVMIRSStrandedReplicasRecovery`'s reboot, which showed no panic trace at all — a plain early-boot OOM-killer storm). It **is**, however, an exact match (identical call stack) to a well-known, recurring issue documented extensively in the ledger: the same `cache_tag_flush_range`/`intel_iommu_tlb_sync`/`virtnet_poll` IOMMU/virtio-net softlockup panic first seen 2026-12-03 (run #93) and reproduced multiple more times on 2026-12-04 against different devices/tests. This is the first observed instance of this panic signature causing `TestDNIDandBackupDNID`/`TestNodeClusterResilienceSuite`'s "cluster nodes not ready" failure specifically, but it is a continuation of a long-standing, unfixed kernel networking-driver reliability bug, not a new regression.
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.000s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+This is a very clean, exact match to the known recurring deadlock pattern. Sufficient evidence confirmed. No PR diff was given, so I'll skip the RELATED line.
+
+###### Root cause
+
+`TestVMAppPurgeDuringFailover` failed for the exact same reason it has failed in this ledger 20 times since 2026-11-15/19: after DNID node `edge-dev1` is powered off for the failover scenario (it's currently `NotReady`/`EVE_DEVICE_STATE_SUSPECT`), `zedkube.checkAppsFailover`/`checkAppsStatus` on `edge-dev3` permanently loop reporting app `9086a4fc-0762-4521-8475-ecbeb64f2346` (`failover-purge-app`) as `IsDNidNode:false ScheduledOnThisNode:false AppKubeStatus:NotInCluster` — the failover-designation logic never flips, so no new domain config is ever handed down and no VMIRS/VMI/pod is ever created. Live `kubectl get vmirs,vmi,pods -n eve-kube-app` on `edge-dev3` confirms "No resources found," exactly matching the test's "found []" assertion, while `kubectl get nodes` shows the cluster itself is otherwise healthy (edge-dev2/edge-dev3 Ready, edge-dev1 NotReady as expected from the power-off). This is the identical `zedkube`/`zedmanager` failover-designation deadlock already investigated for this exact test in this run's ledger — same app UUID pattern, same log signature, same "designation never flips" mechanism — and it does **not** share a root cause with the other two failures already investigated in this run (the OOM-storm reboot and the IOMMU/virtio-net softlockup panic), which are unrelated kernel/boot issues. Per the ledger, this is a long-standing, still-unfixed, recurring failure first identified 2026-11-15/2026-11-19 and recurring on nearly every nightly run since (20 prior ledger entries) — not a new regression.
+
+### TestNodeClusterSuite: failure analysis
+
+#### TestTieBreakerCluster
+
+##### Failure
+
+```
+Device "edge-dev1": expected 0 reboot(s) but observed 1
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+`edge-dev1` suffered a genuine hard reset during the initial k3s-bootstrap wait (it went `ONLINE→SUSPECT` at 02:40:13 and came back `ONLINE` at 02:46:59 with `restartCounter 0→1`, `lastRebootReason: "Unknown reboot reason - power failure or crash"`), which is purely why the harness failed on reboot-count at `Close()` — every tie-breaker-specific checkpoint in the test itself (designation agreement, workload exclusion, drain, app placement) passed cleanly afterward. Live `console-output` confirms the mechanism: starting at kernel uptime ~99s (right at udev/mdev coldplug), `mdev`/`udevd` repeatedly invoke the OOM-killer in an unbroken loop (200+ occurrences) that never self-resolves, matching the 02:35:04→02:46 gap in newlog uploads, and the device then goes straight to a fresh GRUB boot with no panic/oops/sysrq text in between — i.e. an external hard reset with no persisted `/persist/kcrashes` data, not a captured kernel panic. This is a known, recurring issue per `live-ledger.md`: the identical chronic mdev/udev-coldplug OOM-killer storm was first noted as usually-benign on 2026-12-03 (run #93), turned fatal with this exact "Unknown reboot reason - power failure or crash" signature on 2026-12-05 (`TestClusterPVCRedownload`), and the same unexplained-hard-reset-of-edge-dev1-during-cluster-ready-wait pattern (no panic, no kcrash, same test phase) was separately logged on 2026-12-04 for `TestKubeRegistrationClusterSetup`. `TestTieBreakerCluster` itself has no prior ledger entry, so this is the first time this specific test has hit the bug, but the underlying root cause is the same long-standing, unfixed early-boot OOM issue, not a new regression. `evetest broker status` currently shows the host moderately loaded (38% CPU, no swap, 73% memory committed) but that's present-state only and doesn't by itself explain a crash that happened ~20 minutes ago.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestEVEUpgradeKubevirtToKubevirt
+
+##### Failure
+
+```
+timed out after 10m0.000214667s (excluding download) waiting for app "7793446e-7728-4d65-aaf1-816aaf0cb1ed" (upgrade-test-app) on device "edge-dev" to reach RUNNING state (last state: BOOTING)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The app (`upgrade-test-app`, `7793446e-...`) was not actually stuck — live state shows it reached `RUNNING` at `01:44:52 UTC`, just **~1 second after** the test's 10-minute deadline fired (`01:44:51.561`, last state `BOOTING`). `kubectl get pods -A` right now shows `virt-launcher-upgrade-test-app-...` `3/3 Running`, and the whole kubevirt/CDI/longhorn/csi stack on `edge-dev` is only ~8–13 minutes old with several pods showing 1-2 restarts a few minutes ago — consistent with this being the device's very first boot (`boot time 2026-12-07T01:29:37Z`, no second reboot logged anywhere in this test's output), i.e. a cold single-node k3s/kubevirt/longhorn bootstrap that simply took the full ~15 minutes (app wait started `01:34:40`, hit `CREATING_VOLUME` at `01:41:16`, `INSTALLED` at `01:44:13`) to converge, missing the fixed 10-minute window by essentially nothing.
+
+This is the same long-recurring `TestEVEUpgradeKubevirtToKubevirt` signature the ledger documents going back to 2026-11-19 and recurring repeatedly since, most recently the night before (2026-12-06), where the identical pattern was seen (app timing out in `BOOTING`/`CREATING_VOLUME` and recovering moments after the 10-minute deadline). The difference from last night's instance is the trigger: last night it was reconvergence after the post-baseos-upgrade reboot, whereas tonight's timeout occurred during the *initial* cold-start of the kubevirt/CDI/longhorn stack (no baseos upgrade had even been applied yet) — same underlying bottleneck (this stack doesn't reliably finish converging inside the test's fixed 10-minute budget), just a different stage of the test hitting it. The broker host (`pve-kratos`) is at 25% CPU, 76% of RAM assigned to 62/68 running VMs, no swap — plausibly contributing nightly contention but not an outright overload, so this looks like the same known, unfixed timing-margin issue rather than a new regression.
+
 ## [2026-12-06 -- 17.0.2-rc1 (run #108)](https://github.com/lf-edge/eve/actions/runs/47590746685)
 
 [Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/108/)
