@@ -4,10 +4,11 @@
 name: Run evetest suite
 description: >-
   Runs one evetest suite on the self-hosted runner fleet. Shared by
-  evetest-pr.yml (per-PR run, against a freshly built-but-unpublished PR
-  image, with per-suite PR commit statuses) and evetest-nightly.yml (full run
-  against a branch's tip, against the image publish.yml already published
-  for that commit, no PR statuses to report). The calling job must already have
+  evetest-pr.yml (per-PR run, against the PR build's images, which it copies
+  to a registry first, with per-suite PR commit statuses) and
+  evetest-nightly.yml (full run against a branch's tip, against the image
+  publish.yml already published for that commit or a coverage build of it, no
+  PR statuses to report). The calling job must already have
   checked out the right ref before this runs (a local action like this one
   can only be resolved once its own file is present in the workspace, so
   checkout can't happen inside it) and supplies runs-on, timeout-minutes and
@@ -25,26 +26,21 @@ inputs:
     description: "'true' to report this suite's progress/result as a PR commit status. Requires head-sha."
     required: false
     default: 'false'
-  source-run-id:
-    description: >-
-      Workflow run ID to download EVE image artifacts from. Required when
-      eve-version is set.
-    required: false
-    default: ''
   eve-version:
     description: >-
-      Version of the EVE image that the run at source-run-id built, tagged as
-      <eve-repo>:<version>-<hv>-<arch>. When set, both flavors (kvm and k) are
-      made available on the evetest broker, downloaded and uploaded by whichever
-      job needs them first while the others wait, and evetest is pointed at
-      them. When empty, evetest pulls whatever is published for the checked-out
-      commit.
+      Version of the EVE images to test, both flavors (kvm and k) of which are
+      in eve-repo as <eve-repo>:<version>-<hv>-<arch>. Evetest is pointed at
+      them, and a broker pulls an image the first time a test asks for it. When
+      empty, evetest pulls whatever is published for the checked-out commit.
     required: false
     default: ''
   eve-repo:
-    description: Repository the EVE images of eve-version are tagged under.
+    description: >-
+      Registry repository that holds the EVE images of eve-version, e.g.
+      ghcr.io/lf-edge/eve-pr (see "Registry for PR images" in docs/CI-CD.md).
+      Required when eve-version is set.
     required: false
-    default: 'evebuild/pr'
+    default: ''
   skip:
     description: Value for EVETEST_SKIP.
     required: false
@@ -104,13 +100,6 @@ inputs:
 runs:
   using: composite
   steps:
-    # arch/platform are fixed for evetest right now; hv varies per suite
-    - name: Set EVE_ARCH/EVE_PLATFORM
-      shell: bash
-      run: |
-        echo "EVE_ARCH=amd64" >> "$GITHUB_ENV"
-        echo "EVE_PLATFORM=generic" >> "$GITHUB_ENV"
-
     # EVETEST_BROKER_ADDRESS, EVETEST_COLLECT_ARTIFACTS,
     # EVETEST_SUITE_MAX_FAILURES and EVETEST_LOG_LEVEL (see
     # gh-runner-installer.sh) are already part of every step's process
@@ -179,38 +168,17 @@ runs:
       run: |
         "${GITHUB_ACTION_PATH}/retry.sh" make -C evetest install-cli
 
-    # The EVE images go to the broker, once per host, instead of into this
-    # runner's Docker: see stage-eve-image. The version is the one that runs of
-    # the suites report, so the broker is asked for exactly this build.
-    - name: Stage the EVE kvm image on the broker
-      if: inputs.eve-version != ''
-      uses: ./.github/actions/evetest-run-suite/stage-eve-image
-      with:
-        hypervisor: kvm
-        arch: ${{ env.EVE_ARCH }}
-        platform: ${{ env.EVE_PLATFORM }}
-        repo: ${{ inputs.eve-repo }}
-        version: ${{ inputs.eve-version }}
-        source-run-id: ${{ inputs.source-run-id }}
-
-    - name: Stage the EVE k image on the broker
-      if: inputs.eve-version != ''
-      uses: ./.github/actions/evetest-run-suite/stage-eve-image
-      with:
-        hypervisor: k
-        arch: ${{ env.EVE_ARCH }}
-        platform: ${{ env.EVE_PLATFORM }}
-        repo: ${{ inputs.eve-repo }}
-        version: ${{ inputs.eve-version }}
-        source-run-id: ${{ inputs.source-run-id }}
-
-    - name: Point evetest at the staged EVE images
+    - name: Point evetest at the EVE images
       if: inputs.eve-version != ''
       shell: bash
       env:
         EVE_REPO: ${{ inputs.eve-repo }}
         EVE_VERSION: ${{ inputs.eve-version }}
       run: |
+        if [ -z "$EVE_REPO" ]; then
+          echo "::error::eve-repo is required with eve-version"
+          exit 1
+        fi
         echo "EVETEST_EVE_REPO=$EVE_REPO" >> "$GITHUB_ENV"
         echo "EVETEST_EVE_VERSION=$EVE_VERSION" >> "$GITHUB_ENV"
 

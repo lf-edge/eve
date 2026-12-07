@@ -1,0 +1,59 @@
+# Copyright (c) 2026, Zededa, Inc.
+# SPDX-License-Identifier: Apache-2.0
+---
+name: evetest PR images cleanup
+
+# Deletes the EVE images that evetest-pr.yml relays to the registry once no
+# evetest run can need them: those of PRs that are closed or have seen no
+# activity for 14 days (a later evetest run of the PR relays its image again),
+# the coverage builds of evetest-nightly.yml 14 days after the push, and
+# untagged ones; see tools/evetest-pr-images-cleanup.sh and "Registry for PR
+# images" in docs/CI-CD.md. evetest-pr.yml itself deletes a PR's images of
+# earlier commits when it relays a newer one. Closing a PR does not start
+# this: GitHub blocks pull_request_target on public repositories, and PR Event
+# (pr-event.yml) does not run on closed PRs. A schedule is enough, since an
+# image left a few hours longer does no harm.
+on:  # yamllint disable-line rule:truthy
+  schedule:
+    - cron: "40 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Only list what would be deleted
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: evetest-pr-images-cleanup
+
+jobs:
+  cleanup:
+    name: Delete unneeded EVE images
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read  # the cleanup script
+      packages: write  # to delete the images
+      pull-requests: read  # whether their PRs are closed or idle
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          sparse-checkout: |
+            tools/evetest-pr-images-cleanup.sh
+            tools/evetest-pr-images-cleanup-test.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      # A broken change to the script stops here, before it deletes anything.
+      - name: Test the cleanup script
+        run: tools/evetest-pr-images-cleanup-test.sh
+
+      - name: Delete the EVE images no evetest run needs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          IMAGE_REPO: ghcr.io/${{ github.repository_owner }}/eve-pr
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: tools/evetest-pr-images-cleanup.sh sweep
