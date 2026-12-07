@@ -2,6 +2,31 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-07 -- 0.0.0-14.5-stable-8fba7abf (run #115)](https://github.com/lf-edge/eve/actions/runs/47746133178)
+
+[Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/115/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+
+Timed out after 180.001s.
+EVE should get device metrics through to the controller via the app-routed management path (firewall restricted, check 1/2)
+Expected
+    <<-chan *metrics.DeviceMetric | len:0, cap:100>: 0x36ea69a1e620
+to receive something.
+```
+
+##### Claude's conclusion
+
+Host is at 73% memory assigned to VMs with only 7% CPU used and no swap — not overcommitted enough to explain a multi-minute DPC stall. I have enough evidence for a root cause.
+
+**Root cause:** Live evidence confirms this is the **known, recurring `TestMgmtTrafficRoutedViaApp` DPC-reconciler-stall** documented in the ledger since **2026-11-20 (run #29)**, recurring on 2026-11-30, 2026-12-03 (run #95), and again just yesterday, 2026-12-06 (run #110). After Phase 5 began restricting controller/DNS access to the gateway app's WAN IP at 04:46:44, device logs show `nim`'s DPC reconciler stuck in `DPC_ASYNC_WAIT`/retry on `eth1` ("DPC verify: no IP/DNS: will retry... All attempts to connect to adam.evetest:443/api/v2/edgedevice/ping failed... send via eth1 with src IP 10.60.20.5: context deadline exceeded"), while `zedagent`'s metrics sender kept trying a stale cached port state (`eth0` with a now-invalid IP `10.60.10.104`, and `eth1` reported as having "no DNS server available" even though live SSH showed `eth1` already had the correct static IP, route, and `/etc/resolv.conf` entry). The live `/run/nim/DeviceNetworkStatus/global.json` shows `eth1` only reached `LastSucceeded: 2026-12-07T04:51:00` — about 75s after the 180s test timeout fired at 04:49:44 — confirming the device converged correctly, just too late. `evetest broker status` shows the host at only 7% CPU with no swap, ruling out host contention. All other tests in this suite run passed, so there's no shared root cause within this run; this is a repeat of a long-standing, unresolved flake, not a new issue.
+
 ## [2026-12-06 -- 0.0.0-14.5-stable-8fba7abf (run #110)](https://github.com/lf-edge/eve/actions/runs/47605995345)
 
 [Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/110/)
