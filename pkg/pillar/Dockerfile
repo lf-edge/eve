@@ -170,7 +170,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build if [ "${TEST_TOOLS}" = "y" ]
 fi
 
 FROM lfedge/eve-fscrypt:9d12dc9cf3a165a980131d60a251c51ac7fddfc2 AS fscrypt
-FROM lfedge/eve-gpt-tools:a94a7c1303e6e6caff6c5097e22c2c7bf58f98c2 AS gpttools
+FROM lfedge/eve-gpt-tools:3ca5af0b2986066c8bf1e5765fc1da317b781156 AS gpttools
 FROM lfedge/eve-storage-resizer:8a0279d26ed3fc71fd667be00e4b319c2d9a1581 AS storage-resizer
 
 # dhcpcd: Alpine 3.21+ ships a sufficiently up-to-date version (10.x with required IPv6 fixes).

@@ -98,12 +98,14 @@ RUN case "$(uname -m)" in \
   esac
 
 # Register grub in the APK DB, mandatory for it to be included in the SBOM.
-RUN register-sbom-pkg.sh -n grub -v "${GRUB_COMMIT}" -l GPL-3.0-only -u https://www.gnu.org/software/grub
+# The DB is a new one in /sbom-out: the one in /out lists the Alpine base
+# packages, which this image does not ship.
+RUN register-sbom-pkg.sh -o /sbom-out -n grub -v "${GRUB_COMMIT}" -l GPL-3.0-only -u https://www.gnu.org/software/grub
 
 FROM scratch
 ENTRYPOINT []
 CMD []
-COPY --from=grub-build /out/lib/apk/db/installed /lib/apk/db/installed
+COPY --from=grub-build /sbom-out/lib/apk/db/installed /lib/apk/db/installed
 WORKDIR /EFI/BOOT
 COPY --from=grub-build /grub-lib/BOOT* ./
 COPY rootfs.cfg grub.cfg
