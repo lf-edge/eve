@@ -588,9 +588,20 @@ echo "EVE info is collected into '$TARBALL_FILE'"
 
 if [ -n "$UPLOAD" ];
 then
+    upload_tarball() {
+        curl --fail-with-body --retry-all-errors --retry 10 --retry-delay 3 -s \
+            -H "Authorization: $AUTHORIZATION" \
+            -H "Content-Type: application/octet-stream" \
+            -H "Expect:" \
+            -T "$TARBALL_FILE" -X "$1" "$UPLOAD/$INFO_DIR_SUFFIX.tar.gz"
+    }
+
     echo "Uploading tarball to $UPLOAD"
-    (curl --fail-with-body --retry-all-errors --retry 10 --retry-delay 3 -s --data-binary @"$TARBALL_FILE" -H "Authorization: $AUTHORIZATION" "$UPLOAD/$INFO_DIR_SUFFIX.tar.gz" || \
-        curl --fail-with-body --retry-all-errors --retry 10 --retry-delay 3 -s --data-binary @"$TARBALL_FILE" -H "Authorization: $AUTHORIZATION" "$UPLOAD/$INFO_DIR_SUFFIX.tar.gz" -X PUT) && \
+    if upload_tarball POST || upload_tarball PUT; then
         rm -f "$TARBALL_FILE"
-    echo "Uploading tarball to $UPLOAD done"
+        echo "Uploading tarball to $UPLOAD done"
+    else
+        echo "Uploading tarball to $UPLOAD failed, tarball kept in '$TARBALL_FILE'" >&2
+        exit 1
+    fi
 fi
