@@ -2,6 +2,79 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-08 -- 0.0.0-17.0-stable-948702fc (run #118)](https://github.com/lf-edge/eve/actions/runs/47958739755)
+
+[Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/118/)
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.000s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+This confirms the exact same signature as the ledger's prior occurrences — same permanently-stuck `IsDNidNode:false ScheduledOnThisNode:false AppKubeStatus:NotInCluster` loop with app UUID `81149654-b7a0-45dc-bc45-adf93db7bc0a`. No PR diff was given here, so I'll omit the RELATED line.
+
+**Root cause:** This is the identical, long-standing `TestVMAppPurgeDuringFailover` deadlock documented in the ledger on at least 21 prior nights (first identified 2026-11-15/2026-11-19, recurring on nearly every run since, most recently 2026-12-06 and 2026-12-07). Live evidence matches exactly: after DNID node `edge-dev1` was powered off (now `NotReady`), `zedkube.checkAppsStatus` / `zedmanager.getKubeAppActivateStatus` on `edge-dev3` permanently loop reporting app `81149654-b7a0-45dc-bc45-adf93db7bc0a` as `IsDNidNode:false ScheduledOnThisNode:false AppKubeStatus:NotInCluster` / "not designated" for the full duration, so `publishAppInstanceStatus` stays suppressed and no domain config is ever handed to `domainmgr` — `kubectl get vmirs,vmi,pods -n eve-kube-app` on `edge-dev3` confirms "No resources found," exactly matching the test's "found []" assertion, while `edge-dev2`/`edge-dev3` are both `Ready` in `kubectl get nodes` (cluster itself is healthy). The broker host is healthy (4% CPU, no swap pressure beyond 0.6GiB, 48% VM memory assigned), ruling out infra contention. This is a known, unfixed, recurring issue — not a new regression — with no code change involved since no PR diff was supplied for this investigation.
+
+### TestNodeClusterSuite: failure analysis
+
+#### TestSingleNodeCluster
+
+##### Failure
+
+```
+timed out after 10m0.000483164s (excluding download) waiting for app "69703475-7cda-48f6-a2d7-30efb5aa4f1f" (container-app) on device "edge-dev" to reach RUNNING state (last state: INITIAL)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+`TestSingleNodeCluster`'s app `container-app` never leaves `INITIAL` because `edge-dev`'s own Longhorn stack never becomes ready, and that in turn blocks `volumemgr`: pillar logs show `handleCreate` fired for the app at `01:28:15`, but `zedmanager`'s `doUpdate` immediately and permanently logs `"waiting for snapshot"` because `ctx.snapshotsRestored` is never set — which only happens once `volumemgr` gets past its `kubeapi.WaitForKubernetes(..., WaitForLonghorn: true)` gate (logged as `"volumemgr run: wait for kubernetes"` at `01:27:01`, with no subsequent `"kubernetes node ready"`/error line ever logged). Live `kubectl` on `edge-dev` confirms why: the single Longhorn `instance-manager-132eb732a4724d4d2cd1dcd7f0f76611` pod has been stuck in an unbroken create→error→delete crash loop (~every 3 seconds) continuously since `01:27:39` (right after boot) through the time of investigation, with `longhorn-manager` logging `"Deleting instance manager pod ... since ... setting is not synced (true)"` on every cycle — so the instance manager (and therefore any volume attach/provisioning) never comes up, and no downstream volumemgr/zedmanager progress is possible. The broker host (`pve-kratos`) is healthy (18% CPU, no swap, 75% VM memory assigned), ruling out infra contention as the cause. I searched `live-ledger.md` for this signature (`setting is not synced`, this instance-manager crash loop, `TestSingleNodeCluster`) and found no prior occurrence — this does not match any previously logged root cause in the ledger, so it appears to be a new/first-seen failure mode rather than a known recurring issue. I could not determine *why* the Longhorn setting-sync check fails here (that logic lives inside the vendored Longhorn container image, not in this repo), so I can't go further than identifying the crash loop as the proximate blocker.
+#### TestThreeNodesCluster
+
+##### Failure
+
+```
+Device "edge-dev1": expected 0 reboot(s) but observed 1
+Device "edge-dev2": expected 0 reboot(s) but observed 1
+```
+
+##### Claude's conclusion
+
+Confirmed — both devices hit the identical `switchdev_deferred_process_work` softlockup panic.
+
+###### Root cause
+
+Both `edge-dev1` and `edge-dev2` suffered a genuine kernel panic, not a test-harness timing issue: the serial console shows an identical softlockup call stack on both devices — CPU stuck in `switchdev_deferred_process_work` → `virtnet_poll`/`receive_buf` → `intel_iommu_tlb_sync`/`cache_tag_flush_range` (Intel IOMMU TLB-flush path under virtio-net RX), ending in `Kernel panic - not syncing: softlockup: hung tasks` (tainted `SOFTLOCKUP`) at guest uptime ~400s (edge-dev1) and ~460s (edge-dev2). Each panic triggered a kdump capture (the characteristic early-boot `mdev`/`udevd` OOM-killer storm seen right after is just the resource-starved crash kernel, not a separate bug) followed by a full reboot — edge-dev2's reboot landed at harness time 02:12:31 and edge-dev1's at 02:19:41, exactly matching the two "expected 0 reboot(s) but observed 1" failures while the harness was waiting for the 3-node cluster to become ready. `evetest broker status` shows the host (`pve-kratos`) healthy (10% CPU, no swap, 74% VM memory committed), ruling out infra contention.
+
+This is the same root cause already investigated earlier in this run (recorded in `live-investigation.md` describes a different, unrelated `TestSingleNodeCluster`/Longhorn stall, so it does *not* share root cause with that one) — but per `live-ledger.md`, this exact `switchdev_deferred_process_work` IOMMU/virtio-net softlockup-panic signature against `TestThreeNodesCluster` was already logged earlier in tonight's run, and the identical call stack was first recorded on 2026-12-03 (run #93) against a different test. The ledger explicitly notes it has now recurred on two consecutive nightly runs and at least three times within tonight's run alone across different devices/tests — this is a known, actively-recurring EVE kernel/IOMMU/virtio-net driver bug, not a new one.
+#### TestTieBreakerCluster
+
+##### Failure
+
+```
+Device "edge-dev3": expected 0 reboot(s) but observed 1
+```
+
+##### Claude's conclusion
+
+This is a confirmed match — identical `switchdev_deferred_process_work` → `virtnet_poll` → bridge/netfilter → TCP RX softlockup panic call stack to the one already investigated earlier in this run on `edge-dev1`/`edge-dev2` in `TestThreeNodesCluster`. edge-dev3 panicked at guest uptime 452s (boot started 03:23:41, panic ~03:31, kdump captured, reboot completed ~03:42:16), triggering the exact same "expected 0 reboot(s) but observed 1" failure pattern.
+
+Root cause: `edge-dev3` suffered the same genuine kernel panic already documented in `live-investigation.md` for `TestThreeNodesCluster` — CPU#3 soft-locked for 22s inside `switchdev_deferred_process_work` (bridge switchdev deferred-processing workqueue), with the call stack running through `virtnet_poll → napi_gro_receive → __netif_receive_skb_core → br_handle_frame* → tcp_v4_rcv → tcp_data_queue → _raw_spin_unlock_irqrestore`, ending in `Kernel panic - not syncing: softlockup: hung tasks` (tainted `SOFTLOCKUP`). This is the identical bridging/virtio-net/IOMMU-adjacent softlockup signature already seen twice earlier tonight (`edge-dev1`, `edge-dev2` in `TestThreeNodesCluster`), so this failure shares the same root cause as that earlier investigation in this run, not a separate bug. Per `live-ledger.md`, this exact `switchdev_deferred_process_work` softlockup-panic signature was first recorded 2026-12-03 (run #93) and has now recurred across multiple nightly runs and multiple devices/tests within tonight's run alone (`TestThreeNodesCluster` twice, now `TestTieBreakerCluster`) — this is a known, actively-recurring EVE kernel/networking (bridge+virtio-net) bug, not a new regression specific to tonight's code changes.
+
 ## [2026-12-07 -- 17.0.2-rc1 (run #113)](https://github.com/lf-edge/eve/actions/runs/47726076003)
 
 [Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/113/)
