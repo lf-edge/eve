@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # hadolint ignore=DL3006
-FROM lfedge/eve-alpine:ce3d0be803cf6912083f71ec01761123faf9144f AS runtime
+FROM lfedge/eve-alpine:9377951436789a28cc7e8dfc0ab8b02e89b7c86f AS runtime
 ENV PKGS coreutils
 RUN eve-alpine-deploy.sh
 
 # hadolint ignore=DL3029
-FROM --platform=$BUILDPLATFORM lfedge/eve-alpine:ce3d0be803cf6912083f71ec01761123faf9144f AS build
+FROM --platform=$BUILDPLATFORM lfedge/eve-alpine:9377951436789a28cc7e8dfc0ab8b02e89b7c86f AS build
 ARG TARGETARCH
 
 COPY go.mod /newlog/
