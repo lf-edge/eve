@@ -2,6 +2,28 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-08 -- 0.0.0-13.4-stable-89d22b17 (run #121)](https://github.com/lf-edge/eve/actions/runs/47990785072)
+
+[Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/121/)
+
+### TestControllerFaultsSuite: failure analysis
+
+#### TestInfoDroppedOnRejectionKeepsDeviceReporting
+
+##### Failure
+
+```
+timed out after 5m0.010977482s (excluding download) waiting for app "610414fd-04f9-4478-8b7b-1f66e58c6027" (reported-app) on device "edge-dev" to reach RUNNING state (last state: CREATING_VOLUME)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is the same containerd-unpack stall that has hit `CREATING_VOLUME`-class tests throughout this run and past nightlies. Device logs show `CreateVolume(4616b4ae-1154-43da-9594-ab6a0d1db88c#0)` fire at 05:25:30.610 and `zedbox` log `UnpackClientImage: for image ...lfedge/evetest-ubuntu-ctr@sha256:333e5c...` immediately after at 05:25:30.612 — and then nothing further for that volume ever again; `zedagent` logs "`FileLocation is empty`" continuously from 05:26:17 through the live check at 05:30:31 (4+ minutes), and live inspection confirms zero containerd snapshots, images, or tasks exist in the `eve-user` namespace, so the unpack never even produced partial state. Live `/proc/pressure/io` on the device shows severe I/O pressure (avg10 ≈ 90%, both `some` and `full`), while CPU pressure is near zero and load average (3.5) is well above the single CPU the VM actually sees (`nproc` reports 1 despite `evetest status` listing 4 configured) — consistent with a starved/overcommitted VM stalling on I/O during image extraction rather than a device or product bug.
+
+This is a known, long-recurring issue: the exact same test (`TestInfoDroppedOnRejectionKeepsDeviceReporting`), same app name (`reported-app`), and identical `CREATING_VOLUME` timeout signature is already documented in the ledger going back to run #30 on 2026-11-20, and the broader `CREATING_VOLUME`/stalled-unpack class has recurred in nearly every nightly run since (173+ matching lines through 2026-12-05, plus more `CREATING_VOLUME` failures already logged elsewhere in this same run). No PR diff was provided for this investigation, so no RELATED verdict applies.
+
 ## [2026-12-07 -- 0.0.0-13.4-stable-89d22b17 (run #116)](https://github.com/lf-edge/eve/actions/runs/47753089067)
 
 [Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/116/)
