@@ -137,10 +137,12 @@ new_case
     pr_version 11 "3 hours" 7307 bbbbbb02
     pr_version 10 "4 hours" 7307 aaaaaa01
     pr_version 9 "5 hours" 7306 aaaaaa01
+    version 15 "1 hours" 0.0.0-pr7307-cccccc03-bpftrace-amd64
+    version 14 "3 hours" 0.0.0-pr7307-bbbbbb02-bpftrace-amd64
 }
 pull 7307 open "1 hours" cccccc03
 check "superseded: the PR's other versions only" \
-    0 "10 11" -- superseded 7307 0.0.0-pr7307-cccccc03 cccccc03
+    0 "10 11 14" -- superseded 7307 0.0.0-pr7307-cccccc03 cccccc03
 : > "$STUB_DIR/deleted"
 check "superseded: nothing once the PR has moved on" \
     0 "" -- superseded 7307 0.0.0-pr7307-bbbbbb02 bbbbbb02

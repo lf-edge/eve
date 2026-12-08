@@ -5,8 +5,9 @@
 # Deletes pull request EVE images from the container package that
 # evetest-pr.yml relays them to (IMAGE_REPO, see "Registry for PR images" in
 # docs/CI-CD.md). Their tags are <version>-<hv>-<arch>, where <version> is
-# 0.0.0-pr<number>-<git describe> of the build; versions with any other tag
-# are never touched. The coverage builds of evetest-nightly.yml go there too,
+# 0.0.0-pr<number>-<git describe> of the build, and the build's eve-bpftrace
+# goes there as <version>-bpftrace-<arch>; versions with any other tag are
+# never touched. The coverage builds of evetest-nightly.yml go there too,
 # with the run ID as the number.
 #
 # Usage:
@@ -55,8 +56,8 @@ fi
 OWNER=${BASH_REMATCH[1]}
 PACKAGE=${BASH_REMATCH[2]}
 
-# <version>-<hv>-<arch>: the version in BASH_REMATCH[1], the PR in [2]
-TAG_RE='^(0\.0\.0-pr([0-9]+)-[0-9A-Za-z._-]+)-(kvm|k|xen)-(amd64|arm64|riscv64)$'
+# <version>-<hv or bpftrace>-<arch>: the version in BASH_REMATCH[1], the PR in [2]
+TAG_RE='^(0\.0\.0-pr([0-9]+)-[0-9A-Za-z._-]+)-(kvm|k|xen|bpftrace)-(amd64|arm64|riscv64)$'
 
 usage() {
     sed -n '/^# Usage:/,/^# Environment:/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2

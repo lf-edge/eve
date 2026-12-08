@@ -41,6 +41,13 @@ inputs:
       Required when eve-version is set.
     required: false
     default: ''
+  bpftrace-image:
+    description: >-
+      eve-bpftrace image for the tests that compile a bpftrace script, e.g. the
+      PR build's copy in eve-repo. When empty, they use the one
+      eve-tools/bpftrace-compiler/root/Dockerfile pins.
+    required: false
+    default: ''
   skip:
     description: Value for EVETEST_SKIP.
     required: false
@@ -181,6 +188,13 @@ runs:
         fi
         echo "EVETEST_EVE_REPO=$EVE_REPO" >> "$GITHUB_ENV"
         echo "EVETEST_EVE_VERSION=$EVE_VERSION" >> "$GITHUB_ENV"
+
+    - name: Point evetest at the eve-bpftrace image
+      if: inputs.bpftrace-image != ''
+      shell: bash
+      env:
+        BPFTRACE_IMAGE: ${{ inputs.bpftrace-image }}
+      run: echo "EVETEST_BPFTRACE_IMAGE=$BPFTRACE_IMAGE" >> "$GITHUB_ENV"
 
     # On a workflow re-run, restore the previous attempt's artifacts (if
     # any were uploaded -- see "Upload artifacts" below) under their

@@ -627,9 +627,66 @@ jobs:
           HEAD_SHA: ${{ needs.discover-suites.outputs.head-sha }}
         run: tools/evetest-pr-images-cleanup.sh superseded "$PR" "$EVE_VERSION" "$HEAD_SHA"
 
+  # TestVGAPassthroughNoHostAccess compiles a tracer with bpftrace-compiler,
+  # which takes bpftrace from the eve-bpftrace image it pins. Only master's
+  # Publish pushes that image, so a PR that changes pkg/bpftrace pins one that
+  # does not exist yet. This job relays the build's eve-bpftrace (see
+  # build.yml) next to the EVE images as <version>-bpftrace-amd64 for the
+  # suites to use. Without it, e.g. for a build that predates the artifact,
+  # they use the pinned image; a failure here affects only that test.
+  relay-bpftrace-image:
+    name: Relay the eve-bpftrace image to the registry
+    needs: discover-suites
+    if: needs.discover-suites.outputs.skip-run == 'false' && needs.discover-suites.outputs.suites != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read  # the build artifact
+      packages: write  # to push the image
+    outputs:
+      image: ${{ steps.done.outputs.image }}
+    env:
+      EVE_VERSION: ${{ needs.discover-suites.outputs.eve-version }}
+    steps:
+      - id: artifact
+        name: Check that the build exported eve-bpftrace
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ needs.discover-suites.outputs.build-run-id }}
+        run: |
+          n=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?name=eve-bpftrace-amd64-generic" \
+              --jq '[.artifacts[] | select(.expired | not)] | length')
+          if [ "$n" -gt 0 ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Build run $RUN_ID has no eve-bpftrace-amd64-generic artifact; the tests use the pinned eve-bpftrace image."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        if: steps.artifact.outputs.found == 'true'
+        with:
+          sparse-checkout: .github/actions/evetest-relay-eve-image
+          persist-credentials: false
+
+      - if: steps.artifact.outputs.found == 'true'
+        uses: ./.github/actions/evetest-relay-eve-image
+        with:
+          hypervisor: bpftrace
+          arch: amd64
+          platform: generic
+          repo: ${{ env.EVE_IMAGE_REPO }}
+          version: ${{ env.EVE_VERSION }}
+          source-run-id: ${{ needs.discover-suites.outputs.build-run-id }}
+
+      - id: done
+        if: steps.artifact.outputs.found == 'true'
+        run: echo "image=$EVE_IMAGE_REPO:$EVE_VERSION-bpftrace-amd64" >> "$GITHUB_OUTPUT"
+
   evetest:
     name: Run suite ${{ matrix.test-suite }}
-    needs: [discover-suites, relay-eve-images]
+    needs: [discover-suites, relay-eve-images, relay-bpftrace-image]
     if: ${{ !cancelled() && needs.discover-suites.result == 'success' && needs.discover-suites.outputs.skip-run == 'false' && needs.relay-eve-images.result == 'success' }}
     runs-on: ${{ fromJSON(contains(fromJSON(needs.discover-suites.outputs.heavy-suites || '[]'), matrix.test-suite) && '["self-hosted","evetest-runner"]' || '["self-hosted","evetest-runner-light"]') }}
     permissions:
@@ -687,6 +744,7 @@ jobs:
           head-sha: ${{ needs.discover-suites.outputs.head-sha }}
           eve-version: ${{ needs.discover-suites.outputs.eve-version }}
           eve-repo: ${{ env.EVE_IMAGE_REPO }}
+          bpftrace-image: ${{ needs.relay-bpftrace-image.outputs.image }}
           skip: ${{ needs.discover-suites.outputs.skip }}
           post-status: 'true'
           analyze-failures: 'true'
