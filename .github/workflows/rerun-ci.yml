@@ -82,8 +82,8 @@ jobs:
           REPO: ${{ github.repository }}
           MODE: ${{ steps.mode.outputs.mode }}
         run: |
-          # evetest-pr runs are triggered by workflow_run, so they belong to the
-          # default branch and its SHA, not to the PR. Find them through the
+          # evetest-pr runs are dispatched on the base branch of the PR, so
+          # they belong to that branch and its SHA, not to the PR. Find them through the
           # per-suite "Evetest / <suite>" commit statuses they post instead,
           # taking only the newest status of each suite (the API lists newest first).
           EVETEST_RUNS=$(gh api --paginate "repos/$REPO/commits/$SHA/statuses" \
@@ -153,9 +153,9 @@ jobs:
 
       # "/evetest [all | <name> ...]": re-run the PR Gate, which finds the
       # comment, decides whether evetest may start (build done, and approved
-      # or requested by a CODEOWNER) and triggers evetest-pr.yml. The gate run
+      # or requested by a CODEOWNER) and triggers evetest-pr-dispatch.yml. The gate run
       # is found through the "Ready for evetest" commit status, whose target
-      # is always the gate run (see pr-gate.yml and evetest-pr.yml).
+      # is always the gate run (see pr-gate.yml and evetest-pr-dispatch.yml).
       - name: Rerun the PR Gate for this PR's latest commit (evetest)
         if: steps.mode.outputs.mode == 'evetest'
         env:

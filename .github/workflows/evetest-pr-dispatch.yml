@@ -1,0 +1,143 @@
+# Copyright (c) 2026, Zededa, Inc.
+# SPDX-License-Identifier: Apache-2.0
+---
+# GitHub runs a workflow_run workflow from the default branch for the pull
+# requests into every branch, so a change here would reach the stable branches
+# too, and meet the (older) evetest-run-suite action they supply. Therefore this
+# workflow does nothing but hand the pull request over to evetest-pr.yml on
+# the base branch of the pull request: a workflow_dispatch run takes its workflow
+# file from the ref it is dispatched on, so each branch runs its own copy of the
+# actual logic. Keep this file small and its contract with evetest-pr.yml
+# (the inputs) stable: it is the one file that all branches share.
+name: evetest-pr-dispatch
+on:  # yamllint disable-line rule:truthy
+  workflow_run:
+    workflows: ["PR Gate"]
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read
+  statuses: write
+
+jobs:
+  dispatch:
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read  # to tell whether evetest-pr.yml of the base branch can be dispatched
+      actions: write  # to dispatch it
+      statuses: write
+    steps:
+      # PR Gate re-checks build success and PR approval (or a CODEOWNER's /evetest comment)
+      # regardless of which of those fired it, and writes the result to this artifact --
+      # see pr-gate.yml. We never gate on our own trigger event here.
+      - name: Download the run-context artifact from PR Gate
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          name: evetest-run-context
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: context
+        name: Resolve the PR context from the gate's evetest-run-context.json
+        run: |
+          if [ ! -f evetest-run-context.json ]; then
+            echo "::error::run-context artifact not found"
+            exit 1
+          fi
+          if [ "$(cat evetest-run-context.json)" = "exit" ]; then
+            echo "Gate not satisfied (build not green and/or PR not approved); nothing to do."
+            echo "satisfied=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          jq -e . evetest-run-context.json >/dev/null
+          {
+            echo "satisfied=true"
+            echo "pr-number=$(jq -r .pr_id evetest-run-context.json)"
+            echo "head-sha=$(jq -r .pr_sha evetest-run-context.json)"
+            echo "head-repository=$(jq -r .head_repo evetest-run-context.json)"
+            echo "build-run-id=$(jq -r .original_run_id evetest-run-context.json)"
+            echo "base-branch=$(jq -r .pr_base_ref evetest-run-context.json)"
+            echo "run-mode=$(jq -r .evetest_run_mode evetest-run-context.json)"
+            echo "comment-id=$(jq -r '.evetest_comment_id // ""' evetest-run-context.json)"
+          } >> "$GITHUB_OUTPUT"
+          # Free text of a CODEOWNER's comment: kept out of $GITHUB_OUTPUT.
+          jq -r .evetest_run_args evetest-run-context.json > evetest-run-args.txt
+
+      - name: Report the evetest gate as satisfied
+        if: steps.context.outputs.satisfied == 'true'
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd  # v8.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const ctx = JSON.parse(fs.readFileSync('evetest-run-context.json', 'utf8'));
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: '${{ steps.context.outputs.head-sha }}',
+              state: 'success',
+              context: 'Ready for evetest',
+              description: String(ctx.evetest_gate_reason).slice(0, 140),
+              // The PR Gate run, not this one: rerun-ci.yml reruns it to re-evaluate
+              // the gate after a new /evetest comment.
+              target_url: '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}',
+            });
+
+      - id: supported
+        name: Check that evetest-pr.yml of the base branch can be dispatched
+        if: steps.context.outputs.satisfied == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          BASE: ${{ steps.context.outputs.base-branch }}
+        run: |
+          # Older branches have an evetest-pr.yml that only reacts to the PR Gate.
+          if gh api -H "Accept: application/vnd.github.raw+json" \
+              "repos/$GH_REPO/contents/.github/workflows/evetest-pr.yml?ref=$BASE" 2>/dev/null \
+              | grep -q '^  workflow_dispatch:'; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::evetest-pr.yml of $BASE cannot be dispatched, evetest does not run for its pull requests"
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Report that the base branch cannot run evetest
+        if: steps.supported.outputs.found == 'false'
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd  # v8.0.0
+        with:
+          script: |
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: '${{ steps.context.outputs.head-sha }}',
+              state: 'error',
+              context: 'Evetest / dispatch',
+              description: 'Not run: ${{ steps.context.outputs.base-branch }} cannot run evetest-pr.yml (backport it).',
+              target_url: '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}',
+            });
+
+      # Runs the workflow file of the base branch, with the secrets of the repository:
+      # that is the reason why it is the base branch's and never the PR's.
+      - name: Dispatch evetest-pr.yml on the base branch
+        if: steps.supported.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          BASE: ${{ steps.context.outputs.base-branch }}
+          PR: ${{ steps.context.outputs.pr-number }}
+          HEAD_SHA: ${{ steps.context.outputs.head-sha }}
+          HEAD_REPOSITORY: ${{ steps.context.outputs.head-repository }}
+          BUILD_RUN_ID: ${{ steps.context.outputs.build-run-id }}
+          RUN_MODE: ${{ steps.context.outputs.run-mode }}
+          COMMENT_ID: ${{ steps.context.outputs.comment-id }}
+        run: |
+          gh workflow run evetest-pr.yml --ref "$BASE" \
+            -f pr-number="$PR" \
+            -f head-sha="$HEAD_SHA" \
+            -f head-repository="$HEAD_REPOSITORY" \
+            -f base-branch="$BASE" \
+            -f build-run-id="$BUILD_RUN_ID" \
+            -f run-mode="$RUN_MODE" \
+            -f run-args="$(cat evetest-run-args.txt)" \
+            -f comment-id="$COMMENT_ID"

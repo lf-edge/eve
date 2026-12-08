@@ -106,7 +106,9 @@ evetest uses (kvm and k, generic amd64) has succeeded (it reports "pending" whil
 running, and runs again once the build completes), and that the PR is approved or a CODEOWNER requested
 the run with a `/evetest` comment. The result is published as the `Ready for evetest` commit status.
 
-[evetest-pr.yml](../.github/workflows/evetest-pr.yml) then:
+[evetest-pr-dispatch.yml](../.github/workflows/evetest-pr-dispatch.yml) then dispatches
+[evetest-pr.yml](../.github/workflows/evetest-pr.yml) on the base branch of the pull request
+(see [Per-branch workflow](#per-branch-workflow)), which:
 
 1. resolves the PR and the EVE version of the build, skips itself if the same commit is already being tested
    (or is no longer the PR head), and cancels evetest runs of older commits of the same PR,
@@ -130,6 +132,23 @@ Tests skipped on a PR are still run by the nightly workflow.
 evetest superseded [Eden](https://github.com/lf-edge/eden), which earlier ran the integration tests of
 PRs and is now obsolete.
 
+### Per-branch workflow
+
+GitHub runs a `workflow_run` workflow from the default branch, whichever branch the pull request targets,
+so a change to it on master would also apply to the stable branches, and meet the older
+evetest-run-suite action they supply. To avoid that,
+[evetest-pr-dispatch.yml](../.github/workflows/evetest-pr-dispatch.yml)
+(the `workflow_run` workflow, which only master needs) only checks the result of the PR Gate and dispatches
+[evetest-pr.yml](../.github/workflows/evetest-pr.yml) with `--ref <base branch>`. A
+`workflow_dispatch` run takes its workflow file from that ref, so the pull requests into a branch are
+tested entirely by the files of that branch: its evetest-pr.yml, evetest-run-suite and tests.
+
+The inputs of evetest-pr.yml are the contract between the two: do not rename or drop one without
+keeping evetest-pr-dispatch.yml working with every branch that still has the old file. A branch whose
+evetest-pr.yml has no `workflow_dispatch` trigger (it still reacts to the PR Gate itself) gets the
+error status `Evetest / dispatch` on its pull requests; backport evetest-pr.yml (and evetest-run-suite)
+to enable evetest there.
+
 ### Registry for PR images
 
 GitHub serves workflow artifacts at a few MB/s per connection (about 1 MB/s measured on a broker
@@ -150,8 +169,9 @@ workflows need no secret either: their `GITHUB_TOKEN` gets `packages: write` in 
 cleanup below. Only builds of pull requests that the [PR Gate](#pr-workflow) let through, i.e. approved
 ones or ones a CODEOWNER asked for, are copied.
 
-evetest-pr.yml runs from master for the pull requests into every branch, but takes evetest-run-suite
-from the base branch: that of a stable branch must take the registry as `eve-repo` too.
+Each branch runs its own copy of evetest-pr.yml (see [Per-branch workflow](#per-branch-workflow)),
+so a stable branch uses this registry only if its own evetest-pr.yml copies the images there and its
+own evetest-run-suite takes them from there (`eve-repo`).
 
 Nothing needs to be set up beforehand. The first copy creates the package and links it to the
 repository, which gives the repository's workflows the rights to push and delete versions. The

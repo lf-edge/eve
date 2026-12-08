@@ -2,10 +2,38 @@
 # SPDX-License-Identifier: Apache-2.0
 ---
 name: evetest-pr
+run-name: "evetest PR #${{ inputs.pr-number }} at ${{ inputs.head-sha }}"
 on:  # yamllint disable-line rule:truthy
-  workflow_run:
-    workflows: ["PR Gate"]
-    types: [completed]
+  # Dispatched by evetest-pr.yml on the base branch of the pull request, which
+  # is how a branch gets to run its own copy of this file.
+  workflow_dispatch:
+    inputs:
+      pr-number:
+        description: Pull request number.
+        required: true
+      head-sha:
+        description: Head commit of the pull request, the one to test.
+        required: true
+      head-repository:
+        description: Repository (owner/name) the head commit lives in.
+        required: true
+      base-branch:
+        description: Base branch of the pull request; the branch this run is dispatched on.
+        required: true
+      build-run-id:
+        description: Run of the PR build whose artifacts are tested.
+        required: true
+      run-mode:
+        description: "claude, all or select, from the PR Gate."
+        required: true
+      run-args:
+        description: Tests requested by "/evetest <name>...", if run-mode is select.
+        required: false
+        default: ''
+      comment-id:
+        description: Node ID of the CODEOWNER's /evetest comment, if any.
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -17,15 +45,13 @@ env:
   # from, see "Registry for PR images" in docs/CI-CD.md.
   EVE_IMAGE_REPO: ghcr.io/${{ github.repository_owner }}/eve-pr
 
-# No workflow-level concurrency group: head_branch of the triggering PR Gate run
-# is the PR branch for a review-triggered gate but the default branch for a
-# workflow_run-triggered one, so any group built from it either misses duplicates
-# or cancels unrelated PRs. The "dedupe" step of discover-suites keys on the PR
-# number instead.
+# No workflow-level concurrency group: a group could only be built from the
+# inputs, and cancelling by PR number would also cancel a run that is still
+# wanted. The "dedupe" step of discover-suites keys on the PR number and the
+# commit instead.
 
 jobs:
   discover-suites:
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -45,70 +71,33 @@ jobs:
       build-run-id: ${{ steps.context.outputs.build-run-id }}
       eve-version: ${{ steps.eve-version.outputs.version }}
     steps:
-      # PR Gate re-checks build success and PR approval (or a CODEOWNER's /evetest comment)
-      # regardless of which of those fired it, and writes the result to this artifact --
-      # see pr-gate.yml. We never gate on our own trigger event here.
-      - name: Download the run-context artifact from PR Gate
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
-        with:
-          name: evetest-run-context
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - id: check_gate
-        name: Check if the gate passed
-        run: |
-          if [ ! -f evetest-run-context.json ]; then
-            echo "::error::run-context artifact not found"
-            echo "skip_run=true" >> "$GITHUB_OUTPUT"
-            exit 1
-          fi
-          if [ "$(cat evetest-run-context.json)" = "exit" ]; then
-            echo "Gate not satisfied (build not green and/or PR not approved); nothing to do."
-            echo "skip_run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skip_run=false" >> "$GITHUB_OUTPUT"
-          fi
-
+      # evetest-pr.yml has already checked that the gate is satisfied, and passes
+      # on what the PR Gate resolved (see pr-gate.yml).
       - id: context
-        name: Resolve the PR context from the gate's evetest-run-context.json
-        if: steps.check_gate.outputs.skip_run == 'false'
+        name: Resolve the PR context from the inputs
+        env:
+          PR: ${{ inputs.pr-number }}
+          HEAD_SHA: ${{ inputs.head-sha }}
+          HEAD_REPOSITORY: ${{ inputs.head-repository }}
+          BASE_BRANCH: ${{ inputs.base-branch }}
+          BUILD_RUN_ID: ${{ inputs.build-run-id }}
+          RUN_MODE: ${{ inputs.run-mode }}
+          RUN_ARGS: ${{ inputs.run-args }}
+          COMMENT_ID: ${{ inputs.comment-id }}
         run: |
-          jq -e . evetest-run-context.json >/dev/null
           # The base branch (not the head branch) identifies which branch's
           # nightly ledger (known/recurring issues) is relevant to a failure
-          # on this PR. All values are read now: the checkout below cleans
-          # the workspace of this file.
+          # on this PR.
           {
-            echo "pr-number=$(jq -r .pr_id evetest-run-context.json)"
-            echo "head-sha=$(jq -r .pr_sha evetest-run-context.json)"
-            echo "head-repository=$(jq -r .head_repo evetest-run-context.json)"
-            echo "build-run-id=$(jq -r .original_run_id evetest-run-context.json)"
-            echo "base-branch=$(jq -r .pr_base_ref evetest-run-context.json)"
-            echo "run-mode=$(jq -r .evetest_run_mode evetest-run-context.json)"
-            echo "run-args=$(jq -r .evetest_run_args evetest-run-context.json)"
-            echo "gate-reason=$(jq -r .evetest_gate_reason evetest-run-context.json)"
-            echo "comment-id=$(jq -r '.evetest_comment_id // ""' evetest-run-context.json)"
+            echo "pr-number=$PR"
+            echo "head-sha=$HEAD_SHA"
+            echo "head-repository=$HEAD_REPOSITORY"
+            echo "build-run-id=$BUILD_RUN_ID"
+            echo "base-branch=$BASE_BRANCH"
+            echo "run-mode=$RUN_MODE"
+            echo "run-args=$RUN_ARGS"
+            echo "comment-id=$COMMENT_ID"
           } >> "$GITHUB_OUTPUT"
-
-      - name: Report the evetest gate as satisfied
-        if: steps.check_gate.outputs.skip_run == 'false'
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd  # v8.0.0
-        env:
-          REASON: ${{ steps.context.outputs.gate-reason }}
-        with:
-          script: |
-            await github.rest.repos.createCommitStatus({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              sha: '${{ steps.context.outputs.head-sha }}',
-              state: 'success',
-              context: 'Ready for evetest',
-              description: process.env.REASON.slice(0, 140),
-              // The PR Gate run, not this one: rerun-ci.yml reruns it to re-evaluate
-              // the gate after a new /evetest comment.
-              target_url: '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}',
-            });
 
       # At most one evetest run per PR head commit, and never a run for a stale
       # commit. A run for the same commit that is still active wins and this run
@@ -121,14 +110,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          GATE_SKIP: ${{ steps.check_gate.outputs.skip_run }}
           PR: ${{ steps.context.outputs.pr-number }}
           SHA: ${{ steps.context.outputs.head-sha }}
         run: |
-          if [ "$GATE_SKIP" != "false" ]; then
-            echo "skip_run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           if [ "$(gh pr view "$PR" --json headRefOid -q .headRefOid)" != "$SHA" ]; then
             echo "$SHA is no longer the head of PR #$PR; nothing to do."
             echo "skip_run=true" >> "$GITHUB_OUTPUT"
@@ -224,14 +208,15 @@ jobs:
           ref: ${{ steps.context.outputs.head-sha }}
           persist-credentials: false
 
-      # The scripts and action the PR is run with come from the base branch, not
-      # from the (possibly fork-controlled) PR checkout: they hold the secrets.
+      # The scripts and action the PR is run with come from the commit of the
+      # base branch this workflow is dispatched on, not from the (possibly
+      # fork-controlled) PR checkout: they hold the secrets.
       - name: Take evetest-run-suite from the base branch
         if: steps.dedupe.outputs.skip_run == 'false'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
           repository: ${{ github.repository }}
-          ref: ${{ steps.context.outputs.base-branch }}
+          ref: ${{ github.sha }}
           path: .evetest-base
           sparse-checkout: .github/actions/evetest-run-suite
           persist-credentials: false
@@ -664,13 +649,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # The scripts and action the PR is run with come from the base branch, not
-      # from the (possibly fork-controlled) PR checkout: they hold the secrets.
+      # The scripts and action the PR is run with come from the commit of the
+      # base branch this workflow is dispatched on, not from the (possibly
+      # fork-controlled) PR checkout: they hold the secrets.
       - name: Take evetest-run-suite from the base branch
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
           repository: ${{ github.repository }}
-          ref: ${{ needs.discover-suites.outputs.base-branch }}
+          ref: ${{ github.sha }}
           path: .evetest-base
           sparse-checkout: .github/actions/evetest-run-suite
           persist-credentials: false
