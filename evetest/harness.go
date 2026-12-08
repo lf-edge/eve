@@ -299,7 +299,9 @@ type TestHarness struct {
 	skipRegistryMirrors bool
 
 	// expectSetupFailure makes setupEVEDevices record the broker's
-	// SetupDevices error in setupFailure instead of failing the test.
+	// SetupDevices error, and onboardEVEDevices the broker's PowerOnDevice
+	// error (a network-boot install runs there), in setupFailure instead of
+	// failing the test.
 	// Set only for the duration of SetupExpectingFailure.
 	expectSetupFailure bool
 	setupFailure       error
@@ -1396,6 +1398,9 @@ func Setup(requirements ...Requirement) {
 
 	// Onboard EVE devices.
 	th.onboardEVEDevices()
+	if th.setupFailure != nil {
+		return
+	}
 
 	// Configure K3s registry mirror on kubevirt devices if a mirror is specified.
 	th.applyK3sRegistryMirrorIfConfigured()
@@ -1403,8 +1408,8 @@ func Setup(requirements ...Requirement) {
 
 // SetupExpectingFailure is Setup for a test whose device provisioning must
 // fail, such as an installer the firmware refuses to boot. It returns the
-// broker's SetupDevices error, and fails the test if provisioning succeeds.
-// No devices are available to the test afterwards.
+// broker's SetupDevices or PowerOnDevice error, and fails the test if
+// provisioning succeeds. No devices are available to the test afterwards.
 func SetupExpectingFailure(requirements ...Requirement) error {
 	th := getTestHarness()
 	th.expectSetupFailure = true

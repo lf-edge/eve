@@ -91,7 +91,7 @@ image.
 
    ```shell
    tools/secureboot/sign.sh <keys dir> <out dir> dist/amd64/current/installer/rootfs.img \
-       [dist/amd64/current/live.raw] [<dir>/installer.raw]
+       [dist/amd64/current/live.raw] [<dir>/installer.raw] [<dir>/installer.net]
    ```
 
    `<out dir>` receives the signed `rootfs.img` and `stage1.efi`, plus a signed
@@ -104,6 +104,9 @@ image.
      ESP. The INSTALLER partition moves to free space when the signed root no
      longer fits in it, keeping its GUID and attributes. The installer must
      carry the given `rootfs.img`.
+
+   - `installer.net` (`make installer-net`): a PXE bundle, signed into
+     `<out dir>/net<N>/`; see "Network boot".
 
    `sign.sh` builds GRUB from `pkg/grub` of the same tree, so run it from the
    tree the image was built from.
@@ -147,6 +150,46 @@ boot on and is left unchanged. The second cuts power while the new image is on
 trial and checks that stage-1 falls back to the signed image on IMGA, which
 reports the new one as failed.
 
+## Network boot
+
+The unsigned net installer loads `installer.iso` over HTTP and mounts it, which
+GRUB refuses under enforcement: it wants a GPG signature for every file it
+opens, and `test -f` is always false on network paths. The signed bundle has no
+ISO. Firmware PXE loads a db-signed `ipxe.efi`, which runs the unsigned
+`ipxe.efi.cfg` and chains a db-signed GRUB `EFI/BOOT/BOOTX64.EFI` (the net
+stage). The net stage carries in its memdisk a db-signed kernel, the installer's
+initrd, microcode, `cmdline` and a `grub.cfg`, each with a GPG signature. That
+`grub.cfg` enforces signatures, then loads the installer root,
+`rootfs_installer.img` (re-squashed with the signed `rootfs.img` and stage-1),
+and `config.img` from the server GRUB booted from (`cmddevice`). Neither is
+dm-verity protected; GRUB checks the GPG signature over the whole file.
+
+```shell
+tools/secureboot/sign.sh <keys dir> <out dir> - <dir>/installer.net
+```
+
+`-` takes `rootfs.img` from the bundle. Serve `<out dir>/net1/` as the original
+bundle is, TFTP for `ipxe.efi`, `ipxe.efi.cfg` and `EFI/BOOT/BOOTX64.EFI`, and
+HTTP for the rest, including the `.sig` beside `rootfs_installer.img` and
+`config.img`.
+
+`config.img` carries the deployment's controller configuration, so whoever
+produces the bundle for a deployment signs it with the deployment's GPG key. The
+evetest harness generates `config.img` on every run and signs it then, which is
+why `EVETEST_NETBOOT_SIGNING_KEYS` must hold a lab key.
+
+The evetest `TestSecureBootNetbootInstall` (`evetest/tests/security`) PXE boots
+this bundle on a blank disk under the lab firmware, checks the installer kernel
+reports Secure Boot enabled, and then checks the installed device as
+`TestSecureBootSignedInstall` does. `TestSecureBootUntrustedNetboot` serves the
+bundle unsigned and expects firmware to refuse the PXE boot program.
+
+```shell
+EVETEST_EVE_VERSION=<version> EVETEST_NETBOOT_SIGNER=eve-secureboot-signer:<tag> \
+    EVETEST_NETBOOT_SIGNING_KEYS=<keys dir> EVETEST_EVE_FIRMWARE_DIR=<firmware dir> \
+    make evetest NAME=TestSecureBootNetbootInstall
+```
+
 ## Upgrades and fallback
 
 Stage-1 picks IMGA or IMGB with `gptprio` and boots either one signed with the
@@ -165,7 +208,7 @@ and the controller then releases the backup vault key, as for any base OS update
 
 ## Not covered yet
 
-- The installer ISO, the net installer, and arm64.
+- The installer ISO and arm64.
 - The installer's GRUB menu (`grub_include.cfg`) is skipped under Secure Boot.
 - Signed images without a TPM keep no `/config/grub.cfg` overrides.
 - Bounded retries before falling back to the other partition, and reporting the

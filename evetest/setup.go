@@ -386,6 +386,13 @@ func (th *TestHarness) prepareImageForEVEDevice(dev *deviceState) {
 		diskSizeInMiB = constants.DefaultEVEDeviceDiskSizeInMiB
 	}
 
+	if dev.requirement.DeviceReusePolicy == CreateFromScratchWithNetworkBoot &&
+		dev.liveImageSource == nil {
+		if dir := viper.GetString(constants.EVEFirmwareDirEnv); dir != "" {
+			dev.liveImageSource = &api.LocalLiveImageSource{FirmwareDir: dir}
+		}
+	}
+
 	buildReq := &api.BuildImageRequest{
 		ClientId:        th.brokerClientID,
 		DeviceName:      dev.name,
@@ -1231,10 +1238,18 @@ func (th *TestHarness) onboardEVEDevices() {
 			powerOnErrCh <- nil
 		}(dev)
 	}
+	var powerOnErr error
 	for range devices {
-		if err := <-powerOnErrCh; err != nil {
-			th.t.Fatal(err)
+		if err := <-powerOnErrCh; err != nil && powerOnErr == nil {
+			powerOnErr = err
 		}
+	}
+	if powerOnErr != nil && th.expectSetupFailure {
+		th.setupFailure = powerOnErr
+		return
+	}
+	if powerOnErr != nil {
+		th.t.Fatal(powerOnErr)
 	}
 
 	// Perform onboarding in parallel.

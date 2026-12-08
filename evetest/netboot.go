@@ -9,14 +9,21 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/lf-edge/eve/evetest/constants"
 	api "github.com/lf-edge/eve/evetest/grpcapi/go"
 	"github.com/lf-edge/eve/evetest/utils"
+	"github.com/sirupsen/logrus"
+	"github.com/spf13/viper"
 	"google.golang.org/protobuf/proto"
 )
 
-const netbootArtifactBuildTimeout = 15 * time.Minute
+const (
+	netbootArtifactBuildTimeout = 15 * time.Minute
+	netbootSignTimeout          = 20 * time.Minute
+)
 
 // buildNetbootArtifacts builds the same artifact bundle that `make
 // installer-net` produces (see docs/BOOT-INSTALLER.md's "PXE" section and
@@ -75,6 +82,36 @@ func (th *TestHarness) buildNetbootArtifacts(dev *deviceState) {
 	}
 
 	bundleTar := filepath.Join(th.imgServerDir, "installer.net")
+	signed := viper.GetString(constants.NetbootSignerEnv) != ""
+	if signed {
+		if archStr != "amd64" {
+			th.t.Fatalf("Signing the netboot bundle supports amd64 only, not %s", archStr)
+		}
+		if err := th.signNetbootBundle(ctx, logger, bundleTar); err != nil {
+			th.t.Fatalf("%v", err)
+		}
+	} else {
+		th.extractNetbootBundle(bundleTar)
+	}
+
+	if _, err := findGrubEFIName(th.imgServerDir); err != nil {
+		th.t.Fatalf("%v", err)
+	}
+	if err := setIpxeScriptURL(th.imgServerDir); err != nil {
+		th.t.Fatalf("%v", err)
+	}
+	if !signed {
+		if err := switchGrubCfgInstallerToHTTP(th.imgServerDir); err != nil {
+			th.t.Fatalf("%v", err)
+		}
+	}
+
+	th.log.Infof("Netboot artifacts for %s staged at %s", dev.imageName, th.imgServerDir)
+}
+
+// extractNetbootBundle unpacks the installer.net tar at bundleTar into the
+// image server root and removes the tar.
+func (th *TestHarness) extractNetbootBundle(bundleTar string) {
 	f, err := os.Open(bundleTar)
 	if err != nil {
 		th.t.Fatalf("Failed to open the built installer.net bundle %s: %v",
@@ -93,18 +130,65 @@ func (th *TestHarness) buildNetbootArtifacts(dev *deviceState) {
 	if err := os.Remove(bundleTar); err != nil {
 		th.t.Fatalf("Failed to remove extracted bundle tar %s: %v", bundleTar, err)
 	}
+}
 
-	if _, err := findGrubEFIName(th.imgServerDir); err != nil {
-		th.t.Fatalf("%v", err)
-	}
-	if err := setIpxeScriptURL(th.imgServerDir); err != nil {
-		th.t.Fatalf("%v", err)
-	}
-	if err := switchGrubCfgInstallerToHTTP(th.imgServerDir); err != nil {
-		th.t.Fatalf("%v", err)
-	}
+// signNetbootBundle replaces the installer.net tar at bundleTar with its Secure
+// Boot form in the image server root: the signer (NetbootSignerEnv, run with
+// the keys of NetbootSigningKeysEnv) db-signs iPXE and the boot loader, and
+// signs the installer root and the per-run config.img the loader fetches over
+// HTTP. The bundle's EFI/BOOT/grub.cfg is not served: the signed loader embeds
+// its own.
+func (th *TestHarness) signNetbootBundle(ctx context.Context, logger *logrus.Entry,
+	bundleTar string) error {
 
-	th.log.Infof("Netboot artifacts for %s staged at %s", dev.imageName, th.imgServerDir)
+	signer := viper.GetString(constants.NetbootSignerEnv)
+	keys := viper.GetString(constants.NetbootSigningKeysEnv)
+	if keys == "" {
+		return fmt.Errorf("%s is set, but %s is not",
+			constants.EnvPrefix+constants.NetbootSignerEnv,
+			constants.EnvPrefix+constants.NetbootSigningKeysEnv)
+	}
+	stage := filepath.Join(th.imgServerDir, "signed-netboot")
+	if err := os.MkdirAll(stage, 0o755); err != nil {
+		return fmt.Errorf("failed to create %s: %w", stage, err)
+	}
+	defer func() {
+		if err := os.RemoveAll(stage); err != nil {
+			th.log.Warnf("Failed to remove %s: %v", stage, err)
+		}
+	}()
+
+	signCtx, cancel := context.WithTimeout(th.ctx, netbootSignTimeout)
+	defer cancel()
+	th.log.Infof("Signing the netboot bundle with %s", signer)
+	out, err := utils.RunDockerCommandWithReadOnlyVolumes(signCtx, logger, signer, "",
+		map[string]string{"/out": stage},
+		map[string]string{"/keys": keys, "/in/net1.tar": bundleTar},
+		"linux/amd64")
+	if err != nil {
+		return fmt.Errorf("failed to run the netboot signer %s: %w", signer, err)
+	}
+	if !strings.Contains(out, "signed net bundle") {
+		return fmt.Errorf("the netboot signer %s did not sign the bundle:\n%s",
+			signer, out)
+	}
+	logger.Debugf("netboot signer output:\n%s", out)
+
+	if err := os.Remove(bundleTar); err != nil {
+		return fmt.Errorf("failed to remove bundle tar %s: %w", bundleTar, err)
+	}
+	signed := filepath.Join(stage, "net1")
+	entries, err := os.ReadDir(signed)
+	if err != nil {
+		return fmt.Errorf("failed to read the signed bundle %s: %w", signed, err)
+	}
+	for _, e := range entries {
+		dst := filepath.Join(th.imgServerDir, e.Name())
+		if err := os.Rename(filepath.Join(signed, e.Name()), dst); err != nil {
+			return fmt.Errorf("failed to serve signed %s: %w", e.Name(), err)
+		}
+	}
+	return nil
 }
 
 // verifyNetbootDeviceMatches fatals unless dev requests the same EVE image

@@ -49,8 +49,17 @@ func TestSecureBootSignedInstall(test *testing.T) {
 		},
 	)
 	device := evetest.GetEdgeDevice(devName)
-	log := evetest.Logger()
 
+	checkVerifiedFirstBoot(t, device)
+}
+
+// checkVerifiedFirstBoot applies a management port config to a freshly
+// installed device and checks it booted verified: it onboarded, its vault
+// opened on the local TPM seal, and on that boot firmware Secure Boot is on,
+// the signer's certificate is loaded by the kernel, lockdown is integrity, root
+// is on dm-verity with signatures required, and the device is not in
+// maintenance mode.
+func checkVerifiedFirstBoot(t *WithT, device *evetest.EdgeDevice) {
 	device.ApplyConfig(vaultMgmtPortConfig(), true, true)
 	waitForVaultOpen(t, device, evetest.FilesystemEXT4, "after onboarding")
 	settleVaultSeal(t, device, evetest.FilesystemEXT4)
@@ -61,10 +70,10 @@ func TestSecureBootSignedInstall(test *testing.T) {
 		t.Expect(err).ToNot(HaveOccurred(), "%q failed (stderr: %s)", cmd, stderr)
 		return strings.TrimSpace(out)
 	}
-	log.Infof("running %s", sh("cat /run/eve-release"))
+	evetest.Logger().Infof("running %s", sh("cat /run/eve-release"))
 	t.Expect(sh("dmesg | grep -c 'Secure boot enabled' || true")).ToNot(Equal("0"),
 		"firmware must report Secure Boot enabled")
-	log.Infof("certificates: %s", sh("dmesg | grep 'Loaded X.509 cert' || true"))
+	evetest.Logger().Infof("certificates: %s", sh("dmesg | grep 'Loaded X.509 cert' || true"))
 	t.Expect(sh("cat /sys/kernel/security/lockdown")).To(ContainSubstring("[integrity]"))
 	t.Expect(sh("awk '$2 == \"/\" {print $1}' /proc/1/mounts | tail -1")).To(
 		Equal("/dev/mapper/eve-root"))

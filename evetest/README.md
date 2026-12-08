@@ -1120,7 +1120,9 @@ non-default behavior.
 | `EVETEST_EVE_VERSION` | EVE version to test | current repo HEAD |
 | `EVETEST_EVE_LIVE_IMAGE` | **How** EVE's bits reach a device: `true` delivers the artifacts `make live` wrote under `EVETEST_EVE_DIST_DIR`, unset/`false` uses an EVE container image. A boolean only -- **which** build to run is `EVETEST_EVE_VERSION`'s business, so this takes no path, and a non-boolean value is an error. See [Testing a Local EVE Build](#testing-a-local-eve-build) | `false` |
 | `EVETEST_EVE_DIST_DIR` | EVE build output directory whose `<arch>/<version>/` subdirectories (and the `<arch>/current` symlink) hold the local builds. Must be an absolute path (the harness runs inside a container). Set automatically by `make evetest` when a local `dist/` directory exists | -- |
-| `EVETEST_EVE_FIRMWARE_DIR` | Overrides firmware discovery for a local live image, which otherwise looks for `OVMF*.fd` in `installer/firmware` next to the resolved qcow2 | -- |
+| `EVETEST_EVE_FIRMWARE_DIR` | Overrides firmware discovery for a local live image, which otherwise looks for `OVMF*.fd` in `installer/firmware` next to the resolved qcow2, and for network-boot devices, which otherwise take the firmware of the EVE image. Must be readable by the broker, e.g. under `~/.evetest` | -- |
+| `EVETEST_NETBOOT_SIGNER` | Secure Boot signer image (`tools/secureboot/sign.sh` builds it) run on the `installer_net` bundle of network-boot devices, so that they PXE boot and install under firmware Secure Boot. Needs `EVETEST_NETBOOT_SIGNING_KEYS` | -- |
+| `EVETEST_NETBOOT_SIGNING_KEYS` | Host directory with the signer's keys (`tools/secureboot/sign-image.sh` lists the layout). Mounted read-only into the signer. Use lab keys only: the bundle's config is signed on every run | -- |
 | `EVETEST_PREFERRED_ARCH` | Preferred CPU architecture (`amd64`, `arm64`) | `amd64` |
 | `EVETEST_LOG_LEVEL` | Framework log level (`debug`, `info`, `warn`) | `info` |
 | `EVETEST_COLOR_OUTPUT` | Colorize framework log output with ANSI escape codes (`true`/`false`) | auto: enabled only when stdout is a terminal, disabled when piped or redirected |

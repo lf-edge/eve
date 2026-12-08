@@ -9,11 +9,15 @@
 #
 # Runs in the image built from this directory. Mounts:
 #   /in    rootfs.img (upstream), and optionally disk*.raw: live.raw or
-#          installer.raw images built with that rootfs.img
+#          installer.raw images built with that rootfs.img, and net*.tar:
+#          installer.net bundles (make installer-net). Without rootfs.img the
+#          first bundle supplies it.
 #   /keys  db.key, db.crt (PEM), gnupg/ (GNUPGHOME holding the GPG signing
 #          key), optional GPG_KEY file naming the key
-#   /out   signed rootfs.img, stage1.efi, and live.raw / installer.raw for the
-#          disks in /in
+#   /out   signed rootfs.img, stage1.efi, live.raw / installer.raw for the
+#          disks in /in, and net<N>/ for each net<N>.tar: the signed bundle,
+#          to be served as the original is. The server must serve the .sig
+#          files beside rootfs_installer.img and config.img
 # Only amd64 for now.
 
 set -euo pipefail
@@ -47,6 +51,8 @@ MODS1="part_gpt fat squash4 gptprio chain pgp gcry_rsa gcry_sha256 gcry_sha512 t
 MODS2="$MODS1 eve_overrides getenv normal linux configfile memdisk tar gzio xzio acpi cpio crypto disk crc64 \
 search_disk_uuid search_part_uuid search_part_label search_label video gfxterm probe regexp smbios \
 part_msdos cat echo test true measurefs efi_gop efi_uga gpt"
+# the network stage reaches the installer root and config.img over HTTP
+MODS_NET="$MODS2 efinet net tftp http"
 mkimage() {
    grub-mkimage -d /usr/lib/grub/x86_64-efi -O x86_64-efi -p /EFI/BOOT --disable-shim-lock \
       --pubkey $W/pub.gpg --sbat $W/sbat.csv "$@"
@@ -118,10 +124,82 @@ stage1_esp() {
    mcopy -o -i "$ESP" /out/stage1.efi ::/EFI/BOOT/BOOTX64.EFI
 }
 
+# net_unpack <installer.net> <dir>: the bundle's files in <dir>/x, the
+# installer ISO's in <dir>/iso, and the installer root in <dir>/root. Does
+# nothing if <dir> already holds them.
+net_unpack() {
+   [ -d "$2/root" ] && return 0
+   mkdir -p "$2/x" "$2/iso"
+   bsdtar -xf "$1" -C "$2/x"
+   bsdtar -xf "$2/x/installer.iso" -C "$2/iso"
+   rm "$2/x/installer.iso"
+   od -An -tu4 -j12 -N4 "$2/iso/rootfs_installer.img" | tr -d ' ' > "$2/block"
+   unsquashfs -q -d "$2/root" "$2/iso/rootfs_installer.img"
+   rm "$2/iso/rootfs_installer.img"
+}
+
+# sign_netboot <installer.net> <out dir>: the bundle for a PXE netboot of the
+# installer under Secure Boot. iPXE and a network stage GRUB are db-signed. The
+# stage carries the kernel and the simple initrd in its memdisk, and takes the
+# installer root and config.img over HTTP, which it accepts only with a GPG
+# signature (the HTTP server serves the .sig files). The installer root carries
+# the signed rootfs and stage-1 for the target's ESP.
+sign_netboot() {
+   local D OUT=$2 R M f
+   D=$W/net/$(basename "$1" .tar)
+   net_unpack "$1" "$D"
+   R=$D/root
+   M=$D/memdisk
+   mkdir -p "$OUT/EFI/BOOT" "$M/boot" "$M/etc"
+
+   cp /out/rootfs.img "$R/rootfs.img"
+   cp /out/stage1.efi "$R/EFI/BOOT/stage1.efi"
+   mksquashfs "$R" "$OUT/rootfs_installer.img" -noappend -comp xz -Xbcj x86,arm \
+      -b "$(cat "$D/block")" -no-recovery -quiet
+   cp "$D/iso/config.img" "$OUT/config.img"
+   gpgsig "$OUT/rootfs_installer.img"
+   gpgsig "$OUT/config.img"
+
+   cp "$D/iso/boot/initrd.img" "$D/iso/boot/ucode.img" "$D/iso/boot/cmdline" "$M/boot/"
+   dbsign "$D/iso/boot/kernel" "$M/boot/kernel"
+   for f in etc/eve-release etc/eve-hv-type; do
+      if [ -f "$R/$f" ]; then cp "$R/$f" "$M/$f"; fi
+   done
+   {
+      # shellcheck disable=SC2016 # $cmddevice and $srv are GRUB variables
+      printf '%s\n' 'if [ "$lockdown" = y ]; then set superusers="eve"; export superusers; fi' 'set check_signatures=enforce' \
+         'echo "netboot stage: cmddevice=$cmddevice"' \
+         "regexp --set 1:srv '^[a-z0-9]+,(.+)\$' \"\$cmddevice\"" \
+         'set root=memdisk' 'set rootfs_title_suffix="-installer"' 'set eve_flavor=kvm' \
+         'set rootfs_root="/rootfs_installer.img rootaddmount=/config.img:/config.img"' \
+         'set initrd="/boot/initrd.img newc:/rootfs_installer.img:(http,$srv)/rootfs_installer.img newc:/config.img:(http,$srv)/config.img"' \
+         'set dom0_extra_args="getty rootwait"'
+      cat "$R/EFI/BOOT/grub.cfg"
+   } > "$M/grub.cfg"
+   (cd "$M" && find . -type f | sed 's|^\./||' | while read -r f; do gpgsig "$f"; done)
+   (cd "$M" && find . -type f | sed 's|^\./||' | tar -cf "$D/memdisk.tar" -T -)
+   # shellcheck disable=SC2086
+   mkimage -c /stage2.cfg -m "$D/memdisk.tar" -o "$D/net.efi" $MODS_NET
+   dbsign "$D/net.efi" "$OUT/EFI/BOOT/BOOTX64.EFI"
+   dbsign "$D/x/ipxe.efi" "$OUT/ipxe.efi"
+   cp "$D/x/ipxe.efi.cfg" "$OUT/ipxe.efi.cfg"
+   echo "signed net bundle $(basename "$1")"
+}
+
 # 1. rootfs
+ROOTFS_IN=/in/rootfs.img
+if [ ! -f "$ROOTFS_IN" ]; then
+   NET1=
+   for f in /in/net*.tar; do
+      [ -e "$f" ] && NET1=$f && break
+   done
+   [ -n "$NET1" ] || { echo "no rootfs.img and no net bundle in /in" >&2; exit 1; }
+   net_unpack "$NET1" "$W/net/$(basename "$NET1" .tar)"
+   ROOTFS_IN=$W/net/$(basename "$NET1" .tar)/root/rootfs.img
+fi
 R=$W/root
-unsquashfs -q -d $R /in/rootfs.img
-sign_root $R /out/rootfs.img /in/rootfs.img
+unsquashfs -q -d $R "$ROOTFS_IN"
+sign_root $R /out/rootfs.img "$ROOTFS_IN"
 
 # 2. stage-1
 # shellcheck disable=SC2086
@@ -147,7 +225,7 @@ for D in /in/disk*.raw; do
       dd if="$D" of=$W/installer.img bs=512 skip="$IS" count=$((IE - IS + 1)) status=none
       I=$W/installer
       unsquashfs -q -d $I $W/installer.img
-      cmp -s $I/rootfs.img /in/rootfs.img ||
+      cmp -s $I/rootfs.img "$ROOTFS_IN" ||
          { echo "$D does not install the given rootfs.img" >&2; exit 1; }
       cp /out/rootfs.img $I/rootfs.img
       cp $R/boot/initrd.img $I/boot/initrd.img
@@ -176,4 +254,10 @@ for D in /in/disk*.raw; do
       echo "$D has neither an IMGA nor an INSTALLER partition" >&2
       exit 1
    fi
+done
+
+# 4. net bundles
+for T in /in/net*.tar; do
+   [ -f "$T" ] || continue
+   sign_netboot "$T" "/out/$(basename "$T" .tar)"
 done
