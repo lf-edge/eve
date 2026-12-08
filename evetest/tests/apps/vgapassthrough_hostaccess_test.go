@@ -143,7 +143,8 @@ const vgaLabel = "vga0"
 //
 // Parameters: HYPERVISOR; BPFTRACE_COMPILER_DIR, the sources of
 // eve-tools/bpftrace-compiler (default: their location in an EVE checkout,
-// relative to this package).
+// relative to this package); BPFTRACE_IMAGE, the eve-bpftrace image to take
+// bpftrace from (default: the one the compiler pins).
 //
 // The test skips itself when the broker does not expose a vIOMMU to the EVE
 // VM (see the note on TestNetworkAdapterPassthrough in tests/networking, which
@@ -157,9 +158,11 @@ func TestVGAPassthroughNoHostAccess(test *testing.T) {
 	t := NewGomegaWithT(evetestT)
 	defer evetest.Close()
 
-	evetest.DefineTestParameters(evetest.HypervisorParameter(), bpftraceCompilerDirParam)
+	evetest.DefineTestParameters(evetest.HypervisorParameter(), bpftraceCompilerDirParam,
+		bpftraceImageParam)
 	hypervisor := evetest.GetHypervisorParameterValue()
 	compilerDir := evetest.GetTestParameter[string](bpftraceCompilerDirParamKey)
+	bpftraceImage := evetest.GetTestParameter[string](bpftraceImageParamKey)
 
 	evetest.Setup(
 		evetest.RequireEdgeDevice{
@@ -326,7 +329,7 @@ func TestVGAPassthroughNoHostAccess(test *testing.T) {
 
 	// Phase 3: from here on, every access to a PCI device on the host is
 	// recorded.
-	tracer := startPCIAccessTracer(evetestT, device, compilerDir)
+	tracer := startPCIAccessTracer(evetestT, device, compilerDir, bpftraceImage)
 	defer tracer.stop()
 	controlAttr := tracer.selfTestWrite(t, eth0PCI)
 	evetest.Checkpoint("tracer-running")
