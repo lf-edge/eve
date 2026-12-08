@@ -200,11 +200,13 @@ runs:
       run: |
         echo "EVETEST_RESTART_ONLY_FAILED=true" >> "$GITHUB_ENV"
         TARBALL="/tmp/prev-attempt/${{ inputs.test-suite }}.tar.gz"
-        if [ -f "$TARBALL" ]; then
+        if [ ! -f "$TARBALL" ]; then
+          echo "No previous attempt artifact found at $TARBALL; running the full suite."
+        elif ! gzip -t "$TARBALL"; then
+          echo "::warning::The previous attempt's artifact is truncated or corrupt; running the full suite."
+        else
           tar xzf "$TARBALL" -C "$EVETEST_COLLECT_ARTIFACTS"
           echo "Restored previous attempt's artifacts from $TARBALL"
-        else
-          echo "No previous attempt artifact found at $TARBALL; running the full suite."
         fi
 
     - name: Enable controller fault injection for TestControllerFaultsSuite
@@ -464,7 +466,13 @@ runs:
       shell: bash
       run: |
         mkdir -p /tmp/upload
-        tar czf "/tmp/upload/${{ inputs.test-suite }}.tar.gz" -C "$EVETEST_COLLECT_ARTIFACTS" .
+        TARBALL="/tmp/upload/${{ inputs.test-suite }}.tar.gz"
+        if tar czf "$TARBALL.partial" -C "$EVETEST_COLLECT_ARTIFACTS" .; then
+          mv "$TARBALL.partial" "$TARBALL"
+        else
+          rm -f "$TARBALL.partial"
+          echo "::warning::Packaging the artifacts failed; nothing is uploaded."
+        fi
 
     - name: Upload artifacts
       if: failure()
