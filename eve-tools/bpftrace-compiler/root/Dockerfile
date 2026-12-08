@@ -2,10 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 ARG EVE_KERNEL
+# bpftrace-compiler --eve-bpftrace overrides this, e.g. with a pkg/bpftrace
+# build that is not published yet.
+ARG EVE_BPFTRACE=lfedge/eve-bpftrace:b3147383440a44ada4e0fa8e8274113cf315f8ca
+
 # hadolint ignore=DL3006
 FROM ${EVE_KERNEL} AS kernel
 
-FROM lfedge/eve-bpftrace:b3147383440a44ada4e0fa8e8274113cf315f8ca AS eve-bpftrace
+# hadolint ignore=DL3006
+FROM ${EVE_BPFTRACE} AS eve-bpftrace
 
 FROM lfedge/eve-alpine:ce3d0be803cf6912083f71ec01761123faf9144f AS bpftrace
 

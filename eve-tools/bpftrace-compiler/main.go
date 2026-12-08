@@ -31,6 +31,10 @@ func shutdown() {
 var bpftraceCompilerDir string
 var execName string
 
+// eveBpftraceImage, when set, replaces the eve-bpftrace image that
+// root/Dockerfile pins, e.g. with an unpublished build of pkg/bpftrace.
+var eveBpftraceImage string
+
 func init() {
 	var err error
 
@@ -67,6 +71,8 @@ func main() {
 		Short: "Compiles bpftrace scripts for EVE",
 		Long:  "Compile bpftrace scripts for specific EVE kernels",
 	}
+	rootCmd.PersistentFlags().StringVar(&eveBpftraceImage, "eve-bpftrace", "",
+		"eve-bpftrace image to take bpftrace from instead of the one root/Dockerfile pins")
 
 	compileCmd := &cobra.Command{
 		Use:        "compile <arm64|amd64> <eve kernel docker image> <bpftrace script> <output file>",

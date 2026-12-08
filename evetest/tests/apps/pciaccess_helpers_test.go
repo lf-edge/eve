@@ -39,6 +39,9 @@ const (
 	// bpftraceCompilerDirParamKey names the test parameter with the compiler
 	// sources, see bpftraceCompilerDirParam.
 	bpftraceCompilerDirParamKey = "BPFTRACE_COMPILER_DIR"
+	// bpftraceImageParamKey names the test parameter with the eve-bpftrace
+	// image, see bpftraceImageParam.
+	bpftraceImageParamKey = "BPFTRACE_IMAGE"
 
 	// pciTracerStartTimeout bounds getting the tracer to run on the device:
 	// the compiler builds a VM image around the device's kernel, boots it
@@ -115,6 +118,20 @@ var bpftraceCompilerDirParam = evetest.TestParameterDefinition{
 	Description: evetest.TestParameterDescription{
 		Summary: "Sources of eve-tools/bpftrace-compiler, which compiles the PCI access tracer of TestVGAPassthroughNoHostAccess for the device's kernel and runs it there; the default is their location in an EVE checkout relative to the test package",
 		Default: "../../../eve-tools/bpftrace-compiler",
+	},
+}
+
+// bpftraceImageParam is the test parameter naming the eve-bpftrace image the
+// compiler takes bpftrace from. Empty means the image that
+// eve-tools/bpftrace-compiler/root/Dockerfile pins, which only master's
+// Publish workflow pushes; evetest-pr.yml sets it to the PR build's
+// pkg/bpftrace, relayed to its PR image registry.
+var bpftraceImageParam = evetest.TestParameterDefinition{
+	Key:          bpftraceImageParamKey,
+	DefaultValue: "",
+	Description: evetest.TestParameterDescription{
+		Summary: "eve-bpftrace image for bpftrace-compiler to take bpftrace from, e.g. an unpublished pkg/bpftrace build; empty for the one eve-tools/bpftrace-compiler/root/Dockerfile pins",
+		Default: "the image eve-tools/bpftrace-compiler/root/Dockerfile pins",
 	},
 }
 
@@ -622,9 +639,10 @@ func trustHostKey(ctx context.Context, addr string) error {
 // compiler's run-via-ssh command and returns once the compiler has started
 // the script there. The test is skipped when the test runner lacks the
 // compiler sources (compilerDir) or the tools needed, and fails when
-// compiling fails or the tracer does not come up.
+// compiling fails or the tracer does not come up. A non-empty bpftraceImage
+// replaces the compiler's pinned eve-bpftrace image.
 func startPCIAccessTracer(evetestT *evetest.T, device *evetest.EdgeDevice,
-	compilerDir string) *pciAccessTracer {
+	compilerDir, bpftraceImage string) *pciAccessTracer {
 	log := evetest.Logger()
 	scriptPath, err := filepath.Abs(filepath.Join("testdata", "pciaccess.bt"))
 	if err != nil {
@@ -689,8 +707,12 @@ func startPCIAccessTracer(evetestT *evetest.T, device *evetest.EdgeDevice,
 	log.Infof("Running the PCI access tracer %s on %s through bpftrace-compiler "+
 		"(unless cached, compiling boots a VM with the device's kernel and may take "+
 		"several minutes)...", filepath.Base(scriptPath), device.Name())
-	tr.cmd = exec.CommandContext(ctx, compiler, "run-via-ssh",
-		"-i", eveSSHKeyPath, "-t", pciTracerRunTimeout.String(), sshAddr, scriptPath)
+	args := []string{"run-via-ssh", "-i", eveSSHKeyPath, "-t", pciTracerRunTimeout.String()}
+	if bpftraceImage != "" {
+		log.Infof("Taking bpftrace from %s", bpftraceImage)
+		args = append(args, "--eve-bpftrace", bpftraceImage)
+	}
+	tr.cmd = exec.CommandContext(ctx, compiler, append(args, sshAddr, scriptPath)...)
 	tr.cmd.Dir = compilerDir
 	tr.cmd.Stdout = &tr.stdout
 	stderr, err := tr.cmd.StderrPipe()

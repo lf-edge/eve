@@ -63,7 +63,7 @@ func compileWithCache(arch string, lkConf lkConf, uc userspaceContainer, kernelM
 	if err != nil {
 		return fmt.Errorf("Could not read '%s': %v", bpfFile, err)
 	}
-	hash := hashDir([]string{"root"}, arch, lkConf.String(), ucString, strings.Join(kernelModules, ","), string(bpfFileContent))
+	hash := hashDir([]string{"root"}, arch, lkConf.String(), ucString, strings.Join(kernelModules, ","), string(bpfFileContent), eveBpftraceImage)
 
 	hashPath := filepath.Join(bpftraceCompilerDir, "cache", hash)
 

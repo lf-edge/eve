@@ -93,7 +93,7 @@ func (ib *imageBuilder) cleanup() {
 }
 
 func (ib *imageBuilder) buildPkgs(args []string) error {
-	ib.hash = hashDir(args, ib.lkConf.kernel)
+	ib.hash = hashDir(args, ib.lkConf.kernel, eveBpftraceImage)
 	pkglibConfig := pkglib.PkglibConfig{
 		BuildYML:   "build.yml",
 		HashCommit: defaultPkgCommit,
@@ -113,9 +113,11 @@ func (ib *imageBuilder) buildPkgs(args []string) error {
 	opts = append(opts, pkglib.WithBuildManifest())
 	opts = append(opts, pkglib.WithBuildOutputWriter(ib.logWriter))
 
-	opts = append(opts, pkglib.WithBuildArgs([]string{
-		fmt.Sprintf("EVE_KERNEL=%s", ib.lkConf.kernel),
-	}))
+	buildArgs := []string{fmt.Sprintf("EVE_KERNEL=%s", ib.lkConf.kernel)}
+	if eveBpftraceImage != "" {
+		buildArgs = append(buildArgs, fmt.Sprintf("EVE_BPFTRACE=%s", eveBpftraceImage))
+	}
+	opts = append(opts, pkglib.WithBuildArgs(buildArgs))
 
 	// if requested specific platforms, build those. If not, then we will
 	// retrieve the defaults in the loop over each package.

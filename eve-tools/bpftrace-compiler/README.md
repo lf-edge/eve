@@ -137,6 +137,11 @@ mv /mnt/temp_btaot /mnt/script.aot
 bpftrace -l 'u:/containers/services/pillar/rootfs/opt/zededa/bin/zedbox:*'
 ```
 
+### Use an unpublished eve-bpftrace
+
+`--eve-bpftrace <image>` takes bpftrace from `<image>` instead of the `lfedge/eve-bpftrace` image
+`root/Dockerfile` pins, e.g. a `pkg/bpftrace` build that is not on Docker Hub yet.
+
 ### Use locally compiled EVE_KERNEL
 
 1. Compile EVE_KERNEL
