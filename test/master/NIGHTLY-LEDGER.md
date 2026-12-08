@@ -2,6 +2,154 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-08 -- 0.0.0-master-ebe82950 (run #117)](https://github.com/lf-edge/eve/actions/runs/47929153829)
+
+[Full report](https://lf-edge.github.io/eve/test/master/runs/117/)
+
+### TestAppsSuite: failure analysis
+
+#### TestMemoryPressureEvents
+
+##### Failure
+
+```
+
+Timed out after 300.000s.
+the watcher did not force a GC on pillar's memory pressure
+Expected
+    <int>: 1
+to be >
+    <int>: 1
+```
+
+##### Claude's conclusion
+
+Confirmed via the actual source — `handleMemoryPressureEvents` in `pkg/pillar/cmd/watcher/watcher.go:205` skips any pressure event when `before.Alloc < expected`, and the gate was set to ~72MB by an event just before the test, while the test's own squeeze never pushed heap alloc past ~43MB.
+
+###### Root cause
+
+The watcher's GC rate-limit gate was set by an earlier, unrelated memory-pressure event at 22:18:50: "before GC MemStats.Alloc=41375KB, after GC MemStats.Alloc=20851KB, ... next GC when MemStats.Alloc=72051KB is reached." The test's own `memory.high` squeeze then triggered pressure events at 22:25:13, 22:25:28, and 22:25:59, but the watcher's live heap samples throughout and after the test's 300s window (22:25–22:30) never rise above ~43MB, staying well under the 72MB gate. `handleMemoryPressureEvents` in `pkg/pillar/cmd/watcher/watcher.go:205` (`if before.Alloc < expected`) therefore silently skipped every pressure event during the test and never called `runtime.GC()`, exactly matching the "Expected 1 to be > 1" GC-count failure. Broker host is healthy (6% CPU, no meaningful swap), ruling out infra contention.
+
+This is not a new issue — it's the identical, already well-documented `TestMemoryPressureEvents` gate-vs-heap mismatch recorded in `live-ledger.md`, first seen 2026-12-01 (run #82) and recurring on 2026-12-03, 2026-12-04, 2026-12-05, and again 2026-12-06 (run #107) — tonight is at least the sixth consecutive recurrence of this same known, unfixed bug in `pkg/pillar/cmd/watcher`, not a new regression.
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000692185s (excluding download) waiting for app "fd087f2c-426c-4103-a16d-ee9896577da3" (flowlog-test-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence confirms the exact `TestFlowLog` downloader-hang signature already catalogued multiple times in `live-ledger.md`. On device `edge-dev`, `ContentTreeStatus` for `d17fbfca-5335-4b32-995e-c6f20a656c79` (flowlog-test-app-image) is stuck at `State:101` (RESOLVING_TAG) with `ContentSha256` empty, and `/run/downloader/ResolveStatus/` is empty (only a stale `restarted` marker) — the resolve request was never satisfied. The device log shows `runResolveHandler starting` → `lookupResolveStatus(...) not found` → "Resolving config `lfedge/evetest-ubuntu-ctr:1.0`" at 22:24:13.353–355, and then **nothing further**, ever — no error, no timeout, no `DONE` line. This is in stark contrast to an identical resolve for the same image (`app2-image`) just 5 minutes earlier (22:19:39) that went from create to `runResolveHandler(...) DONE` in well under a second. A hung OCI tag-resolution goroutine in the downloader (`runResolveHandler`), not an environment/registry problem.
+
+The broker (`pve-kratos`) is moderately loaded (64% CPU, load 50–74 on 96 cores, 75% of host memory assigned to 59/66 running VMs) but not obviously overloaded or swapping, so infra contention doesn't look like the primary driver here — the signature (clean resolve for a sibling image seconds earlier, then total silence on an identical call) points to the code-level hang rather than slowness.
+
+This is a well-known, long-recurring issue per `live-ledger.md`: the identical `runResolveHandler` hang-forever pattern on `TestFlowLog` (and siblings `TestSwitchNetInstanceACLsWithFlowLog`, `TestSwitchNIDeletedWithAppsAttached`, ACL-app variants) was first documented 2026-10-31 and has recurred repeatedly since (2026-11-02 and many other nights, including at least 3 prior `TestFlowLog`-specific entries). Tonight's failure is simply the next occurrence of that unresolved downloader/pillar image-resolve bug, not a new regression. No other failure has yet been investigated in this run to compare for a shared root cause, and no PR diff was supplied for this task.
+#### TestLocalNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.00027034s (excluding download) waiting for app "bab61273-eca7-4d6b-bdad-d34b2f10a66f" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Host is only moderately loaded (42% CPU, no swap), not overloaded — this rules out environment contention as the driver.
+
+**Root cause:** Both `acl-app-1`'s and `acl-app-2`'s content trees are wedged in `RESOLVING_TAG` (`ContentTreeStatus.State:101`, `ContentSha256` empty), confirmed live via `app-info` and `/run/volumemgr/ContentTreeStatus/*.json`. The downloader log shows both resolve requests (datastore IDs `21432a01-...` and `989867f1-...`) fired `manifestsDescImg(192.168.170.2:5000/lfedge/evetest-ubuntu-ctr:1.0)` at 22:38:08 and then logged nothing further — no `Resolve config Done`, no `runResolveHandler(...) DONE` — still hung at 22:43:36 live, 5+ minutes later, despite the registry answering `200` on `/v2/` right now. This is the identical mechanism as the earlier `TestFlowLog` failure already investigated in this run (hung `runResolveHandler` goroutine in downloader's OCI tag-resolution path), so the two failures share the same root cause. This is also a well-known, long-recurring issue per `live-ledger.md`, hitting this exact test (`TestLocalNetInstanceACLsWithFlowLog`) and siblings repeatedly since 2026-10-31, including multiple prior occurrences where both sibling apps hang simultaneously (as seen tonight) rather than just one. `evetest broker status` shows the host moderately loaded (42% CPU, no swap) but not overloaded, ruling out infra contention as the cause.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestClusterPVCGCDeletesOnlyOrphans
+
+##### Failure
+
+```
+
+Timed out after 360.001s.
+The function passed to Eventually failed at /evetest/tests/cluster/pvcgc_test.go:218 with:
+the cluster still lists PVC "8494c3a9-95ec-4429-889b-c9cb207c96f7-pvc-0"
+Expected
+    <map[string]bool | len:4>: {
+        "8f0c9de0-6600-434a-ae31-66f38ce3d293-pvc-1": true,
+        "651e430f-7ce0-4aeb-a5f8-19a53e88cad7-pvc-0": true,
+        "8494c3a9-95ec-4429-889b-c9cb207c96f7-pvc-0": true,
+        "8494c3a9-95ec-4429-889b-c9cb207c96f7-pvc-1": true,
+    }
+not to have key
+    <string>: 8494c3a9-95ec-4429-889b-c9cb207c96f7-pvc-0
+```
+
+##### Claude's conclusion
+
+Broker host is healthy (9% CPU, no swap, 74% RAM assigned to running VMs), ruling out infra contention.
+
+**Root cause:** Live logs on `edge-dev1` show the leader-election flag for the `eve-app-op` lease flipping `false → true → false` within the same millisecond right after it acquired the lease: `23:04:50.341 handleLeaderElection(eve-app-op): Callback Started leading` → `23:04:50.343 handleKubeLeaderElectInfo(global): app-op leader false -> true (holder "edge-dev1")` → `23:04:50.343 ... app-op leader true -> false (holder "edge-dev1")`, and it is never republished true again for the rest of the run. This is confirmed live right now: `/run/zedkube/KubeLeaderElectInfo/global.json` on edge-dev1 (the lease holder, per `AppOpLeaderIdentity:"edge-dev1"`) still shows `IsAppOpLeader:false`, `LatestChange` frozen at that exact timestamp. The test's backup orphan PVC `8494c3a9-...-pvc-0` is gated by `isCurrentlyBackupDNIDForVolume`, which depends on this flag, so no node ever qualifies as backup DNID and `gcPVCs: deleting PVC 8494c3a9-...-pvc-0` never fires on either surviving node — confirmed by grepping the full device log for that PVC name and lease/leader events: the delete line simply never appears. This exactly matches the 360.001s timeout (1-minute accepted outage threshold + 5-minute boot budget) and the still-present PVC in the failure output.
+
+This shares its root cause with the `TestDNIDandBackupDNID` failure already investigated and logged earlier tonight in this very run (same `IsAppOpLeader` false-immediately-after-true callback race in zedkube's leader election). Per `live-ledger.md`, that underlying zedkube bug is known and recurring (first seen 2026-11-05, run #8), but this is only the second time it has manifested specifically as a `TestClusterPVCGCDeletesOnlyOrphans` failure at this exact line/signature — the one prior entry for this test/line (run #12, 2026-11-09) was attributed at the time to a vaguer "node-health blip" rather than this precise stuck-false leader flag, but the mechanism (backup-DNID gating never engaging) is consistent with the same bug. No PR diff was supplied for this investigation.
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+Timed out waiting for cluster nodes [edge-dev1 edge-dev2 edge-dev3] to become ready in cluster "purge-failover-cluster" (device "edge-dev3")
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+`edge-dev1` (the designated cluster bootstrap node) got its embedded k3s/kine datastore wedged within seconds of booting: `/persist/kubelog/k3s.log` shows the API server's watch-cache stuck reporting `current: 219` from `23:36:11` onward while the actual kine/etcd revision kept climbing (488 → 562 → 595 → … → 1377 by 00:06), with a later `etcdserver: mvcc: required revision has been compacted` error confirming the datastore and the watch cache diverged. Because of this, `kube-init`'s `multus` CRD install on edge-dev1 can never observe `network-attachment-definitions.k8s.cni.cncf.io` go `Established`, so it's been looping `DEPLOYING → apply FAILED (2m timeout) → retry` every ~2 minutes continuously since `23:36:21`, confirmed live right now (`/persist/kubelog/k3s-install.log` still shows this loop at `00:05:32`). Meanwhile `edge-dev2` and `edge-dev3` tore down their own single-node k3s to join as cluster members and have been stuck since `23:39:0x` polling "waiting for bootstrap server https://10.244.244.2:6443 ... server not yet in cluster mode" every 5 minutes (confirmed live, both at attempt #151), because edge-dev1 never finishes deploying and never signals cluster-ready — exactly matching the harness's `Timed out waiting for cluster nodes [...] to become ready` failure. The broker host is healthy (9% CPU, no swap, load ~11/96 CPUs), ruling out infra contention as a contributing factor.
+
+This is a different mechanism from this run's earlier `TestClusterPVCGCDeletesOnlyOrphans` failure (the zedkube `IsAppOpLeader` stuck-false leader-election race) — no shared root cause. It also doesn't match any prior `TestVMAppPurgeDuringFailover` entries in the ledger (those were a VMIRS designated-node deadlock), and a search of `live-ledger.md` for this exact signature (`Too large resource version`, `current: 219`, `mvcc: required revision has been compacted`, `Error getting keys`) turns up nothing — this looks like a new, previously unrecorded failure mode (a k3s/kine watch-cache/revision desync on first boot), not a known recurring issue.
+#### TestClusterPVCRedownload
+
+##### Failure
+
+```
+
+vm1's content tree is in state LOADED, not REMOTELOADED -- it was re-downloaded despite the PVC already being complete
+Expected
+    <types.SwState>: 108
+to equal
+    <types.SwState>: 125
+```
+
+##### Claude's conclusion
+
+Broker host is healthy (8% CPU, no swap, 72% RAM assigned) — no infra contention. This is purely the known timing race.
+
+###### Root cause
+
+Live evidence on `edge-dev1` confirms the same `contentTreeSatisfiedByPVCs`/`doUpdateContentTree` PVC-adoption-timing race in `pkg/pillar/cmd/volumemgr`: at `00:42:42.734` and again at `00:42:49.793`, `contentTreeSatisfiedByPVCs(ce235584-...)` logs "no local volumes reference this content tree" for `vm1-image` (the `vm1-root` PVC/VolumeConfig hadn't been republished to volumemgr yet), so `doUpdateContentTree` falls through the ordinary non-PVC path, finds all three blobs already verified in local CAS, and self-completes `INITIAL → VERIFIED → LOADING → LOADED` by `00:42:50.401` ("image ... exists in CAS, Content Tree load is completely LOADED"). This lands the content tree on `LOADED` (108) instead of `REMOTELOADED` (125), confirmed live right now via the on-disk `/run/volumemgr/ContentTreeStatus/ce235584-....json` (`"State":108`, `IsLocal:true`), exactly matching the failing assertion.
+
+This does not share a root cause with the two earlier failures already investigated in this run (`TestClusterPVCGCDeletesOnlyOrphans`'s zedkube leader-election stuck-false bug, and `TestVMAppPurgeDuringFailover`'s k3s/kine watch-cache desync). Per `live-ledger.md`, this is an extremely well-known, long-recurring issue specific to `TestClusterPVCRedownload` — first seen 2026-10-30 (run #2) and reproducing in the large majority of nightly runs since, including the immediately preceding run (#112, 2026-12-07, with nearly identical log signatures). Tonight's failure is simply the next instance of that unbroken, still-unfixed streak, not a new bug. Broker host is healthy (8% CPU, no swap, 72% RAM assigned), ruling out infra contention.
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNIDeletedWithAppsAttached
+
+##### Failure
+
+```
+timed out after 5m0.000191005s (excluding download) waiting for app "9751088a-ddf8-4dc3-ba6a-fc6e1b11db97" (app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+App `9751088a` (and its sibling `319bfa5a`) has been stuck in `RESOLVING_TAG` since `22:47:11.397`, over 5 minutes with zero further downloader activity. The logs show `runResolveHandler` started an `oci syncOp` against the local registry datastore (`192.168.170.2:5000`, image `lfedge/evetest-ubuntu-ctr:1.2`) for both datastore UUIDs (`b2a1181f-...` for app-1, `8d2b3085-...` for app-2) and then logged nothing further — no success, no error, no retry. `/run/downloader/ResolveStatus/` and `ResolveConfig/` are both empty (no status ever got published), and zedagent's cipher-metrics counter for downloader has been frozen at `FailureCount:2` since `22:47:11.395` the entire time, confirming the resolve goroutine is truly hung, not slow. The broker host is healthy (24% CPU, no swap, 74% memory committed), ruling out infra contention as the cause.
+
+This is the identical "one of two concurrent tag-resolve requests stalls forever in RESOLVING_TAG, downloader logs the resolve call and then nothing" signature documented in `live-ledger.md` for this exact test (`TestSwitchNIDeletedWithAppsAttached`), first seen 2026-11-02 and recurring multiple times since (including related `TestFlowLog`/ACL-app variants hitting the same downloader/OCI-resolve hang mechanism). This is a known, long-standing, unresolved recurring bug in the downloader resolve path, not a new regression.
+
 ## [2026-12-07 -- 0.0.0-master-6ca408bb (run #112)](https://github.com/lf-edge/eve/actions/runs/47707304398)
 
 [Full report](https://lf-edge.github.io/eve/test/master/runs/112/)
