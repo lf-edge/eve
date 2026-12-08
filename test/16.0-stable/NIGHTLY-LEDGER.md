@@ -2,6 +2,35 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-08 -- 0.0.0-16.0-stable-e2e8fca2 (run #119)](https://github.com/lf-edge/eve/actions/runs/47975282879)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/119/)
+
+### TestDatastoreSuite: failure analysis
+
+#### TestDownloadBurstWithDeadMgmtPorts
+
+##### Failure
+
+```
+
+Timed out after 300.002s.
+the downloader did not report a transport with 1 worker(s) after the reboot, so the downloader.transport.handlers property did not take effect
+Expected
+    <[]evetest.LogMsg | len:0, cap:0>: nil
+not to be empty
+```
+
+##### Claude's conclusion
+
+Host is healthy (20% CPU, 75% memory assigned, no swap) — ruling out broker overcommit as the trigger.
+
+###### Root cause
+
+Live evidence confirms a newlogd→vector log-pipeline stall, independent of the test's own logic. The device rebooted and came back ONLINE at 03:19:05. At 03:19:47 (≈90s after boot), `newlogd` (pid 2868) began logging `"writelogFile: keepSockWriter/uploadSockWriter dropped N logs due to a write error: buffer full, dropping log"`, with drop counts doubling (1→2→4→8…→4096, continuing past collection time). Scanning every process's open file descriptors live on the device shows **only newlogd itself** holds the `devKeep_sink.sock`/`devUpload_sink.sock` inodes (8076/8078) — `vector` (pid 3031, confirmed running) is not connected to either, meaning nothing is draining newlogd's output. Consistent with this, the newlogd collect file (`dev.log.keep.3147369104`) stopped growing at `03:18:55` (msgid 2866) and has not advanced since, and the Adam controller has received exactly one device log line since the reboot. The downloader itself (`zedbox` pid 2910) is alive and functioning normally (handling DNS/DPC updates by 03:19:48), so its Notice-level `"zedUpload transport handlers: 1"` startup line was very likely emitted locally but dropped by this stalled pipeline before ever reaching the controller — exactly what the test is blocked waiting on via `device.GetLogs`.
+
+This is the **same known/recurring issue** already logged in the ledger for **2026-12-06 (run #109)**, same test, same exact signature (newlogd buffer-full drops starting ~90s post-reboot, vector/sink sockets unconnected, controller log stream going silent). It did not occur in last night's run (2026-12-07, a different suite/test failed), so it's intermittent but has now recurred a second time with an identical fingerprint — reinforcing that night's conclusion that this is a device-side log-pipeline defect (newlogd/vector reconnection after reboot) rather than a controller-side slowness or test-logic issue.
+
 ## [2026-12-07 -- 0.0.0-16.0-stable-e2e8fca2 (run #114)](https://github.com/lf-edge/eve/actions/runs/47739309006)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/114/)
