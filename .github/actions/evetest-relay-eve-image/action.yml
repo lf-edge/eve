@@ -14,7 +14,9 @@ description: >-
 
 inputs:
   hypervisor:
-    description: EVE hypervisor flavor, the "kvm" or "k" of eve-<hv>-<arch>-<platform>.
+    description: >-
+      EVE hypervisor flavor, the "kvm" or "k" of eve-<hv>-<arch>-<platform>,
+      or "bpftrace" for the build's eve-bpftrace image (see build.yml).
     required: true
   arch:
     required: true

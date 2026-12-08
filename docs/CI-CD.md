@@ -140,7 +140,11 @@ for lf-edge/eve), at most once per commit, tagged `<version>-<hv>-<arch>`, where
 is the kvm/amd64 EVE image of a commit of Pull Request 12345), and each broker pulls them the first
 time a test needs them. From one well-connected host, ghcr.io delivered 32 MB/s over one connection.
 The nightly run with coverage collection copies its `COVER=y` images there too, with its run ID in
-place of the pull request number. Nothing else is deposited there.
+place of the pull request number. The build's `eve-bpftrace` package goes there as
+`<version>-bpftrace-amd64`: `TestVGAPassthroughNoHostAccess` compiles its tracer with
+`eve-tools/bpftrace-compiler`, which pins an `eve-bpftrace` image that only master's Publish workflow
+pushes, so a pull request that changes `pkg/bpftrace` would otherwise test against an image that does
+not exist yet. Nothing else is deposited there.
 
 The package is public, so pulling from it takes no credentials: a broker needs only network access to
 `ghcr.io` and `pkg-containers.githubusercontent.com`, which serves the image layers, and a runner that

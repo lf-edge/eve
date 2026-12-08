@@ -78,6 +78,23 @@ jobs:
           name: linuxkit-cache-amd64-generic
           path: ~/.linuxkit/cache
           retention-days: 1
+      # evetest compiles a tracer with bpftrace-compiler, which takes bpftrace
+      # from the eve-bpftrace image it pins, and only master's Publish pushes
+      # that image. evetest-pr.yml relays this build's copy for the PR's
+      # evetest run, which can start long after the linuxkit cache expires.
+      # Only that one test needs it, and the relay copes with a missing
+      # artifact, so a failure here must not fail the build.
+      - name: Export eve-bpftrace for evetest
+        continue-on-error: true
+        run: |
+          make ZARCH=amd64 IMAGE="$(make -s bpftrace-show-tag)" \
+            OUTFILE=eve-bpftrace-amd64-generic.tar cache-export
+      - name: Upload eve-bpftrace for evetest
+        continue-on-error: true
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f  # v7.0.0
+        with:
+          name: eve-bpftrace-amd64-generic
+          path: eve-bpftrace-amd64-generic.tar
       - name: Post package report
         run: |
           df -h && free -m
