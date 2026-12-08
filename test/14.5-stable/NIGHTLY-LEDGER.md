@@ -2,6 +2,31 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-08 -- 0.0.0-14.5-stable-8fba7abf (run #120)](https://github.com/lf-edge/eve/actions/runs/47983104932)
+
+[Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/120/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+
+Timed out after 180.000s.
+EVE should get device metrics through to the controller via the app-routed management path (mgmt path migrated to the gateway app)
+Expected
+    <<-chan *metrics.DeviceMetric | len:0, cap:100>: 0x30ea45a69880
+to receive something.
+```
+
+##### Claude's conclusion
+
+Host is idle (1% CPU, plenty of free memory, no meaningful swap), ruling out resource contention.
+
+**Root cause:** This is the same known, recurring `TestMgmtTrafficRoutedViaApp` DPC-reconciler-stall documented in the ledger continuously since **2026-11-20 (run #29)**, and seen again on 2026-11-30, 2026-12-03 (run #95), 2026-12-06 (run #110), and just yesterday 2026-12-07 (run #115). Live device logs show the identical mechanism: after config version 3 (Phase 4, migrating mgmt traffic to the gateway app) was applied at 04:33:57.744, nim's new DPC (index 0, eth1 static `10.60.20.5`) immediately hit `"no DNS server available"` / `context deadline exceeded` pings at 04:34:16, fell back to the old DPC (index 1), which also failed because `eth0` reported "link not up" (both management ports down at once), and got stuck declaring "No testable DPC found" at 04:35:10, only retrying every 60s via `testConnectivityToController`. It finally succeeded (`DPC_SUCCESS`, confirmed live via `DevicePortConfigList/global.json` showing `LastSucceeded: 2026-12-08T04:37:13.675`) about 15 seconds after the test's 180s timeout fired at 04:36:58.837 — nim's reconciler converged correctly, just too late for the test's wait budget. Live SSH confirms the device is now fully healthy (eth1 has the correct static IP, route, and `/etc/resolv.conf`). `evetest broker status` shows the host essentially idle, ruling out host contention. This is not a new issue, and no PR diff was supplied for a relatedness judgment.
+
 ## [2026-12-07 -- 0.0.0-14.5-stable-8fba7abf (run #115)](https://github.com/lf-edge/eve/actions/runs/47746133178)
 
 [Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/115/)
