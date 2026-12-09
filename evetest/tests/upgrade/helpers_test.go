@@ -348,6 +348,31 @@ func installedKubeVersions(device *evetest.EdgeDevice) (map[string]string, error
 	return versions, nil
 }
 
+// nodeK3sVersions returns the k3s version each node of the device's
+// cluster runs, by node name.
+func nodeK3sVersions(device *evetest.EdgeDevice) (map[string]string, error) {
+	var nodes struct {
+		Items []struct {
+			Metadata struct {
+				Name string `json:"name"`
+			} `json:"metadata"`
+			Status struct {
+				NodeInfo struct {
+					KubeletVersion string `json:"kubeletVersion"`
+				} `json:"nodeInfo"`
+			} `json:"status"`
+		} `json:"items"`
+	}
+	if err := kubectlJSON(device, "get nodes", &nodes); err != nil {
+		return nil, err
+	}
+	versions := make(map[string]string)
+	for _, node := range nodes.Items {
+		versions[node.Metadata.Name] = node.Status.NodeInfo.KubeletVersion
+	}
+	return versions, nil
+}
+
 // longhornVolume is the part of a volumes.longhorn.io object the
 // convergence check reads.
 type longhornVolume struct {
@@ -365,10 +390,10 @@ type longhornVolume struct {
 
 // expectKubeComponentsConverged waits until the cluster the device belongs
 // to runs the component versions the device's EVE image targets: every
-// component the upgrade pass covers is at its target version, every
-// Longhorn volume runs the target engine image with its replica count
-// restored, and the device reports no
-// failed or unfinished kube component update. It also requires that the
+// node runs the target k3s, every component the upgrade pass covers is at
+// its target version, every Longhorn volume runs the target engine image
+// with its replica count restored, and the device reports no failed or
+// unfinished kube component update. It also requires that the
 // device's applied kube version rose above appliedBefore, and returns the
 // value found. A node records it only once the pass is done, which the
 // update status alone does not show: a deferred pass publishes nothing.
@@ -399,6 +424,15 @@ func expectKubeComponentsConverged(t *WithT, device *evetest.EdgeDevice,
 		for _, comp := range kubeComponents {
 			g.Expect(installed[comp]).To(Equal(target[comp]),
 				"%s runs %s, EVE targets %s", comp, installed[comp], target[comp])
+		}
+		g.Expect(target["k3s"]).ToNot(BeEmpty(), "no k3s entry in %s",
+			expectedVersionsFile)
+		nodeK3s, err := nodeK3sVersions(device)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(nodeK3s).ToNot(BeEmpty())
+		for node, version := range nodeK3s {
+			g.Expect(version).To(Equal(target["k3s"]),
+				"node %s runs k3s %s, EVE targets %s", node, version, target["k3s"])
 		}
 
 		var volumes struct {
