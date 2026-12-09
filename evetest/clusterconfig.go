@@ -58,7 +58,8 @@ type EdgeClusterConfig struct {
 	joinServerIP     string
 	tieBreakerNodeID string
 	nativeK8s        bool
-	gzipManifest     []byte // gzipped registration manifest, empty if unset
+	loadBalancer     *eveconfig.LoadBalancerService // nil if unset
+	gzipManifest     []byte                         // gzipped registration manifest, empty if unset
 }
 
 // NewEdgeClusterConfig constructs an EdgeClusterConfig.
@@ -172,6 +173,7 @@ func (cc *EdgeClusterConfig) setNodeClusterConfig(node ClusterNode) {
 		EncryptedClusterToken:        cc.encryptClusterSecrets(node.DevName),
 		TieBreakerNodeId:             cc.tieBreakerNodeID,
 		EnableNativeK8SOrchestration: cc.nativeK8s,
+		LoadBalancerService:          cc.loadBalancer,
 	}
 	if node.ClusterIP != nil {
 		dc.Cluster.ClusterIpPrefix = node.ClusterIP.String()
@@ -260,6 +262,35 @@ func (cc *EdgeClusterConfig) SetNativeK8SOrchestration(enabled bool) {
 	cc.nativeK8s = enabled
 	cc.forEachClusterBlock(func(cluster *eveconfig.EdgeNodeCluster) {
 		cluster.EnableNativeK8SOrchestration = enabled
+	})
+}
+
+// SetLoadBalancer configures the kube-vip LoadBalancer service of the cluster:
+// Services of type LoadBalancer get a virtual IP from the given address CIDRs,
+// announced on the given interface of the nodes.
+//
+// interfaceName is the logical label of a network adapter or the name of a
+// cluster interface. Each CIDR is either a range ("172.20.20.240/29") or a
+// single address ("172.20.20.240/32"). Native Kubernetes orchestration must be
+// enabled first, since EVE only acts on the setting then. Pass no CIDRs to
+// remove the configuration. AddNode inherits whatever is set at that point.
+func (cc *EdgeClusterConfig) SetLoadBalancer(interfaceName string, addressCIDRs ...string) {
+	if len(addressCIDRs) == 0 {
+		cc.loadBalancer = nil
+	} else {
+		if !cc.nativeK8s {
+			cc.th.t.Fatalf("A LoadBalancer service requires native Kubernetes " +
+				"orchestration to be enabled first")
+		}
+		cc.loadBalancer = &eveconfig.LoadBalancerService{
+			Interfaces: []*eveconfig.LoadBalancerInterface{{
+				InterfaceName: interfaceName,
+				AddressCidrs:  addressCIDRs,
+			}},
+		}
+	}
+	cc.forEachClusterBlock(func(cluster *eveconfig.EdgeNodeCluster) {
+		cluster.LoadBalancerService = cc.loadBalancer
 	})
 }
 
