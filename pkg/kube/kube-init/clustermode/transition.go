@@ -322,7 +322,9 @@ func (r *Runner) StepRunHooks(_ context.Context) error {
 
 // StepClearTLSIfNonBootstrap drops the k3s server TLS material so
 // the joining node can be re-issued certs by the bootstrap node,
-// and forces debug-user regeneration on the next deploy.
+// and forces debug-user regeneration and a fresh kube-vip apply on the
+// next deploy: the kube-vip objects live in the datastore that the node
+// leaves, so they have to be applied again to the cluster it joins.
 //
 // Bootstrap nodes keep their CA/PKI — they are the issuer that
 // joining nodes will trust.
@@ -342,6 +344,9 @@ func (r *Runner) StepClearTLSIfNonBootstrap(_ context.Context) error {
 	}
 	if err := state.Unmark(state.DebugUserInitialized); err != nil {
 		log.Printf("warning: unmark debug-user: %v", err)
+	}
+	if err := state.Unmark(state.KubeVIPApplied); err != nil {
+		log.Printf("warning: unmark kubevip-applied: %v", err)
 	}
 	return nil
 }
