@@ -392,6 +392,9 @@ func GetClientSet() (*kubernetes.Clientset, error) {
 //
 //	in a yaml file of the kube service container
 type Versions struct {
+	// K3s is not used here: kube-init swaps the k3s binary. Tests read it
+	// to check the k3s version the image targets.
+	K3s      string `yaml:"k3s"`
 	Multus   string `yaml:"multus"`
 	Kubevirt string `yaml:"kubevirt"`
 	Cdi      string `yaml:"cdi"`

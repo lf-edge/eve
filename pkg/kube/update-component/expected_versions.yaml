@@ -1,6 +1,7 @@
 # Copyright (c) 2025 Zededa, Inc.
 # SPDX-License-Identifier: Apache-2.0
 ---
+k3s: "v1.34.2+k3s1"
 multus: "v3.9.3"
 kubevirt: "v1.8.4"
 cdi: "v1.66.1"

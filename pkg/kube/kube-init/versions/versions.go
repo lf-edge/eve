@@ -13,7 +13,8 @@
 // be bumped in the same commit:
 //
 //   - update-component/expected_versions.yaml, which drives the
-//     drift check for multus/kubevirt/cdi/longhorn;
+//     drift check for multus/kubevirt/cdi/longhorn and carries k3s for
+//     the tests (TestExpectedVersionsFile checks it);
 //   - pkg/kube/kubevirt-operator.yaml, a vendored upstream manifest
 //     that names the virt-operator image and sets KUBEVIRT_VERSION.
 package versions
