@@ -14,6 +14,11 @@ permissions:
   contents: read
   actions: read
 
+env:
+  # Where the coverage run's images go for the brokers to pull, as in
+  # evetest-pr.yml.
+  EVE_IMAGE_REPO: ghcr.io/${{ github.repository_owner }}/eve-pr
+
 jobs:
   discover-suites:
     runs-on: ubuntu-latest
@@ -177,13 +182,46 @@ jobs:
           image-repo: evebuild/nightly
           cache-artifact: linuxkit-cache-cover-amd64-generic
 
+  # The brokers pull the COVER=y images from the registry, as in
+  # evetest-pr.yml. evetest-pr-images-cleanup.yml deletes them 14 days after
+  # the push.
+  relay-cover-eve-images:
+    name: Relay the COVER=y EVE ${{ matrix.hypervisor }} image to the registry
+    if: ${{ inputs.collect-coverage }}
+    needs: [build-cover-eve-kvm, build-cover-eve-k]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read  # the build artifacts
+      packages: write  # to push the images
+    strategy:
+      fail-fast: false
+      matrix:
+        hypervisor: [kvm, k]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          sparse-checkout: .github/actions/evetest-relay-eve-image
+          persist-credentials: false
+
+      - uses: ./.github/actions/evetest-relay-eve-image
+        with:
+          hypervisor: ${{ matrix.hypervisor }}
+          arch: amd64
+          platform: generic
+          repo: ${{ env.EVE_IMAGE_REPO }}
+          version: ${{ needs.build-cover-eve-kvm.outputs.version }}
+          source-run-id: ${{ github.run_id }}
+
   evetest:
     name: Run suite ${{ matrix.test-suite }}
-    needs: [discover-suites, build-cover-eve-kvm, build-cover-eve-k]
+    needs: [discover-suites, build-cover-eve-kvm, build-cover-eve-k, relay-cover-eve-images]
     if: >-
       !cancelled() && needs.discover-suites.result == 'success' &&
       (needs.build-cover-eve-kvm.result == 'success' || needs.build-cover-eve-kvm.result == 'skipped') &&
-      (needs.build-cover-eve-k.result == 'success' || needs.build-cover-eve-k.result == 'skipped')
+      (needs.build-cover-eve-k.result == 'success' || needs.build-cover-eve-k.result == 'skipped') &&
+      (needs.relay-cover-eve-images.result == 'success' || needs.relay-cover-eve-images.result == 'skipped')
     runs-on: ${{ fromJSON(contains(fromJSON(needs.discover-suites.outputs.heavy-suites || '[]'), matrix.test-suite) && '["self-hosted","evetest-runner"]' || '["self-hosted","evetest-runner-light"]') }}
     timeout-minutes: 360
     strategy:
@@ -211,8 +249,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # Skipped when collecting coverage: evetest-run-suite stages the COVER=y
-      # images built above on the broker instead (eve-version).
+      # Skipped when collecting coverage: evetest-run-suite points evetest at
+      # the COVER=y images built and relayed above instead (eve-version).
       - name: Set the EVE version to test
         if: ${{ !inputs.collect-coverage }}
         run: echo "EVETEST_EVE_VERSION=${{ needs.discover-suites.outputs.version }}" >> "$GITHUB_ENV"
@@ -221,8 +259,7 @@ jobs:
         with:
           test-suite: ${{ matrix.test-suite }}
           eve-version: ${{ inputs.collect-coverage && needs.build-cover-eve-kvm.outputs.version || '' }}
-          eve-repo: ${{ inputs.collect-coverage && 'evebuild/nightly' || '' }}
-          source-run-id: ${{ github.run_id }}
+          eve-repo: ${{ inputs.collect-coverage && env.EVE_IMAGE_REPO || '' }}
           collect-coverage: ${{ inputs.collect-coverage && 'true' || 'false' }}
           post-status: 'false'
           upload-junit-results: 'true'
