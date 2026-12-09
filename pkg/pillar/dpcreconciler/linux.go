@@ -1873,7 +1873,7 @@ func (r *LinuxDpcReconciler) getIntendedACLs(dpc types.DevicePortConfig,
 	}
 
 	r.getIntendedFilterRules(gcp, dpc, clusterStatus, kubeUserServices, intendedIPv4ACLs, intendedIPv6ACLs)
-	if withFlowlog || r.HVTypeKube {
+	if withFlowlog {
 		r.getIntendedMarkingRules(dpc, intendedIPv4ACLs, intendedIPv6ACLs, kubeUserServices)
 	}
 	return intendedACLs
