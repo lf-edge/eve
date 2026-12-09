@@ -1086,9 +1086,9 @@ load, available memory and swap, how many VMs run there and how much memory they
 assigned, and the free space of the storages the devices use.
 
 The `image` commands stage an EVE image built by a workflow run on the broker once
-per host, no matter how many suite jobs need it. The CI of the stable branches uses
-them; master's CI copies the image to a registry the brokers pull from instead (see
-"Registry for PR images" in [CI-CD.md](../docs/CI-CD.md#registry-for-pr-images)):
+per host, no matter how many suite jobs need it. CI does not use them; it copies
+the image to a registry the brokers pull from instead (see "Registry for PR images"
+in [CI-CD.md](../docs/CI-CD.md#registry-for-pr-images)):
 
 ```bash
 # Exits 0 and prints a ticket if this job has to provide the image; exits 10 if the broker

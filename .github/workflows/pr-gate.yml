@@ -212,15 +212,53 @@ jobs:
             echo "comment_id=$comment_id"
           } >> "$GITHUB_OUTPUT"
 
+      # The build jobs to wait for are those of the EVE flavors that the base
+      # branch tests (evetest.hypervisors of its CI settings, see
+      # tools/branch-config.sh): a stable branch need not build the flavors
+      # master does. The script comes from this workflow's commit.
+      - name: Take branch-config.sh from This Workflow's Commit
+        if: ${{ steps.meta.outputs.pr_base_ref != '' }}
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: tools/branch-config.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Read the CI Settings of the Base Branch
+        id: branch_config
+        if: ${{ steps.meta.outputs.pr_base_ref != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BASE_REF: ${{ steps.meta.outputs.pr_base_ref }}
+        run: |
+          if ! config=$(tools/branch-config.sh --ref "$BASE_REF"); then
+            echo "config_error=Could not read the CI settings of $BASE_REF, see the PR Gate run" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "CI settings of $BASE_REF: $config"
+          names=$(jq -r '[.evetest.hypervisors[] | "eve (amd64, \(.), generic)"] | join("|")' <<<"$config")
+          echo "build_job_names=$names" >> "$GITHUB_OUTPUT"
+
       - name: Check Build Result
         id: build
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ steps.meta.outputs.original_run_id }}
           GH_REPO: ${{ github.repository }}
-          BUILD_JOB_NAMES: >-
-            eve (amd64, kvm, generic)|eve (amd64, k, generic)
+          BUILD_JOB_NAMES: ${{ steps.branch_config.outputs.build_job_names }}
+          CONFIG_ERROR: ${{ steps.branch_config.outputs.config_error }}
         run: |
+          if [[ -z "$BUILD_JOB_NAMES" ]]; then
+            {
+              echo "build_ok=false"
+              echo "build_skipped=false"
+              echo "build_state=error"
+              echo "build_reason=${CONFIG_ERROR:-Unknown base branch, so unknown build jobs}"
+            } >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
           if ! jobs=$(gh api --paginate "/repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
                   --jq '.jobs[] | [.name, .status, (.conclusion // "")] | @tsv'); then
             echo "::error::Failed to fetch build job status for run $RUN_ID"
@@ -367,4 +405,12 @@ jobs:
           RESOLVE_ERROR: ${{ steps.meta.outputs.resolve_error }}
         run: |
           echo "::error::$RESOLVE_ERROR"
+          exit 1
+
+      - name: Fail on Unreadable CI Settings of the Base Branch
+        if: ${{ steps.branch_config.outputs.config_error != '' }}
+        env:
+          CONFIG_ERROR: ${{ steps.branch_config.outputs.config_error }}
+        run: |
+          echo "::error::$CONFIG_ERROR"
           exit 1

@@ -44,6 +44,7 @@ jobs:
       head-repository: ${{ steps.context.outputs.head-repository }}
       build-run-id: ${{ steps.context.outputs.build-run-id }}
       eve-version: ${{ steps.eve-version.outputs.version }}
+      hypervisors: ${{ steps.branch-config.outputs.hypervisors }}
     steps:
       # PR Gate re-checks build success and PR approval (or a CODEOWNER's /evetest comment)
       # regardless of which of those fired it, and writes the result to this artifact --
@@ -242,6 +243,32 @@ jobs:
           rm -rf .github/actions/evetest-run-suite
           mv .evetest-base/.github/actions/evetest-run-suite .github/actions/evetest-run-suite
           rm -rf .evetest-base
+
+      # The CI settings of the base branch (see tools/branch-config.sh) say
+      # which EVE flavors its suites test; relay-eve-images copies only those.
+      # The script comes from this workflow's commit, never from the PR.
+      - name: Take branch-config.sh from this workflow's commit
+        if: steps.dedupe.outputs.skip_run == 'false'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          path: .branch-config
+          sparse-checkout: tools/branch-config.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - id: branch-config
+        name: Read the CI settings of the base branch
+        if: steps.dedupe.outputs.skip_run == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          BASE: ${{ steps.context.outputs.base-branch }}
+        run: |
+          .branch-config/tools/branch-config.sh --ref "$BASE" > "$RUNNER_TEMP/branch-config.json"
+          rm -rf .branch-config
+          echo "CI settings of $BASE: $(cat "$RUNNER_TEMP/branch-config.json")"
+          echo "hypervisors=$(jq -c .evetest.hypervisors "$RUNNER_TEMP/branch-config.json")" >> "$GITHUB_OUTPUT"
 
       - id: list
         name: List evetest test suites
@@ -567,15 +594,55 @@ jobs:
                 target_url: '${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.context.outputs.pr-number }}',
               });
             }
+            // Clear the error an earlier run of this commit left on the
+            // "Evetest" context (see the next step): the suites run now.
+            const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              ref: '${{ steps.context.outputs.head-sha }}',
+              per_page: 100,
+            });
+            const last = statuses.find(st => st.context === 'Evetest');
+            if (last && last.state === 'error') {
+              await setStatus({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                sha: '${{ steps.context.outputs.head-sha }}',
+                state: 'success',
+                context: 'Evetest',
+                description: 'The suites of this commit were started; see their statuses.',
+                target_url: '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}',
+              });
+            }
+
+      # A failure of this job (e.g. unusable CI settings of the base branch)
+      # would otherwise leave the PR with "Ready for evetest" and no suite
+      # status at all; report it on a context of its own.
+      - name: Report that evetest could not start
+        if: failure() && steps.context.outputs.head-sha != ''
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd  # v8.0.0
+        with:
+          script: |
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: '${{ steps.context.outputs.head-sha }}',
+              state: 'error',
+              context: 'Evetest',
+              description: 'evetest could not start for this commit; see the failed step of this run.',
+              target_url: '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}',
+            });
 
   # The brokers pull the EVE images of the build from a container registry,
   # since GitHub serves the build artifacts at a few MB/s per connection (about
-  # 1 MB/s measured on a broker host). This job copies each flavor there, one
-  # leg per flavor, as <EVE_IMAGE_REPO>:<version>-<hv>-<arch>, then deletes the
-  # PR's images of earlier commits, whose evetest runs the dedupe step has
-  # cancelled; evetest-pr-images-cleanup.yml deletes the rest once the PR is
-  # closed or idle. It only reads the artifacts and never runs the PR's code.
-  # The suites run only if both legs succeed.
+  # 1 MB/s measured on a broker host). This job copies there each flavor that
+  # the base branch tests (evetest.hypervisors of its CI settings, see the
+  # branch-config step of discover-suites), one leg per flavor, as
+  # <EVE_IMAGE_REPO>:<version>-<hv>-<arch>, then deletes the PR's images of
+  # earlier commits, whose evetest runs the dedupe step has cancelled;
+  # evetest-pr-images-cleanup.yml deletes the rest once the PR is closed or
+  # idle. It only reads the artifacts and never runs the PR's code.
+  # The suites run only if every leg succeeds.
   relay-eve-images:
     name: Relay the EVE ${{ matrix.hypervisor }} image to the registry
     needs: discover-suites
@@ -590,7 +657,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        hypervisor: [kvm, k]
+        hypervisor: ${{ fromJSON(needs.discover-suites.outputs.hypervisors) }}
     env:
       EVE_VERSION: ${{ needs.discover-suites.outputs.eve-version }}
     steps:
@@ -611,13 +678,13 @@ jobs:
           version: ${{ env.EVE_VERSION }}
           source-run-id: ${{ needs.discover-suites.outputs.build-run-id }}
 
-      # Once per run, in either leg: it never touches this run's version. After
-      # every relay attempt, successful or not, since the dedupe step has
-      # cancelled the runs of earlier commits either way. The script deletes
-      # nothing if the PR has moved on since this run started (e.g. this is a
-      # re-run of an older run).
+      # Once per run, in the leg of the first flavor listed: it never touches
+      # this run's version. After every relay attempt, successful or not,
+      # since the dedupe step has cancelled the runs of earlier commits either
+      # way. The script deletes nothing if the PR has moved on since this run
+      # started (e.g. this is a re-run of an older run).
       - name: Delete the PR's images of earlier commits
-        if: ${{ !cancelled() && matrix.hypervisor == 'kvm' }}
+        if: ${{ !cancelled() && strategy.job-index == 0 }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -101,10 +101,12 @@ suite never cancels the others). The throughput therefore scales with the number
 ### PR workflow
 
 [PR Gate](../.github/workflows/pr-gate.yml) decides when evetest may start for a pull request. It runs
-when the `PR build` workflow completes and when a review is submitted, and requires that every EVE build
-evetest uses (kvm and k, generic amd64) has succeeded (it reports "pending" while one is still
-running, and runs again once the build completes), and that the PR is approved or a CODEOWNER requested
-the run with a `/evetest` comment. The result is published as the `Ready for evetest` commit status.
+when the `PR build` workflow completes and when a review is submitted, and requires that the generic
+amd64 EVE build of every flavor that the base branch tests (see
+[CI settings of a branch](#ci-settings-of-a-branch)) has succeeded (it reports "pending" while one is
+still running, and runs again once the build completes), and that the PR is approved or a CODEOWNER
+requested the run with a `/evetest` comment. The result is published as the `Ready for evetest`
+commit status.
 
 [evetest-pr.yml](../.github/workflows/evetest-pr.yml) then:
 
@@ -114,9 +116,10 @@ the run with a `/evetest` comment. The result is published as the `Ready for eve
 3. lets Claude read the PR diff, description and commits and select which suites and tests are safe to
    skip (what the diff cannot affect, and redundant near-duplicates); a CODEOWNER can force everything
    with `/evetest all` or select tests with `/evetest <name>...`,
-4. copies the EVE images of the build (kvm and k, in parallel) from its artifacts to the
-   [registry for PR images](#registry-for-pr-images), from which each broker pulls them the first
-   time a test needs them; if a copy fails, no suite runs, and their commit statuses say so,
+4. copies the EVE images of the build, one per flavor that the base branch tests, in parallel, from
+   its artifacts to the [registry for PR images](#registry-for-pr-images), from which each broker
+   pulls them the first time a test needs them; if a copy fails, no suite runs, and their commit
+   statuses say so,
 5. runs every remaining suite as its own matrix job, reporting a commit status per suite,
 6. on a failure, keeps the devices alive (`EVETEST_PAUSE_ON_FAILURE`) while Claude investigates them
    through the evetest CLI (read-only diagnostics), cross-checking the PR diff, the nightly ledger and
@@ -134,7 +137,7 @@ PRs and is now obsolete.
 
 GitHub serves workflow artifacts at a few MB/s per connection (about 1 MB/s measured on a broker
 host), so a broker took tens of minutes to get the EVE images of a PR build from its artifacts.
-Instead, evetest-pr.yml copies both images of a build to `ghcr.io/<owner>/eve-pr` (`ghcr.io/lf-edge/eve-pr`
+Instead, evetest-pr.yml copies the EVE images of a build to `ghcr.io/<owner>/eve-pr` (`ghcr.io/lf-edge/eve-pr`
 for lf-edge/eve), at most once per commit, tagged `<version>-<hv>-<arch>`, where `<version>` is
 `0.0.0-pr<ID>-<git describe>` of the build (e.g. `ghcr.io/lf-edge/eve-pr:0.0.0-pr12345-1a2b3c4d-kvm-amd64`
 is the kvm/amd64 EVE image of a commit of Pull Request 12345), and each broker pulls them the first
@@ -155,7 +158,8 @@ cleanup below. Only builds of pull requests that the [PR Gate](#pr-workflow) let
 ones or ones a CODEOWNER asked for, are copied.
 
 evetest-pr.yml runs from master for the pull requests into every branch, but takes evetest-run-suite
-from the base branch: that of a stable branch must take the registry as `eve-repo` too.
+from the base branch: that of a stable branch must take the registry as `eve-repo` too. It copies
+only the EVE flavors that the base branch tests, see [CI settings of a branch](#ci-settings-of-a-branch).
 
 Nothing needs to be set up beforehand. The first copy creates the package and links it to the
 repository, which gives the repository's workflows the rights to push and delete versions. The
@@ -318,6 +322,28 @@ GitHub holds the `PR Event` run of a pull request from an author outside the `lf
 until a maintainer approves it, and everything that runs after it waits too: code owners are
 requested once the run is approved. **Close PRs from master** therefore also runs every 30 minutes
 and checks every open pull request.
+
+## CI settings of a branch
+
+The workflows that run from master for the pull requests into every branch cannot tell from their
+own files what the base branch of a pull request builds and tests, which differs between master and
+the stable branches. Each branch therefore declares that in its
+[.github/branch-config.yml](../.github/branch-config.yml), which they read from the base branch with
+master's [branch-config.sh](../tools/branch-config.sh). The script documents every setting and its
+default, fills in the defaults for a branch without the file and rejects an unknown setting or
+value. The settings are:
+
+* `evetest.hypervisors`: the EVE flavors (`kvm`, `k`) that the evetest suites of the branch test,
+  `[kvm]` by default. The [PR Gate](#pr-workflow) waits for the generic amd64 EVE build of each,
+  and evetest-pr.yml copies those images to the [registry for PR images](#registry-for-pr-images).
+
+A change to the file takes effect for the pull requests into the branch once it is merged. On a pull
+request into master that changes the file or the script, the Check Branch Config workflow
+([branch-config-check.yml](../.github/workflows/branch-config-check.yml)) tests the script and checks
+the file. If the settings of a base branch cannot be read, the PR Gate reports an error on
+`Ready for evetest`. If evetest-pr.yml fails before it reports the suites, for that or another
+reason, it reports an error on an `Evetest` commit status, which a later run clears once it reports
+the suites of the commit.
 
 ## Maintaining Dockerfile Versions
 
