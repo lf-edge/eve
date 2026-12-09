@@ -65,6 +65,69 @@ func TestNodeClusterSuite(test *testing.T) {
 	)
 }
 
+// TestNativeKubeSuite is the entry point for the tests of an eve-k cluster
+// that runs with native Kubernetes orchestration, where workloads are applied
+// directly to the cluster alongside the ones scheduled through the EVE API. It
+// is separate from TestNodeClusterSuite to keep that suite's run time down. It
+// reuses the evetest harness (Adam controller, SDN, broker) across the
+// subtests for efficiency. All subtests pin the device to the Kubevirt
+// hypervisor (aka eve-k).
+//
+// All subtests use a single-node cluster. TestKubeLoadBalancerNetworking needs
+// its own cluster configuration (a kube-vip address pool) and a network model
+// with a restricted DHCP range.
+//
+// Test parameters
+// ---------------
+//   - TPM (bool) via evetest.TPMParameter(). The suite passes the same
+//     TPM choice to all subtests.
+func TestNativeKubeSuite(test *testing.T) {
+	evetest.Init(test, evetest.WithTags(evetest.TagHeavyTest))
+	defer evetest.Close()
+
+	// Define configurable parameters available for the test suite.
+	evetest.DefineTestParameters(
+		evetest.TPMParameter(),
+	)
+
+	evetest.RunTestSuite(
+		evetest.TestCase{
+			Test: TestKubeServiceNetworking,
+			Variants: []evetest.TestVariant{
+				{
+					Name: "TestKubeServiceNetworkingWithoutFlowLogging",
+					Parameters: []evetest.TestParameterValue{
+						{Key: kubeSvcFlowLoggingKey, Value: false},
+					},
+				},
+				{
+					Name: "TestKubeServiceNetworkingWithFlowLogging",
+					Parameters: []evetest.TestParameterValue{
+						{Key: kubeSvcFlowLoggingKey, Value: true},
+					},
+				},
+			},
+		},
+		evetest.TestCase{
+			Test: TestKubeLoadBalancerNetworking,
+			Variants: []evetest.TestVariant{
+				{
+					Name: "TestKubeLoadBalancerNetworkingWithoutFlowLogging",
+					Parameters: []evetest.TestParameterValue{
+						{Key: kubeSvcFlowLoggingKey, Value: false},
+					},
+				},
+				{
+					Name: "TestKubeLoadBalancerNetworkingWithFlowLogging",
+					Parameters: []evetest.TestParameterValue{
+						{Key: kubeSvcFlowLoggingKey, Value: true},
+					},
+				},
+			},
+		},
+	)
+}
+
 // TestNodeClusterResilienceSuite is the entry point for the cluster tests that
 // inject faults or stress failure handling, as opposed to the functional tests
 // in TestNodeClusterSuite. It reuses the evetest harness (Adam controller,
