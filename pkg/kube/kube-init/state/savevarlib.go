@@ -75,8 +75,9 @@ func MigrateVarLib() error {
 	return nil
 }
 
-// SaveVarLib snapshots /var/lib/ to KubeSaveVarLib so a destructive
-// cluster-mode transition can be rolled back. The contents are
+// SaveVarLib snapshots /var/lib/ to KubeSaveVarLib for an older EVE
+// image the device may fall back to, whose cluster→single conversion
+// restores it; this build resets /var/lib instead. The contents are
 // staged into a `<dst>.tmp` directory and renamed into place on
 // success — a failed cp does not leave a half-populated backup that
 // a later RestoreVarLib could silently apply.
@@ -100,14 +101,13 @@ func RestoreVarLib() error {
 const longhornReplicaDir = "/persist/vault/volumes/replicas"
 
 // WipeOrphanedReplicas empties the Longhorn replica directory. Called
-// on the cluster→single boot, immediately after RestoreVarLib.
+// on the cluster→single boot, immediately after ResetVarLib.
 //
-// The restored /var/lib predates this node's cluster membership, so
-// Longhorn's metadata in it has no record of any replica created while
-// the node was a member — but the replica directories are on /persist
-// and survive the rollback. Left in place they are unreferenced by any
-// volume: dead weight on the persist partition that nothing will ever
-// reclaim, sitting on the disk Longhorn is about to re-inventory.
+// The reset drops the datastore that recorded this node's replicas,
+// but the replica directories are on /persist and survive it. Left in
+// place they are unreferenced by any volume: dead weight on the
+// persist partition that nothing will ever reclaim, sitting on the
+// disk Longhorn is about to re-inventory.
 //
 // The directory itself is kept (Longhorn's default disk points at its
 // parent and must stay stattable), only its contents go. A missing
