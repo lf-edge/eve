@@ -33,6 +33,10 @@ const (
 	DebugUserInitialized Marker = "/var/lib/debuguser-initialized"
 
 	NodeLabelsInitialized Marker = "/var/lib/node-labels-initialized"
+
+	// KubeVIPApplied records the "<interface> <cidrs>" that kube-vip was
+	// last applied with. Unlike the other markers its content is read back.
+	KubeVIPApplied Marker = "/var/lib/kubevip-applied"
 )
 
 // Cluster-mode markers. EdgeNodeClusterMode and NativeKubernetesMode

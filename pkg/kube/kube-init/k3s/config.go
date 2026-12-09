@@ -461,6 +461,7 @@ func writeClusterIdentity(identity Generation) error {
 var (
 	nodeLabelsMarker   = state.NodeLabelsInitialized
 	debugUserMarker    = state.DebugUserInitialized
+	kubevipMarker      = state.KubeVIPApplied
 	derivedKubeconfigs = []string{state.K3sKubeconfig, KubeconfigCopy}
 )
 
@@ -480,7 +481,10 @@ var (
 //   - The PKI, unless the node is bootstrap and keeps its state: a joiner
 //     is re-issued the cluster's CA, so a surviving cert signed by the old
 //     one keeps being used. The debug-user marker goes with it, as its
-//     certificate is signed by the client CA that is removed.
+//     certificate is signed by the client CA that is removed. So does the
+//     kube-vip marker: the node leaves, or wipes, the datastore holding
+//     the kube-vip objects, so kube-vip has to be applied again to the
+//     cluster it ends up in.
 //   - The pod-subnet CNI state of a joiner, which would otherwise network a
 //     pod against the retired subnet. A bootstrap node keeps its subnet.
 //   - The node-labels marker, always. The node comes back as a new Node
@@ -511,6 +515,9 @@ func DiscardClusterState(isBootstrap, wipeServerDir bool) error {
 			joined = errors.Join(joined, err)
 		}
 		if err := state.Unmark(debugUserMarker); err != nil {
+			log.Printf("warning: %v", err)
+		}
+		if err := state.Unmark(kubevipMarker); err != nil {
 			log.Printf("warning: %v", err)
 		}
 	}

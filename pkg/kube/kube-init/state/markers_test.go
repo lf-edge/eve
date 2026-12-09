@@ -21,6 +21,7 @@ func TestComponentMarkerPaths(t *testing.T) {
 		LonghornInitialized:          "/var/lib/longhorn_initialized",
 		DebugUserInitialized:         "/var/lib/debuguser-initialized",
 		NodeLabelsInitialized:        "/var/lib/node-labels-initialized",
+		KubeVIPApplied:               "/var/lib/kubevip-applied",
 		EdgeNodeClusterMode:          "/var/lib/edge-node-cluster-mode",
 		NativeKubernetesMode:         "/var/lib/native-kubernetes-mode",
 		ConvertToSingleNode:          "/var/lib/convert-to-single-node",

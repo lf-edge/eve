@@ -197,7 +197,7 @@ func (z *zedkube) publishKubeConfigStatus() {
 	}
 
 	// Only the bootstrap node manages kube-vip load balancing; other nodes leave
-	// LBInterfaces empty so cluster-init.sh does not apply kubevip.
+	// LBInterfaces empty so kube-init does not apply kube-vip.
 	// All nodes check whether their own mgmt IPs conflict with any LB CIDR and
 	// report the result in LBConfigError so the controller can see per-node
 	// conflicts even from non-bootstrap nodes.
@@ -229,7 +229,7 @@ func (z *zedkube) resolveClusterInterfaceName() string {
 }
 
 // resolveLBInterfaces translates the logical-label in each LBInterfaceConfig.Interface
-// to the Linux interface name required by cluster-init.sh / kube-vip. For each
+// to the Linux interface name required by kube-init / kube-vip. For each
 // entry it checks ALL L3 ports against the LB CIDR: an IP on any L3 port
 // (mgmt or app-shared) could be allocated as a VIP by kube-vip-cloud-provider,
 // and when the /32 floats to another node it wins ARP for that IP, causing
