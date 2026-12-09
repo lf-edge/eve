@@ -111,6 +111,16 @@ const (
 	PCRBank256StatusNotSupported
 )
 
+// firmwarePCRsState caches whether firmware extended the critical firmware
+// PCRs (criticalFirmwarePCRs) in the SHA-256 bank.
+type firmwarePCRsState uint32
+
+const (
+	firmwarePCRsUnknown firmwarePCRsState = iota
+	firmwarePCRsMeasuredState
+	firmwarePCRsUnmeasuredState
+)
+
 // as defined in https://uefi.org/sites/default/files/resources/UEFI%20Spec%202_6.pdf
 // 3.3 Globally Defined Variables. must be LOWERCASE
 const efiGlobalVariableGUID = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
@@ -122,6 +132,9 @@ var (
 
 	tpmHwInfo        = ""
 	pcrBank256Status = PCRBank256StatusUnknown
+	// firmwarePCRsStatus caches firmwarePCRsMeasured: a PCR returns to its
+	// reset value only when the TPM is reset, i.e. on reboot.
+	firmwarePCRsStatus = firmwarePCRsUnknown
 
 	//DefaultDiskKeySealingPCRs represents PCRs default selection for sealing disk encryption
 	DefaultDiskKeySealingPCRs = func() tpm2.PCRSelection {
@@ -1049,6 +1062,20 @@ func FetchSealedVaultKey(log *base.LogObject) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A key already sealed (e.g. by an EVE that did not check the firmware
+	// PCRs) is still unsealed below; only a new seal needs them measured.
+	if !sealedKeyPresent {
+		measured, err := firmwarePCRsMeasured(log)
+		if err != nil {
+			return nil, err
+		}
+		if !measured {
+			log.Warnf("firmware left PCR(s) %v unextended in the SHA-256 bank, so a sealed disk key "+
+				"would not be tamper-protected; using the unsealed legacy disk key instead",
+				criticalFirmwarePCRs)
+			return FetchLegacyVaultKey(log)
+		}
+	}
 	legacyKeyPresent := false
 	if !sealedKeyPresent {
 		if legacyKeyPresent, err = diskKeyPresent(log, TpmDiskKeyHdl, "legacy"); err != nil {
@@ -1589,6 +1616,49 @@ func PCRBankSHA256Supported(log *base.LogObject) (bool, error) {
 		pcrBank256Status = PCRBank256StatusNotSupported
 	}
 	return supported, nil
+}
+
+// DiskKeySealingSupported reports whether a new disk key can be sealed into
+// the TPM: the TPM is in use, has a SHA-256 PCR bank, and firmware extended
+// the critical firmware PCRs (criticalFirmwarePCRs) in it. Firmware that does
+// no measured boot leaves those PCRs at their all-zero reset value, which any
+// later code can reproduce, so a seal against them gives no tamper protection
+// and SealDiskKey refuses it. It returns an error when the TPM cannot be read.
+func DiskKeySealingSupported(log *base.LogObject) (bool, error) {
+	sha256Bank, err := PCRBankSHA256Supported(log)
+	if err != nil || !sha256Bank {
+		return false, err
+	}
+	return firmwarePCRsMeasured(log)
+}
+
+// firmwarePCRsMeasured reports whether firmware extended every critical
+// firmware PCR in the SHA-256 bank, which the caller must have checked is
+// allocated. It retries a failed read and returns an error when the TPM cannot
+// be read; a definite answer is cached for the life of the process.
+func firmwarePCRsMeasured(log *base.LogObject) (bool, error) {
+	switch firmwarePCRsStatus {
+	case firmwarePCRsMeasuredState:
+		return true, nil
+	case firmwarePCRsUnmeasuredState:
+		return false, nil
+	}
+	measured, err := retryTPMProbe(log, "checking for firmware measurements in the SHA-256 PCR bank",
+		func() (bool, error) {
+			zeroed, err := unextendedCriticalPCRs()
+			return len(zeroed) == 0, err
+		})
+	if err != nil {
+		return false, err
+	}
+	probeLogf(log, logrus.InfoLevel, "firmware measured PCR(s) %v in the SHA-256 bank: %t",
+		criticalFirmwarePCRs, measured)
+	if measured {
+		firmwarePCRsStatus = firmwarePCRsMeasuredState
+	} else {
+		firmwarePCRsStatus = firmwarePCRsUnmeasuredState
+	}
+	return measured, nil
 }
 
 // probePCRBankSHA256 reads PCR 0 from the SHA-256 bank. The TPM leaves an

@@ -21,6 +21,21 @@ returns false) the package still creates a vault directory/dataset
 still onboard and exchange config — there is no soft-key fallback for
 data-at-rest.
 
+A TPM can also be usable but unable to seal the disk key: it has no
+SHA-256 PCR bank, or firmware did no measured boot and left PCR 0 or 4
+at its all-zero reset value (`etpm.DiskKeySealingSupported`). A seal
+against all-zero firmware PCRs gives no tamper protection, since any
+later code can extend them to the expected values, so EVE does not
+seal a new key on such a platform. The ext4 vault is then left
+unencrypted and reported `DISABLED` with the reason. A disk key that
+was already sealed keeps being unsealed, so existing vaults still open.
+The TPM is still used for the device identity, attestation and ECDH
+keys.
+
+Where no key is sealed, `FetchSealedVaultKey` returns the legacy disk
+key from TPM NV storage, which has no PCR policy. That key does not
+protect data at rest: it is what vaultmgr escrows with the controller.
+
 ## Handler interface
 
 The package exposes one interface and a constructor:
@@ -81,7 +96,7 @@ config at `/etc/fscrypt.conf` — see
 | Vault create (`SetupDefaultVault`) | `fscrypt encrypt /persist/vault --key=/TmpVaultDir2/protector.key --source=raw_key --name=TheVaultKey<basename> --user=root`, with the raw key staged on tmpfs at `/TmpVaultDir2/protector.key`. |
 | Vault unlock (`UnlockDefaultVault`) | `fscrypt unlock /persist/vault --key=/TmpVaultDir2/protector.key --user=root`, then `keyctl link @u @s` to expose the policy key in the session keyring. |
 | Deprecated vaults (`SetupDeprecatedVaults`) | Migrates `/persist/img` and `"Configuration Data Store"` at `/persist/config` (pre-5.6.2) to TPM-derived raw-key protectors via `fscrypt metadata change-passphrase`. These vaults are only ever *unlocked*, never created. |
-| Status (`getVaultStatus`) | Parses `fscrypt status /persist/vault` for `Unlocked: Yes`; falls through to a few special cases (no SHA256 PCR bank → `DISABLED`; non-empty unencrypted dir → `DISABLED`) before settling on `ERROR` with `etpm.FindMismatchingPCRs()` attached. |
+| Status (`getVaultStatus`) | Parses `fscrypt status /persist/vault` for `Unlocked: Yes`; falls through to a few special cases (no SHA256 PCR bank → `DISABLED`; firmware did not measure PCR 0/4 → `DISABLED`; non-empty unencrypted dir → `DISABLED`) before settling on `ERROR` with `etpm.FindMismatchingPCRs()` attached. |
 
 ### ZFSHandler (`handler_zfs.go`)
 

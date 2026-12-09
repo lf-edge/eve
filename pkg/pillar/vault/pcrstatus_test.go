@@ -70,3 +70,49 @@ func TestExt4VaultStatusFscryptFailureWithUnreadableTPM(t *testing.T) {
 	assert.Equal(t, info.DataSecAtRestStatus_DATASEC_AT_REST_DISABLED, status.Status)
 	assert.Equal(t, "No PCR-SHA256 bank available", status.Error)
 }
+
+func setSealingProbe(t *testing.T, sealable bool, err error) {
+	t.Helper()
+	saved := diskKeySealingSupported
+	diskKeySealingSupported = func(*base.LogObject) (bool, error) { return sealable, err }
+	t.Cleanup(func() { diskKeySealingSupported = saved })
+}
+
+// With a SHA-256 bank but firmware that did no measured boot, the unencrypted
+// vault is reported as disabled for that reason, and an unreadable TPM as an
+// error.
+func TestExt4VaultStatusUnmeasuredFirmware(t *testing.T) {
+	if _, err := os.Stat(fsCryptPath); err == nil {
+		t.Skipf("%s exists, so fscrypt status would run", fsCryptPath)
+	}
+	h := &Ext4Handler{log: testLog()}
+	setPCRBankProbe(t, true, nil)
+
+	setSealingProbe(t, false, nil)
+	status := h.getVaultStatus("vault", t.TempDir(),
+		info.DataSecAtRestStatus_DATASEC_AT_REST_ENABLED, "")
+	assert.Equal(t, info.DataSecAtRestStatus_DATASEC_AT_REST_DISABLED, status.Status)
+	assert.Equal(t, unmeasuredFirmwareReason, status.Error)
+	assert.Equal(t, info.PCRStatus_PCR_ENABLED, status.PCRStatus)
+
+	setSealingProbe(t, false, errTPMRead)
+	status = h.getVaultStatus("vault", t.TempDir(),
+		info.DataSecAtRestStatus_DATASEC_AT_REST_ENABLED, "")
+	assert.Equal(t, info.DataSecAtRestStatus_DATASEC_AT_REST_ERROR, status.Status)
+	assert.Contains(t, status.Error, errTPMRead.Error())
+}
+
+// createVault leaves the vault unencrypted when the disk key cannot be sealed,
+// and fails rather than guess when the TPM cannot be read.
+func TestExt4CreateVaultNeedsSealing(t *testing.T) {
+	if _, err := os.Stat(fsCryptPath); err == nil {
+		t.Skipf("%s exists, so createVault would run fscrypt", fsCryptPath)
+	}
+	h := &Ext4Handler{log: testLog()}
+
+	setSealingProbe(t, false, nil)
+	assert.NoError(t, h.createVault(t.TempDir()))
+
+	setSealingProbe(t, false, errTPMRead)
+	assert.ErrorIs(t, h.createVault(t.TempDir()), errTPMRead)
+}

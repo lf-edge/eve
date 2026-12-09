@@ -592,6 +592,17 @@ func handleVaultKeyFromControllerImpl(ctxArg interface{}, key string,
 		// if policy has changed, or we have not yet unlocked the vault,
 		// re-seal the disk key we got from controller.
 		if policyChanged || !ctx.defaultVaultUnlocked {
+			sealable, err := etpm.DiskKeySealingSupported(log)
+			if err != nil {
+				log.Errorf("Cannot tell whether the disk key can be sealed: %v", err)
+				return
+			}
+			if !sealable {
+				log.Warnf("Not re-sealing the disk key (Vault Unlocked: %v, Policy Changed: %v): "+
+					"no SHA-256 PCR bank, or firmware did not measure the boot",
+					ctx.defaultVaultUnlocked, policyChanged)
+				return
+			}
 			log.Noticef("Re-sealing disk key, Vault Unlocked: %v, Policy Changed: %v", ctx.defaultVaultUnlocked, policyChanged)
 
 			pcrSelection := etpm.GetDiskKeyPolicyPcrOrDefault(types.PolicyPcrFile)
