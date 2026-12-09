@@ -129,7 +129,6 @@ jobs:
       - uses: ./.github/actions/evetest-run-suite
         with:
           test-suite: ${{ matrix.test-suite }}
-          source-run-id: ${{ github.run_id }}
           post-status: 'false'
           upload-junit-results: 'true'
           analyze-failures: 'true'
