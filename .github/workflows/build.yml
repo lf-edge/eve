@@ -177,8 +177,8 @@ jobs:
       - name: Export docker container
         run: |
           make cache-export ZARCH=${{ matrix.arch }} IMAGE=lfedge/eve:$VERSION-${{ matrix.hv }} OUTFILE=eve-${{ matrix.hv }}-${{ matrix.arch }}-${{ matrix.platform }}.tar IMAGE_NAME=$VERSIONED_TAG-${{ matrix.hv }}-${{ matrix.arch }}
-      # evetest-pr.yml names the image to stage on the brokers from this, before
-      # it downloads anything.
+      # evetest-pr.yml names the image to relay to the registry from this,
+      # before it downloads anything.
       - name: Upload EVE version
         if: ${{ matrix.hv == 'kvm' }}
         run: echo "$VERSION" > eve-version.txt
