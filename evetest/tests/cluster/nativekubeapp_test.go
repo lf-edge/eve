@@ -251,9 +251,10 @@ func networksAnnotationJSON(t *WithT, sels []nativeNetSelection) string {
 //
 // Suite placement
 // ---------------
-//   - TestNodeClusterSuite, right after TestSingleNodeCluster: its device
-//     requirements and network model match exactly, so the framework
-//     reuses TestSingleNodeCluster's device instead of creating a new one.
+//   - TestNativeKubeSuite, as its last test: removing the EVE app at the end
+//     leaves the image it shares with the native pods without its content in
+//     the containerd of the cluster, which breaks the pods of a later test on
+//     the same device.
 func TestNativeKubeAppNetworking(test *testing.T) {
 	evetestT := evetest.Init(test)
 	t := NewGomegaWithT(evetestT)
@@ -854,7 +855,7 @@ spec:
 	// --- Cleanup: undeploy everything this test created ---
 	//
 	// ResetDeviceConfig (this test's own reuse policy, and the one every
-	// following TestNodeClusterSuite member that might reuse this device
+	// following TestNativeKubeSuite member that might reuse this device
 	// also uses) only clears EVE-managed app config; it has no visibility
 	// into the native Pod and ReplicaSet, which were applied directly via
 	// kubectl, so those are undeployed explicitly here -- otherwise they
