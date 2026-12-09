@@ -1085,8 +1085,10 @@ running the devices, as reported by the provider (e.g. the Proxmox node): CPUs a
 load, available memory and swap, how many VMs run there and how much memory they are
 assigned, and the free space of the storages the devices use.
 
-CI uses the `image` commands to stage the EVE image built by a workflow run on the
-broker once per host, no matter how many suite jobs need it:
+The `image` commands stage an EVE image built by a workflow run on the broker once
+per host, no matter how many suite jobs need it. CI no longer uses them: it copies
+the image to a registry the brokers pull from instead (see "Registry for PR images"
+in [CI-CD.md](../docs/CI-CD.md#registry-for-pr-images)):
 
 ```bash
 # Exits 0 and prints a ticket if this job has to provide the image; exits 10 if the broker

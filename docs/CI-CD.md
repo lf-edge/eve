@@ -65,11 +65,10 @@ for these artifacts resides in EVE's top-level Makefile and can be summarized as
 Pulls is, effectively, a much more constrained version of the Publish action. The reason it needs
 to be constrained is that it triggers on any pull request submitted to the master branch and that
 may include anonymous pull requests containing malicious code in them. Builds triggered by this
-action do NOT deposit artifacts into the regular OCI registry. The registry that is being used
-is a quarantined one over at `evebuild/pr` and the only artifact that is ever being deposited
-there is an EVE container image tagged as `<version>-<hv>-<arch>`, where `<version>` is
-`0.0.0-pr<ID>-<commit>` (e.g. `docker pull evebuild/pr:0.0.0-pr12345-1a2b3c4d-kvm-amd64` will
-fetch the kvm/amd64 EVE image built for a commit of Pull Request 12345).
+action do NOT deposit artifacts into the regular OCI registry. The EVE container images they
+build are uploaded as workflow artifacts only. When evetest runs for the pull request, it copies
+them to a repository of their own, `ghcr.io/lf-edge/eve-pr`, for the evetest brokers, see
+[Registry for PR images](#registry-for-pr-images).
 
 For the same reasons, Pulls action only runs on x86 runner since even GitHub itself strongly
 discourages running anything that gets triggered by pull requests on hosted runners (which
@@ -120,7 +119,7 @@ suite never cancels the others). The throughput therefore scales with the number
 
 [PR Gate](../.github/workflows/pr-gate.yml) decides when evetest may start for a pull request. It runs
 when the `PR build` workflow completes and when a review is submitted, and requires that every EVE build
-evetest stages (kvm and k, generic amd64) has succeeded (it reports "pending" while one is still
+evetest uses (kvm and k, generic amd64) has succeeded (it reports "pending" while one is still
 running, and runs again once the build completes), and that the PR is approved or a CODEOWNER requested
 the run with a `/evetest` comment. The result is published as the `Ready for evetest` commit status.
 
@@ -132,11 +131,14 @@ the run with a `/evetest` comment. The result is published as the `Ready for eve
 3. lets Claude read the PR diff, description and commits and select which suites and tests are safe to
    skip (what the diff cannot affect, and redundant near-duplicates); a CODEOWNER can force everything
    with `/evetest all` or select tests with `/evetest <name>...`,
-4. runs every remaining suite as its own matrix job, reporting a commit status per suite,
-5. on a failure, keeps the devices alive (`EVETEST_PAUSE_ON_FAILURE`) while Claude investigates them
+4. copies the EVE images of the build (kvm and k, in parallel) from its artifacts to the
+   [registry for PR images](#registry-for-pr-images), from which each broker pulls them the first
+   time a test needs them; if a copy fails, no suite runs, and their commit statuses say so,
+5. runs every remaining suite as its own matrix job, reporting a commit status per suite,
+6. on a failure, keeps the devices alive (`EVETEST_PAUSE_ON_FAILURE`) while Claude investigates them
    through the evetest CLI (read-only diagnostics), cross-checking the PR diff, the nightly ledger and
    earlier failures of the same run, and then resumes the run,
-6. reports: the Go test output is formatted for readability and the failure analysis is published in the
+7. reports: the Go test output is formatted for readability and the failure analysis is published in the
    workflow summary. Claude also judges how likely each failure is related to the PR, and the analysis is
    posted as a PR comment only for failures it considers likely or certainly related.
 
@@ -145,11 +147,66 @@ Tests skipped on a PR are still run by the nightly workflow.
 evetest superseded [Eden](https://github.com/lf-edge/eden), which earlier ran the integration tests of
 PRs and is now obsolete.
 
+### Registry for PR images
+
+GitHub serves workflow artifacts at a few MB/s per connection (about 1 MB/s measured on a broker
+host), so a broker took tens of minutes to get the EVE images of a PR build from its artifacts.
+Instead, evetest-pr.yml copies both images of a build to `ghcr.io/<owner>/eve-pr` (`ghcr.io/lf-edge/eve-pr`
+for lf-edge/eve), at most once per commit, tagged `<version>-<hv>-<arch>`, where `<version>` is
+`0.0.0-pr<ID>-<git describe>` of the build (e.g. `ghcr.io/lf-edge/eve-pr:0.0.0-pr12345-1a2b3c4d-kvm-amd64`
+is the kvm/amd64 EVE image of a commit of Pull Request 12345), and each broker pulls them the first
+time a test needs them. From one well-connected host, ghcr.io delivered 32 MB/s over one connection.
+The nightly run with coverage collection copies its `COVER=y` images there too, with its run ID in
+place of the pull request number. Nothing else is deposited there.
+
+The package is public, so pulling from it takes no credentials: a broker needs only network access to
+`ghcr.io` and `pkg-containers.githubusercontent.com`, which serves the image layers, and a runner that
+needs an image itself (e.g. an EVE upgrade target) pulls it, or gets it from the broker. The
+workflows need no secret either: their `GITHUB_TOKEN` gets `packages: write` in the jobs that copy
+(`relay-eve-images` in evetest-pr.yml, `relay-cover-eve-images` in evetest-nightly.yml) and in the
+cleanup below. Only builds of pull requests that the [PR Gate](#pr-workflow) let through, i.e. approved
+ones or ones a CODEOWNER asked for, are copied.
+
+evetest-pr.yml runs from master for the pull requests into every branch, but takes evetest-run-suite
+from the base branch: that of a stable branch must take the registry as `eve-repo` too.
+
+Nothing needs to be set up beforehand. The first copy creates the package and links it to the
+repository, which gives the repository's workflows the rights to push and delete versions. The
+package must be public, so that the brokers can pull without credentials. GitHub documents a new
+package as private, but one that a workflow of a public repository created came out public in a test
+in a personal account. After each copy, the relay reads the image back without credentials, as a
+broker does, and fails with an error saying so if it cannot; an owner of the organization then makes
+the package public once (package settings, "Danger Zone", "Change visibility"; a public package cannot
+go private again). Do not create the package by hand, e.g. by a copy to try it out: it would not be
+linked to the repository, whose workflows could then neither push nor delete until the repository is
+given the Admin role under "Manage Actions access" in the package settings.
+
+Every broker host should pull from ghcr.io at about 4 MB/s or more: a test's `BuildImage` call waits at
+most 20 minutes, in which the broker must pull the eve-k image (about 4.4 GB). A broker keeps pulling
+after a test gives up, for the tests after it, but the test that gave up fails.
+
+The images are deleted by [evetest-pr-images-cleanup.sh](https://github.com/lf-edge/eve/blob/master/tools/evetest-pr-images-cleanup.sh):
+
+* a pull request's images of earlier commits, after each copy attempt, successful or not, unless the
+  pull request has moved on to a newer commit meanwhile: by then the evetest runs of those commits
+  have been cancelled;
+* every six hours ([evetest-pr-images-cleanup.yml](https://github.com/lf-edge/eve/blob/master/.github/workflows/evetest-pr-images-cleanup.yml)),
+  the images of pull requests that are closed, or that have seen no activity for 14 days and were not
+  copied in that time either, the nightly's `COVER=y` images 14 days after they were copied, and
+  untagged images older than a day. Whatever starts an evetest run (a push, a review, a `/evetest`
+  comment) updates the pull request, so no new run is using what this deletes; a later run copies the
+  images again. An image whose pull request cannot be looked up at the time is kept for a later sweep.
+
+Re-running the failed jobs of a run whose images were deleted since (the pull request has a newer
+commit, was closed or has been idle for 14 days) fails for want of the images on a broker that has
+not pulled them yet; start a new run (`/evetest`) instead.
+
 ### Nightly workflow
 
 [evetest-nightly.yml](../.github/workflows/evetest-nightly.yml) runs every suite (no filtering) on the tip
 of master and of all active LTS branches, using the latest published `lfedge/eve` image. Once a week the
-run is done with coverage collection enabled: it builds a `COVER=y` image from HEAD instead. It runs the
+run is done with coverage collection enabled: it builds a `COVER=y` image from HEAD instead, which it
+copies to the [registry for PR images](#registry-for-pr-images) for the brokers. It runs the
 suites in parallel like the PR workflow, with the same live failure investigation, and then:
 
 * merges the JUnit results of all suites into an Allure report, carrying the pass/fail history of the

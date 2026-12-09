@@ -1,0 +1,127 @@
+# Copyright (c) 2026, Zededa, Inc.
+# SPDX-License-Identifier: Apache-2.0
+---
+name: Relay an EVE image to a container registry
+description: >-
+  Copies one flavor of the EVE container image built by a workflow run from
+  its eve-<hv>-<arch>-<platform> artifact to <repo>:<version>-<hv>-<arch>,
+  unless the registry has that tag already, for the evetest brokers to pull
+  (see "Registry for PR images" in docs/CI-CD.md), and checks that it can be
+  pulled without credentials. Used by evetest-pr.yml and
+  evetest-nightly.yml. The calling job's token needs actions: read for the
+  artifact and packages: write for the registry, a ghcr.io repository of
+  this repository's owner.
+
+inputs:
+  hypervisor:
+    description: EVE hypervisor flavor, the "kvm" or "k" of eve-<hv>-<arch>-<platform>.
+    required: true
+  arch:
+    required: true
+  platform:
+    required: true
+  repo:
+    description: Registry repository to copy the image to, e.g. ghcr.io/lf-edge/eve-pr.
+    required: true
+  version:
+    description: EVE version, the tag is <version>-<hypervisor>-<arch>.
+    required: true
+  source-run-id:
+    description: Workflow run that uploaded the eve-<hv>-<arch>-<platform> artifact.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Log in to the registry
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        command -v skopeo >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q skopeo; }
+        echo "$GH_TOKEN" | skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+    # The same version is the same commit: a later evetest run of the PR (a
+    # /evetest comment) finds its image here and copies nothing.
+    - id: check
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.repo }}:${{ inputs.version }}-${{ inputs.hypervisor }}-${{ inputs.arch }}
+      run: |
+        if err=$(skopeo inspect --raw "docker://$IMAGE" 2>&1 >/dev/null); then
+          echo "$IMAGE is in the registry already."
+          echo "present=true" >> "$GITHUB_OUTPUT"
+        else
+          # Normally the tag (or, before the first relay, the package) does
+          # not exist yet. Anything else, the copy below runs into as well.
+          case $err in
+            *"manifest unknown"*|*"name unknown"*) ;;
+            *) echo "::notice::Could not inspect $IMAGE, copying it anyway: $err" ;;
+          esac
+          echo "present=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    # download-artifact retries only briefly, and a failed download fails the
+    # suites, so try once more after a pause. A uses: step can't be retried in
+    # a loop.
+    - id: download
+      if: steps.check.outputs.present == 'false'
+      continue-on-error: true
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+      with:
+        name: eve-${{ inputs.hypervisor }}-${{ inputs.arch }}-${{ inputs.platform }}
+        run-id: ${{ inputs.source-run-id }}
+        github-token: ${{ github.token }}
+        path: ${{ runner.temp }}/eve-image/${{ inputs.hypervisor }}
+
+    - name: Wait before retrying the EVE image download
+      if: steps.download.outcome == 'failure'
+      shell: bash
+      env:
+        HV: ${{ inputs.hypervisor }}
+      run: |
+        echo "::warning::Downloading the EVE $HV image failed; retrying in 60s"
+        rm -rf "$RUNNER_TEMP/eve-image/$HV"
+        sleep 60
+
+    - name: Download the EVE image artifact (retry)
+      if: steps.download.outcome == 'failure'
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+      with:
+        name: eve-${{ inputs.hypervisor }}-${{ inputs.arch }}-${{ inputs.platform }}
+        run-id: ${{ inputs.source-run-id }}
+        github-token: ${{ github.token }}
+        path: ${{ runner.temp }}/eve-image/${{ inputs.hypervisor }}
+
+    # The archive holds the layers uncompressed. Most of an EVE image is its
+    # already compressed root filesystem, so the fastest gzip level costs
+    # little in size.
+    - name: Copy the EVE image to the registry
+      if: steps.check.outputs.present == 'false'
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.repo }}:${{ inputs.version }}-${{ inputs.hypervisor }}-${{ inputs.arch }}
+        TARFILE: ${{ runner.temp }}/eve-image/${{ inputs.hypervisor }}/eve-${{ inputs.hypervisor }}-${{ inputs.arch }}-${{ inputs.platform }}.tar
+      run: |
+        skopeo copy --retry-times 3 --dest-compress-format gzip --dest-compress-level 1 \
+          "docker-archive:$TARFILE" "docker://$IMAGE"
+        rm -rf "$(dirname "$TARFILE")"
+
+    # The brokers pull without credentials, so the package must be public, which
+    # a package a workflow creates may not be (see "Registry for PR images" in
+    # docs/CI-CD.md). Say so here rather than in every suite.
+    - name: Check that the EVE image can be pulled without credentials
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.repo }}:${{ inputs.version }}-${{ inputs.hypervisor }}-${{ inputs.arch }}
+      run: |
+        if ! err=$(skopeo inspect --raw --no-creds --retry-times 3 "docker://$IMAGE" 2>&1 >/dev/null); then
+          case $err in
+            *403*|*[Ff]orbidden*|*denied*|*DENIED*|*unauthorized*|*UNAUTHORIZED*)
+              echo "::error::$IMAGE cannot be pulled without credentials, so the brokers cannot pull it: the package ${IMAGE%%:*} must be public. An owner makes it public once, in the package settings (\"Danger Zone\"). $err"
+              ;;
+            *) echo "::error::Could not read $IMAGE back without credentials: $err" ;;
+          esac
+          exit 1
+        fi
+        echo "$IMAGE can be pulled without credentials."
