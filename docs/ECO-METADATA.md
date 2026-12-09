@@ -413,7 +413,7 @@ Returns a quote by the attestation key over SHA-256 PCRs 0-15, bound to the call
 ```
 
 EVE identifies the caller from the request's source address and fills it in itself; a source address that is not an application on one of the device's network instances gets 403. The `binding` in the response is the JSON object
-`{"caller": {...}, "caller_data": "<base64>"}`, where `caller` has `kind` `eve-app-instance` with `app_uuid`, `app_version` and `app_name`, or, for a Kubernetes workload on EVE-k, `kind` `k8s-pod` with `namespace`, `pod_name`, `pod_uid`, `service_account`, `node_name` and the `containers` with their resolved image digests.
+`{"caller": {...}, "caller_data": "<base64>"}`, where `caller` has `kind` `eve-app-instance` with `app_uuid`, `app_version`, `app_name` and the `images` its volumes were created from (`content_tree_uuid`, `name`, `url`, and `sha256`, the digest EVE resolved and reports to the controller as the content tree's `sha256`), or, for a Kubernetes workload on EVE-k, `kind` `k8s-pod` with `namespace`, `pod_name`, `pod_uid`, `service_account`, `node_name` and the `containers` with their resolved image digests.
 
 | Response field | Content |
 |---|---|
