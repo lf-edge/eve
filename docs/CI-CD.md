@@ -123,7 +123,7 @@ evetest uses (kvm and k, generic amd64) has succeeded (it reports "pending" whil
 running, and runs again once the build completes), and that the PR is approved or a CODEOWNER requested
 the run with a `/evetest` comment. The result is published as the `Ready for evetest` commit status.
 
-[evetest-pr.yml](../.github/workflows/evetest-pr.yml) then:
+[evetest-pr.yml](https://github.com/lf-edge/eve/blob/master/.github/workflows/evetest-pr.yml) then:
 
 1. resolves the PR and the EVE version of the build, skips itself if the same commit is already being tested
    (or is no longer the PR head), and cancels evetest runs of older commits of the same PR,
