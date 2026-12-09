@@ -801,7 +801,7 @@ func (d *daemon) run(ctx context.Context) {
 	// the cluster's etcd, not the cluster itself: it has no Kubernetes
 	// Node object, never transitions between single and cluster mode,
 	// and must never run the cluster-mode runner, which converts a node
-	// by restoring /var/lib and rebooting.
+	// by resetting /var/lib and rebooting.
 	if !role.IsWitness() {
 		// A join left in flight by the previous boot has to be picked
 		// back up here: if it stays stuck the FSM never reaches
@@ -933,11 +933,11 @@ func (d *daemon) handleEvent(ctx context.Context, ev Event) {
 		// working towards Ready when that lands never gets there, so
 		// deferring the request to RUNNING defers it forever. The
 		// runner needs nothing from k3s — it marks
-		// ConvertToSingleNode and reboots into the /var/lib restore.
+		// ConvertToSingleNode and reboots into the /var/lib reset.
 		// CLUSTER_TRANSITION is the exception: its handler queues the
 		// request rather than re-entering itself mid-transition.
 		if d.state == StateQuorumRecovery {
-			// Converting would reboot into a /var/lib restore mid-reset.
+			// Converting would reboot into a /var/lib reset mid-recovery.
 			// Remembered rather than queued, so a later higher-priority
 			// restart cannot drop it: the controller signals it once.
 			// Applied when the attempt ends, whether it succeeds or not.
@@ -1387,11 +1387,9 @@ func (d *daemon) handleBackoff(ctx context.Context, ev Event) {
 // handleSnapshot drives the quiesce-snapshot-restart sequence that ends
 // first-boot initialization.
 //
-// The snapshot is the rollback point a later cluster→single conversion
-// restores, and /var/lib holds k3s's datastore. Copying that while k3s
-// is writing to it risks a torn database, so k3s is stopped first — the
-// same order the shell implementation used. The cost is one k3s restart
-// at the end of first boot.
+// This build resets /var/lib on a cluster→single conversion and never
+// reads the snapshot. It is still taken, best effort, for an older EVE
+// image the device may fall back to, whose conversion restores it.
 func (d *daemon) handleSnapshot(ctx context.Context, ev Event) {
 	switch ev.Type {
 	case EvK3sExited:
@@ -1412,9 +1410,8 @@ func (d *daemon) handleSnapshot(ctx context.Context, ev Event) {
 		d.transition(ctx, StateWaitK3sReady, "snapshot-done")
 
 	case EvError:
-		// A failed snapshot must not be shrugged off: without it the
-		// conversion has nothing to roll back to. Retrying re-enters
-		// this state, whose Stop is a no-op on already-stopped k3s.
+		// Only the first-boot markers fail the step; the snapshot
+		// itself is best effort. Retrying re-enters this state.
 		d.lastError = ev.Err
 		log.Printf("SNAPSHOT error: %v — retrying in %v", ev.Err, errorRetryDelay)
 		d.retryCurrentState(ctx)
@@ -1448,8 +1445,8 @@ func (d *daemon) enterSnapshot(ctx context.Context) {
 		// capturing the tree. Reaching this state means every component
 		// either converged or was best-effort'd past, so work can still
 		// be in flight, and a component still reconciling would be
-		// snapshotted half-deployed — which is what a later
-		// cluster→single rollback would then restore. Never wait
+		// snapshotted half-deployed — which is what an older image's
+		// cluster→single conversion would then restore. Never wait
 		// indefinitely: a genuinely wedged component must not block the
 		// snapshot.
 		if err := components.AwaitRetriesQuiescent(asyncCtx, snapshotQuiesceBudget); err != nil {
@@ -1469,8 +1466,8 @@ func (d *daemon) workSnapshot(_ context.Context) error {
 
 	log.Printf("saving /var/lib snapshot")
 	if err := state.SaveVarLib(); err != nil {
-		return fmt.Errorf("save /var/lib snapshot (required to roll back a "+
-			"future cluster→single conversion): %w", err)
+		log.Printf("WARNING: save /var/lib snapshot, kept only for an older "+
+			"image's cluster→single conversion: %v", err)
 	}
 
 	// Written after the snapshot, so the restored tree looks
@@ -1876,41 +1873,31 @@ func (d *daemon) workInit(workCtx context.Context) error {
 		return fmt.Errorf("check convert-to-single-node marker: %w", err)
 	}
 	if pendingConvert {
-		log.Printf("convert-to-single-node flag found — restoring /var/lib backup")
-		// RestoreVarLib failure must abort: proceeding with the
-		// cluster-mode /var/lib still on disk would start k3s
-		// against mismatched certs/node-name and crash-loop in
-		// BACKOFF with no breadcrumb pointing at the restore.
-		if err := state.RestoreVarLib(); err != nil {
-			return fmt.Errorf("convert-to-single: restore /var/lib (cannot proceed with mixed state): %w", err)
+		log.Printf("convert-to-single-node flag found — resetting /var/lib for a first boot")
+		// The node comes back the way a new device starts: first
+		// boot installs this build's components. A failed reset must
+		// abort, since k3s started on what is left would mix the
+		// cluster's state into the single node.
+		if err := state.ResetVarLib(); err != nil {
+			return fmt.Errorf("convert-to-single: reset /var/lib: %w", err)
 		}
-		// Must abort as well: the cluster identity written on join
-		// survives the overlay restore and would vouch for the
-		// restored single-node CA on the next join.
+		// Must abort as well: the record marks the server state the next
+		// first boot creates as this node's own, so a later join as a
+		// non-bootstrap node discards it instead of keeping its CA.
 		if err := k3s.RecordSingleNodeIdentity(); err != nil {
 			return fmt.Errorf("convert-to-single: record single-node identity: %w", err)
 		}
-		// Replicas written while this node was a cluster member are
-		// unreferenced by the /var/lib we just restored. Non-fatal:
-		// leaving them wastes persist space but does not stop the
-		// node from coming up single.
+		// Replicas written while this node was a cluster member belong
+		// to no volume now. Non-fatal: leaving them wastes persist
+		// space but does not stop the node from coming up single.
 		if err := state.WipeOrphanedReplicas(); err != nil {
 			log.Printf("WARNING: convert-to-single: wipe orphaned replicas: %v", err)
 		}
-		// Unmark failure must abort too: if the marker persists,
-		// the next boot will again try to restore, this time over
-		// the freshly-written single-node state — a self-
-		// amplifying loop the marker pattern is meant to prevent.
+		// Unmark failure must abort too: if the marker persists, the
+		// next boot resets /var/lib again, this time over the
+		// single node's own first-boot state.
 		if err := state.Unmark(state.ConvertToSingleNode); err != nil {
-			return fmt.Errorf("convert-to-single: unmark would cause restore loop on next boot: %w", err)
-		}
-		// MarkInitialized failure is recoverable: the worst case
-		// is the daemon redoes first-boot deploy, which is
-		// idempotent.
-		if err := state.MarkInitialized(); err != nil {
-			log.Printf("WARNING: mark initialized after restore: %v (first-boot deploy will re-run)", err)
-		} else {
-			publishInitialized()
+			return fmt.Errorf("convert-to-single: unmark would reset /var/lib again on next boot: %w", err)
 		}
 	}
 

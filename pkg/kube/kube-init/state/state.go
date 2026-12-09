@@ -62,7 +62,7 @@ func MarkInitialized() error {
 // IsConvertToSingleNode reports whether the cluster→single-node
 // transition has armed a pending conversion that should fire on
 // the next boot. Set by clustermode.RunClusterToSingle before its
-// reboot; read by the kube-init startup to trigger RestoreVarLib.
+// reboot; read by the kube-init startup to trigger ResetVarLib.
 func IsConvertToSingleNode() (bool, error) {
 	return IsMarked(ConvertToSingleNode)
 }

@@ -411,16 +411,17 @@ var clusterIdentityPath = "/var/lib/rancher/k3s/cluster-identity"
 var k3sServerDir = "/var/lib/rancher/k3s/server"
 
 // SingleNodeClusterID is the ClusterID recorded for local k3s server
-// state that belongs to no cluster: the node's own pre-cluster CA,
-// tokens and datastore, as put back by a cluster to single-node restore.
+// state that belongs to no cluster: the node's own CA, tokens and
+// datastore, created by its first boot after a cluster to single-node
+// reset.
 const SingleNodeClusterID = "single-node"
 
 // RecordSingleNodeIdentity marks the local k3s server state as the node's
-// own single-node state. Call it after restoring /var/lib from the
-// pre-cluster snapshot: the restore leaves the cluster identity written on
-// join next to the restored single-node CA, so the next join would keep
-// that CA and fail with "certificate signed by unknown authority".
-// See resetStaleServerState.
+// own single-node state. Call it after resetting /var/lib for a cluster
+// to single-node conversion: the state the next first boot creates then
+// carries this record, so a later join as a non-bootstrap node discards
+// it instead of keeping its CA and failing with "certificate signed by
+// unknown authority". See resetStaleServerState.
 func RecordSingleNodeIdentity() error {
 	return writeClusterIdentity(Generation{ClusterID: SingleNodeClusterID})
 }
@@ -537,7 +538,7 @@ func DiscardClusterState(isBootstrap, wipeServerDir bool) error {
 // destroys exactly what it needs. A ClusterID change always resets
 // regardless of role; that's a different cluster, not a recovery.
 //
-// A restored single-node tree (SingleNodeClusterID) is reset for
+// A single-node tree (SingleNodeClusterID) is reset for
 // every joining node, since its CA is not the cluster's, and kept by
 // the bootstrap node, which seeds the cluster from it.
 func resetStaleServerState(current Generation, isBootstrapNode bool) (reset bool, err error) {

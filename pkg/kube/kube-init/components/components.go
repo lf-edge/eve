@@ -182,11 +182,9 @@ type NodeAddress struct {
 // process start and so would not see the first-boot widening.
 //
 // AllComponentsInitialized / NodeLabelsInitialized are deliberately
-// NOT written here — the caller writes them only after the post-deploy
-// SaveVarLib succeeds, so "marker present" implies a complete /var/lib
-// snapshot too. A failed snapshot fails the deploy and is retried
-// rather than being logged past, because that snapshot is the only
-// rollback point for a later cluster→single conversion.
+// NOT written here — the caller writes them after the post-deploy
+// /var/lib snapshot, which is best effort: only an older EVE image the
+// device may fall back to reads it.
 func DeployAll(
 	ctx, retryCtx context.Context, bus *deploy.Bus,
 	deviceName string, installKubevirt, installCDI bool,
