@@ -83,3 +83,36 @@ func TestReusedClusterIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestSetLoadBalancer(t *testing.T) {
+	nodes := []ClusterNode{{DevName: "edge-dev1"}, {DevName: "edge-dev2"}}
+	cc := &EdgeClusterConfig{
+		nodes:     nodes,
+		nativeK8s: true,
+		configs: map[string]*EdgeDeviceConfig{
+			"edge-dev1": {EdgeDevConfig: &eveconfig.EdgeDevConfig{}},
+			"edge-dev2": {EdgeDevConfig: &eveconfig.EdgeDevConfig{}},
+		},
+	}
+	for _, dc := range cc.configs {
+		dc.Cluster = &eveconfig.EdgeNodeCluster{}
+	}
+
+	cc.SetLoadBalancer("ethernet0", "172.20.20.240/29")
+	for _, node := range nodes {
+		lb := cc.configs[node.DevName].Cluster.GetLoadBalancerService()
+		if len(lb.GetInterfaces()) != 1 ||
+			lb.GetInterfaces()[0].GetInterfaceName() != "ethernet0" ||
+			len(lb.GetInterfaces()[0].GetAddressCidrs()) != 1 ||
+			lb.GetInterfaces()[0].GetAddressCidrs()[0] != "172.20.20.240/29" {
+			t.Fatalf("%s: unexpected load balancer config: %v", node.DevName, lb)
+		}
+	}
+
+	cc.SetLoadBalancer("")
+	for _, node := range nodes {
+		if cc.configs[node.DevName].Cluster.GetLoadBalancerService() != nil {
+			t.Fatalf("%s: load balancer config was not removed", node.DevName)
+		}
+	}
+}
