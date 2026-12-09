@@ -28,10 +28,11 @@ inputs:
     default: 'false'
   eve-version:
     description: >-
-      Version of the EVE images to test, both flavors (kvm and k) of which are
-      in eve-repo as <eve-repo>:<version>-<hv>-<arch>. Evetest is pointed at
-      them, and a broker pulls an image the first time a test asks for it. When
-      empty, evetest pulls whatever is published for the checked-out commit.
+      Version of the EVE images to test, which are in eve-repo as
+      <eve-repo>:<version>-<hv>-<arch> for each EVE flavor that this branch
+      tests. Evetest is pointed at them, and a broker pulls an image the first
+      time a test asks for it. When empty, evetest pulls whatever is published
+      for the checked-out commit.
     required: false
     default: ''
   eve-repo:
