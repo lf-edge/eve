@@ -782,11 +782,13 @@ func shadowClusterIdentity(t *testing.T) (identityPath, serverDir string) {
 	// under test can never touch the real node's files.
 	origIdentity, origServer := clusterIdentityPath, k3sServerDir
 	origLabels, origDebug, origKubeconfigs := nodeLabelsMarker, debugUserMarker, derivedKubeconfigs
+	origKubevip := kubevipMarker
 	origSubnetEnv, origIPAM := flannelSubnetEnv, cniIPAMStateDir
 	clusterIdentityPath = identityPath
 	k3sServerDir = serverDir
 	nodeLabelsMarker = state.Marker(filepath.Join(dir, "node-labels-initialized"))
 	debugUserMarker = state.Marker(filepath.Join(dir, "debuguser-initialized"))
+	kubevipMarker = state.Marker(filepath.Join(dir, "kubevip-applied"))
 	derivedKubeconfigs = []string{filepath.Join(dir, "k3s.yaml")}
 	flannelSubnetEnv = filepath.Join(dir, "subnet.env")
 	cniIPAMStateDir = filepath.Join(dir, "cbr0")
@@ -794,6 +796,7 @@ func shadowClusterIdentity(t *testing.T) (identityPath, serverDir string) {
 		clusterIdentityPath = origIdentity
 		k3sServerDir = origServer
 		nodeLabelsMarker, debugUserMarker, derivedKubeconfigs = origLabels, origDebug, origKubeconfigs
+		kubevipMarker = origKubevip
 		flannelSubnetEnv, cniIPAMStateDir = origSubnetEnv, origIPAM
 	})
 	return
@@ -1062,6 +1065,7 @@ func seedClusterState(t *testing.T) map[string]string {
 		"ipam":        filepath.Join(cniIPAMStateDir, "10.42.0.5"),
 		"node-labels": string(nodeLabelsMarker),
 		"debug-user":  string(debugUserMarker),
+		"kubevip":     string(kubevipMarker),
 	}
 	for name, p := range paths {
 		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
@@ -1090,7 +1094,8 @@ func TestDiscardClusterState(t *testing.T) {
 	}{
 		{
 			name: "joiner after the single to cluster transition",
-			gone: []string{"tls", "ipsec", "kubeconfig", "subnet.env", "ipam", "node-labels", "debug-user"},
+			gone: []string{"tls", "ipsec", "kubeconfig", "subnet.env", "ipam", "node-labels",
+				"debug-user", "kubevip"},
 		},
 		{
 			name:        "bootstrap after the single to cluster transition",
@@ -1101,13 +1106,14 @@ func TestDiscardClusterState(t *testing.T) {
 			name:          "joiner whose state belongs to a different cluster",
 			wipeServerDir: true,
 			gone: []string{"datastore", "tls", "ipsec", "kubeconfig", "subnet.env", "ipam",
-				"node-labels", "debug-user"},
+				"node-labels", "debug-user", "kubevip"},
 		},
 		{
 			name:          "bootstrap whose state belongs to a different cluster",
 			isBootstrap:   true,
 			wipeServerDir: true,
-			gone:          []string{"datastore", "tls", "ipsec", "kubeconfig", "node-labels", "debug-user"},
+			gone: []string{"datastore", "tls", "ipsec", "kubeconfig", "node-labels",
+				"debug-user", "kubevip"},
 		},
 	}
 	for _, tc := range cases {
