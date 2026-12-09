@@ -164,9 +164,14 @@ pull requests that the [PR Gate](#pr-workflow) let through, i.e. approved ones o
 asked for, are copied.
 
 evetest-pr.yml runs from master for the pull requests into every branch, but takes evetest-run-suite
-from the base branch: that of this branch takes the registry as `eve-repo`. How the package is set
-up and when its images are deleted is described in
-[master's CI-CD.md](https://github.com/lf-edge/eve/blob/master/docs/CI-CD.md#registry-for-pr-images).
+from the base branch: that of this branch takes the registry as `eve-repo`. It copies only the EVE
+flavors that the base branch tests, which this branch declares in
+[.github/branch-config.yml](../.github/branch-config.yml): kvm only, so its pull requests never get
+an eve-k image copied. Master's CI-CD.md describes how the package is set up and when its images
+are deleted, under
+[Registry for PR images](https://github.com/lf-edge/eve/blob/master/docs/CI-CD.md#registry-for-pr-images),
+and how the workflows read the settings of a branch, under
+[CI settings of a branch](https://github.com/lf-edge/eve/blob/master/docs/CI-CD.md#ci-settings-of-a-branch).
 
 Re-running the failed jobs of a run whose images were deleted since (the pull request has a newer
 commit, was closed or has been idle for 14 days) fails for want of the images on a broker that has
