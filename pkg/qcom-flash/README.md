@@ -300,7 +300,7 @@ the board directory:
 | `config.img` | CONFIG       | EVE config partition                            |
 | `efi_b.img`  | EFI System B | reserved ESP-B, empty FAT                       |
 | `dtb.bin`    | dtb_a/dtb_b  | optional, see above                             |
-| `gpt_*.bin`, `rawprogram*.xml`, `patch*.xml`, `zeros_*.bin` | | generated with qcom-ptool, see above |
+| `gpt_*.bin`, `rawprogram*.xml`, `patch*.xml`, `zeros_*.bin` | | generated with qcom-ptool, see above (`zeros_persist.bin`: see [LUN 0 layout and /persist](#lun-0-layout-and-persist)) |
 | `bundle-manifest.*` |       | build identification and file list, see [Identifying custom builds](#identifying-custom-builds) |
 
 plus the files of the board's `flash/` directory.
@@ -337,8 +337,22 @@ options as the EVE installer (they can be set in the CONFIG partition's
 
 `P3_PENDING` is removed once /persist storage exists, so this only happens
 once: if the persist disk later goes missing, EVE doesn't silently create a
-new, empty /persist on the UFS. An existing `P3` partition or `persist` pool
-(e.g. the UFS was re-flashed but the NVMe was kept) is reused as is.
+new, empty /persist on the UFS.
+
+Flashing always starts from an empty /persist, the data of a previous
+installation is never reused:
+
+* on the UFS, the bundle zeroes the first and last 16MB of the `P3_PENDING`
+  space (`zeros_persist.bin`), where a previous `P3` had its ext4 superblock
+  or ZFS labels, and `storage-init` zeroes the edges of the new `P3` again
+* on the `eve_persist_disk` disks, QDL can't reach them: `storage-init` wipes
+  them while `P3_PENDING` exists, even if they hold the `P3` partition or
+  `persist` pool of a previous installation (e.g. the UFS was re-flashed but
+  the NVMe was kept)
+
+Other disks are never touched. A `P3` left on a disk that is not in
+`eve_persist_disk` may still be taken for /persist, wipe it or list the disk
+in `eve_persist_disk` before flashing.
 
 ## qcom-ptool
 

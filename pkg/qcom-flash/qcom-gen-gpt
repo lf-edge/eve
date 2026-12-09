@@ -78,6 +78,35 @@ done
 
 python3 "$VERIFY_GPT" "$LUN0_YAML" "$WORK/gpt/gpt_main0.bin" "$WORK/gpt/gpt_backup0.bin"
 
+# LUN 0: wipe the /persist (P3) of a previous installation. P3_PENDING covers
+# the space P3 had, up to the backup GPT, but it's grown at flash time and not
+# written, so the old filesystem would still be there. Zero both of its ends
+# (ext4 superblock, ZFS labels L0-L3), like storage-init does for a new P3.
+# Fixed size file: qdl writes the file's size, not num_partition_sectors.
+WIPE_SECTORS=4096
+dd if=/dev/zero of="$WORK/gpt/zeros_persist.bin" bs=4096 count="$WIPE_SECTORS" 2> /dev/null
+python3 - "$WORK/gpt/rawprogram0.xml" "$WIPE_SECTORS" <<'EOF'
+import re
+import sys
+
+path, n = sys.argv[1], int(sys.argv[2])
+xml = open(path).read()
+m = re.search(r'^( *)<program [^>]*label="P3_PENDING"[^>]*/>\n', xml, re.M)
+if not m:
+    sys.exit(f"qcom-gen-gpt: no P3_PENDING in {path}")
+start = int(re.search(r'start_sector="(\d+)"', m.group(0)).group(1))
+attrs = ('size_in_KB="{kb:.1f}" physical_partition_number="0" partofsingleimage="false" '
+         'file_sector_offset="0" num_partition_sectors="{n}" readbackverify="false" '
+         'filename="zeros_persist.bin" sparse="false" SECTOR_SIZE_IN_BYTES="4096"')
+attrs = attrs.format(kb=n * 4.0, n=n)
+# the end one stops right before the backup GPT (last 5 sectors)
+wipe = (f'{m.group(1)}<program start_sector="{start}" {attrs} '
+        f'start_byte_hex="{hex(start * 4096)}" label="P3_PENDING_wipe_start"/>\n'
+        f'{m.group(1)}<program start_sector="NUM_DISK_SECTORS-{n + 5}." {attrs} '
+        f'start_byte_hex="(4096*NUM_DISK_SECTORS)-{(n + 5) * 4096}." label="P3_PENDING_wipe_end"/>\n')
+open(path, "w").write(xml[:m.end()] + wipe + xml[m.end():])
+EOF
+
 for f in "$WORK"/gpt/gpt_main[0-9].bin "$WORK"/gpt/gpt_backup[0-9].bin \
          "$WORK"/gpt/gpt_both[0-9].bin "$WORK"/gpt/zeros_*.bin \
          "$WORK"/gpt/rawprogram[0-9].xml "$WORK"/gpt/patch[0-9].xml \

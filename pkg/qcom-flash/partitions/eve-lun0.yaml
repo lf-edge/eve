@@ -28,13 +28,17 @@
 #               found for the given GUID")
 #   P3_PENDING  placeholder for /persist (see below). It's the last partition,
 #               so the storage's grow-last-partition (patch0.xml) makes it
-#               span the rest of the LUN when flashing
+#               span the rest of the LUN when flashing. Its first and last
+#               16MB are zeroed when flashing (qcom-gen-gpt), so the P3 of a
+#               previous installation is gone
 #
 # There is no P3 partition: /persist may live on another disk (e.g. NVMe), so
 # storage-init decides on the first boot. While P3_PENDING exists, storage-init
 # either replaces it with a P3 partition on the same space, or removes it when
 # /persist is set up on other disk(s) (eve_persist_disk=). Once P3_PENDING is
-# gone, storage-init never creates /persist on its own again.
+# gone, storage-init never creates /persist on its own again. P3 or a persist
+# pool of a previous installation on the eve_persist_disk disks is wiped, not
+# reused.
 #
 # Unlike the firmware LUNs, there is no trailing zero-type "last_parti" entry
 # (no "grow: false"): sgdisk treats such entries as used partitions, so the
