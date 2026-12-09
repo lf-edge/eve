@@ -2616,7 +2616,23 @@ func (r *LinuxDpcReconciler) getIntendedMarkingRules(dpc types.DevicePortConfig,
 			MatchOpts: []string{"-i", port.IfName},
 			Target:    dropIngressChain,
 		}
-		dropMarkRules = append(dropMarkRules, dropIngressRule)
+		// A switch network instance bridges the port and app VIFs under the port's
+		// interface name, so "-i <port>" also matches frames entering the bridge from
+		// app VIFs. Such transit traffic must not get the default DROP mark: the drop
+		// bit would blackhole it and, with all ACE ID bits set, the mark would also
+		// trigger kube-proxy masquerading (0x4000). The match on the connection mark
+		// keeps the mark of a protocol rule above (the marking rules only set the
+		// connection mark and fall through).
+		bridgedTransitRule := iptables.Rule{
+			RuleLabel: fmt.Sprintf("Bridged transit through %s", port.IfName),
+			MatchOpts: []string{"-i", port.IfName, "-m", "physdev", "--physdev-is-in",
+				"-m", "addrtype", "!", "--dst-type", "LOCAL",
+				"-m", "connmark", "--mark", "0"},
+			Target:        "CONNMARK",
+			TargetOpts:    []string{"--set-mark", controlProtoMark("bridged_transit")},
+			AppliedBefore: []string{dropIngressRule.RuleLabel},
+		}
+		dropMarkRules = append(dropMarkRules, bridgedTransitRule, dropIngressRule)
 	}
 
 	// Submit rules marking ingress traffic.

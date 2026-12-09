@@ -93,6 +93,11 @@ var ControlProtocolMarkingIDMap = map[string]uint32{
 	"kube_dns": 28,
 	// for etcd traffic originating from the witness (see pkg/witness)
 	"in_witness": 29,
+	// Bridged frames transiting a switch network instance, i.e. traffic between
+	// application VIFs and the LAN that is not addressed to the device itself.
+	// The value must not overlap with the bit used by kube-proxy for masquerading
+	// (0x4000), which is the case for any ID below 0x4000.
+	"bridged_transit": 30,
 }
 
 // GetConnmark : create connection mark corresponding to the given attributes.
