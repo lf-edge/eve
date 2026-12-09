@@ -4,6 +4,7 @@
 package cluster_test
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -47,6 +48,11 @@ const (
 	appImageTag  = "1.2"
 	appSSHUser   = "root"
 	appSSHPass   = "testpassword"
+
+	// switchNIProbePort is a TCP port no device-wide protocol mark rule covers,
+	// and switchNIGatewayIP is the SDN gateway of switch-ni's uplink subnet.
+	switchNIProbePort = 18080
+	switchNIGatewayIP = "172.20.20.1"
 
 	nativeBarePodName    = "native-bare-pod"
 	dupNIPodName         = "native-dup-ni-pod"
@@ -218,17 +224,23 @@ func networksAnnotationJSON(t *WithT, sels []nativeNetSelection) string {
 //     switch-ni; DNS resolution of each other's zedkube/kubeappdns.go
 //     CoreDNS record (<app>.<namespace>.local-ni.internal) to the correct
 //     local-ni IP.
-//  6. scale-cycled: the ReplicaSet is scaled 1->0->1 (a bare ReplicaSet, so
+//  6. switch-ni-lan-traffic-checked: with the NIs above, traffic between
+//     switch-ni apps and the LAN keeps its own addresses and is not dropped:
+//     a LAN host (the test process) connects to a pod over switch-ni and the
+//     pod must see the real client address, and the EVE-API app reaches a LAN
+//     server over switch-ni with the node's conntrack showing no masquerade
+//     to the node IP.
+//  7. scale-cycled: the ReplicaSet is scaled 1->0->1 (a bare ReplicaSet, so
 //     this is not a "rollout" and never changes its name); the new pod's
 //     MAC on both local-ni and switch-ni must match what was recorded
 //     before scaling down, proving the derived identity (and therefore the
 //     MAC) survived the recreate.
-//  7. multi-replica-rejected: a second ReplicaSet with replicas: 2 attaching
+//  8. multi-replica-rejected: a second ReplicaSet with replicas: 2 attaching
 //     to local-ni is deployed. All replicas of one ReplicaSet would share
 //     the same derived identity (and MAC), which is unsupported, so zedkube
 //     must not synthesize a network config for it and none of its pods may
 //     ever become Ready.
-//  8. duplicate-ni-attachment-rejected: a bare Pod that references local-ni
+//  9. duplicate-ni-attachment-rejected: a bare Pod that references local-ni
 //     twice is deployed. The CNI call identifies an adapter only by its
 //     Network Instance, so this is unsupported: zedkube must report it and
 //     the pod must never become Ready, with the reason in its events.
@@ -630,6 +642,57 @@ spec:
 	}, 2*time.Minute, 5*time.Second).Should(ContainSubstring(eveLocalNIIP),
 		"native ReplicaSet pod must resolve the EVE app's local-ni DNS record to its "+
 			"local-ni IP")
+
+	// --- Phase 5b: traffic between switch-ni apps and the LAN ---
+	//
+	// The port is outside every device-wide protocol mark rule (SSH, ICMP, DHCP,
+	// k3s, ...), so only the default ingress marking could affect these flows.
+	log.Infof("Testing inbound LAN -> switch-ni connection keeps the client address")
+	mustRun(t, rsRunner, fmt.Sprintf(
+		`nohup perl -MIO::Socket::INET -e '$s=IO::Socket::INET->new(Listen=>5,`+
+			`LocalPort=>%d,ReuseAddr=>1) or die $!; while($c=$s->accept){`+
+			`print $c $c->peerhost,"\n"; close $c}' >/dev/null 2>&1 &`, switchNIProbePort))
+	var seenClient string
+	t.Eventually(func() error {
+		conn, err := net.DialTimeout("tcp",
+			net.JoinHostPort(rsSwitchNIIP, fmt.Sprintf("%d", switchNIProbePort)),
+			3*time.Second)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		line, err := bufio.NewReader(conn).ReadString('\n')
+		seenClient = strings.TrimSpace(line)
+		return err
+	}, time.Minute, 3*time.Second).Should(Succeed(),
+		"a LAN host must be able to connect to a pod over switch-ni")
+	t.Expect(net.ParseIP(seenClient)).ToNot(BeNil(), "client address reported by the pod")
+	t.Expect(seenClient).ToNot(Equal(deviceIP.String()),
+		"the pod must see the real LAN client, not the node IP (masquerade)")
+
+	log.Infof("Testing outbound switch-ni -> LAN connection keeps the app address")
+	eveSwitchIf := strings.TrimSpace(mustRun(t, eveRunner, fmt.Sprintf(
+		"ip -4 -o addr | grep -F ' %s/' | awk '{print $2}'", eveSwitchNIIP)))
+	t.Expect(eveSwitchIf).ToNot(BeEmpty(), "interface of the EVE app's switch-ni address")
+	lanServerIP := strings.TrimSpace(mustRun(t, eveRunner,
+		"dig +short @10.11.12.1 http-server.test | head -n 1"))
+	t.Expect(net.ParseIP(lanServerIP)).ToNot(BeNil(), "resolved http-server.test")
+	t.Eventually(func() string {
+		return mustRunTolerant(eveRunner, fmt.Sprintf(
+			"ip route replace %[1]s/32 via %[2]s dev %[3]s && "+
+				"curl -sS --max-time 5 --interface %[4]s -H 'Host: http-server.test' "+
+				"http://%[1]s/helloworld", lanServerIP, switchNIGatewayIP,
+			eveSwitchIf, eveSwitchNIIP))
+	}, time.Minute, 5*time.Second).Should(ContainSubstring("Hello world!"),
+		"an app must be able to reach a LAN server over switch-ni")
+	conntrack, _, err := device.RunShellScript(fmt.Sprintf(
+		"grep 'src=%s dst=%s ' /proc/net/nf_conntrack", eveSwitchNIIP, lanServerIP),
+		shortTimeout, 0)
+	t.Expect(err).ToNot(HaveOccurred(), "conntrack entry of the switch-ni flow")
+	t.Expect(conntrack).ToNot(ContainSubstring("dst="+deviceIP.String()),
+		"the flow must leave with the app's own address, not the node IP (masquerade)")
+	evetest.Checkpoint("switch-ni-lan-traffic-checked")
 
 	// --- Phase 5: scale 1 -> 0 -> 1, MAC must survive the recreate ---
 	//
