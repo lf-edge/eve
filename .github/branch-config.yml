@@ -1,0 +1,13 @@
+# Copyright (c) 2026 Zededa, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# CI settings of this branch. The workflows that run from master for the pull
+# requests into every branch (pr-gate.yml, evetest-pr.yml) read them from a
+# pull request's base branch with master's tools/branch-config.sh, which
+# documents every setting and its default; a change takes effect for the pull
+# requests into this branch once it is merged. See "CI settings of a branch"
+# in master's docs/CI-CD.md.
+---
+evetest:
+  # The EVE flavors that this branch's evetest suites test.
+  hypervisors: [kvm, k]

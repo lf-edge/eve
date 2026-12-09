@@ -168,7 +168,12 @@ cleanup below. Only builds of pull requests that the [PR Gate](#pr-workflow) let
 ones or ones a CODEOWNER asked for, are copied.
 
 evetest-pr.yml runs from master for the pull requests into every branch, but takes evetest-run-suite
-from the base branch: that of a stable branch must take the registry as `eve-repo` too.
+from the base branch: that of a stable branch must take the registry as `eve-repo` too. It copies
+only the EVE flavors that the base branch tests, which this branch declares in
+[.github/branch-config.yml](../.github/branch-config.yml): kvm and k, while the older stable
+branches test kvm only and never copy an eve-k image. How the workflows read the settings of a
+branch is described under "CI settings of a branch" in
+[master's CI-CD.md](https://github.com/lf-edge/eve/blob/master/docs/CI-CD.md#ci-settings-of-a-branch).
 
 Nothing needs to be set up beforehand. The first copy creates the package and links it to the
 repository, which gives the repository's workflows the rights to push and delete versions. The
