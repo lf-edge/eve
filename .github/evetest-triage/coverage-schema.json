@@ -1,0 +1,101 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["areas", "skipped"],
+  "properties": {
+    "areas": {
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "feature", "importance", "code", "test_idea", "owners"],
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "Short name of the feature, at most ~60 characters, e.g. 'Application snapshots and rollback'."
+          },
+          "feature": {
+            "type": "string",
+            "maxLength": 300,
+            "description": "One sentence of at most ~200 characters: what the feature does for users or operators and which agents implement it."
+          },
+          "importance": {
+            "type": "string",
+            "maxLength": 300,
+            "description": "One sentence: what a bug in this untested code could break, e.g. loss of remote manageability or of application data."
+          },
+          "code": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 15,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["path"],
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "A file, exactly as in the path column of functions.tsv."
+                },
+                "functions": {
+                  "type": "array",
+                  "maxItems": 40,
+                  "items": {"type": "string"},
+                  "description": "The functions of the file that belong to the feature, exactly as in the function column of functions.tsv. Omit when the whole file does."
+                }
+              }
+            },
+            "description": "The code implementing the feature."
+          },
+          "test_idea": {
+            "type": "string",
+            "maxLength": 400,
+            "description": "One or two sentences: the evetest test that would execute this code (what to configure, trigger and check), and the existing test it would extend, if any."
+          },
+          "owners": {
+            "type": "array",
+            "maxItems": 2,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["github", "reason"],
+              "properties": {
+                "github": {
+                  "type": "string",
+                  "description": "GitHub login, from team.json."
+                },
+                "reason": {
+                  "type": "string",
+                  "description": "Short reason, e.g. 'wrote most of handlesnapshot.go'."
+                }
+              }
+            },
+            "description": "Up to two team members who know this code best and could write the test. Empty if nobody from the team fits."
+          }
+        }
+      }
+    },
+    "skipped": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "reason"],
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "Short name of the feature left out, e.g. 'CAN bus passthrough'."
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 250,
+            "description": "One sentence: why evetest cannot exercise it, e.g. the hardware it needs."
+          }
+        }
+      },
+      "description": "Large uncovered features left out as out of evetest's reach, largest first."
+    }
+  }
+}

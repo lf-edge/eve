@@ -287,11 +287,26 @@ that someone picks each of them up. Its scripts and Claude's instructions are in
 5. posts those, grouped into EVE bugs and test problems, to Slack as a single message titled with the
    branch, and lists every issue, filtered ones included with the reason, in the workflow summary.
 
+For master only (it is skipped for other branches), a second job of the workflow reviews the coverage
+of the latest nightly run with coverage collection, which runs on Sunday nights. It:
+
+1. downloads the merged coverage of all suites (the run's `overall-coverage` artifact, pkg/pillar and
+   pkg/kube/kube-init) and totals the statements per function, file and package, leaving out generated
+   code,
+2. lets Claude read the least covered code, with the docs and the evetest tests, in a checkout of the
+   commit the coverage was collected from, and name the features of EVE it implements, leaving out code
+   that evetest cannot reach (e.g. hardware the VMs do not have), suggest an evetest test for each, and
+   pick up to two owners from the team who know that code best,
+3. computes each feature's uncovered and total statements from the functions Claude names, and posts
+   the 10 features with the most uncovered code to Slack, 3 of them reserved for kube-init, whose
+   features are smaller than pillar's, with links to that code at the commit.
+
 Claude reads text anyone can write, such as issue and PR bodies, so it is locked down against prompt
-injection: it only gets read-only tools and a read-only GitHub token, its file tools only read the
-checkout and the triage data, its shell commands run in Claude Code's sandbox with network access to
-GitHub only, without the Anthropic API key in their environment and without access to the job's
-private files ([settings.json](../.github/evetest-triage/settings.json)), anything in its answer that looks like a
+injection ([claude/action.yml](../.github/evetest-triage/claude/action.yml)): it only gets read-only
+tools and a read-only GitHub token, its file tools only read the checkout and the triage data, its shell
+commands run in Claude Code's sandbox with network access to GitHub only, without the Anthropic API key
+in their environment and without access to the job's private files
+([settings.json](../.github/evetest-triage/settings.json)), anything in its answer that looks like a
 secret is redacted before the answer is published, and it never sees the Slack webhook or the team's
 Slack member IDs. The workflow needs these repository secrets:
 
@@ -304,12 +319,17 @@ and the repository variable `EVETEST_TRIAGE_TEAM`: everyone who may be tagged, a
 "Copy member ID" in the person's Slack profile). Without it nobody is tagged. The workflow summary names
 people by GitHub login; only the Slack messages use the member IDs.
 
-When run by hand, `dry-run` writes the message to the workflow summary without posting it, and the other
-inputs select the branch, the time windows, the recurrence threshold, the model and a spend cap. If
-Claude stops before answering, for example at the spend cap, the workflow posts a short "incomplete"
-message with the reason instead of the report, and the run fails.
+When run by hand, `dry-run` writes the messages to the workflow summary without posting them, `report`
+selects the failure triage, the coverage triage or both, and the other inputs select the branch, the time
+windows, the recurrence threshold, the number of coverage areas and of those reserved for kube-init, how
+old the coverage may be, the model and a spend cap. If Claude stops before answering, for example at the
+spend cap, the job posts a short "incomplete" message with the reason instead of its report, and fails.
+The coverage job also fails when no nightly run of master collected coverage in the past 7 days.
+Nightly runs usually end as failed because some tests fail, so the coverage job does not require a
+successful run. Instead it names the suites of the run that uploaded no coverage, both in the message and
+to Claude, which then does not report code that only those suites exercise.
 
-The workflow first runs the unit tests of the triage script, which can also be run locally with
+Each job first runs the unit tests of the triage scripts, which can also be run locally with
 `python3 -m unittest discover -s .github/evetest-triage`.
 
 ## Claude reviews
