@@ -103,6 +103,9 @@ const (
 	// Timeout for retrieving the full console output for a single EVE device.
 	brokerGetConsoleOutputTimeout = 30 * time.Second
 
+	// Timeout for attaching to an EVE device's console and relaying keystrokes.
+	brokerConsoleInputTimeout = 30 * time.Second
+
 	// Timeout for a device to boot and complete onboarding to the controller.
 	deviceOnboardTimeout = 10 * time.Minute
 
