@@ -133,6 +133,51 @@ Tests skipped on a PR are still run by the nightly workflow.
 evetest superseded [Eden](https://github.com/lf-edge/eden), which earlier ran the integration tests of
 PRs and is now obsolete.
 
+### Changing the PR workflow on master
+
+evetest-pr.yml (which the stable branches do not have) and the `workflow_run` leg of PR Gate run from
+master for the pull requests into every branch. They also use master's evetest-run-suite, which the
+stable branches keep only for their nightly runs. So a change there reaches every stable branch at
+once, and nothing on the branch can hold it back. Before merging one, check what it asks of a
+stable branch:
+
+* **evetest of the branch.** The action and the workflow run the branch's `evetest/`: `make -C evetest
+  install-cli`, `list-test-suites`, `list-tests` (its output is parsed, tags included) and `evetest
+  NAME=...`; the CLI (`evetest status`, `continue`, `eve collect-info`, `broker ...`); the
+  environment variables it honors (`EVETEST_SKIP`, `EVETEST_COLLECT_*`, `EVETEST_PAUSE_*`,
+  `EVETEST_EVE_REPO`, `EVETEST_EVE_VERSION`, `EVETEST_OUTPUT_FORMAT`, etc.); the layout of the
+  collected artifacts and the JUnit and coverage files; the test and suite names; `evetest/go.mod`
+  for the Go version. A new requirement on any of these needs the matching change backported first.
+* **Build of the branch.** The workflows consume what the branch's PR build produces: the artifacts
+  `eve-<hv>-<arch>-<platform>` and `eve-version-kvm-amd64-generic` (a version of the form
+  `0.0.0-pr<ID>-...`, see build-eve), and the job names `eve (amd64, <hv>, generic)` that PR Gate
+  waits for. Which flavors `<hv>` stands for is the branch's to say: its `.github/branch-config.yml`
+  tells master the EVE flavors it builds and tests (see [CI settings of a branch](#ci-settings-of-a-branch)).
+* **Shared infrastructure.** The brokers and runners are shared by all branches and upgraded
+  independently of them: the CLI of an old branch must still speak to the broker that is deployed,
+  and a runner label or a Proxmox setup that a change drops is dropped for the stable branches too.
+* **PR Gate.** It has two triggers. The `workflow_run` leg (a build completed) runs from master for
+  every branch, like evetest-pr.yml. The `pull_request_review` leg (a review submitted) takes
+  pr-gate.yml from the pull request, i.e. the base branch's version unless the PR changes it. So the
+  gate of a stable branch is partly its own and partly master's: a change to what the gate waits for
+  (e.g. the build job names) or writes (the fields of `evetest-run-context.json`, which
+  evetest-pr.yml reads) must work with the older pr-gate.yml of every branch.
+* **Who may start evetest.** `.github/CODEOWNERS` is read from two branches. PR Gate reads the one
+  of the pull request's base branch to recognise a CODEOWNER's `/evetest` comment. rerun-ci.yml
+  (an `issue_comment` workflow, so run from master) reads master's to decide who may re-run the gate
+  by commenting. A CODEOWNER of a stable branch who is not one on master cannot trigger a run from
+  a comment, and vice versa: keep the lists in step.
+* **Secrets.** The workflow and the action must never come from the pull request: they hold the
+  secrets and run before its code does. Keep taking them from the commit of the workflow.
+* **A new stable branch.** A branch created from master inherits evetest-pr.yml, which never runs
+  there (see above), so consider removing it in the new branch, as the existing stable branches did,
+  and keep evetest-run-suite and evetest-nightly.yml for its nightly run. If the branch tests more
+  EVE flavors than `kvm`, set them in its `.github/branch-config.yml`, see
+  [CI settings of a branch](#ci-settings-of-a-branch).
+
+A `workflow_run` workflow runs only from the default branch, so a change can be tried only after it
+is merged, or in a fork of the repository, whose default branch runs it.
+
 ### Registry for PR images
 
 GitHub serves workflow artifacts at a few MB/s per connection (about 1 MB/s measured on a broker
@@ -157,9 +202,11 @@ workflows need no secret either: their `GITHUB_TOKEN` gets `packages: write` in 
 cleanup below. Only builds of pull requests that the [PR Gate](#pr-workflow) let through, i.e. approved
 ones or ones a CODEOWNER asked for, are copied.
 
-evetest-pr.yml runs from master for the pull requests into every branch, but takes evetest-run-suite
-from the base branch: that of a stable branch must take the registry as `eve-repo` too. It copies
-only the EVE flavors that the base branch tests, see [CI settings of a branch](#ci-settings-of-a-branch).
+evetest-pr.yml runs from master for the pull requests into every branch, and takes evetest-run-suite
+from the same commit of master. A stable branch keeps its own evetest-run-suite for its nightly run
+only. Its `evetest/` (make targets, CLI, environment variables, output) and its build (artifact
+names, `eve-version`) must work with master's. It copies only the EVE flavors that the base branch
+tests, see [CI settings of a branch](#ci-settings-of-a-branch).
 
 Nothing needs to be set up beforehand. The first copy creates the package and links it to the
 repository, which gives the repository's workflows the rights to push and delete versions. The
