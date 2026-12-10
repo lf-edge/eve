@@ -376,6 +376,10 @@ type TestHarness struct {
 	devices       map[string]*deviceState // key: device name
 	deviceStateCh chan deviceStateEvent
 
+	// SSH server address last used per device name (see withEVESSHHost).
+	eveSSHHostsM sync.Mutex
+	eveSSHHosts  map[string]string
+
 	// Checkpoint / Failure
 	checkpointM        sync.Mutex
 	pauseAtCheckpoint  string
