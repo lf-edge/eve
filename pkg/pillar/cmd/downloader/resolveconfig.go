@@ -18,7 +18,7 @@ import (
 )
 
 func runResolveHandler(ctx *downloaderContext, key string, updateChan <-chan Notify,
-	receiveChan chan<- CancelChannel) {
+	cancels *cancelRegistry) {
 
 	log.Functionf("runResolveHandler starting")
 
@@ -32,7 +32,7 @@ func runResolveHandler(ctx *downloaderContext, key string, updateChan <-chan Not
 		case _, ok := <-updateChan:
 			if ok {
 				rc := lookupResolveConfig(ctx, key)
-				resolveTagsToHash(ctx, *rc, receiveChan)
+				resolveTagsToHash(ctx, *rc, cancels)
 			} else {
 				// Closed
 				rs := lookupResolveStatus(ctx, key)
@@ -45,7 +45,7 @@ func runResolveHandler(ctx *downloaderContext, key string, updateChan <-chan Not
 			log.Tracef("runResolveHandler(%s) timer", key)
 			rs := lookupResolveStatus(ctx, key)
 			if rs != nil {
-				maybeRetryResolve(ctx, rs, receiveChan)
+				maybeRetryResolve(ctx, rs, cancels)
 			}
 		}
 	}
@@ -53,7 +53,7 @@ func runResolveHandler(ctx *downloaderContext, key string, updateChan <-chan Not
 }
 
 func maybeRetryResolve(ctx *downloaderContext, status *types.ResolveStatus,
-	receiveChan chan<- CancelChannel) {
+	cancels *cancelRegistry) {
 
 	// object is either in download progress or,
 	// successfully downloaded, nothing to do
@@ -93,7 +93,7 @@ func maybeRetryResolve(ctx *downloaderContext, status *types.ResolveStatus,
 	status.SetErrorDescription(errDescription)
 	publishResolveStatus(ctx, status)
 
-	resolveTagsToHash(ctx, *config, receiveChan)
+	resolveTagsToHash(ctx, *config, cancels)
 }
 
 func publishResolveStatus(ctx *downloaderContext,
@@ -142,7 +142,7 @@ func lookupResolveStatus(ctx *downloaderContext,
 }
 
 func resolveTagsToHash(ctx *downloaderContext, rc types.ResolveConfig,
-	receiveChan chan<- CancelChannel) {
+	cancels *cancelRegistry) {
 
 	var (
 		err                           error
@@ -270,7 +270,7 @@ func resolveTagsToHash(ctx *downloaderContext, rc types.ResolveConfig,
 
 		sha256, cancelled, err = objectMetadata(ctx, trType, syncOp, serverURL, types.NetTraceFolder, auth,
 			dsCtx.Dpath, dsCtx.Region, dst.DsCertPEM,
-			ifname, ipSrc, remoteName, receiveChan)
+			ifname, ipSrc, remoteName, cancels)
 		if err != nil {
 			if cancelled {
 				errStr = "tag resolution cancelled by user"
