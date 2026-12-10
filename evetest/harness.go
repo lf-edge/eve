@@ -463,6 +463,9 @@ type deviceState struct {
 	// usbPorts assigns the ports of the hubs and drives the USB hot-plug
 	// helpers plug into the device; guarded by TestHarness.devicesM.
 	usbPorts usbPortAllocator
+	// sshHost is the SSH server address last used for the device
+	// (see withEVESSHHost); guarded by TestHarness.devicesM.
+	sshHost string
 
 	unsubscribeInfo    func()
 	unsubscribeReq     func()
