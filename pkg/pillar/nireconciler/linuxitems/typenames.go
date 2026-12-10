@@ -30,4 +30,6 @@ const (
 	TCIngressTypename = "TCIngress"
 	// TCMirrorTypename : typename for TC rule mirroring matched packets.
 	TCMirrorTypename = "TCMirror"
+	// ARPGuardTypename : typename for TC rules dropping ARP with a denied sender IP.
+	ARPGuardTypename = "ARPGuard"
 )
