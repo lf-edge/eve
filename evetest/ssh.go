@@ -6,6 +6,7 @@ package evetest
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -39,20 +40,16 @@ func (th *TestHarness) runScriptOnEVEOverSSH(ctx context.Context, devName string
 	shellScript string, stdout, stderr io.Writer,
 	stdoutWatchdogTimeout time.Duration) error {
 
-	eveIP, err := th.getReachableEVEAddr(ctx, devName, 22, "")
-	if err != nil {
-		return err
-	}
-
 	keyPEM, err := os.ReadFile("/root/.ssh/eve_rsa")
 	if err != nil {
 		return fmt.Errorf("failed to read EVE SSH key: %w", err)
 	}
-
-	addr := net.JoinHostPort(eveIP, "22")
 	auth := ClientCertAuth{KeyPEM: string(keyPEM)}
-	return th.runScriptOverSSH(ctx, addr, auth, shellScript,
-		stdout, stderr, stdoutWatchdogTimeout)
+
+	return th.withEVESSHHost(ctx, devName, isSSHDialError, func(eveIP string) error {
+		return th.runScriptOverSSH(ctx, net.JoinHostPort(eveIP, "22"), auth,
+			shellScript, stdout, stderr, stdoutWatchdogTimeout)
+	})
 }
 
 // dialViaSSH opens an SSH connection to the given EVE device and tunnels a
@@ -66,11 +63,6 @@ func (th *TestHarness) runScriptOnEVEOverSSH(ctx context.Context, devName string
 func (th *TestHarness) dialViaSSH(ctx context.Context, devName string,
 	network, remoteAddr string) (net.Conn, error) {
 
-	eveIP, err := th.getReachableEVEAddr(ctx, devName, 22, "")
-	if err != nil {
-		return nil, err
-	}
-
 	keyPEM, err := os.ReadFile("/root/.ssh/eve_rsa")
 	if err != nil {
 		return nil, fmt.Errorf("failed to read EVE SSH key: %w", err)
@@ -79,25 +71,35 @@ func (th *TestHarness) dialViaSSH(ctx context.Context, devName string,
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse client key: %w", err)
 	}
-
-	addr := net.JoinHostPort(eveIP, "22")
 	sshConfig := &ssh.ClientConfig{
 		User:            "root",
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-		Timeout:         5 * time.Second,
-	}
-	client, err := ssh.Dial("tcp", addr, sshConfig)
-	if err != nil {
-		return nil, fmt.Errorf("SSH dial to %s failed: %w", addr, err)
 	}
 
-	conn, err := client.Dial(network, remoteAddr)
-	if err != nil {
-		_ = client.Close()
-		return nil, fmt.Errorf("SSH tunnel dial to %s failed: %w", remoteAddr, err)
-	}
-	return &sshTunnelConn{Conn: conn, client: client}, nil
+	var tunnel net.Conn
+	err = th.withEVESSHHost(ctx, devName, isSSHDialError, func(eveIP string) error {
+		addr := net.JoinHostPort(eveIP, "22")
+		tcpConn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return &sshDialError{addr: addr, err: err}
+		}
+		sshConn, chans, reqs, err := ssh.NewClientConn(tcpConn, addr, sshConfig)
+		if err != nil {
+			_ = tcpConn.Close()
+			return fmt.Errorf("SSH handshake with %s failed: %w", addr, err)
+		}
+		client := ssh.NewClient(sshConn, chans, reqs)
+
+		conn, err := client.Dial(network, remoteAddr)
+		if err != nil {
+			_ = client.Close()
+			return fmt.Errorf("SSH tunnel dial to %s failed: %w", remoteAddr, err)
+		}
+		tunnel = &sshTunnelConn{Conn: conn, client: client}
+		return nil
+	})
+	return tunnel, err
 }
 
 // sshTunnelConn wraps an SSH-tunneled net.Conn so that closing it also closes
@@ -141,7 +143,7 @@ func (th *TestHarness) runScriptOverSSH(ctx context.Context,
 
 	conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return fmt.Errorf("SSH dial to %s failed: %w", addr, err)
+		return &sshDialError{addr: addr, err: err}
 	}
 	// Close the connection if the context deadline expires, which aborts
 	// any step still waiting on the server: the handshake, the session
@@ -227,26 +229,29 @@ func (th *TestHarness) runScriptOverSSH(ctx context.Context,
 func (th *TestHarness) scpFromEVE(ctx context.Context,
 	devName string, remotePath string, localPath string, recursive bool) error {
 
-	eveIP, err := th.getReachableEVEAddr(ctx, devName, 22, "")
-	if err != nil {
-		return err
-	}
+	return th.withEVESSHHost(ctx, devName, isSCPConnectionError, func(eveIP string) error {
+		scpArgs := append([]string{}, utils.EveSSHCommonArgs...)
+		if recursive {
+			scpArgs = append(scpArgs, "-r")
+		}
+		// Pass the remote path verbatim: scp speaks SFTP (the OpenSSH 9.x
+		// default, and no -O here selects the legacy protocol), so no remote
+		// shell splits it and quoting it would make the quotes part of the
+		// file name. Spaces are safe because this is a single argv element --
+		// exec runs scp directly, with no local shell.
+		scpArgs = append(scpArgs,
+			"-i", "/root/.ssh/eve_rsa",
+			"root@"+scpHost(eveIP)+":"+remotePath,
+			localPath,
+		)
+		return runSCP(ctx, scpArgs)
+	})
+}
 
-	scpArgs := append([]string{}, utils.EveSSHCommonArgs...)
-	if recursive {
-		scpArgs = append(scpArgs, "-r")
-	}
-	// Pass the remote path verbatim: scp speaks SFTP (the OpenSSH 9.x default,
-	// and no -O here selects the legacy protocol), so no remote shell splits
-	// it and quoting it would make the quotes part of the file name. Spaces
-	// are safe because this is a single argv element -- exec runs scp
-	// directly, with no local shell.
-	scpArgs = append(scpArgs,
-		"-i", "/root/.ssh/eve_rsa",
-		"root@"+scpHost(eveIP)+":"+remotePath,
-		localPath,
-	)
-	cmd := exec.CommandContext(ctx, "scp", scpArgs...)
+// runSCP runs the scp command with args, returning scp's stderr along with
+// the error on failure.
+func runSCP(ctx context.Context, args []string) error {
+	cmd := exec.CommandContext(ctx, "scp", args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -273,30 +278,111 @@ func scpHost(eveIP string) string {
 func (th *TestHarness) scpToEVE(ctx context.Context,
 	devName string, localPath string, remotePath string, recursive bool) error {
 
-	eveIP, err := th.getReachableEVEAddr(ctx, devName, 22, "")
+	return th.withEVESSHHost(ctx, devName, isSCPConnectionError, func(eveIP string) error {
+		scpArgs := append([]string{}, utils.EveSSHCommonArgs...)
+		if recursive {
+			scpArgs = append(scpArgs, "-r")
+		}
+		scpArgs = append(scpArgs,
+			"-i", "/root/.ssh/eve_rsa",
+			localPath,
+			"root@"+scpHost(eveIP)+":"+remotePath,
+		)
+		return runSCP(ctx, scpArgs)
+	})
+}
+
+// sshDialError reports that the TCP connection to an SSH server could not be
+// established, as opposed to a failure after it was.
+type sshDialError struct {
+	addr string
+	err  error
+}
+
+func (e *sshDialError) Error() string {
+	return fmt.Sprintf("SSH dial to %s failed: %v", e.addr, e.err)
+}
+
+func (e *sshDialError) Unwrap() error { return e.err }
+
+func isSSHDialError(err error) bool {
+	var dialErr *sshDialError
+	return errors.As(err, &dialErr)
+}
+
+// isSCPConnectionError reports whether err is scp failing to reach or talk to
+// the SSH server, which ssh signals with exit status 255, as opposed to
+// failing to transfer the file.
+func isSCPConnectionError(err error) bool {
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr) && exitErr.ExitCode() == 255
+}
+
+// withEVESSHHost calls fn with the address of the device's SSH server.
+//
+// The address found by getReachableEVEAddr is remembered per device and reused
+// while device info still lists it, because finding it opens a TCP connection
+// that closes without authenticating. OpenSSH 9.8 and later (PerSourcePenalties)
+// charges every such connection against the client's address and, once the
+// charges add up, drops that client's new connections, including the
+// authenticated ones of later SSH calls.
+//
+// If fn fails with an error for which retryable returns true while using a
+// remembered address, the address is forgotten and fn is called once more with
+// a freshly probed one. The context's own errors are never retried.
+func (th *TestHarness) withEVESSHHost(ctx context.Context, devName string,
+	retryable func(error) bool, fn func(eveIP string) error) error {
+
+	probe := func() (string, error) {
+		eveIP, err := th.getReachableEVEAddr(ctx, devName, 22, "")
+		if err == nil {
+			th.eveSSHHostsM.Lock()
+			if th.eveSSHHosts == nil {
+				th.eveSSHHosts = make(map[string]string)
+			}
+			th.eveSSHHosts[devName] = eveIP
+			th.eveSSHHostsM.Unlock()
+		}
+		return eveIP, err
+	}
+	eveIP, remembered := th.rememberedEVESSHHost(devName)
+	return callWithHost(ctx, eveIP, remembered, probe, retryable, fn)
+}
+
+// rememberedEVESSHHost returns the address withEVESSHHost remembered for the
+// device, provided device info still lists it among the device's IPs.
+func (th *TestHarness) rememberedEVESSHHost(devName string) (string, bool) {
+	th.eveSSHHostsM.Lock()
+	eveIP, found := th.eveSSHHosts[devName]
+	th.eveSSHHostsM.Unlock()
+	if !found || !th.isDeviceOnboarded(devName) {
+		return "", false
+	}
+	for _, ip := range GetEdgeDevice(devName).GetDeviceIPAddress("") {
+		if ip.String() == eveIP {
+			return eveIP, true
+		}
+	}
+	return "", false
+}
+
+// callWithHost implements withEVESSHHost: it calls fn with rememberedHost if
+// remembered is true, and otherwise with the host returned by probe.
+func callWithHost(ctx context.Context, rememberedHost string, remembered bool,
+	probe func() (string, error), retryable func(error) bool,
+	fn func(host string) error) error {
+
+	if remembered {
+		err := fn(rememberedHost)
+		if err == nil || ctx.Err() != nil || !retryable(err) {
+			return err
+		}
+	}
+	host, err := probe()
 	if err != nil {
 		return err
 	}
-
-	scpArgs := append([]string{}, utils.EveSSHCommonArgs...)
-	if recursive {
-		scpArgs = append(scpArgs, "-r")
-	}
-	scpArgs = append(scpArgs,
-		"-i", "/root/.ssh/eve_rsa",
-		localPath,
-		"root@"+scpHost(eveIP)+":"+remotePath,
-	)
-	cmd := exec.CommandContext(ctx, "scp", scpArgs...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		if msg := strings.TrimSpace(stderr.String()); msg != "" {
-			return fmt.Errorf("%w: %s", err, msg)
-		}
-		return err
-	}
-	return nil
+	return fn(host)
 }
 
 // getReachableEVEAddr finds a reachable IP for the given device at the specified
