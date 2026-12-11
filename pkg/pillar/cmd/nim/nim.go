@@ -725,6 +725,7 @@ func (n *nim) applyGlobalConfig(gcp *types.ConfigItemValueMap) {
 		return
 	}
 	n.globalConfig = *gcp
+	controllerconn.SetMgmtDSCP(gcp.GlobalValueInt(types.NetworkMgmtDSCP))
 	n.dpcManager.UpdateGCP(n.globalConfig)
 	timeout := gcp.GlobalValueInt(types.NetworkTestTimeout)
 	n.connTester.TestTimeout = time.Second * time.Duration(timeout)

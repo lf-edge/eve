@@ -430,6 +430,7 @@ func (c *SCEPClient) handleGlobalConfig(key string) {
 		c.CLIParams().DebugOverride, c.logger)
 	if gcp != nil {
 		c.globalConfig = gcp
+		controllerconn.SetMgmtDSCP(gcp.GlobalValueInt(types.NetworkMgmtDSCP))
 		retryInterval := gcp.GlobalValueInt(types.SCEPRetryInterval)
 		if retryInterval != 0 && retryInterval != c.retryInterval {
 			c.retryInterval = retryInterval

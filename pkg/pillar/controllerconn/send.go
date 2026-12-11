@@ -197,6 +197,8 @@ type DialerWithSrcIP struct {
 	// group, so it can never be coalesced with lookups from any other
 	// call, port, or agent -- set this only where that isolation matters.
 	DisableDNSCoalescing bool
+	// DSCP, if non-zero, is set on the connection (IPv4 TOS or IPv6 traffic class).
+	DSCP uint8
 }
 
 // DialContext dials the given address with the source IP bound for routing purposes.
@@ -211,6 +213,9 @@ func (d *DialerWithSrcIP) DialContext(
 	}
 	if d.DisableDNSCoalescing {
 		dialer.Resolver = &net.Resolver{}
+	}
+	if d.DSCP != 0 {
+		dialer.Control = dscpControl(d.Log, d.DSCP)
 	}
 	return dialer.DialContext(ctx, network, address)
 }
@@ -852,6 +857,7 @@ func (c *Client) SendOnIntf(ctx context.Context, destURL string, intf string,
 				LocalIP:              srcIP,
 				Timeout:              clientConfig.TCPHandshakeTimeout,
 				DisableDNSCoalescing: opts.DisableDNSCoalescing,
+				DSCP:                 uint8(GetMgmtDSCP()),
 			}
 			transport.DialContext = dialer.DialContext
 			client = &http.Client{Transport: transport, Timeout: clientConfig.ReqTimeout}
