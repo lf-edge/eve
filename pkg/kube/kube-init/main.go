@@ -608,6 +608,10 @@ type daemon struct {
 	// waitUpgradeErrors counts the errors retried in the current visit
 	// to WAIT_UPGRADE. Written on the event loop only.
 	waitUpgradeErrors int
+	// k3sSwapStop is set by the WAIT_UPGRADE work just before it stops
+	// k3s to swap its binary, so the event loop takes that exit as
+	// planned rather than as a crash.
+	k3sSwapStop atomic.Bool
 
 	// stateMirrorCh carries the latest FSM state to the goroutine
 	// that mirrors it onto the Node object. Nil in tests.
@@ -1372,20 +1376,39 @@ func (d *daemon) componentPassPending() bool {
 	return ct == k3s.ClusterTypeReplicated && update.ComponentPassPending()
 }
 
+// errK3sSwapRestart is returned by workUpgrade after it stopped k3s to
+// swap its binary, so WAIT_UPGRADE starts k3s again.
+var errK3sSwapRestart = errors.New("k3s stopped for its binary swap, restarting it")
+
+// swapStopper marks the k3s stop of a binary swap as planned before
+// it stops the supervisor.
+type swapStopper struct{ d *daemon }
+
+func (s swapStopper) Stop() error {
+	s.d.k3sSwapStop.Store(true)
+	return s.d.supervisor.Stop()
+}
+
 // workUpgrade runs the k3s version check and then the component
 // update pass. They share a state because a k3s update has to finish,
 // k3s restart included, before the components are touched.
 func (d *daemon) workUpgrade(workCtx context.Context) error {
-	updated, err := update.CheckNodeComponents(workCtx, d.supervisor)
+	var sup update.Stopper
+	if d.supervisor != nil {
+		sup = swapStopper{d}
+	}
+	_, err := update.CheckNodeComponents(workCtx, sup)
+	if d.k3sSwapStop.Load() {
+		// k3s was stopped for the swap: start it again whether or
+		// not the new binary went in. A failed swap is retried when
+		// k3s is ready and the pass comes back here.
+		if err != nil {
+			return fmt.Errorf("%w: %w", errK3sSwapRestart, err)
+		}
+		return errK3sSwapRestart
+	}
 	if err != nil {
 		return fmt.Errorf("k3s version check: %w", err)
-	}
-	if updated {
-		// The update stopped k3s. Its exit moves the FSM to BACKOFF,
-		// and the restart brings it back here with k3s current.
-		log.Printf("k3s updated; waiting for the supervisor to restart it")
-		<-workCtx.Done()
-		return workCtx.Err()
 	}
 	if err := update.PassGate(workCtx); err != nil {
 		return err
@@ -1402,12 +1425,22 @@ func (d *daemon) handleWaitUpgrade(ctx context.Context, ev Event) {
 		d.transition(ctx, StateRunning, "update-done")
 
 	case EvK3sExited:
+		if d.k3sSwapStop.Load() {
+			log.Printf("k3s stopped for its binary swap: %v", ev.Err)
+			return
+		}
 		d.lastError = ev.Err
 		log.Printf("k3s exited during the component update pass: %v", ev.Err)
 		d.computeBackoff()
 		d.transition(ctx, StateBackoff, "k3s-exited-during-update")
 
 	case EvError:
+		if errors.Is(ev.Err, errK3sSwapRestart) {
+			d.k3sSwapStop.Store(false)
+			log.Printf("WAIT_UPGRADE: %v", ev.Err)
+			d.transition(ctx, StateStartingK3s, "k3s-swapped")
+			return
+		}
 		d.lastError = ev.Err
 		if errors.Is(ev.Err, update.ErrUpdateFailed) {
 			// Not retried for this build. Go on to RUNNING so the
@@ -1864,6 +1897,7 @@ func (d *daemon) transition(ctx context.Context, newState State, reason string) 
 		d.updateError = ""
 		d.lastPassTry = time.Now()
 		d.waitUpgradeErrors = 0
+		d.k3sSwapStop.Store(false)
 	case StateRunning:
 		// Reaching RUNNING means the component pass for this boot is
 		// over, deferred or not needed. Only a pass retried from
