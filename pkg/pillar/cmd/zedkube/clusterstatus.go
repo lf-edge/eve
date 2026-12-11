@@ -692,7 +692,6 @@ func (z *zedkube) getClusterNodeIPs() ([]string, bool, error) {
 		log.Errorf("getClusterNodes: config is nil")
 		return nil, false, err
 	}
-	z.config = config
 
 	clientset, err := kubernetes.NewForConfig(config)
 	if err != nil {

@@ -179,6 +179,10 @@ type WaitForKubernetesOptions struct {
 	// and Ready on this node. Set by callers that attach persistent volumes
 	// (e.g., volumemgr).
 	WaitForLonghorn bool
+	// ComponentsGate, if set, is waited on before KubeVirt or Longhorn
+	// are checked, so that neither is trusted while kube-init is still
+	// upgrading the kube components.
+	ComponentsGate *KubeComponentsGate
 }
 
 // WaitForKubernetes waits until the kubernetes API server is reachable, this
@@ -198,7 +202,6 @@ func WaitForKubernetes(agentName string, ps *pubsub.PubSub, stillRunning *time.T
 	}
 	watches = append(watches, stillRunningWatch)
 
-	var config *rest.Config
 	checkTicker := time.NewTicker(5 * time.Second)
 	startTime := time.Now()
 	const maxWaitTime = 10 * time.Minute
@@ -211,8 +214,7 @@ func WaitForKubernetes(agentName string, ps *pubsub.PubSub, stillRunning *time.T
 				return true
 			}
 			if _, err := os.Stat(EVEkubeConfigFile); err == nil {
-				config, err = GetKubeConfig()
-				if err == nil {
+				if _, err := GetKubeConfig(); err == nil {
 					return true
 				}
 			}
@@ -229,11 +231,6 @@ func WaitForKubernetes(agentName string, ps *pubsub.PubSub, stillRunning *time.T
 		return err
 	}
 
-	client, err := kubernetes.NewForConfig(config)
-	if err != nil {
-		return err
-	}
-
 	// Wait for the node to be Ready and for any optional components declared by opts.
 	// nodeName is the caller-supplied EVE-k node name (from EdgeNodeInfo.DeviceName),
 	// not os.Hostname().
@@ -243,8 +240,26 @@ func WaitForKubernetes(agentName string, ps *pubsub.PubSub, stillRunning *time.T
 	doneCh := make(chan struct{}, 1)
 	go func() {
 		nodeReadyErr = wait.PollImmediate(time.Second, componentsReadyTimeout(opts), func() (bool, error) {
+			// Read the kubeconfig on every try: kube-init writes it anew, with
+			// a new CA, when the node joins or leaves a cluster, and a client
+			// kept from before then fails TLS verification for good.
+			config, err := GetKubeConfig()
+			if err != nil {
+				lastUnmet = fmt.Errorf("kubeconfig not readable: %w", err)
+				return false, nil
+			}
+			client, err := kubernetes.NewForConfig(config)
+			if err != nil {
+				lastUnmet = fmt.Errorf("kube client: %w", err)
+				return false, nil
+			}
 			if err := nodeReadyByName(client, nodeName); err != nil {
 				lastUnmet = fmt.Errorf("node not ready: %w", err)
+				return false, nil
+			}
+			if (opts.WaitForKubevirt || opts.WaitForLonghorn) &&
+				!opts.ComponentsGate.Ready() {
+				lastUnmet = errors.New("kube component update pass not finished")
 				return false, nil
 			}
 			if opts.WaitForKubevirt {

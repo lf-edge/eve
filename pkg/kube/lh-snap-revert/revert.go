@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	supportedLonghorn = "v1.9.1"
+	supportedLonghorn = "v1.12.2"
 	longhornCSIDriver = "driver.longhorn.io"
 	ticketID          = "lh-snap-revert"
 	safetyPrefix      = "lh-snap-revert-"
@@ -79,10 +79,10 @@ func preflight(ctx context.Context, a api, o *revertOpts) (*plan, error) {
 	}
 	if v != supportedLonghorn {
 		if !o.ignoreVersion {
-			return nil, fmt.Errorf("running Longhorn version is %q, this tool is tested only with %s; "+
+			return nil, fmt.Errorf("running Longhorn version is %q, this tool is built for %s; "+
 				"to run anyway, pass --ignore-longhorn-version", v, supportedLonghorn)
 		}
-		_, _ = fmt.Fprintf(o.out, "Warning: running Longhorn version is %q, this tool is tested only with %s. "+
+		_, _ = fmt.Fprintf(o.out, "Warning: running Longhorn version is %q, this tool is built for %s. "+
 			"Continuing because of --ignore-longhorn-version.\n", v, supportedLonghorn)
 	}
 	pvc, volName, err := resolveVolume(ctx, a, o.namespace, o.pvc)
