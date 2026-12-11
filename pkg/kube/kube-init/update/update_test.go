@@ -5,12 +5,15 @@ package update
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/lf-edge/eve/pkg/kube/kube-init/kcus"
+	"github.com/lf-edge/eve/pkg/kube/kube-init/state"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 )
 
@@ -342,5 +345,60 @@ func TestCurlDownloadUsesMgmtProxy(t *testing.T) {
 	}
 	if strings.Contains(string(got), "HTTPS_PROXY=\n") {
 		t.Errorf("HTTPS_PROXY was empty: %q", got)
+	}
+}
+
+// TestUpdateK3sClearsInstallMarker: a verified binary swap must clear
+// the install marker so EnsureInstalled unpacks the new binary and
+// relinks multus into its data dir; a failed verification keeps it.
+func TestUpdateK3sClearsInstallMarker(t *testing.T) {
+	arch, err := k3sArchSuffix()
+	if err != nil {
+		t.Skip(err)
+	}
+	const body = "new-k3s"
+	sum := sha256.Sum256([]byte(body))
+
+	for _, tc := range []struct {
+		name       string
+		hash       string
+		wantErr    bool
+		wantMarker bool
+	}{
+		{"verified swap", hex.EncodeToString(sum[:]), false, false},
+		{"hash mismatch", strings.Repeat("0", 64), true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("TMPDIR", dir)
+			fakeCurl := filepath.Join(dir, "curl")
+			script := "#!/bin/sh\ncase \"$4\" in\n" +
+				"*.txt) echo \"" + tc.hash + "  k3s" + k3sBinarySuffix(arch) + "\" > \"$3\" ;;\n" +
+				"*) printf '" + body + "' > \"$3\" ;;\nesac\n"
+			if err := os.WriteFile(fakeCurl, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			origBinDir, origMarker := k3sBinDir, k3sInstalledMarker
+			k3sBinDir = filepath.Join(dir, "bin")
+			k3sInstalledMarker = state.Marker(filepath.Join(dir, "k3s_installed_unpacked"))
+			t.Cleanup(func() { k3sBinDir, k3sInstalledMarker = origBinDir, origMarker })
+			if err := state.Mark(k3sInstalledMarker); err != nil {
+				t.Fatal(err)
+			}
+
+			err := updateK3s(context.Background(), "v9.9.9+k3s1")
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("updateK3s err = %v, wantErr %v", err, tc.wantErr)
+			}
+			marked, err := state.IsMarked(k3sInstalledMarker)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if marked != tc.wantMarker {
+				t.Errorf("marker present = %v, want %v", marked, tc.wantMarker)
+			}
+		})
 	}
 }

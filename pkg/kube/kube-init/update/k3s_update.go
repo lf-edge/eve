@@ -20,6 +20,7 @@ import (
 	"github.com/lf-edge/eve/pkg/kube/kube-init/k3s"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/kubeconfig"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/mgmtproxy"
+	"github.com/lf-edge/eve/pkg/kube/kube-init/state"
 )
 
 // k3sGitHubReleasesURL is the base URL for k3s binary releases.
@@ -216,6 +217,14 @@ func updateK3s(ctx context.Context, dstVersion string) error {
 	if actualHash != expectedHash {
 		return fmt.Errorf("k3s hash mismatch: expected %s, got %s",
 			expectedHash, actualHash)
+	}
+
+	// A new binary unpacks to a new k3s data dir, so the next
+	// k3s.EnsureInstalled must extract it and relink multus there.
+	// Unmarked before the swap: a crash in between costs one extra
+	// extract instead of leaving the new binary marked as unpacked.
+	if err := state.Unmark(k3sInstalledMarker); err != nil {
+		return fmt.Errorf("clear k3s install marker: %w", err)
 	}
 
 	dstPath := filepath.Join(k3sBinDir, "k3s")

@@ -3,6 +3,11 @@
 
 package update
 
+import "github.com/lf-edge/eve/pkg/kube/kube-init/state"
+
+// k3sInstalledMarker is cleared when updateK3s replaces the k3s binary.
+var k3sInstalledMarker = state.K3sInstalledUnpacked
+
 // On-disk paths owned by this package. Declared as `var` rather than
 // `const` so unit tests can redirect them onto temp dirs. Production
 // callers MUST treat these as constants.
