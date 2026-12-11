@@ -218,20 +218,43 @@ func (z *zedrouter) reloadStatusOfAssignedIPs(status *types.AppNetworkStatus) {
 
 func (z *zedrouter) recordAssignedIPsToAdapterStatus(adapter *types.AppNetAdapterStatus,
 	vifAddrs *nistate.VIFAddrs) {
-	if vifAddrs == nil {
-		z.removeAssignedIPsFromAdapterStatus(adapter)
-		return
+	var addrs types.AssignedAddrs
+	if vifAddrs != nil {
+		addrs = vifAddrs.AssignedAddrs
 	}
-	adapter.AssignedAddresses = vifAddrs.AssignedAddrs
-	adapter.IPAddrMisMatch = false
+	var staticIP net.IP
 	if !netutils.IsEmptyIP(adapter.AppIPAddr) {
-		leasedIP := adapter.AssignedAddresses.GetInternallyLeasedIPv4Addr()
-		if !adapter.AppIPAddr.Equal(leasedIP) {
-			// Config and status do not match.
-			adapter.IPAddrMisMatch = true
+		niStatus := z.lookupNetworkInstanceStatus(adapter.Network.String())
+		if niStatus != nil && niStatus.Type == types.NetworkInstanceTypeLocal {
+			staticIP = adapter.AppIPAddr
 		}
 	}
-	adapter.IPv4Assigned = len(vifAddrs.IPv4Addrs) > 0
+	adapter.AssignedAddresses, adapter.IPAddrMisMatch = addStaticIPv4(addrs, staticIP)
+	adapter.IPv4Assigned = len(adapter.AssignedAddresses.IPv4Addrs) > 0
+}
+
+// addStaticIPv4 returns the addresses to report for an adapter of a Local NI
+// configured with staticIP (nil if none). EVE reserves staticIP for the adapter,
+// so it is reported even when the guest sets it without DHCP and has no lease.
+// mismatch is true only when the internal DHCP server leased a different address.
+func addStaticIPv4(addrs types.AssignedAddrs, staticIP net.IP) (
+	result types.AssignedAddrs, mismatch bool) {
+	result = addrs
+	if staticIP == nil {
+		return result, false
+	}
+	leasedIP := addrs.GetInternallyLeasedIPv4Addr()
+	if leasedIP != nil {
+		return result, !staticIP.Equal(leasedIP)
+	}
+	for _, addr := range addrs.IPv4Addrs {
+		if addr.Address.Equal(staticIP) {
+			return result, false
+		}
+	}
+	result.IPv4Addrs = append(append([]types.AssignedAddr(nil), addrs.IPv4Addrs...),
+		types.AssignedAddr{Address: staticIP, AssignedBy: types.AddressSourceStatic})
+	return result, false
 }
 
 func (z *zedrouter) removeAssignedIPsFromAppNetStatus(status *types.AppNetworkStatus) {
