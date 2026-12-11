@@ -8,12 +8,14 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lf-edge/eve/pkg/kube/kube-init/encconfig"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	uuid "github.com/satori/go.uuid"
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 func TestStatusIsSelf(t *testing.T) {
@@ -199,6 +201,111 @@ func TestIsLonghornEngineImageDaemonSet(t *testing.T) {
 	}
 }
 
+// lhNode builds a Longhorn node object as the API returns it.
+func lhNode(sched bool, disks map[string]bool, status map[string]interface{}) map[string]interface{} {
+	spec := map[string]interface{}{"allowScheduling": sched}
+	specDisks := map[string]interface{}{}
+	for name, diskSched := range disks {
+		specDisks[name] = map[string]interface{}{"allowScheduling": diskSched}
+	}
+	spec["disks"] = specDisks
+	obj := map[string]interface{}{"spec": spec}
+	if status != nil {
+		obj["status"] = status
+	}
+	return obj
+}
+
+func condition(typ, status string) map[string]interface{} {
+	return map[string]interface{}{"type": typ, "status": status}
+}
+
+// TestLonghornNodeRepairFor covers the tie-breaker Longhorn node states:
+// one whose manager left before its first sync, one kube-init recreated
+// after a delete, and one synced with scheduling disabled.
+func TestLonghornNodeRepairFor(t *testing.T) {
+	cases := []struct {
+		name        string
+		obj         map[string]interface{}
+		missingDisk []string
+		missingMP   bool
+		schedulable bool
+	}{
+		{
+			name: "manager left before first sync",
+			obj: lhNode(true, map[string]bool{"default-disk-1": true}, map[string]interface{}{
+				"diskStatus": nil,
+				"conditions": []interface{}{condition("Ready", "False"), condition("Schedulable", "False")},
+			}),
+			missingDisk: []string{"default-disk-1"},
+			missingMP:   true,
+			schedulable: true,
+		},
+		{
+			name:        "recreated by kube-init",
+			obj:         lhNode(true, nil, nil),
+			missingMP:   true,
+			schedulable: true,
+		},
+		{
+			name: "synced, scheduling disabled",
+			obj: lhNode(false, map[string]bool{"default-disk-1": false}, map[string]interface{}{
+				"diskStatus": map[string]interface{}{"default-disk-1": map[string]interface{}{}},
+				"conditions": []interface{}{condition("Ready", "False"), condition("MountPropagation", "True")},
+			}),
+		},
+		{
+			name: "disk still schedulable",
+			obj: lhNode(false, map[string]bool{"default-disk-1": true}, map[string]interface{}{
+				"diskStatus": map[string]interface{}{"default-disk-1": map[string]interface{}{}},
+				"conditions": []interface{}{condition("MountPropagation", "True")},
+			}),
+			schedulable: true,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := longhornNodeRepairFor(c.obj)
+			if strings.Join(r.missingDiskStatus, ",") != strings.Join(c.missingDisk, ",") {
+				t.Errorf("missingDiskStatus = %v, want %v", r.missingDiskStatus, c.missingDisk)
+			}
+			if r.missingMountProp != c.missingMP {
+				t.Errorf("missingMountProp = %v, want %v", r.missingMountProp, c.missingMP)
+			}
+			if r.schedulable != c.schedulable {
+				t.Errorf("schedulable = %v, want %v", r.schedulable, c.schedulable)
+			}
+		})
+	}
+}
+
+// TestAddLonghornNodeStatus pins that recording the missing status
+// leaves nothing for a second pass and keeps the existing conditions.
+func TestAddLonghornNodeStatus(t *testing.T) {
+	for name, obj := range map[string]map[string]interface{}{
+		"manager left before first sync": lhNode(true, map[string]bool{"default-disk-1": true},
+			map[string]interface{}{
+				"diskStatus": nil,
+				"conditions": []interface{}{condition("Ready", "False")},
+			}),
+		"recreated by kube-init": lhNode(true, nil, nil),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := longhornNodeRepairFor(obj)
+			if err := addLonghornNodeStatus(obj, r, time.Unix(0, 0)); err != nil {
+				t.Fatalf("addLonghornNodeStatus: %v", err)
+			}
+			if after := longhornNodeRepairFor(obj); after.statusNeeded() {
+				t.Errorf("status still needed after repair: %+v", after)
+			}
+			conditions, _, _ := unstructured.NestedSlice(obj, "status", "conditions")
+			if len(r.missingDiskStatus) > 0 && len(conditions) != 2 {
+				t.Errorf("conditions = %v, want Ready kept and MountPropagation added", conditions)
+			}
+		})
+	}
+}
+
 // TestLonghornConfigReapplySkipsWithoutTieBreaker pins that a
 // cluster with no tie-breaker configured is left untouched, without
 // any API call.
@@ -208,5 +315,15 @@ func TestLonghornConfigReapplySkipsWithoutTieBreaker(t *testing.T) {
 	applied, err := LonghornConfigReapply(context.Background())
 	if err != nil || applied {
 		t.Errorf("LonghornConfigReapply = (%v, %v), want (false, nil)", applied, err)
+	}
+}
+
+// TestLonghornNodeReconcileSkipsWithoutTieBreaker pins the same for the
+// per-tick Longhorn node reconcile.
+func TestLonghornNodeReconcileSkipsWithoutTieBreaker(t *testing.T) {
+	encconfig.ResetForTest()
+	t.Cleanup(encconfig.ResetForTest)
+	if err := LonghornNodeReconcile(context.Background(), "self"); err != nil {
+		t.Errorf("LonghornNodeReconcile = %v, want nil", err)
 	}
 }

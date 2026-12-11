@@ -14,9 +14,10 @@
 //     keeping pods off the tie-breaker.
 //   - CDI: same nodeSelector patch on every cdi-namespace
 //     Deployment.
-//   - Longhorn: disable scheduling on the tie-breaker's Longhorn
-//     node + its disks; scale CSI sidecars to 2 replicas; patch
-//     longhorn-system DaemonSets with the nodeSelector.
+//   - Longhorn: wait for the tie-breaker's Longhorn node to be
+//     synced by its manager, disable scheduling on it + its disks;
+//     scale CSI sidecars to 2 replicas; patch longhorn-system
+//     DaemonSets with the nodeSelector.
 //   - Drain the tie-breaker so any pre-existing workloads move
 //     before the labels take effect.
 //
@@ -25,7 +26,8 @@
 //
 // ConfigApply runs once per cluster. A Longhorn upgrade undoes part
 // of what it set, so the component update pass calls
-// LonghornConfigReapply afterwards.
+// LonghornConfigReapply afterwards. LonghornNodeReconcile keeps the
+// tie-breaker's Longhorn node synced and unschedulable on every tick.
 package tiebreaker
 
 import (
@@ -33,6 +35,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"time"
 
@@ -470,6 +473,181 @@ func longhornJSONPatch(ctx context.Context, nodeName, path string, value bool) e
 	return nil
 }
 
+// longhornMountPropagationCondition is the Longhorn node condition the
+// CSI driver deployer requires, at its start, on every Longhorn node.
+const longhornMountPropagationCondition = "MountPropagation"
+
+// longhornNodeRepair is what a Longhorn node lacks when its
+// longhorn-manager left before the node's first sync. Only a manager
+// on the node records its disk status and conditions, and the
+// tie-breaker runs none once longhornRescale has moved it off.
+type longhornNodeRepair struct {
+	// missingDiskStatus lists the spec disks without a status entry.
+	// Longhorn's webhook rejects every spec change while it is not
+	// empty.
+	missingDiskStatus []string
+	missingMountProp  bool
+	// schedulable is set when the node or any of its disks still
+	// allows scheduling.
+	schedulable bool
+}
+
+func (r longhornNodeRepair) statusNeeded() bool {
+	return len(r.missingDiskStatus) > 0 || r.missingMountProp
+}
+
+// longhornNodeRepairFor reports what the Longhorn node obj needs.
+func longhornNodeRepairFor(obj map[string]interface{}) longhornNodeRepair {
+	var r longhornNodeRepair
+	disks, _, _ := unstructured.NestedMap(obj, "spec", "disks")
+	diskStatus, _, _ := unstructured.NestedMap(obj, "status", "diskStatus")
+	for name, d := range disks {
+		if _, ok := diskStatus[name]; !ok {
+			r.missingDiskStatus = append(r.missingDiskStatus, name)
+		}
+		if disk, ok := d.(map[string]interface{}); ok {
+			if sched, _ := disk["allowScheduling"].(bool); sched {
+				r.schedulable = true
+			}
+		}
+	}
+	sort.Strings(r.missingDiskStatus)
+	if sched, _, _ := unstructured.NestedBool(obj, "spec", "allowScheduling"); sched {
+		r.schedulable = true
+	}
+	r.missingMountProp = true
+	conditions, _, _ := unstructured.NestedSlice(obj, "status", "conditions")
+	for _, c := range conditions {
+		if cond, ok := c.(map[string]interface{}); ok &&
+			cond["type"] == longhornMountPropagationCondition {
+			r.missingMountProp = false
+		}
+	}
+	return r
+}
+
+// addLonghornNodeStatus records in obj what the node's manager would
+// have: an empty status for each disk in r, which Longhorn then fills
+// in as not ready, and MountPropagation, which holds on every EVE node.
+func addLonghornNodeStatus(obj map[string]interface{}, r longhornNodeRepair,
+	now time.Time) error {
+	if _, ok := obj["status"].(map[string]interface{}); !ok {
+		obj["status"] = map[string]interface{}{}
+	}
+	if len(r.missingDiskStatus) > 0 {
+		diskStatus, _, err := unstructured.NestedMap(obj, "status", "diskStatus")
+		if err != nil || diskStatus == nil {
+			diskStatus = map[string]interface{}{}
+		}
+		for _, name := range r.missingDiskStatus {
+			diskStatus[name] = map[string]interface{}{}
+		}
+		if err := unstructured.SetNestedMap(obj, diskStatus, "status", "diskStatus"); err != nil {
+			return fmt.Errorf("set disk status: %w", err)
+		}
+	}
+	if r.missingMountProp {
+		conditions, _, _ := unstructured.NestedSlice(obj, "status", "conditions")
+		conditions = append(conditions, map[string]interface{}{
+			"type":               longhornMountPropagationCondition,
+			"status":             "True",
+			"reason":             "",
+			"message":            "recorded by kube-init for the tie-breaker",
+			"lastProbeTime":      "",
+			"lastTransitionTime": now.UTC().Format(time.RFC3339),
+		})
+		if err := unstructured.SetNestedSlice(obj, conditions, "status", "conditions"); err != nil {
+			return fmt.Errorf("set conditions: %w", err)
+		}
+	}
+	return nil
+}
+
+// longhornManagerKeptOffTieBreaker reports whether the longhorn-manager
+// DaemonSet carries the tie-breaker nodeSelector, so no manager will
+// sync the tie-breaker's Longhorn node.
+func longhornManagerKeptOffTieBreaker(ctx context.Context) (bool, error) {
+	ds, err := kubeclient.Default().Clientset.AppsV1().
+		DaemonSets(kubectlx.LonghornNamespace).
+		Get(ctx, "longhorn-manager", metav1.GetOptions{})
+	if err != nil {
+		return false, fmt.Errorf("get longhorn-manager daemonset: %w", err)
+	}
+	return ds.Spec.Template.Spec.NodeSelector[tieBreakerNodeLabel] == tieBreakerLabelUnset, nil
+}
+
+// longhornNodeSynced ensures the tie-breaker's Longhorn node has its
+// disk status and MountPropagation. While a manager may still run on
+// the node it waits for that manager's first sync; once none can, it
+// records them itself. Returns the node's repair state.
+func longhornNodeSynced(ctx context.Context, nodeName string) (longhornNodeRepair, error) {
+	res := kubeclient.Default().Dynamic.Resource(kubectlx.LonghornNodesGVR).
+		Namespace(kubectlx.LonghornNamespace)
+	obj, err := res.Get(ctx, nodeName, metav1.GetOptions{})
+	if err != nil {
+		return longhornNodeRepair{}, fmt.Errorf("get longhorn node %s: %w", nodeName, err)
+	}
+	r := longhornNodeRepairFor(obj.Object)
+	if !r.statusNeeded() {
+		return r, nil
+	}
+	keptOff, err := longhornManagerKeptOffTieBreaker(ctx)
+	if err != nil {
+		return r, err
+	}
+	if !keptOff {
+		return r, fmt.Errorf("longhorn node %s: waiting for longhorn-manager's first sync",
+			nodeName)
+	}
+	log.Printf("tiebreaker: longhorn node %s has no first sync (disks without status %v, "+
+		"MountPropagation missing %v), recording it", nodeName,
+		r.missingDiskStatus, r.missingMountProp)
+	if err := addLonghornNodeStatus(obj.Object, r, time.Now()); err != nil {
+		return r, fmt.Errorf("longhorn node %s: %w", nodeName, err)
+	}
+	if _, err := res.UpdateStatus(ctx, obj, metav1.UpdateOptions{}); err != nil {
+		return r, fmt.Errorf("update longhorn node %s status: %w", nodeName, err)
+	}
+	return r, nil
+}
+
+// LonghornNodeReconcile keeps the tie-breaker's Longhorn node as
+// ConfigApply leaves it: synced, so the CSI driver deployer can start,
+// and with scheduling disabled. A node whose manager left before its
+// first sync lacks both, as does one kube-init recreated after a
+// delete. It runs only on the tie-breaker and only once ConfigApply
+// has completed, and costs one Get when nothing is missing.
+func LonghornNodeReconcile(ctx context.Context, selfUUID string) error {
+	if !kubeclient.HasDefault() || !ConfigIsSet() {
+		return nil
+	}
+	tieUUID, err := ConfigGetNodeUUID()
+	if err != nil {
+		return err
+	}
+	if !StatusIsSelf(tieUUID, selfUUID) {
+		return nil
+	}
+	if applied, err := statusGet(ctx); err != nil || !applied {
+		return err
+	}
+	tieName, err := nodeNameFromUUID(ctx, tieUUID)
+	if err != nil {
+		return err
+	}
+	r, err := longhornNodeSynced(ctx, tieName)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if r.schedulable {
+		return longhornNodeSetSched(ctx, tieName, false)
+	}
+	return nil
+}
+
 // longhornRescale scales the Longhorn CSI sidecar Deployments to
 // `replicas` and patches every longhorn-system DaemonSet with the
 // tie-breaker nodeSelector. DaemonSet patches retry 5x because
@@ -592,6 +770,10 @@ func ConfigApply(ctx context.Context, selfUUID string) error {
 		{"kubevirtTieBreakerConfigApply", func() error { return kubevirtTieBreakerConfigApply(ctx) }},
 		{"cdiConfig", func() error { return cdiConfig(ctx) }},
 		{"cdiInfraConfig", func() error { return cdiInfraConfig(ctx) }},
+		{"longhornNodeSynced", func() error {
+			_, err := longhornNodeSynced(ctx, tieName)
+			return err
+		}},
 		{"longhornNodeSetSched", func() error { return longhornNodeSetSched(ctx, tieName, false) }},
 		{"longhornRescale", func() error { return longhornRescale(ctx, 2, nil) }},
 	} {
