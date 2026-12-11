@@ -11,6 +11,7 @@ import (
 
 	"github.com/lf-edge/eve/pkg/kube/kube-init/kubeclient"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/quorum"
+	"github.com/lf-edge/eve/pkg/kube/kube-init/state"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/witnessstatus"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -179,7 +180,7 @@ func (m *Monitor) StampNodeStatus(ctx context.Context) {
 		return
 	}
 	nodes := kubeclient.Default().Clientset.CoreV1().Nodes()
-	if _, err := nodes.Patch(ctx, m.deviceName, k8stypes.MergePatchType,
+	if _, err := nodes.Patch(ctx, state.ToK8sName(m.deviceName), k8stypes.MergePatchType,
 		patch, metav1.PatchOptions{}); err != nil {
 		log.Printf("warning: stamp node status: %v", err)
 		return
