@@ -44,6 +44,47 @@ func TestWaitUpgradeK3sSwap(t *testing.T) {
 	}
 }
 
+// TestRetryK3sUpdate: INSTALLING retries a failed k3s update a bounded
+// number of times and stops at the first success or when cancelled.
+func TestRetryK3sUpdate(t *testing.T) {
+	origAttempts, origDelay := k3sUpdateAttempts, k3sUpdateRetryDelay
+	k3sUpdateAttempts, k3sUpdateRetryDelay = 5, time.Millisecond
+	t.Cleanup(func() { k3sUpdateAttempts, k3sUpdateRetryDelay = origAttempts, origDelay })
+	errDownload := errors.New("download k3s hash: exit status 22")
+
+	calls := 0
+	updated, err := retryK3sUpdate(context.Background(), func(context.Context) (bool, error) {
+		calls++
+		if calls < 3 {
+			return false, errDownload
+		}
+		return true, nil
+	})
+	if err != nil || !updated || calls != 3 {
+		t.Errorf("success on try 3: updated=%v err=%v calls=%d", updated, err, calls)
+	}
+
+	calls = 0
+	_, err = retryK3sUpdate(context.Background(), func(context.Context) (bool, error) {
+		calls++
+		return false, errDownload
+	})
+	if !errors.Is(err, errDownload) || calls != k3sUpdateAttempts {
+		t.Errorf("always failing: err=%v calls=%d, want %d calls", err, calls, k3sUpdateAttempts)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	calls = 0
+	_, err = retryK3sUpdate(ctx, func(context.Context) (bool, error) {
+		calls++
+		cancel()
+		return false, errDownload
+	})
+	if err == nil || calls != 1 {
+		t.Errorf("cancelled: err=%v calls=%d, want 1 call", err, calls)
+	}
+}
+
 // TestWaitUpgradeTransitions pins where the component update pass sits
 // in the FSM and what it tells pillar. WAIT_UPGRADE is entered from
 // WAIT_K3S_READY only on the non-first-boot path and only when a pass

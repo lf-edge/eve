@@ -2155,6 +2155,35 @@ func (d *daemon) workInit(workCtx context.Context) error {
 	return nil
 }
 
+// k3sUpdateAttempts and k3sUpdateRetryDelay bound how long INSTALLING
+// retries a failed k3s update, about two minutes, before it goes on
+// with the binary on disk. k3s is not running yet there, so a swap
+// cannot race a restart.
+var (
+	k3sUpdateAttempts   = 5
+	k3sUpdateRetryDelay = 10 * time.Second
+)
+
+// retryK3sUpdate runs check until it succeeds, the attempts run out or
+// ctx ends, doubling the delay up to a minute.
+func retryK3sUpdate(ctx context.Context, check func(context.Context) (bool, error)) (bool, error) {
+	delay := k3sUpdateRetryDelay
+	for attempt := 1; ; attempt++ {
+		updated, err := check(ctx)
+		if err == nil || attempt >= k3sUpdateAttempts {
+			return updated, err
+		}
+		log.Printf("WARNING: k3s version check failed (attempt %d/%d): %v — retrying in %v",
+			attempt, k3sUpdateAttempts, err, delay)
+		select {
+		case <-ctx.Done():
+			return false, err
+		case <-time.After(delay):
+		}
+		delay = min(2*delay, time.Minute)
+	}
+}
+
 // workInstall checks the desired k3s version and runs
 // EnsureInstalled. A failed download is non-fatal: install will
 // proceed with whatever binary is already on disk so a transient
@@ -2171,7 +2200,9 @@ func (d *daemon) workInstall(workCtx context.Context) error {
 		}
 		return k3s.EnsureInstalled(workCtx)
 	}
-	updated, err := update.CheckNodeComponents(workCtx, d.supervisor)
+	updated, err := retryK3sUpdate(workCtx, func(ctx context.Context) (bool, error) {
+		return update.CheckNodeComponents(ctx, d.supervisor)
+	})
 	if err != nil {
 		log.Printf("WARNING: k3s version check failed: %v (continuing with whatever is on disk)",
 			err)
