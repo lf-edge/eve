@@ -14,6 +14,7 @@
 # ~/rebuild/out/<arch.hv.platform>.rootfs.img.
 set -uo pipefail
 umask 022
+PATH=$HOME/bin:$PATH
 
 # Gids the checkout-umask rule in known-diffs.toml accepts.
 ALLOWED_GIDS="0 1000 1001"
@@ -22,6 +23,37 @@ W=$HOME/rebuild
 STATUS=$W/status
 stage() { echo "$(date -u +%FT%TZ) $*" | tee -a "$STATUS"; }
 die() { stage "FAILED: $*"; exit 1; }
+
+# verify_cross <target> <arch>: a cross build pulls the eve-cross-compilers image
+# the tag's Dockerfiles name, instead of rebuilding it under emulation, so the
+# image's index and platform manifests must verify under eve-cosign.sh. The
+# script is the one release-rebuild.sh copied from its own checkout, not the
+# tag's, so the tag cannot relax the policy it is checked against.
+verify_cross() {
+  local t=$1 arch=$2 q refs ref index n out sigs
+  sigs=$W/cross-compilers.$arch.sigs
+  case $arch in
+    arm64) q=qemu-aarch64 ;;
+    riscv64) q=qemu-riscv64 ;;
+    *) die "$t: no qemu binfmt name for $arch" ;;
+  esac
+  [ -e "/proc/sys/fs/binfmt_misc/$q" ] || die "$t: no $q binfmt; provision the VM with cross"
+  [ -x "$HOME/bin/cosign" ] && [ -f "$HOME/eve-cosign.sh" ] || die "$t: no cosign or eve-cosign.sh; provision the VM with cross"
+  refs=$(grep -rhoE 'lfedge/eve-cross-compilers:[0-9a-f]+' "$W/eve/pkg" --include=Dockerfile | sort -u)
+  [ -n "$refs" ] && [ "$(wc -l <<< "$refs")" = 1 ] || die "$t: the tag does not pin one eve-cross-compilers image: $refs"
+  ref=docker.io/$refs
+  index=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$ref" | jq -r .digest) || die "$t: cannot resolve $ref"
+  case $index in sha256:*) ;; *) die "$t: cannot resolve $ref" ;; esac
+  {
+    echo "eve-cross-compilers@$index"
+    docker buildx imagetools inspect --raw "$ref" |
+      jq -r '.manifests[] | select(.annotations["vnd.docker.reference.type"] != "attestation-manifest") | "eve-cross-compilers@\(.digest)"'
+  } > "$sigs" || die "$t: cannot list the manifests of $ref"
+  n=$(wc -l < "$sigs")
+  out=$(EVE_COSIGN_ENFORCE=true bash "$HOME/eve-cosign.sh" verify "$sigs" 2>&1) ||
+    die "$t: $ref does not verify: $(tail -1 <<< "$out")"
+  stage "$t: $ref verified, index $index and $((n - 1)) platform manifests"
+}
 
 # Every file COPY'd into a package keeps its checkout gid and mode, so check
 # the checkout before spending hours on it.
@@ -83,10 +115,15 @@ for t in "$@"; do
     stage "$t rootfs $(sha256sum < "$W/out/$t.rootfs.img" | cut -d' ' -f1)"
     continue
   fi
+  extra=()
+  if [ "$arch" != "$(dpkg --print-architecture)" ]; then
+    verify_cross "$t" "$arch"
+    extra=(-o eve-cross-compilers -o pkg/cross-compilers)
+  fi
   stage "$t pkgs start"
   plog=$W/logs/$t.pkgs.log
   make HV="$hv" ZARCH="$arch" PLATFORM="$platform" REPO_TAG="$TAG" FORCE_BUILD=--force \
-    -o eve-alpine -o eve-alpine-base -o pkg/alpine -o pkg/alpine-base pkgs > "$plog" 2>&1 &
+    -o eve-alpine -o eve-alpine-base -o pkg/alpine -o pkg/alpine-base "${extra[@]}" pkgs > "$plog" 2>&1 &
   pid=$! seen=0
   while kill -0 "$pid" 2> /dev/null; do
     sleep 60
