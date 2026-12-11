@@ -319,6 +319,9 @@ func (m *Monitor) RunHealthChecks(ctx context.Context) {
 		if err := tiebreaker.ConfigApply(ctx, m.uuid); err != nil {
 			log.Printf("warning: tie-breaker config apply: %v", err)
 		}
+		if err := tiebreaker.LonghornNodeReconcile(ctx, m.uuid); err != nil {
+			log.Printf("warning: tie-breaker longhorn node: %v", err)
+		}
 	}
 }
 
