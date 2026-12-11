@@ -139,20 +139,23 @@ func CheckNodeComponents(ctx context.Context, sup Stopper) (bool, error) {
 		currentVersion, desiredVersion)
 	PublishUpdateStatus("k3s", StatusDownload, "")
 
+	stopK3s := func() error { return nil }
 	if currentVersion != k3sZeroVersion {
 		if sup == nil {
 			err := errors.New("k3s upgrade requires a supervisor but none was provided")
 			PublishUpdateStatus("k3s", StatusFailed, err.Error())
 			return false, err
 		}
-		log.Printf("update: stopping k3s via supervisor before binary swap")
-		if err := sup.Stop(); err != nil {
-			PublishUpdateStatus("k3s", StatusFailed, err.Error())
-			return false, fmt.Errorf("stop k3s before upgrade: %w", err)
+		stopK3s = func() error {
+			log.Printf("update: stopping k3s via supervisor before binary swap")
+			if err := sup.Stop(); err != nil {
+				return fmt.Errorf("stop k3s before upgrade: %w", err)
+			}
+			return nil
 		}
 	}
 
-	if err := updateK3s(ctx, desiredVersion); err != nil {
+	if err := updateK3s(ctx, desiredVersion, stopK3s); err != nil {
 		PublishUpdateStatus("k3s", StatusFailed, err.Error())
 		return false, fmt.Errorf("update k3s to %s: %w", desiredVersion, err)
 	}
@@ -171,9 +174,10 @@ func CheckNodeComponents(ctx context.Context, sup Stopper) (bool, error) {
 }
 
 // updateK3s downloads the k3s binary directly from GitHub releases,
-// verifies its SHA-256 hash, and installs it atomically into
-// k3sBinDir. The caller restarts the supervisor after this returns.
-func updateK3s(ctx context.Context, dstVersion string) error {
+// verifies its SHA-256 hash, calls stopK3s, and installs it atomically
+// into k3sBinDir. k3s keeps running through a failed download. The
+// caller restarts the supervisor after this returns.
+func updateK3s(ctx context.Context, dstVersion string, stopK3s func() error) error {
 	if err := os.MkdirAll(k3sBinDir, 0755); err != nil {
 		return fmt.Errorf("create k3s bin dir %s: %w", k3sBinDir, err)
 	}
@@ -217,6 +221,10 @@ func updateK3s(ctx context.Context, dstVersion string) error {
 	if actualHash != expectedHash {
 		return fmt.Errorf("k3s hash mismatch: expected %s, got %s",
 			expectedHash, actualHash)
+	}
+
+	if err := stopK3s(); err != nil {
+		return err
 	}
 
 	// A new binary unpacks to a new k3s data dir, so the next

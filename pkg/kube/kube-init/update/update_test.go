@@ -709,7 +709,7 @@ func TestUpdateK3sClearsInstallMarker(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			err := updateK3s(context.Background(), "v9.9.9+k3s1")
+			err := updateK3s(context.Background(), "v9.9.9+k3s1", func() error { return nil })
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("updateK3s err = %v, wantErr %v", err, tc.wantErr)
 			}
@@ -737,5 +737,60 @@ func TestCompCheckUpgradeReady(t *testing.T) {
 	compUpdatePath = filepath.Join(t.TempDir(), "missing")
 	if compCheckUpgradeReady(context.Background(), CompLonghorn) {
 		t.Error("a helper that could not run read as ready")
+	}
+}
+
+// TestUpdateK3sStopsOnlyAfterVerify: k3s is stopped after the new
+// binary is downloaded and verified, and keeps running when either
+// fails.
+func TestUpdateK3sStopsOnlyAfterVerify(t *testing.T) {
+	arch, err := k3sArchSuffix()
+	if err != nil {
+		t.Skip(err)
+	}
+	const body = "new-k3s"
+	sum := sha256.Sum256([]byte(body))
+
+	for _, tc := range []struct {
+		name     string
+		curl     string
+		wantErr  bool
+		wantStop bool
+	}{
+		{"download fails", "exit 22", true, false},
+		{"hash mismatch", "case \"$4\" in\n*.txt) echo \"" + strings.Repeat("0", 64) +
+			"  k3s" + k3sBinarySuffix(arch) + "\" > \"$3\" ;;\n*) printf '" + body + "' > \"$3\" ;;\nesac", true, false},
+		{"verified", "case \"$4\" in\n*.txt) echo \"" + hex.EncodeToString(sum[:]) +
+			"  k3s" + k3sBinarySuffix(arch) + "\" > \"$3\" ;;\n*) printf '" + body + "' > \"$3\" ;;\nesac", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("TMPDIR", dir)
+			if err := os.WriteFile(filepath.Join(dir, "curl"),
+				[]byte("#!/bin/sh\n"+tc.curl+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			origBinDir, origMarker := k3sBinDir, k3sInstalledMarker
+			k3sBinDir = filepath.Join(dir, "bin")
+			k3sInstalledMarker = state.Marker(filepath.Join(dir, "k3s_installed_unpacked"))
+			t.Cleanup(func() { k3sBinDir, k3sInstalledMarker = origBinDir, origMarker })
+
+			stopped := false
+			err := updateK3s(context.Background(), "v9.9.9+k3s1", func() error {
+				stopped = true
+				return nil
+			})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("updateK3s err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if stopped != tc.wantStop {
+				t.Errorf("k3s stopped = %v, want %v", stopped, tc.wantStop)
+			}
+			_, statErr := os.Stat(filepath.Join(k3sBinDir, "k3s"))
+			if (statErr == nil) != tc.wantStop {
+				t.Errorf("binary installed = %v, want %v", statErr == nil, tc.wantStop)
+			}
+		})
 	}
 }
