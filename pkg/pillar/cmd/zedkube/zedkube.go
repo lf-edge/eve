@@ -29,7 +29,6 @@ import (
 	"github.com/lf-edge/eve/pkg/pillar/utils/wait"
 	uuid "github.com/satori/go.uuid"
 	"github.com/sirupsen/logrus"
-	"k8s.io/client-go/rest"
 )
 
 const (
@@ -142,7 +141,6 @@ type zedkube struct {
 	// not complete, and pruneStaleMasterLast is when one last did.
 	pruneStaleMasterPending    bool
 	pruneStaleMasterLast       time.Time
-	config                     *rest.Config
 	appLogStarted              bool
 	appContainerLogger         *logrus.Logger
 	clusterIPIsReady           bool
@@ -817,8 +815,7 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 		zedkubeCtx.publishKubeConfigStatus()
 	}
 
-	zedkubeCtx.config, err = kubeapi.GetKubeConfig()
-	if err != nil {
+	if _, err := kubeapi.GetKubeConfig(); err != nil {
 		log.Errorf("zedkube: GetKubeConfig %v", err)
 	} else {
 		log.Noticef("zedkube: running")
@@ -990,8 +987,8 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 			zedkubeCtx.applyLonghornRecurringSnapshot()
 			// Safety net for the SR-IOV device-plugin ConfigMap.  The primary
 			// reconcile path is the AssignableAdapters subscription handler,
-			// but if the very first event arrived before z.config was ready
-			// (k3s slower than zedkube at boot) and no AA modify has happened
+			// but if the very first event arrived before the kubeconfig was
+			// written (k3s slower than zedkube at boot) and no AA modify has happened
 			// since, we'd never recover.  Re-driving reconcile from the
 			// pubsub snapshot every kubeCfgInterval guarantees eventual
 			// consistency without needing a fresh AA event.
