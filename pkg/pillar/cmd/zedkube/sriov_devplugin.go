@@ -78,23 +78,13 @@ func (z *zedkube) reconcileSRIOVDevicePlugin(aa *types.AssignableAdapters) {
 	if aa == nil {
 		return
 	}
-	if z.config == nil {
-		// At zedkube startup, kubeapi.GetKubeConfig() can fail if k3s hasn't
-		// written /run/.kube/k3s/k3s.yaml yet — leaving z.config nil for the
-		// remainder of the process unless we re-acquire here.  Without this
-		// retry, the AA Create event that fires on subscription Activate would
-		// silently no-op and the reconciler would never run again until the
-		// next AA modify (which may not happen for hours).
-		cfg, err := kubeapi.GetKubeConfig()
-		if err != nil {
-			log.Warnf("reconcileSRIOVDevicePlugin: kube config not yet "+
-				"available: %v", err)
-			return
-		}
-		z.config = cfg
-		log.Noticef("reconcileSRIOVDevicePlugin: acquired kube config on retry")
+	cfg, err := kubeapi.GetKubeConfig()
+	if err != nil {
+		log.Warnf("reconcileSRIOVDevicePlugin: kube config not yet "+
+			"available: %v", err)
+		return
 	}
-	clientset, err := kubernetes.NewForConfig(z.config)
+	clientset, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
 		log.Errorf("reconcileSRIOVDevicePlugin: NewForConfig: %v", err)
 		return

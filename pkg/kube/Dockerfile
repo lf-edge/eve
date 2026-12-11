@@ -42,7 +42,7 @@ RUN register-sbom-pkg.sh -n etcdctl -v "${ETCDCTL_VERSION}" -l Apache-2.0 -u htt
 # Note: virtctl itself is downloaded and installed in the final scratch stage below;
 # the APK DB entry is added here in the build stage so it propagates via COPY /out/.
 # Keep this version aligned with VIRTCTL_VERSION in the final stage.
-ENV VIRTCTL_VERSION=v1.7.3
+ENV VIRTCTL_VERSION=v1.8.4
 # Register virtctl in the APK DB, mandatory for it to be included in the SBOM.
 RUN register-sbom-pkg.sh -n virtctl -v "${VIRTCTL_VERSION}" -l Apache-2.0 -u https://github.com/kubevirt/kubevirt
 
@@ -108,7 +108,7 @@ COPY kubevirt-operator.yaml /etc
 COPY kubevirt-features.yaml /etc
 
 # Longhorn config
-COPY lh-cfg-v1.9.1.yaml /etc/
+COPY lh-cfg-v1.12.2.yaml /etc/
 COPY iscsid.conf /etc/iscsi/
 COPY longhorn-generate-support-bundle.sh /usr/bin/
 COPY longhorn-snapshot-overhead.sh /usr/bin/
@@ -162,7 +162,7 @@ RUN chmod +x /usr/bin/k3s-control /usr/bin/k3s-sctl && \
 # relies on the progress bar and status lines going to stdout, and on the
 # returned error ("already successfully imported" included) going to stderr.
 # Re-verify that split when bumping this version.
-ENV VIRTCTL_VERSION=v1.7.3
+ENV VIRTCTL_VERSION=v1.8.4
 ADD https://github.com/kubevirt/kubevirt/releases/download/${VIRTCTL_VERSION}/virtctl-${VIRTCTL_VERSION}-linux-${TARGETARCH} .
 
 RUN install virtctl-${VIRTCTL_VERSION}-linux-${TARGETARCH} /usr/bin/virtctl

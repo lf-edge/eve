@@ -165,15 +165,12 @@ func isPortListening(port uint32) bool {
 }
 
 func (z *zedkube) getVMIdomainName(config *types.AppInstanceConfig) (string, error) {
-	if z.config == nil {
-		config, err := kubeapi.GetKubeConfig()
-		if err != nil {
-			log.Errorf("getVMIs: config is nil")
-			return "", fmt.Errorf("getVMIs: config get failed error %v", err)
-		}
-		z.config = config
+	kubeConfig, err := kubeapi.GetKubeConfig()
+	if err != nil {
+		log.Errorf("getVMIs: config is nil")
+		return "", fmt.Errorf("getVMIs: config get failed error %v", err)
 	}
-	virtClient, err := kubecli.GetKubevirtClientFromRESTConfig(z.config)
+	virtClient, err := kubecli.GetKubevirtClientFromRESTConfig(kubeConfig)
 	if err != nil {
 		log.Errorf("getVMIs: get virtclient error %v", err)
 		return "", err
