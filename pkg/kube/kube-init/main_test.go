@@ -170,6 +170,14 @@ func TestTransitionTable(t *testing.T) {
 			wantState: StateImporting,
 		},
 		{
+			// A swapped binary was unpacked; STARTING_K3S runs again
+			// to start k3s.
+			name:      "StartingK3s/InstallDone stays",
+			initState: StateStartingK3s,
+			event:     Event{Type: EvInstallDone},
+			wantState: StateStartingK3s,
+		},
+		{
 			name:      "StartingK3s/K3sExited->Backoff",
 			initState: StateStartingK3s,
 			event:     Event{Type: EvK3sExited, Err: errors.New("crashed")},

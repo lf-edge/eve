@@ -1091,6 +1091,10 @@ func (d *daemon) handleConfiguring(ctx context.Context, ev Event) {
 
 func (d *daemon) handleStartingK3s(ctx context.Context, ev Event) {
 	switch ev.Type {
+	case EvInstallDone:
+		// The swapped binary is unpacked; start k3s now.
+		d.enterStateFn(ctx)
+
 	case EvK3sStarted:
 		d.k3sStartedAt = time.Now()
 		d.lastError = nil
@@ -2370,6 +2374,18 @@ func (d *daemon) enterStartingK3s(ctx context.Context) {
 			}
 			log.Printf("WARNING: stop stale supervisor: %v (continuing to Start)", err)
 		}
+	}
+
+	// A k3s binary swapped since the last start (controller-set k3s
+	// version, or a base OS update) has cleared the install marker. It
+	// must be unpacked and have multus linked into its new data dir
+	// before the server starts; the RUNNING-state swap reaches here
+	// through BACKOFF, not INSTALLING. The unpack is slow, so it runs as
+	// work and STARTING_K3S is entered again once it is done.
+	if marked, err := state.IsMarked(state.K3sInstalledUnpacked); err != nil || !marked {
+		log.Printf("STARTING_K3S: k3s binary not unpacked yet, unpacking it first")
+		d.startAsync(ctx, k3s.EnsureInstalled, EvInstallDone)
+		return
 	}
 
 	// Refresh the staged NVIDIA manifest before k3s applies it.
