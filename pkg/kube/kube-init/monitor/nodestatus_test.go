@@ -4,9 +4,16 @@
 package monitor
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/lf-edge/eve/pkg/kube/kube-init/kubeclient"
 )
 
 // TestSameAnnotations guards the check that keeps an unchanged tick from
@@ -122,5 +129,66 @@ func TestStatusPatch(t *testing.T) {
 	}
 	if v, ok := ann["gone"]; !ok || v != nil {
 		t.Errorf("removed annotation = %v present %v, want an explicit null", v, ok)
+	}
+}
+
+// TestStampNodeStatusUsesK8sNodeName: the node is registered under
+// state.ToK8sName(deviceName), so a device name with upper case or an
+// underscore must be normalized before the patch, or the patch 404s on
+// every tick and the status never reaches the node.
+func TestStampNodeStatusUsesK8sNodeName(t *testing.T) {
+	var patched []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		patched = append(patched, r.Method+" "+r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPatch && r.URL.Path == "/api/v1/nodes/my-node-1" {
+			_, _ = w.Write([]byte(`{"kind":"Node","apiVersion":"v1","metadata":{"name":"my-node-1"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`))
+	}))
+	defer srv.Close()
+
+	kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
+	if err := os.WriteFile(kubeconfig, []byte(`apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster:
+    server: `+srv.URL+`
+contexts:
+- name: c
+  context:
+    cluster: c
+    user: u
+users:
+- name: u
+  user: {}
+current-context: c
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kc, err := kubeclient.New(kubeconfig)
+	if err != nil {
+		t.Fatalf("kubeclient.New: %v", err)
+	}
+	kubeclient.SetDefault(kc)
+	defer kubeclient.SetDefault(nil)
+
+	savedLast, savedAbsent := lastStamped, absentAnnotations
+	lastStamped, absentAnnotations = nil, map[string]bool{}
+	defer func() { lastStamped, absentAnnotations = savedLast, savedAbsent }()
+
+	m := &Monitor{deviceName: "My_Node-1"}
+	m.StampNodeStatus(context.Background())
+
+	if len(patched) != 1 || patched[0] != "PATCH /api/v1/nodes/my-node-1" {
+		t.Fatalf("requests = %v, want one PATCH of /api/v1/nodes/my-node-1", patched)
+	}
+	for _, key := range stampedAnnotations {
+		if !absentAnnotations[key] {
+			t.Errorf("annotation %s not recorded as removed after a successful patch", key)
+		}
 	}
 }
