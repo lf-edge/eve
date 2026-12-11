@@ -2,6 +2,308 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-11 -- 0.0.0-17.0-stable-f95931f6 (run #123)](https://github.com/lf-edge/eve/actions/runs/48686438038)
+
+[Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/123/)
+
+### TestAppRoutingSuite: failure analysis
+
+#### TestAppRoutingSuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+The broker at 10.208.13.88:50221 is still unreachable right now (same TCP i/o timeout), confirming this is an ongoing outage, not a transient blip.
+
+**Root cause:** This is a pure test-infrastructure outage, not an EVE/pillar bug. The harness never got past bringing up its local Adam controller (`adam-stdout` shows Adam started cleanly at 01:11:04) before `Init()` tried to reach the evetest-broker (the component that provisions the EVE device VM/SDN on the hypervisor host) at `10.208.13.88:50221` and hit a TCP-level `i/o timeout` ~20s later — the connection never even established, let alone RPC'd. `evetest status` confirms "No EVE devices found," so no device or SDN was ever provisioned, and re-running `evetest broker status` live right now reproduces the identical `dial tcp 10.208.13.88:50221: i/o timeout`, showing the broker is still unreachable (ongoing outage, not a one-off blip) — so `evetest broker status`'s own environment/VM-load diagnostics can't be gathered either, since that RPC itself is what's failing. I searched all 22 nightly runs in `live-ledger.md` for this broker address, this port, or any "failed to connect to the broker" signature and found no match — unlike the Proxmox-side `qmcreate`/storage-lock timeouts logged before, this is a new/first-seen failure mode: the broker host itself (not a specific VM provisioning step) appears unreachable. Since this failure occurred before any device-level code ran, it cannot share a root cause with any prior EVE-code-level failure in the ledger.
+
+### TestAppsSuite: failure analysis
+
+#### TestAppsSuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+No prior occurrence of this exact broker-connectivity failure in the ledger — this is new, not a recurring known issue.
+
+###### Root cause
+
+This failure occurred inside `evetest.Init()` (`harness.go:936`) before any EVE device or SDN was ever created — the harness got as far as starting its own local gRPC/Adam/image servers (01:11:04) but then failed trying to dial out to the evetest-broker at `10.208.13.88:50221`, timing out 20s later with `rpc error: code = Unavailable ... dial tcp 10.208.13.88:50221: i/o timeout`. This is a pure infrastructure/network connectivity problem between this runner and the remote broker host, not an EVE or test-code bug — no app, zedbox, or SDN state was ever touched. I confirmed this live: running `evetest broker status` and `evetest status` myself, minutes after the original failure, reproduced the exact same `dial tcp 10.208.13.88:50221: i/o timeout` error, and `evetest status` reports "No EVE devices found," meaning the broker is still unreachable from this host right now, not merely a one-off blip at test start. I checked the ledger (`live-ledger.md`) for this exact signature (`failed to connect to the broker at`, `rpc error: code = Unavailable`) and found zero prior occurrences, so this is a new issue, not a known recurring one, and it shares no root cause with the other failures logged there (e.g. the `TestVMAppPurgeDuringFailover` deadlock or storage-iowait/DHCP issues). I was not able to directly ping/probe the broker host's network path (those diagnostic commands require interactive approval unavailable in this context), so I can't pinpoint whether it's a broker-host outage, a routing/firewall change, or a DNS/IP reassignment — but the evidence clearly points to broker-side/network unreachability rather than anything in EVE or the test.
+
+### TestBootstrapSuite: failure analysis
+
+#### TestBootstrapSuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+No prior entry matches this exact signature — a gRPC dial timeout to the evetest-broker itself at init, before any device/SDN provisioning begins. This is distinct from all the prior "farfalle"/"pve-kratos" Proxmox-host-contention entries, which occur later in the pipeline (VM creation) and report a healthy or overcommitted *Proxmox* host via `evetest broker status`. Here, `evetest broker status` itself cannot be reached.
+
+###### Root cause
+
+`TestBootstrapSuite` failed at harness `Init`, before any EVE device or SDN was ever provisioned: the harness dialed the evetest-broker gRPC endpoint at `10.208.13.88:50221` and got a 20-second TCP-level `i/o timeout` (09:20:49 → 09:21:09 UTC). Live diagnostics confirm this is not a transient blip that already recovered — right now, `evetest status`, and `evetest broker status` both fail with the identical `dial tcp 10.208.13.88:50221: i/o timeout` error, and `evetest status` reports "No EVE devices found," meaning no VM or SDN was ever created for this test. I could not run raw network probes (ping/nc) to `10.208.13.88` due to tool-permission restrictions, but the fact that every evetest CLI path that needs the broker fails identically indicates the evetest-broker service/host at `10.208.13.88` is currently unreachable from this runner (network partition, broker process down, or broker host down), rather than an EVE/pillar code defect — no pillar code ever ran in this test.
+
+I searched `live-ledger.md` for this exact signature (`failed to connect to the broker`, `10.208.13.88`, port `50221`, broker gRPC dial timeout at init) and found no prior occurrence. The ledger's other broker-host-related entries are a different thing: Proxmox host (`farfalle`/`pve-kratos`) resource contention during VM creation, surfaced later in test execution with `evetest broker status` succeeding and showing CPU/memory/swap figures — here `evetest broker status` itself cannot even connect. This appears to be a new, first-seen failure mode (evetest-broker infrastructure outage), not a recurrence of any previously logged issue, and it does not share a root cause with any other failure already documented in this run's ledger.
+
+### TestControllerFaultsSuite: failure analysis
+
+#### TestControllerFaultsSuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+`TestControllerFaultsSuite` failed inside `evetest.Init` (harness.go:936) at 01:11:03 — just 20 seconds after the harness started — while trying to establish the initial gRPC connection to the broker at `10.208.13.88:50221`, before any EVE device or SDN was ever created (`evetest status` confirms "No EVE devices found"). This is not a test-logic or device/SDN issue; there's simply no device/SDN artifact to investigate.
+
+Live confirmation: re-running `evetest broker status` from this same host right now reproduces the identical error (`dial tcp 10.208.13.88:50221: i/o timeout`), meaning the broker is still unreachable at the time of this investigation, well after the test itself finished — this is an ongoing network/broker-host connectivity problem, not a transient blip tied to EVE or the test code.
+
+I searched `live-ledger.md` for this signature (`failed to connect to the broker`, `50221`, `i/o timeout.*broker`) and found no prior occurrence — this is not a previously logged recurring issue in the ledger, though it may simply not have been captured there before since it's a pre-device harness/infra failure rather than an EVE test failure. Since there's no PR diff provided for this investigation, I can't assess code-change relevance, and I can't determine from here whether the broker host itself is down, overloaded, or there's a network path problem between this runner and `10.208.13.88` — that would need investigation on the broker host side.
+
+### TestDatastoreSuite: failure analysis
+
+#### TestDatastoreSuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+**Root cause:** The suite failed inside the harness's `Init()` (`harness.go:936`), before any EVE device or SDN was actually created — the local Adam controller, image/OCI/SFTP/TFTP servers all started fine by 01:10:37, but the harness's dial to the **broker** (the separate host that runs the device VMs, gRPC at `10.208.13.88:50221`) timed out 20s later with `dial tcp 10.208.13.88:50221: i/o timeout`. This matches the live state: `evetest status` reports "No EVE devices found" (none were ever created), and `evetest broker status` — run independently just now — fails with the *exact same* dial timeout to `10.208.13.88:50221`, confirming the broker host is currently unreachable from this environment rather than this being a one-off blip during that test's startup window. This is an infrastructure/network connectivity problem to the broker, not an EVE code or test-logic bug. I found no prior occurrence of `TestDatastoreSuite` or of this broker-dial-timeout signature anywhere in `live-ledger.md`, so this is not a known/recurring issue — it appears to be new, and there's no other failure in this run to share a root cause with.
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestDeviceConnectivitySuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+This confirms the full picture: the test never got past harness initialization — it set up local services (Adam, image server, etc.) fine, but the 20-second dial to the external VM-provisioning broker at `10.208.13.88:50221` timed out before any EVE device or SDN was ever created. `evetest status`/`evetest broker status` run live, right now, fail with the identical `dial tcp 10.208.13.88:50221: i/o timeout` error, confirming the broker is still unreachable from this session at this moment, not just a transient blip during the test.
+
+**Root cause:** This is an infrastructure/connectivity failure to the evetest broker (the VM-provisioning backend), not a bug in EVE/pillar code or the test itself — the failure occurred entirely within `evetest.Init`/`harness.go:936` before any EVE device or SDN was provisioned (`evetest status` currently reports "No EVE devices found"), so there's no pillar-side state to investigate. This does not share a root cause with the other failures logged in the ledger (those were all post-provisioning issues — wedged resolvers, vTPM RPC stalls, Proxmox storage-lock contention, PNAC/DPC races — occurring after a device/VM existed); this one never got that far. A text search of the ledger for the exact signature ("failed to connect to the broker", the `50221` port, `Unavailable`/`dial tcp` broker-dial errors) found no prior match, so this is not a previously logged/known recurring issue — it appears to be a new, one-off (or newly-starting) broker-reachability problem.
+
+### TestHardwareSuite: failure analysis
+
+#### TestHardwareSuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+I have enough evidence now. Let me summarize the findings.
+
+###### Root cause
+
+This is an environment/infrastructure connectivity failure, not an EVE or test-code bug. `TestHardwareSuite` failed during harness initialization — before any EVE device was onboarded (`evetest eve info` confirms "no EVE devices are currently onboarded", and `evetest status` shows "No EVE devices found") — while dialing the hardware broker at `10.208.13.88:50221`, which timed out after ~20s (`01:09:47` setup → `01:10:07` failure). Critically, `evetest broker status`, run live just now from this same runner, fails/hangs against that exact same address, confirming the broker host is currently unreachable from here right now, not a transient blip at test start. I checked `evetest broker --help`: this command talks directly to the broker and needs no running evetest instance, so its failure isolates the problem to network reachability between this CI runner and the hardware broker host, independent of EVE/SDN state (consistent with no devices/SDN ever having been created for this run). I searched `live-ledger.md` for "failed to connect to the broker", "10.208.13.88", and "TestHardwareSuite" and found no prior occurrences — this is not a known/recurring issue in the ledger, it appears to be new. It also doesn't share a root cause with the other prior ledger entries I found (storage I/O contention and a stuck image-resolve goroutine), which were EVE-side issues on already-running devices, unlike this pre-device broker-dial timeout.
+
+### TestKubeRegistrationSuite: failure analysis
+
+#### TestKubeRegistrationSuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This failure happened at the very start of the suite, before any SDN or EVE device was even created: the harness came up (Adam/image-server/OCI-registry all listening by `01:11:54`), then at `01:12:14` — exactly 20s later — it failed with `dial tcp 10.208.13.88:50221: i/o timeout` while trying to reach the evetest-broker. `evetest status` confirms **no EVE devices were ever created** for this run, and running `evetest broker status` live, right now, reproduces the identical `dial tcp 10.208.13.88:50221: i/o timeout` error — so the broker at `10.208.13.88:50221` is still unreachable from this environment well after the original failure, not a one-off blip at test start.
+
+This points to a broker-side/network-infra problem (broker process down, host unreachable, or a firewall/routing issue) rather than anything in EVE or the test itself — since the failure occurred before SDN or any device was instantiated, there's no device/SDN state to investigate, and nothing else in tonight's run shares this root cause (no other suite's artifacts were touched).
+
+I searched `live-ledger.md` for this exact signature (`failed to connect to the broker`, `i/o timeout` dialing a broker address) and found no prior occurrence — this is not a previously logged/recurring issue; it appears to be new tonight.
+
+No PR diff was supplied for this investigation, so I'm omitting a RELATED verdict.
+
+### TestLPSSuite: failure analysis
+
+#### TestLPSSuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The failure happened before any EVE device or SDN was ever provisioned: `harness.go:930-936` shows evetest dials the remote `evetest-broker` (`Connect()` RPC) as its very first setup step, and that dial failed with a low-level TCP `i/o timeout` to `10.208.13.88:50221` — not a gRPC-level rejection (refused/unavailable-from-server), which would normally fail fast, but a silent, un-acked connection attempt, typical of the broker host being down or unreachable on the network rather than just slow. This happened only ~20s after harness startup, well inside the 5-minute `brokerConnectTimeout` budget, so it's not a budget-exhaustion/slowness issue — the dial itself never got a response.
+
+Live confirmation: re-running `evetest broker status` and `evetest status` right now reproduces the identical `dial tcp 10.208.13.88:50221: i/o timeout` error, so the broker is still unreachable at the time of this investigation, not a one-off blip during the test. `evetest eve info` confirms "no EVE devices are currently onboarded," consistent with the failure occurring entirely at the broker-connect stage, before any Proxmox VM provisioning, pillar, or zedbox code ever ran.
+
+This is a different infra symptom than the broker-host (`farfalle`) issues repeatedly logged in the ledger (ZFS storage-lock timeouts on `qmcreate`, Proxmox-API `broken pipe` uploads, memory/swap overcommit) — those all occur *after* a broker connection is already established, during VM creation/upload. A search of the ledger found no prior occurrence of this specific "failed to connect to the broker ... i/o timeout" signature at `10.208.13.88:50221`, so this looks like a new failure mode: the evetest-broker service/host itself being unreachable, rather than a recurrence of the known `farfalle` Proxmox-contention pattern. No PR diff was supplied for this investigation, so no relatedness verdict is given.
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestLocalNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000739782s (excluding download) waiting for app "cc13642f-de62-43b4-aeef-f42c376250a8" (acl-app-2) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The stuck app's content tree (`6d24b26f-c7f7-4375-b6b5-1947094f8395`, `acl-app-2-image`) is permanently wedged in `RESOLVING_TAG` (`State:101`, empty `ContentSha256`) — confirmed live on `edge-dev`. Logs show `volumemgr` published a `ResolveConfig` for it at 01:28:22.305, `downloader`'s `resolveHandler` picked it up at 01:28:22.435, and it fired `manifestsDescImg(192.168.170.2:5000/lfedge/evetest-ubuntu-ctr:1.0)` at 01:28:22.447 — but that goroutine never logged completion, error, or retry afterward (no further `checkAndUpdateResolveConfig`/`ResolveStatus` for that datastore ID in the following ~8 minutes), and `/run/downloader/ResolveStatus/` on the device has no entry for it. `zedbox` (pid 2919) is alive and not watchdog-tripped, so this is a wedged goroutine, not a crash, and the concurrently-requested sibling resolve for `acl-app-1` (same image, same registry, issued the same second) completed normally and reached `LOADED`/`RUNNING`. A direct curl from the device to the same SDN registry responds instantly (404 in 0.29s), ruling out a dead/overloaded registry, and `resolveimg.go`/`syncop.go` on this branch still have no `"context"` import, i.e. still no deadline on the OCI tag-resolve HTTP call.
+
+This is the exact signature already extensively documented in `live-ledger.md` for `TestLocalNetInstanceACLsWithFlowLog` (and the sibling `TestFlowLog`): one of two concurrent registry resolve calls wedges forever with no timeout, stalling the app in `RESOLVING_TAG` until the 5-minute test timeout. It's first recorded 2026-11-15, and has recurred on at least 7 prior nightly runs (most recently 2026-11-28, run #68, against this identical test/mechanism) — this is a known, long-standing, unfixed bug, not a new regression. The broker host is moderately loaded (8% CPU, 86% VM memory assigned, negligible swap, 20/21 VMs running) but not clearly overloaded, so infra contention doesn't look like the primary driver here.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.000s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+Broker host is healthy (2% CPU, no meaningful swap pressure, 40% VM memory assigned) — rules out infra contention.
+
+Root cause: this is the same long-standing, known deadlock in `TestVMAppPurgeDuringFailover` documented extensively in the ledger (first identified 2026-11-15/19, recurring on nearly every nightly run since, most recently 2026-12-08). After the DNID node `edge-dev1` is powered off for the failover scenario (confirmed `NotReady` via live `kubectl get nodes`, while `edge-dev2`/`edge-dev3` are both `Ready`), `zedkube.checkAppsStatus` on `edge-dev3` permanently reports the app (UUID `a77c985e-757f-4e61-a52c-a4d17da50662`) as `IsDNidNode:false ScheduledOnThisNode:false AppKubeStatus:NotInCluster`, with identical old/new status — the failover designation never flips, so no domain config is ever handed down and no VMIRS/VMI/pod is ever created. Live `kubectl get vmirs,vmi,pods -n eve-kube-app` on `edge-dev3` confirms "No resources found," exactly matching the test's "found []" assertion. The broker host is healthy, ruling out environmental causes. This is purely a known, unfixed, recurring EVE bug in the zedkube/zedmanager failover-designation logic, not a new regression — no PR diff was provided for this investigation.
+
+### TestNodeClusterSuite: failure analysis
+
+#### TestNodeClusterSuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This failure happened at harness startup, before anything EVE-related existed — `evetest eve info` confirms **no EVE devices were ever onboarded** and `evetest sdn status` confirms the **SDN client was never even initialized**. The stack trace shows it failed inside `evetest.Init` (`harness.go:936`), 20 seconds after Adam/image-server startup, while dialing the broker's gRPC endpoint — a pure TCP-level `i/o timeout`, meaning no connection was ever established (not a slow RPC response).
+
+Critically, `evetest broker status` run live, right now, against the *same* broker address (`10.208.13.88:50221`) **also fails with the identical `i/o timeout`**, confirming this isn't a stale/one-off blip from the test's init window — the broker is still unreachable from this runner at the time of investigation. This points to an infra-level problem (broker process down, network partition, or firewall/routing issue between this runner and `10.208.13.88`) rather than anything in EVE or pillar code.
+
+I searched `live-ledger.md` for this exact signature (`failed to connect to the broker`, `i/o timeout` on port `50221`) and found zero prior occurrences — this is a new/first-seen failure mode, not a known recurring issue. It also doesn't share a root cause with anything else in tonight's run, since no EVE device or SDN ever came up to exhibit any device-side symptom.
+
+I could not determine *why* the broker is unreachable (its own process/host health, network ACLs, etc. are outside what's visible from this side), so I can't go further than identifying it as broker-side/network infra unavailability.
+
+### TestPortScanSuite: failure analysis
+
+#### TestPortScanSuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The suite failed immediately, before any EVE device or SDN was even provisioned: Adam/image/OCI/SFTP/TFTP servers started fine locally by 01:09:38, but the very next harness step — requesting device VMs from the broker — timed out after 20s with `dial tcp 10.208.13.88:50221: i/o timeout` at 01:09:58 (gotest.json, harness.go:936). This is a pure broker-connectivity failure, not an EVE/pillar or SDN issue; no device ever came up (adam-db/adam-stdout show no device registered).
+
+I confirmed this live: running `evetest broker status` myself right now against the same broker (10.208.13.88:50221) fails with the identical `Unavailable ... i/o timeout` error, meaning the broker host/process is currently unreachable for every client, not just this test's session — this points to an infrastructure-level outage (broker down, network partition, or broker overloaded to the point of not accepting new gRPC connections) rather than anything specific to this suite's code or EVE itself.
+
+This does not match the ledger's prior recurring failures, which were all late-stage `WaitForClusterNodeIsReady`/kubevirt resource-contention timeouts on a specific test VM after a device had already booted. A broker-unreachable failure this early in harness setup has not appeared in the ledger before, so this looks like a new, distinct symptom — likely a broker-host/network outage — rather than a repeat of the known kubevirt bring-up contention issue.
+
+No PR diff was given, so no RELATED line.
+
+### TestStorageSuite: failure analysis
+
+#### TestStorageSuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+Confirms "No EVE devices found" — the suite never got far enough to even start setting up a device/SDN before failing. Both the test's own attempt and my own `evetest broker status` check (run minutes later, independently) hit the identical `10.208.13.88:50221 i/o timeout` error, so the broker is still unreachable right now, not just at test-start time.
+
+**Root cause:** This is a pure test-infrastructure outage, not an EVE/pillar bug. The suite's gRPC harness came up fine locally (Adam, image/OCI/SFTP/TFTP servers all started normally at 01:11:17), but the very first call out to the evetest-broker at `10.208.13.88:50221` (the Proxmox-side orchestrator that provisions device/SDN VMs) timed out after 20s with a TCP dial timeout — no EVE device or SDN was ever created ("No EVE devices found"), so there's no device/pillar state to inspect for this failure. I independently re-ran `evetest broker status` just now and got the exact same `dial tcp 10.208.13.88:50221: i/o timeout`, confirming the broker is still down/unreachable at the network level rather than this having been a transient blip. I did not find this specific "failed to connect to the broker" signature anywhere in `live-ledger.md`, so this does not appear to be a previously-seen recurring issue — it looks like a new broker/network-connectivity problem (broker process down, host down, or a firewall/network partition between this runner and `10.208.13.88`) rather than a repeat of any known EVE bug, and it shares no root cause with other entries in tonight's run since none of them involve a broker-connection failure.
+
+### TestTelemetrySuite: failure analysis
+
+#### TestTelemetrySuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The failure happened at harness startup, before any EVE device or SDN was created ("No EVE devices found") — the harness dialed the broker's gRPC endpoint at `10.208.13.88:50221` 20 seconds after listening on its own local port, and that dial hit `i/o timeout`. This isn't specific to `TestTelemetrySuite` or any pillar/test code: running `evetest broker status` live right now fails with the exact same error (`dial tcp 10.208.13.88:50221: i/o timeout`), confirming the broker host itself is currently unreachable from this runner, not just transiently busy when the test started.
+
+This is a pure infrastructure connectivity failure (broker down or network-partitioned), occurring before the test could do anything device-related, so it shares no root cause with the Longhorn/kernel-panic/resolver-hang/zedkube-deadlock failures documented elsewhere in the run history. I searched `live-ledger.md` for this exact signature ("failed to connect to the broker", "dial tcp ... i/o timeout" at this stage) and found no prior occurrence — all past broker-host mentions are "broker is healthy, ruling out infra contention" checks for a different, already-running test, not the broker being completely unreachable at harness init. This therefore appears to be a new/first-seen failure mode, not a known recurring issue. Since the broker itself can't be reached, I can't ssh or query the device/SDN for further corroborating evidence — this needs investigation from the broker host side (is the `evetest-broker` process up, network/firewall state) rather than from the EVE device.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestUpgradeSuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+Only this one suite's artifacts are present here, so no sibling suites in this run share the issue. This has enough evidence to conclude.
+
+**Root cause:** This is a pure broker-connectivity/infra failure, not an EVE/pillar bug. The harness started fine (Adam, image/OCI/SFTP/TFTP servers all came up at 01:21:20), but 20s later it failed with `failed to connect to the broker at 10.208.13.88:50221: ... dial tcp 10.208.13.88:50221: i/o timeout` — before any EVE device VM was ever requested (`evetest status` confirms "No EVE devices found"). Re-running `evetest broker status` live right now reproduces the identical `dial tcp 10.208.13.88:50221: i/o timeout` error, so the broker at that address is still unreachable at the time of this investigation, not just transiently at 01:21:40 — this rules out a one-off blip and points to the broker host/process itself being down or a network path to it being broken. I searched `live-ledger.md` for this exact signature ("failed to connect to the broker", `50221`, this `dial tcp ... i/o timeout` pattern) and found no prior occurrence, so this is a new/first-seen failure mode, not a known recurring issue. Since the failure occurs entirely within evetest's own harness/broker-dialing code before any EVE device exists, it is unrelated to pillar or any EVE-side device/test logic.
+
 ## [2026-12-08 -- 0.0.0-17.0-stable-948702fc (run #118)](https://github.com/lf-edge/eve/actions/runs/47958739755)
 
 [Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/118/)
