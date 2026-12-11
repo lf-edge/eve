@@ -4,6 +4,7 @@
 package networking_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"testing"
@@ -57,6 +58,10 @@ import (
 //     interval, IP targets) and that MII monitor is disabled.
 //   - SSH-side smoke test: `echo bond-ssh-ok` runs over SSH, proving that
 //     control-plane reachability across the bond works.
+//   - Hardware model generator: with the bond in place, /sys/class/net holds
+//     the regular file bonding_masters. Assert that it exists, then run
+//     spec.sh and assert that its output is valid JSON and that it did not
+//     treat bonding_masters as an interface (no error about it on stderr).
 //   - Runtime config change: bump ARP-monitor interval to 1500 ms via
 //     UpdateBond + re-ApplyConfig; assert BondStatus reflects the new
 //     interval.
@@ -199,6 +204,39 @@ func TestActiveBackupBond(test *testing.T) {
 	}, time.Minute, 5*time.Second).Should(Succeed())
 	t.Expect(stdout).To(ContainSubstring("bond-ssh-ok"))
 	evetest.Checkpoint("ssh-over-bond-works")
+
+	// spec.sh (the hardware model generator in the debug container) walks
+	// /sys/class/net/*. Once a bond exists, that directory also holds the
+	// regular file bonding_masters, which must not be treated as an
+	// interface. Check the precondition first, so that this part of the
+	// test cannot pass without exercising it.
+	t.Eventually(func() error {
+		var stderr string
+		var err error
+		stdout, stderr, err = device.RunShellScript(
+			"test -f /sys/class/net/bonding_masters && echo bonding-masters-present",
+			time.Minute, 0)
+		if err != nil {
+			return fmt.Errorf("bonding_masters check failed: %w (stderr: %s)", err, stderr)
+		}
+		return nil
+	}, 3*time.Minute, 10*time.Second).Should(Succeed())
+	t.Expect(stdout).To(ContainSubstring("bonding-masters-present"))
+
+	var specStderr string
+	t.Eventually(func() error {
+		var err error
+		stdout, specStderr, err = device.RunShellScript("spec.sh", 2*time.Minute, 0)
+		if err != nil {
+			return fmt.Errorf("running spec.sh failed: %w", err)
+		}
+		return nil
+	}, 5*time.Minute, 10*time.Second).Should(Succeed())
+	t.Expect(json.Valid([]byte(stdout))).To(BeTrue(),
+		"spec.sh output is not valid JSON:\n%s", stdout)
+	t.Expect(specStderr).ToNot(ContainSubstring("bonding_masters"),
+		"spec.sh treated bonding_masters as a network interface")
+	evetest.Checkpoint("spec-sh-ok-with-bond")
 
 	// Verify that bond config change is applied.
 	bondConfig.ARPMonitor.Interval = 1500
