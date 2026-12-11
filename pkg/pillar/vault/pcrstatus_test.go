@@ -116,3 +116,63 @@ func TestExt4CreateVaultNeedsSealing(t *testing.T) {
 	setSealingProbe(t, false, errTPMRead)
 	assert.ErrorIs(t, h.createVault(t.TempDir()), errTPMRead)
 }
+
+func setTPMEnabled(t *testing.T, enabled bool) {
+	t.Helper()
+	saved := tpmEnabled
+	tpmEnabled = func() bool { return enabled }
+	t.Cleanup(func() { tpmEnabled = saved })
+}
+
+// A new ZFS vault is encrypted only when the TPM can seal its key, an existing
+// one keeps what it was created with, and an unreadable TPM is an error.
+func TestZFSVaultEncryption(t *testing.T) {
+	cases := []struct {
+		name       string
+		tpm        bool
+		exists     bool
+		encrypted  bool
+		bank       bool
+		sealable   bool
+		sealErr    error
+		want       bool
+		wantReason string
+		wantErr    error
+	}{
+		{name: "no TPM", want: false, wantReason: "TPM is either absent or not in use"},
+		{name: "new vault, sealable", tpm: true, bank: true, sealable: true, want: true},
+		{name: "new vault, unmeasured firmware", tpm: true, bank: true,
+			want: false, wantReason: unmeasuredFirmwareReason},
+		{name: "new vault, no SHA-256 bank", tpm: true,
+			want: false, wantReason: "No PCR-SHA256 bank available"},
+		{name: "new vault, TPM unreadable", tpm: true, bank: true, sealErr: errTPMRead,
+			wantErr: errTPMRead},
+		{name: "encrypted vault, unmeasured firmware", tpm: true, exists: true, encrypted: true,
+			bank: true, want: true},
+		{name: "unencrypted vault, sealable", tpm: true, exists: true, bank: true, sealable: true,
+			want: false, wantReason: "Vault was created without encryption"},
+		{name: "unencrypted vault, unmeasured firmware", tpm: true, exists: true, bank: true,
+			want: false, wantReason: unmeasuredFirmwareReason},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setTPMEnabled(t, tc.tpm)
+			setPCRBankProbe(t, tc.bank, nil)
+			setSealingProbe(t, tc.sealable, tc.sealErr)
+			ops := newFakeZFSOps()
+			if tc.exists {
+				ops.datasets[testVault] = true
+				ops.encrypted[testVault] = tc.encrypted
+			}
+
+			got, reason, err := testZFSHandler(ops).vaultEncryption(testVault)
+			if tc.wantErr != nil {
+				assert.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.wantReason, reason)
+		})
+	}
+}

@@ -104,6 +104,20 @@ func IsDatasetTypeZvol(datasetName string) (bool, error) {
 	return (dataset.Type == libzfs.DatasetTypeVolume), nil
 }
 
+// IsDatasetEncrypted reports whether the dataset uses ZFS native encryption.
+func IsDatasetEncrypted(datasetName string) (bool, error) {
+	dataset, err := libzfs.DatasetOpen(datasetName)
+	if err != nil {
+		return false, err
+	}
+	defer dataset.Close()
+	encryption, err := dataset.GetProperty(libzfs.DatasetPropEncryption)
+	if err != nil {
+		return false, fmt.Errorf("get property Encryption of %s failed: %w", datasetName, err)
+	}
+	return encryption.Value != "off", nil
+}
+
 // CreateVaultDataset create and mount an empty vault dataset
 func CreateVaultDataset(datasetName, zfsKeyFile string) error {
 	props := make(map[libzfs.Prop]libzfs.Property)

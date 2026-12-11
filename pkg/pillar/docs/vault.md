@@ -26,9 +26,11 @@ SHA-256 PCR bank, or firmware did no measured boot and left PCR 0 or 4
 at its all-zero reset value (`etpm.DiskKeySealingSupported`). A seal
 against all-zero firmware PCRs gives no tamper protection, since any
 later code can extend them to the expected values, so EVE does not
-seal a new key on such a platform. The ext4 vault is then left
-unencrypted and reported `DISABLED` with the reason. A disk key that
-was already sealed keeps being unsealed, so existing vaults still open.
+seal a new key on such a platform. A new vault, ext4 or ZFS, is then
+left unencrypted and reported `DISABLED` with the reason. A disk key
+that was already sealed keeps being unsealed, so existing vaults still
+open, and an existing ZFS vault keeps the encryption it was created
+with.
 The TPM is still used for the device identity, attestation and ECDH
 keys.
 
@@ -64,7 +66,7 @@ func GetHandler(log *base.LogObject) Handler
 | Persist type | Handler | Encryption | Notes |
 |---|---|---|---|
 | `PersistExt4` | `Ext4Handler` | `fscrypt` (AES-256-XTS contents, AES-256-CTS filenames, policy v2) | Requires a usable TPM. |
-| `PersistZFS` | `ZFSHandler` | ZFS native dataset encryption (`aes-256-gcm`) | Requires a usable TPM for encryption; otherwise creates an unencrypted dataset. |
+| `PersistZFS` | `ZFSHandler` | ZFS native dataset encryption (`aes-256-gcm`) | Requires a TPM that can seal the disk key to encrypt a new vault; otherwise creates an unencrypted dataset. |
 | anything else | `UnsupportedHandler` | none | `GetOperationalInfo` always returns `DATASEC_AT_REST_DISABLED`. |
 
 `HandlerOptions{TpmKeyOnlyMode}` is set at startup by `vaultmgr` from
@@ -108,7 +110,7 @@ Drives ZFS native encryption via `pkg/pillar/zfs` and `go-libzfs`.
 | Vault unlock (`UnlockDefaultVault`) | `zfs load-key persist/vault` followed by `zfs.MountDataset(persist/vault)`. |
 | Status (`checkOperationalStatus`) | Requires `mounted=yes`, `keystatus=available`, `encryption=aes-256-gcm`. Anything else → `ERROR` with `MismatchingPCRs` attached when the SHA256 PCR bank is present. |
 | Kubevirt build (`base.IsHVTypeKube()`) | Also creates the `persist/etcd-storage` zvol via `CreateZvolEtcd`, and exposes the vault as an ext4-formatted zvol via `CreateZvolVault` + `MountVaultZvol`. The zvol mount uses `MS_DIRSYNC \| MS_NOATIME` unless the kernel cmdline carries `eve_no_dirsync` (set when EVE itself runs as a VM, to avoid nested DIRSYNC overhead). |
-| No-TPM ZFS | A plain unencrypted dataset (or zvol on kube) is created instead; `GetOperationalInfo` reports `DISABLED`. |
+| Unencrypted vault (`vaultEncryption`) | With no TPM, or a new vault whose key the TPM cannot seal (`etpm.DiskKeySealingSupported`), a plain unencrypted dataset (or zvol on kube) is created instead. An existing vault keeps what it was created with, read from its `encryption` property. `GetOperationalInfo` reports an unencrypted vault as `DISABLED` with the reason. |
 
 The kubevirt-specific helpers `CreateZvolVault`, `CreateZvolEtcd`,
 and `MountVaultZvol` are exported but currently only consumed by the

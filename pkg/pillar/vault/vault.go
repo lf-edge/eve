@@ -33,6 +33,8 @@ var (
 	pcrBankSupported = etpm.PCRBankSHA256Supported
 	// diskKeySealingSupported is the disk key sealing probe; tests replace it.
 	diskKeySealingSupported = etpm.DiskKeySealingSupported
+	// tpmEnabled reports whether the TPM is in use; tests replace it.
+	tpmEnabled = etpm.IsTpmEnabled
 )
 
 // pcrStatus reports the SHA-256 PCR bank for VaultStatus. A TPM that cannot be
