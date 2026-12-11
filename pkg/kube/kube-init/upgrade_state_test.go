@@ -13,6 +13,37 @@ import (
 	"github.com/lf-edge/eve/pkg/kube/kube-init/update"
 )
 
+// TestWaitUpgradeK3sSwap: the k3s exit caused by the binary swap's own
+// stop is not a crash, and the work's swap result restarts k3s
+// directly, whether or not the swap went through.
+func TestWaitUpgradeK3sSwap(t *testing.T) {
+	ctx := context.Background()
+
+	d := newTestDaemon()
+	d.state = StateWaitUpgrade
+	d.k3sSwapStop.Store(true)
+	d.handleEvent(ctx, Event{Type: EvK3sExited, Err: errors.New("exit status 1")})
+	if d.state != StateWaitUpgrade {
+		t.Fatalf("planned exit: state = %v, want %v", d.state, StateWaitUpgrade)
+	}
+
+	for _, err := range []error{
+		errK3sSwapRestart,
+		fmt.Errorf("%w: %w", errK3sSwapRestart, errors.New("install k3s binary: disk full")),
+	} {
+		d := newTestDaemon()
+		d.state = StateWaitUpgrade
+		d.k3sSwapStop.Store(true)
+		d.handleEvent(ctx, Event{Type: EvError, Err: err})
+		if d.state != StateStartingK3s {
+			t.Errorf("%v: state = %v, want %v", err, d.state, StateStartingK3s)
+		}
+		if d.k3sSwapStop.Load() {
+			t.Errorf("%v: swap stop flag still set", err)
+		}
+	}
+}
+
 // TestWaitUpgradeTransitions pins where the component update pass sits
 // in the FSM and what it tells pillar. WAIT_UPGRADE is entered from
 // WAIT_K3S_READY only on the non-first-boot path and only when a pass
