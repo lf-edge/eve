@@ -165,6 +165,16 @@ func TestHasListenerColumnAware(t *testing.T) {
 			row:  "   0: 00000000:1F40 00000000:0000 0A",
 			want: false,
 		},
+		{
+			name: "TIME_WAIT on 6443 is not a listener",
+			row:  "   0: 0100007F:192B 0100007F:D431 06",
+			want: false,
+		},
+		{
+			name: "ESTABLISHED on 6443 is not a listener",
+			row:  "   0: 0100007F:192B 0100007F:D431 01",
+			want: false,
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

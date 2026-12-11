@@ -703,15 +703,21 @@ func anyPortBound(ports ...int) (bool, error) {
 	return false, nil
 }
 
+// tcpStateListen is TCP_LISTEN in the st column of /proc/net/tcp*.
+const tcpStateListen = "0A"
+
 // hasListener scans a /proc/net/tcp* dump and returns true if any
-// row has a local_address port matching one of ports. The format is:
+// row in the LISTEN state (st 0A) has a local_address port matching
+// one of ports. The format is:
 //
 //	sl  local_address  rem_address  st  ...
 //	 0: 00000000:1F40 00000000:0000 0A  ...
 //
 // Each port lookup compares against the hex port half of local_address
 // (field index 1), so it doesn't false-match on rem_address ports or
-// on a port hex literal appearing elsewhere in the line.
+// on a port hex literal appearing elsewhere in the line. The accepted
+// connections of a stopped k3s linger in TIME_WAIT on the same local
+// port for a minute; they do not keep a new k3s from binding.
 func hasListener(data []byte, ports []int) bool {
 	target := make(map[string]struct{}, len(ports))
 	for _, p := range ports {
@@ -721,7 +727,7 @@ func hasListener(data []byte, ports []int) bool {
 	scanner.Scan() // discard header
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
-		if len(fields) < 2 {
+		if len(fields) < 4 || fields[3] != tcpStateListen {
 			continue
 		}
 		// local_address is "IP_HEX:PORT_HEX"
