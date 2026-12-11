@@ -1117,10 +1117,12 @@ func (config ApplicationInstanceConfig) toProto(th *TestHarness, devName string,
 			for _, allowRule := range adapter.ACLAllowRules {
 				aclID++
 				var matches []*eveconfig.ACEMatch
-				matches = append(matches, &eveconfig.ACEMatch{
-					Type:  "protocol",
-					Value: allowRule.Protocol.String(),
-				})
+				if !allowRule.OmitProtocolMatch {
+					matches = append(matches, &eveconfig.ACEMatch{
+						Type:  "protocol",
+						Value: allowRule.Protocol.String(),
+					})
+				}
 				if allowRule.RemoteSubnet != nil {
 					matches = append(matches, &eveconfig.ACEMatch{
 						Type:  "ip",
@@ -1590,6 +1592,10 @@ type ACLAllowRule struct {
 	RemoteSubnet   *net.IPNet
 	RemoteHostname string
 	RemotePort     uint16 // 0 means any
+	// OmitProtocolMatch leaves out the "protocol" match, which needs Protocol to be
+	// NetworkProtocolAny. EVE treats a rule as allowing all traffic, and then keeps
+	// bridged traffic out of iptables, only if its sole match is an "ip" /0 subnet.
+	OmitProtocolMatch bool
 }
 
 // LPSConfig contains configuration for the Local Profile Server.
