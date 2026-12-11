@@ -277,10 +277,33 @@ func RebootReason(reason string, bootReason types.BootReason, agentName string,
 		reason = fmt.Sprintf("%s at EVE version %s at %s\n",
 			reason, EveVersion(), dateStr)
 	}
+	// Must precede the boot reason write below, which creates the file.
+	_, statErr := os.Stat("/persist/" + bootReasonFile)
+
+	// Write the boot reason first: nodeagent only synthesizes one when the
+	// reason text is missing.
+	if bootReason != types.BootReasonNone {
+		brFilename := "/persist/" + bootReasonFile
+		brString := bootReason.String()
+		b, _ := fileutils.ReadWithMaxSize(nil, brFilename, readSize16k)
+		if len(b) != 0 {
+			// Note: can not use log here since we are called from a log hook!
+			fmt.Printf("not replacing BootReason %s with %s\n",
+				string(b), brString)
+		} else {
+			err := overWriteFile(brFilename, brString)
+			if err != nil {
+				// Note: can not use log here since we are called from a log hook!
+				fmt.Printf("overwriteFile failed %s\n", err)
+			}
+			syscall.Sync()
+		}
+	}
+
 	// If we already wrote a bootReason file we append to
 	// the rebootReason file otherwise we truncate and write.
-	_, err := os.Stat("/persist/" + bootReasonFile)
-	if err != nil {
+	var err error
+	if statErr != nil {
 		// Already failed; append subsequent info to rebootReason
 		err = printToFile(filename, reason)
 		if err != nil {
@@ -336,23 +359,6 @@ func RebootReason(reason string, bootReason types.BootReason, agentName string,
 		fmt.Printf("overWriteFile failed %s\n", err)
 	}
 	syscall.Sync()
-
-	if bootReason != types.BootReasonNone {
-		filename = "/persist/" + bootReasonFile
-		brString := bootReason.String()
-		b, _ := fileutils.ReadWithMaxSize(nil, filename, readSize16k)
-		if len(b) != 0 {
-			// Note: can not use log here since we are called from a log hook!
-			fmt.Printf("not replacing BootReason %s with %s\n",
-				string(b), brString)
-		} else {
-			err = overWriteFile(filename, brString)
-			if err != nil {
-				// Note: can not use log here since we are called from a log hook!
-				fmt.Printf("overwriteFile failed %s\n", err)
-			}
-		}
-	}
 }
 
 // RebootStack writes stack in /persist/reboot-stack
