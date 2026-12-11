@@ -453,6 +453,14 @@ GOSOURCES_SOURCE=github.com/deitch/go-sources-and-licenses
 COMPARESOURCES=$(BUILDTOOLS_BIN)/compare-sbom-sources
 COMPARE_SOURCE=./tools/compare-sbom-sources
 
+# $(call HOST_TOOL_BUILD,<module dir>,<output>) builds a static Go tool that
+# runs on this host, so no host Go toolchain is needed. Both paths must be
+# under $(CURDIR).
+HOST_TOOL_BUILD=docker run --rm -u $(UID):$(GID) -v $(CURDIR):/eve:z -w /eve/$(patsubst ./%,%,$(1)) \
+	-e GOCACHE=/eve/.go/cache -e GOMODCACHE=/eve/.go/pkg/mod \
+	-e CGO_ENABLED=0 -e GOOS=$(HOST_GOOS) -e GOARCH=$(HOSTARCH) \
+	golang:$(GOVER)-alpine go build -trimpath -o /eve/$(patsubst $(CURDIR)/%,%,$(2)) .
+
 SBOM_STAMP=$(BUILDTOOLS_BIN)/sbom-stamp
 # A commit's committer date is covered by its hash, so every clone of it
 # agrees; a dirty tree has no commit describing it and uses the build time.
@@ -1018,12 +1026,12 @@ $(COLLECTED_SOURCES): $(ROOTFS_TARS) $(GOSOURCES)| $(INSTALLER) $(SOURCES_DIR)
 
 $(SBOM_STAMP): tools/sbom-stamp/*.go tools/sbom-stamp/go.mod tools/sbom-stamp/suppliers.txt tools/sbom-stamp/licenses.txt | $(BUILDTOOLS_BIN)
 	$(QUIET): $@: Begin
-	cd tools/sbom-stamp && CGO_ENABLED=0 go build -o $@ .
+	$(call HOST_TOOL_BUILD,tools/sbom-stamp,$@)
 	$(QUIET): $@: Succeeded
 
 $(COMPARESOURCES):
 	$(QUIET): $@: Begin
-	cd $(COMPARE_SOURCE) && CGO_ENABLED=0 go build -o $(COMPARESOURCES)
+	$(call HOST_TOOL_BUILD,$(COMPARE_SOURCE),$@)
 	@echo Done building packages
 	$(QUIET): $@: Succeeded
 
