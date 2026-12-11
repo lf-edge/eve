@@ -72,6 +72,10 @@ const (
 
 	// default signal to kill tasks
 	defaultSignal = "SIGTERM"
+
+	// how long a clean exit of user containerd waits for the device
+	// shutdown to kill zedbox before it is treated as fatal
+	userContainerdShutdownGrace = 5 * time.Second
 )
 
 var (
@@ -1039,6 +1043,15 @@ func StartUserContainerdInstance() error {
 	}
 	go func() {
 		err := cmd.Wait()
+		if err == nil {
+			// On device shutdown user containerd exits cleanly and
+			// zedbox is killed right after. Stay fatal only if zedbox
+			// is still running after the grace period, so a normal
+			// reboot is not recorded as a crash.
+			logrus.Warnf("user containerd exited, waiting %v for shutdown",
+				userContainerdShutdownGrace)
+			time.Sleep(userContainerdShutdownGrace)
+		}
 		logrus.Fatalf("user containerd stopped: %v", err)
 	}()
 	return nil
