@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	uuid "github.com/satori/go.uuid"
@@ -69,16 +68,12 @@ func (c CallerIdentity) String() string {
 
 var errUnknownCaller = errors.New("source address is not an application on a network instance of this device")
 
-// resolveCaller maps a source IP to the application zedrouter assigned it
-// to. A Kubernetes workload attached to a network instance (see
+// resolveCaller names the application behind st, the caller withLocalNICaller
+// matched. A Kubernetes workload attached to a network instance (see
 // docs/EVE-K-NETWORK-INSTANCES.md) has an AppNetworkStatus with KubeApp set;
 // for it the pod, its service account and its image digests come from the
 // Kubernetes API.
-func (msrv *Msrv) resolveCaller(ctx context.Context, ip net.IP) (*CallerIdentity, error) {
-	if ip == nil {
-		return nil, errUnknownCaller
-	}
-	st := msrv.lookupAppNetworkStatusByAppIP(ip)
+func (msrv *Msrv) resolveCaller(ctx context.Context, st *types.AppNetworkStatus) (*CallerIdentity, error) {
 	if st == nil {
 		return nil, errUnknownCaller
 	}
