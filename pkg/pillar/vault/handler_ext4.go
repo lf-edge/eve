@@ -433,6 +433,11 @@ func (h *Ext4Handler) getVaultStatus(vaultName string, vaultPath string,
 			// check further on few things like PCR bank, non-empty dir etc.
 			// which are not errors per se, and other agents can use vault
 			// folder in those cases
+			var sealable bool
+			var sealErr error
+			if status.PCRStatus == info.PCRStatus_PCR_ENABLED {
+				sealable, sealErr = diskKeySealingSupported(h.log)
+			}
 			switch {
 			case status.PCRStatus == info.PCRStatus_PCR_DISABLED:
 				status.Status = info.DataSecAtRestStatus_DATASEC_AT_REST_DISABLED
@@ -441,6 +446,13 @@ func (h *Ext4Handler) getVaultStatus(vaultName string, vaultPath string,
 				status.Status = info.DataSecAtRestStatus_DATASEC_AT_REST_ERROR
 				status.SetErrorDescription(types.ErrorDescription{
 					Error: fmt.Sprintf("%v; %s", pcrErr, stdOut+stdErr)})
+			case sealErr != nil:
+				status.Status = info.DataSecAtRestStatus_DATASEC_AT_REST_ERROR
+				status.SetErrorDescription(types.ErrorDescription{
+					Error: fmt.Sprintf("%v; %s", sealErr, stdOut+stdErr)})
+			case !sealable:
+				status.Status = info.DataSecAtRestStatus_DATASEC_AT_REST_DISABLED
+				status.SetErrorDescription(types.ErrorDescription{Error: unmeasuredFirmwareReason})
 			case !isDirEmpty(h.log, vaultPath):
 				status.Status = info.DataSecAtRestStatus_DATASEC_AT_REST_DISABLED
 				status.SetErrorDescription(types.ErrorDescription{Error: "Directory is not empty"})
@@ -478,13 +490,14 @@ func (h *Ext4Handler) getVaultStatus(vaultName string, vaultPath string,
 
 // createVault expects an empty, existing dir at vaultPath
 func (h *Ext4Handler) createVault(vaultPath string) error {
-	sha256Bank, err := etpm.PCRBankSHA256Supported(h.log)
+	sealable, err := diskKeySealingSupported(h.log)
 	if err != nil {
 		return err
 	}
-	if !etpm.IsTpmEnabled() || !sha256Bank {
-		h.log.Noticef("Ignoring vault create request on no-TPM(%v) or no-PCR (%v) platform",
-			!etpm.IsTpmEnabled(), !sha256Bank)
+	if !sealable {
+		h.log.Noticef("Ignoring vault create request: the TPM cannot seal the disk key "+
+			"(TPM in use: %v; no SHA-256 PCR bank, or firmware did not measure the boot)",
+			etpm.IsTpmEnabled())
 		return nil
 	}
 	if err := h.removeProtectorIfAny(vaultPath); err != nil {

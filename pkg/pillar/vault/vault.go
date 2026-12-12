@@ -24,8 +24,18 @@ const (
 	allowVaultCleanFile = types.PersistStatusDir + "/allow-vault-clean"
 )
 
-// pcrBankSupported is the SHA-256 PCR bank probe; tests replace it.
-var pcrBankSupported = etpm.PCRBankSHA256Supported
+// unmeasuredFirmwareReason explains a vault left unencrypted because firmware
+// did not measure the boot into the SHA-256 PCR bank.
+const unmeasuredFirmwareReason = "Firmware did not measure the boot (PCR 0/4 unextended in the SHA-256 bank), the disk key cannot be sealed"
+
+var (
+	// pcrBankSupported is the SHA-256 PCR bank probe; tests replace it.
+	pcrBankSupported = etpm.PCRBankSHA256Supported
+	// diskKeySealingSupported is the disk key sealing probe; tests replace it.
+	diskKeySealingSupported = etpm.DiskKeySealingSupported
+	// tpmEnabled reports whether the TPM is in use; tests replace it.
+	tpmEnabled = etpm.IsTpmEnabled
+)
 
 // pcrStatus reports the SHA-256 PCR bank for VaultStatus. A TPM that cannot be
 // read gives PCR_UNKNOWN and the error, not PCR_DISABLED.

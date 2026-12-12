@@ -34,6 +34,8 @@ type zfsVaultOps interface {
 	DatasetExist(name string) bool
 	// IsZvol reports whether the dataset is a zvol rather than a filesystem.
 	IsZvol(name string) (bool, error)
+	// IsEncrypted reports whether the dataset uses ZFS native encryption.
+	IsEncrypted(name string) (bool, error)
 	CreateVaultZvol(name, keyFile string, encrypt bool, sizeBytes uint64) error
 	CreateEtcdZvol(name, keyFile string, encrypt bool) error
 	RenameDataset(oldName, newName string) error
@@ -69,6 +71,10 @@ func (o realZFSVaultOps) DatasetExist(name string) bool {
 
 func (o realZFSVaultOps) IsZvol(name string) (bool, error) {
 	return zfs.IsDatasetTypeZvol(name)
+}
+
+func (o realZFSVaultOps) IsEncrypted(name string) (bool, error) {
+	return zfs.IsDatasetEncrypted(name)
 }
 
 func (o realZFSVaultOps) CreateVaultZvol(name, keyFile string, encrypt bool, sizeBytes uint64) error {

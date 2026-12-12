@@ -83,7 +83,7 @@ func TestDriveSessionKey(t *testing.T) {
 // extendFirmwareAnchorPCRs extends the firmware anchor PCRs (criticalFirmwarePCRs,
 // i.e. 0 and 4) in the SHA-256 bank so SealDiskKey's TPM Carte Blanche guard is
 // satisfied, mimicking a platform where firmware measured the boot chain. Safe to
-// call more than once.
+// call more than once. It drops the cached firmwarePCRsMeasured answer.
 func extendFirmwareAnchorPCRs(t *testing.T) {
 	t.Helper()
 	rw, err := tpm2.OpenTPM(TpmDevicePath)
@@ -98,6 +98,7 @@ func extendFirmwareAnchorPCRs(t *testing.T) {
 			t.Fatalf("Failed to extend firmware anchor PCR %d: %v", pcr, err)
 		}
 	}
+	firmwarePCRsStatus = firmwarePCRsUnknown
 }
 
 func TestSealRefusesunextendedCriticalPCRs(t *testing.T) {

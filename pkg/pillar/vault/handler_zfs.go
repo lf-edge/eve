@@ -86,6 +86,13 @@ func (h *ZFSHandler) GetOperationalInfo() (info.DataSecAtRestStatus, string) {
 		return info.DataSecAtRestStatus_DATASEC_AT_REST_ERROR,
 			"Default ZFS zpool is not setup"
 	}
+	encrypted, reason, err := h.vaultEncryption(types.SealedDataset)
+	if err != nil {
+		return info.DataSecAtRestStatus_DATASEC_AT_REST_ERROR, err.Error()
+	}
+	if !encrypted {
+		return info.DataSecAtRestStatus_DATASEC_AT_REST_DISABLED, reason
+	}
 	return info.DataSecAtRestStatus_DATASEC_AT_REST_ENABLED,
 		"ZFS Encryption is enabled for vaults"
 }
@@ -148,22 +155,29 @@ func (h *ZFSHandler) RemoveDefaultVault() error {
 }
 
 // SetupDefaultVault setups vaults on zfs, using zfs native encryption support
+// when the vault is to be encrypted (see vaultEncryption)
 func (h *ZFSHandler) SetupDefaultVault() error {
-	if !etpm.IsTpmEnabled() {
-		// A migration interrupted by power loss can leave the vault path
-		// absent with the data under a staging/backup dataset; recover
-		// before the dataset-exists check below would create an empty vault.
-		if err := h.recoverInterruptedVaultMigration(types.SealedDataset); err != nil {
-			return err
-		}
+	// A migration interrupted by power loss can leave the vault path absent
+	// with the data under a staging/backup dataset; recover before
+	// vaultEncryption and the dataset-exists checks below look at the vault.
+	if err := h.recoverInterruptedVaultMigration(types.SealedDataset); err != nil {
+		return err
+	}
+	encrypted, reason, err := h.vaultEncryption(types.SealedDataset)
+	if err != nil {
+		return fmt.Errorf("cannot tell whether ZFS vault %s is to be encrypted: %w",
+			types.SealedDataset, err)
+	}
+	if !encrypted {
+		h.log.Noticef("ZFS vault %s is not encrypted: %s", types.SealedDataset, reason)
 		if base.IsHVTypeKube() {
 			if zfs.DatasetExist(h.log, types.SealedDataset) {
 				// A device converted from EVE-kvm carries a filesystem-dataset
 				// vault here, not the native EVE-k zvol+etcd layout. Migrate it
-				// so a converted no-TPM device ends up with the same layout a
+				// so a converted unencrypted vault ends up with the same layout a
 				// fresh EVE-k install has, including the etcd-storage zvol. Once
-				// migrated the vault is a zvol and we just mount it. (Field
-				// devices take the TPM path in unlockVault instead.)
+				// migrated the vault is a zvol and we just mount it. (An
+				// encrypted vault takes the path in unlockVault instead.)
 				isZvol, err := zfs.IsDatasetTypeZvol(types.SealedDataset)
 				if err != nil {
 					return fmt.Errorf("error checking vault dataset type for %s: %v",
@@ -171,8 +185,8 @@ func (h *ZFSHandler) SetupDefaultVault() error {
 				}
 				if vaultNeedsZvolMigration(true, isZvol) {
 					// Mount the carried-over fs vault as the copy source, then
-					// migrate to the zvol layout unencrypted: no-TPM ZFS vaults
-					// carry no key.
+					// migrate to the zvol layout unencrypted: an unencrypted
+					// vault carries no key.
 					if mounted, merr := zfs.IsDatasetMounted(types.SealedDataset); merr != nil {
 						return merr
 					} else if !mounted {
@@ -192,7 +206,7 @@ func (h *ZFSHandler) SetupDefaultVault() error {
 				return err
 			}
 			if err := CreateZvolVault(h.log, types.SealedDataset, "", false); err != nil {
-				return fmt.Errorf("error creating zfs non-tpm vault %s, error=%v",
+				return fmt.Errorf("error creating unencrypted zfs vault %s, error=%v",
 					types.SealedDataset, err)
 			}
 			return nil
@@ -214,6 +228,43 @@ func (h *ZFSHandler) SetupDefaultVault() error {
 	h.log.Noticef("default zfs vault unlocked using key type: %s",
 		etpm.CompareLegacyandSealedKey(h.log).String())
 	return nil
+}
+
+// vaultEncryption reports whether the vault at vaultPath is, or is to be
+// created, encrypted, and the reason when it is not. An existing vault keeps
+// what it was created with. A new one is encrypted only when the TPM can seal
+// its key: a key the TPM cannot seal is kept in TPM NV storage with no PCR
+// policy, which does not protect the data. It returns an error, rather than
+// guess, when the TPM or the dataset cannot be read.
+func (h *ZFSHandler) vaultEncryption(vaultPath string) (bool, string, error) {
+	if !tpmEnabled() {
+		return false, "TPM is either absent or not in use", nil
+	}
+	ops := h.zfsOps()
+	if ops.DatasetExist(vaultPath) {
+		encrypted, err := ops.IsEncrypted(vaultPath)
+		if err != nil || encrypted {
+			return encrypted, "", err
+		}
+		return false, h.unsealableReason("Vault was created without encryption"), nil
+	}
+	sealable, err := diskKeySealingSupported(h.log)
+	if err != nil || sealable {
+		return sealable, "", err
+	}
+	return false, h.unsealableReason("The disk key cannot be sealed"), nil
+}
+
+// unsealableReason says why the TPM cannot seal the disk key, or returns
+// fallback when it can or the TPM cannot be read.
+func (h *ZFSHandler) unsealableReason(fallback string) string {
+	if pcr, err := pcrStatus(h.log); err == nil && pcr == info.PCRStatus_PCR_DISABLED {
+		return "No PCR-SHA256 bank available"
+	}
+	if sealable, err := diskKeySealingSupported(h.log); err == nil && !sealable {
+		return unmeasuredFirmwareReason
+	}
+	return fallback
 }
 
 // unlockVault loads the vault key and mounts the vault. The derivation that

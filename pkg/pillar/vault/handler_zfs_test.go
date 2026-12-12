@@ -56,7 +56,9 @@ func TestVaultNeedsZvolMigration(t *testing.T) {
 type fakeZFSOps struct {
 	datasets map[string]bool
 	// zvols marks which of datasets are zvols rather than filesystems.
-	zvols     map[string]bool
+	zvols map[string]bool
+	// encrypted marks which of datasets use ZFS native encryption.
+	encrypted map[string]bool
 	marker    string
 	availFree uint64
 	vaultUsed uint64
@@ -72,6 +74,7 @@ func newFakeZFSOps(datasets ...string) *fakeZFSOps {
 	f := &fakeZFSOps{
 		datasets:  make(map[string]bool),
 		zvols:     make(map[string]bool),
+		encrypted: make(map[string]bool),
 		availFree: 100 << 30,
 		vaultUsed: 1 << 30,
 		fail:      make(map[string]error),
@@ -113,6 +116,13 @@ func (f *fakeZFSOps) IsZvol(name string) (bool, error) {
 		return false, err
 	}
 	return f.zvols[name], nil
+}
+
+func (f *fakeZFSOps) IsEncrypted(name string) (bool, error) {
+	if err := f.call("IsEncrypted", name); err != nil {
+		return false, err
+	}
+	return f.encrypted[name], nil
 }
 
 func (f *fakeZFSOps) CreateVaultZvol(name, _ string, _ bool, _ uint64) error {
