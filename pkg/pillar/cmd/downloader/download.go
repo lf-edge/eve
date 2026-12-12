@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/lf-edge/eve-libs/nettrace"
@@ -145,7 +146,7 @@ func download(ctx *downloaderContext, trType zedUpload.SyncTransportType,
 	status Status, syncOp zedUpload.SyncOpType, downloadURL string, nettracePATH string,
 	auth *zedUpload.AuthInput, dpath, region string, maxsize uint64, ifname string,
 	ipSrc net.IP, filename, locFilename string, certs [][]byte, withNetTracing bool,
-	traceOpts []nettrace.TraceOpt, receiveChan chan<- CancelChannel) (
+	traceOpts []nettrace.TraceOpt, cancels *cancelRegistry) (
 	reqType string, cancel bool, tracedReq netdump.TracedNetRequest, err error) {
 
 	// create Endpoint
@@ -293,29 +294,21 @@ func download(ctx *downloaderContext, trType zedUpload.SyncTransportType,
 	req = req.WithContext(reqCtx)
 	req = req.WithLogger(logger)
 
-	// Tell caller where we can be cancelled
-	cancelChan := make(chan Notify, 1)
-	receiveChan <- cancelChan
-	// if we are done before event from cancelChan do nothing
-	doneChan := make(chan Notify)
-	defer close(doneChan)
-	go func() {
-		select {
-		case <-doneChan:
-			log.Functionf("doneChan")
-			// remove cancel channel
-			receiveChan <- nil
-		case _, ok := <-cancelChan:
-			if ok {
-				cancel = true
-				errStr := fmt.Sprintf("cancelled by user: <%s>, <%s>, <%s>",
-					dpath, region, filename)
-				log.Error(errStr)
-				cancelReq()
-			} else {
-				log.Warnf("cancelChan closed")
-				return
-			}
+	// Tell caller how we can be cancelled
+	var cancelled atomic.Bool
+	if !cancels.register(func() {
+		cancelled.Store(true)
+		log.Errorf("cancelled by user: <%s>, <%s>, <%s>",
+			dpath, region, filename)
+		cancelReq()
+	}) {
+		return "", true, tracedReq, fmt.Errorf("cancelled by user: <%s>, <%s>, <%s>",
+			dpath, region, filename)
+	}
+	defer cancels.unregister()
+	defer func() {
+		if cancelled.Load() {
+			cancel = true
 		}
 	}()
 
@@ -402,7 +395,7 @@ func download(ctx *downloaderContext, trType zedUpload.SyncTransportType,
 func objectMetadata(ctx *downloaderContext, trType zedUpload.SyncTransportType,
 	syncOp zedUpload.SyncOpType, downloadURL, netTraceFolder string,
 	auth *zedUpload.AuthInput, dpath, region string, certs [][]byte, ifname string,
-	ipSrc net.IP, filename string, receiveChan chan<- CancelChannel) (string, bool, error) {
+	ipSrc net.IP, filename string, cancels *cancelRegistry) (string, bool, error) {
 
 	// create Endpoint
 	var dEndPoint zedUpload.DronaEndPoint
@@ -455,35 +448,22 @@ func objectMetadata(ctx *downloaderContext, trType zedUpload.SyncTransportType,
 	defer cancelReq()
 	req = req.WithContext(reqCtx)
 
-	// Tell caller where we can be cancelled
-	cancelChan := make(chan Notify, 1)
-	receiveChan <- cancelChan
-	// if we are done before event from cancelChan do nothing
-	doneChan := make(chan Notify)
-	defer close(doneChan)
-	go func() {
-		select {
-		case <-doneChan:
-			log.Functionf("doneChan")
-			// remove cancel channel
-			receiveChan <- nil
-		case _, ok := <-cancelChan:
-			if ok {
-				cancel = true
-				errStr := fmt.Sprintf("cancelled by user: <%s>, <%s>, <%s>",
-					dpath, region, filename)
-				log.Error(errStr)
-				cancelReq()
-			} else {
-				log.Warnf("cancelChan closed")
-				return
-			}
-		}
-	}()
+	// Tell caller how we can be cancelled
+	var cancelled atomic.Bool
+	if !cancels.register(func() {
+		cancelled.Store(true)
+		log.Errorf("cancelled by user: <%s>, <%s>, <%s>",
+			dpath, region, filename)
+		cancelReq()
+	}) {
+		return "", true, fmt.Errorf("cancelled by user: <%s>, <%s>, <%s>",
+			dpath, region, filename)
+	}
+	defer cancels.unregister()
 
 	if err := postWithRetry(reqCtx, req.Post, maxStalledTime, filename); err != nil {
 		log.Error(err)
-		return sha256, cancel, err
+		return sha256, cancelled.Load(), err
 	}
 	finalSeen := false
 	defer func() {
@@ -499,7 +479,7 @@ func objectMetadata(ctx *downloaderContext, trType zedUpload.SyncTransportType,
 		resp, waitErr := awaitResponse(respChan, stallCheck.C, lastProgress, filename)
 		if waitErr != nil {
 			log.Error(waitErr)
-			return sha256, cancel, waitErr
+			return sha256, cancelled.Load(), waitErr
 		}
 		if resp.IsDnUpdate() {
 			if time.Since(lastProgress) > maxStalledTime {
@@ -507,7 +487,7 @@ func objectMetadata(ctx *downloaderContext, trType zedUpload.SyncTransportType,
 					resp.GetLocalName(),
 					time.Since(lastProgress))
 				log.Error(err)
-				return "", cancel, err
+				return "", cancelled.Load(), err
 			}
 			continue
 		}
@@ -519,11 +499,11 @@ func objectMetadata(ctx *downloaderContext, trType zedUpload.SyncTransportType,
 			_, err = resp.GetUpStatus()
 		}
 		if resp.IsError() {
-			return sha256, cancel, err
+			return sha256, cancelled.Load(), err
 		}
 		log.Functionf("Resolve config Done for %v: sha %v",
 			filename, resp.GetSha256())
-		return sha256, cancel, nil
+		return sha256, cancelled.Load(), nil
 	}
 }
 
