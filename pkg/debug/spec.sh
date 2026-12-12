@@ -281,6 +281,10 @@ print_usb_devices() {
     # no kernel module -> pillar does not get confused -> passthrough of the device is okay
     for i in /sys/class/net/*
     do
+        if [ ! -L "$i" ]; then
+            # skip bonding_masters file
+            continue
+        fi
         i=$(basename "$i")
         local devicepath
         devicepath=$(realpath "/sys/class/net/$i/../../")
@@ -580,6 +584,10 @@ __EOT__
 done
 #enumerate physical CAN devices
 for CAN in /sys/class/net/*; do
+    if [ ! -L "$CAN" ]; then
+        # skip bonding_masters file
+        continue
+    fi
     TYPE=$(cat "${CAN}/type")
     if [ "$TYPE" != 280 ]; then
         continue
