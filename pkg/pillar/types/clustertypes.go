@@ -444,7 +444,7 @@ type EdgeNodeClusterStatus struct {
 
 	// LBInterfaces - load balancer interface configurations.
 	// Only populated on the bootstrap node when LoadBalancerService is configured.
-	// IPPrefix strings are in CIDR notation consumed by cluster-init.sh via jq.
+	// IPPrefix strings are in CIDR notation consumed by kube-init.
 	LBInterfaces []LBInterfaceConfig
 
 	// LBIPPrefixes - LB CIDR pool strings populated on every cluster node

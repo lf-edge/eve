@@ -3143,6 +3143,13 @@ func (d *daemon) runHealthWorker(ctx context.Context, mon *monitor.Monitor, sup 
 	// disabled. Idle once a pass settles, until the next k3s start.
 	d.servicelbCleanup.Run(ctx)
 
+	// Deploy or remove kube-vip to match the controller's load balancer
+	// configuration. Only the bootstrap node's status carries it.
+	encStatus, encPresent := encstatus.Get()
+	if err := components.ReconcileKubeVIP(ctx, encStatus, encPresent); err != nil {
+		log.Printf("WARNING: reconcile kube-vip: %v", err)
+	}
+
 	// Keep the stale-mount-cleanup daemon alive. It shares the
 	// kubelet mount namespace (inside the kube container) and
 	// reaps stale Longhorn CSI block-volume staging mounts that
