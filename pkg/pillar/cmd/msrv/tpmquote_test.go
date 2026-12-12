@@ -5,6 +5,7 @@ package msrv
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -56,31 +57,56 @@ func TestTpmQuote(t *testing.T) {
 	})
 	g.Expect(err).ToNot(gomega.HaveOccurred())
 	appUUID := uuid.FromStringOrNil("6ba7b810-9dad-11d1-80b4-000000000000")
+	niUUID := uuid.FromStringOrNil("6ba7b810-9dad-11d1-80b4-000000000010")
+	bridgeIP := net.ParseIP("192.168.1.254")
+	// The second address keeps identity and activation requests out of the
+	// quote requests' per-IP rate limit.
 	err = pub.Publish(appUUID.String(), types.AppNetworkStatus{
 		UUIDandVersion: types.UUIDandVersion{UUID: appUUID, Version: "1.0"},
 		DisplayName:    "vllm",
 		AppNetAdapterList: []types.AppNetAdapterStatus{{
+			AppNetAdapterConfig: types.AppNetAdapterConfig{Network: niUUID},
+			BridgeIPAddr:        bridgeIP,
 			AssignedAddresses: types.AssignedAddrs{IPv4Addrs: []types.AssignedAddr{
-				{Address: net.ParseIP("192.168.1.1")}}},
+				{Address: net.ParseIP("192.168.1.1")}, {Address: net.ParseIP("192.168.1.2")}}},
 		}},
 	})
 	g.Expect(err).ToNot(gomega.HaveOccurred())
+	niPub, err := ps.NewPublication(pubsub.PublicationOptions{
+		AgentName:  "zedrouter",
+		TopicType:  types.NetworkInstanceStatus{},
+		Persistent: true,
+	})
+	g.Expect(err).ToNot(gomega.HaveOccurred())
+	g.Expect(niPub.Publish(niUUID.String(), types.NetworkInstanceStatus{
+		NetworkInstanceConfig: types.NetworkInstanceConfig{
+			UUIDandVersion: types.UUIDandVersion{UUID: niUUID},
+			Type:           types.NetworkInstanceTypeLocal},
+	})).To(gomega.Succeed())
 
 	srv := &Msrv{Log: log, PubSub: ps, Logger: logger}
 	g.Expect(srv.Init(dir, true)).To(gomega.Succeed())
 	g.Expect(srv.Activate()).To(gomega.Succeed())
+	for _, sub := range []pubsub.Subscription{srv.subAppNetworkStatus,
+		srv.subNetworkInstanceStatus} {
+		for len(sub.GetAll()) == 0 {
+			sub.ProcessChange(<-sub.MsgChan())
+		}
+	}
 	handler := srv.MakeMetadataHandler()
 
 	do := func(method, path, from string, body []byte) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, bytes.NewReader(body))
 		req.RemoteAddr = from + ":0"
+		req = req.WithContext(context.WithValue(req.Context(), http.LocalAddrContextKey,
+			&net.TCPAddr{IP: bridgeIP, Port: 80}))
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		return rec
 	}
 
 	// Identity: part description, AIK, EK certificate and its chain.
-	rec := do(http.MethodGet, "/eve/v1/tpm/identity", "10.0.0.9", nil)
+	rec := do(http.MethodGet, "/eve/v1/tpm/identity", "192.168.1.2", nil)
 	g.Expect(rec.Code).To(gomega.Equal(http.StatusOK), rec.Body.String())
 	var id etpm.TpmIdentity
 	g.Expect(json.Unmarshal(rec.Body.Bytes(), &id)).To(gomega.Succeed())
@@ -125,7 +151,7 @@ func TestTpmQuote(t *testing.T) {
 		g.Expect(err).ToNot(gomega.HaveOccurred())
 		body, err := json.Marshal(TpmActivateRequest{CredentialBlob: blob, EncryptedSecret: encSecret})
 		g.Expect(err).ToNot(gomega.HaveOccurred())
-		return do(http.MethodPost, "/eve/v1/tpm/activate", "10.0.0.9", body)
+		return do(http.MethodPost, "/eve/v1/tpm/activate", "192.168.1.2", body)
 	}
 	secret := []byte("0123456789abcdef0123456789abcdef")
 	rec = activate(ekKey, secret)
@@ -145,7 +171,7 @@ func TestTpmQuote(t *testing.T) {
 	rec = activate(ownerKey, secret)
 	g.Expect(rec.Code).To(gomega.Equal(http.StatusBadRequest), rec.Body.String())
 
-	rec = do(http.MethodPost, "/eve/v1/tpm/activate", "10.0.0.9",
+	rec = do(http.MethodPost, "/eve/v1/tpm/activate", "192.168.1.2",
 		[]byte(`{"credential_blob":"AAE=","encrypted_secret":"AAA="}`))
 	g.Expect(rec.Code).To(gomega.Equal(http.StatusBadRequest), rec.Body.String())
 
@@ -190,9 +216,9 @@ func TestTpmQuote(t *testing.T) {
 	t.Logf("clock %d resetCount %d restartCount %d safe %v firmware %#x",
 		q.Clock, q.ResetCount, q.RestartCount, q.Safe, q.FirmwareVersion)
 
-	// Per-IP burst is tpmQuotePerIPBurst; two requests from this IP so far.
+	// Per-IP burst is tpmPerIPBurst; two requests from this IP so far.
 	codes := []int{}
-	for i := 0; i < tpmQuotePerIPBurst; i++ {
+	for i := 0; i < tpmPerIPBurst; i++ {
 		codes = append(codes, do(http.MethodPost, "/eve/v1/tpm/quote",
 			"192.168.1.1", reqBody).Code)
 	}
@@ -226,4 +252,39 @@ func TestWithWriteDeadline(t *testing.T) {
 	g.Expect(err).ToNot(gomega.HaveOccurred())
 	g.Expect(resp.StatusCode).To(gomega.Equal(http.StatusOK), "body %q", body)
 	g.Expect(string(body)).To(gomega.Equal("ok"))
+}
+
+// TestWithTpmSlotReadsBodyFirst checks that a request whose body is still
+// arriving does not hold the TPM, and that an oversized body reaches the
+// handler one byte over the limit.
+func TestWithTpmSlotReadsBodyFirst(t *testing.T) {
+	g := gomega.NewGomegaWithT(t)
+	srv := &Msrv{}
+	var got []byte
+	h := srv.withTpmSlot(SignerMaxSize)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	pr, pw := io.Pipe()
+	done := make(chan struct{})
+	go func() {
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", pr))
+		close(done)
+	}()
+	// Returns once the request is reading its body.
+	_, err := pw.Write([]byte("x"))
+	g.Expect(err).ToNot(gomega.HaveOccurred())
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	release, err := srv.tpmAttestState().acquireTpm(ctx)
+	g.Expect(err).ToNot(gomega.HaveOccurred(), "the TPM is held while the body is read")
+	release()
+	g.Expect(pw.Close()).To(gomega.Succeed())
+	<-done
+	g.Expect(got).To(gomega.Equal([]byte("x")))
+
+	big := bytes.Repeat([]byte("a"), SignerMaxSize+10)
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(big)))
+	g.Expect(got).To(gomega.HaveLen(SignerMaxSize + 1))
 }

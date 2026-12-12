@@ -39,6 +39,46 @@ func (srv *Msrv) lookupAppNetworkStatusByAppIP(ip net.IP) *types.AppNetworkStatu
 	return nil
 }
 
+// lookupLocalNIAppByIP returns the application with an adapter on a Local
+// network instance whose bridge address is bridgeIP and which has ip
+// assigned, or nil.
+func (srv *Msrv) lookupLocalNIAppByIP(ip, bridgeIP net.IP) *types.AppNetworkStatus {
+	if ip == nil || bridgeIP == nil {
+		return nil
+	}
+	for _, st := range srv.subAppNetworkStatus.GetAll() {
+		status := st.(types.AppNetworkStatus)
+		for _, adapter := range status.AppNetAdapterList {
+			if !adapter.BridgeIPAddr.Equal(bridgeIP) ||
+				!hasAssignedAddr(adapter.AssignedAddresses, ip) {
+				continue
+			}
+			niObj, err := srv.subNetworkInstanceStatus.Get(adapter.Network.String())
+			if err != nil {
+				continue
+			}
+			if niObj.(types.NetworkInstanceStatus).Type == types.NetworkInstanceTypeLocal {
+				return &status
+			}
+		}
+	}
+	return nil
+}
+
+func hasAssignedAddr(addrs types.AssignedAddrs, ip net.IP) bool {
+	for _, a := range addrs.IPv4Addrs {
+		if a.Address.Equal(ip) {
+			return true
+		}
+	}
+	for _, a := range addrs.IPv6Addrs {
+		if a.Address.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 func (srv *Msrv) lookupAppInstStatusByAppIP(ip net.IP) (*types.AppInstanceStatus, bool) {
 	sub := srv.subAppInstanceStatus
 	items := sub.GetAll()

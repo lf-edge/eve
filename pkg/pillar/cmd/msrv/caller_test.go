@@ -75,7 +75,8 @@ func TestResolveCallerImages(t *testing.T) {
 		srv.subVolumeStatus.ProcessChange(<-srv.subVolumeStatus.MsgChan())
 	}
 
-	id, err := srv.resolveCaller(context.Background(), net.ParseIP("192.168.1.1"))
+	id, err := srv.resolveCaller(context.Background(),
+		srv.lookupAppNetworkStatusByAppIP(net.ParseIP("192.168.1.1")))
 	g.Expect(err).ToNot(gomega.HaveOccurred())
 	g.Expect(id.Kind).To(gomega.Equal(CallerKindAppInstance))
 	g.Expect(id.AppVersion).To(gomega.Equal("2"))
