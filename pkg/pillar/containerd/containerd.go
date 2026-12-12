@@ -1039,6 +1039,13 @@ func StartUserContainerdInstance() error {
 	}
 	go func() {
 		err := cmd.Wait()
+		if err == nil {
+			// A clean exit means containerd was told to stop, which
+			// happens when the device shuts down. Treating it as fatal
+			// would record a normal reboot as a crash.
+			logrus.Warnf("user containerd exited")
+			return
+		}
 		logrus.Fatalf("user containerd stopped: %v", err)
 	}()
 	return nil
