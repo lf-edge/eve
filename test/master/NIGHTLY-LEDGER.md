@@ -2,6 +2,98 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-12 -- 0.0.0-master-49315e43 (run #127)](https://github.com/lf-edge/eve/actions/runs/48875584983)
+
+[Full report](https://lf-edge.github.io/eve/test/master/runs/127/)
+
+### TestAppsSuite: failure analysis
+
+#### TestMemoryPressureEvents
+
+##### Failure
+
+```
+
+Timed out after 301.650s.
+the watcher did not force a GC on pillar's memory pressure
+Expected
+    <int>: 1
+to be >
+    <int>: 1
+```
+
+##### Claude's conclusion
+
+**Root cause:** This is the same known `watcher` gate-vs-heap bug recorded repeatedly in the ledger, not a new issue. Live evidence: the only "Received memory pressure event" log in the whole run occurred at 21:38:31 (from an earlier, unrelated test), which set `handleMemoryPressureEvents`'s rate-limit gate to "next GC when MemStats.Alloc=73314KB" (~71.6MB, `pkg/pillar/cmd/watcher/watcher.go:205-232`). `TestMemoryPressureEvents` then squeezed pillar's cgroup at 21:48:16 (confirmed real PSI stall, `avg10=94.80`) and waited until the 301.65s timeout at 21:53:18, but the watcher's own periodic heap samples throughout that entire window stayed in the 30–50MB range — never crossing the ~71.6MB gate — so every pressure wakeup the test generated was silently skipped (no log, no `runtime.GC()`), leaving the forced-GC count at 1 instead of >1.
+
+This is a recurring, previously-documented failure: the identical "gate set by an earlier test's pressure event, test's own squeeze never reaches it" signature is logged in `live-ledger.md` first on 2026-12-01 (run #82) and recurring on 2026-12-03, 2026-12-04, 2026-12-05, 2026-12-06 (run #107), and 2026-12-08 (run #117) — tonight is at least the seventh consecutive occurrence of this same unfixed bug in `pkg/pillar/cmd/watcher`. No PR diff was provided for this investigation.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.001s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+**Root cause:** This is the same long-standing `TestVMAppPurgeDuringFailover` designated-node deadlock in `zedkube`/`zedmanager`. `evetest status` shows `edge-dev1` (the app's original designated node) in `EVE_DEVICE_STATE_SUSPECT` — deliberately taken offline by the test to simulate failover — while `edge-dev2`/`edge-dev3` are online. Both surviving nodes' live `/run/zedkube/ENClusterAppStatus/2109170e-....json` show `IsDNidNode:false, ScheduledOnThisNode:false, AppKubeStatus:2 (NotInCluster)` for the app — i.e. neither node ever reclaims designated-node status after the failed-over node's purge tears down the old VMIRS, so no node ever re-requests a new VMIRS and the test's `Eventually` finds `[]` forever, matching `purge_during_failover_test.go:169` exactly. `evetest broker status` shows the host is healthy (6% CPU, 0.6 GiB swap, 61% RAM assigned to VMs), ruling out infra contention. Per `live-ledger.md`, this is the single most-recurring failure signature for this test — first introduced by commit `98acf1411` on 2026-10-29 and reproducing in the large majority of nightly runs since (including identically earlier tonight in this same run, run #128) — so this is at least the latest in a 6+-week streak of this unfixed `getKubeAppActivateStatus`/designated-node activation-gate bug, not a new regression.
+
+### TestTelemetrySuite: failure analysis
+
+#### TestHardwareInventory
+
+##### Failure
+
+```
+
+hardware inventory changed across a reboot (-before +after)
+Expected
+    <string>:   (*info.HardwareInventory)(Inverse(protocmp.Transform, protocmp.Message{
+      	... // 8 identical entries
+      	"total_memory_bytes":  uint64(8589934592),
+      	"total_storage_bytes": uint64(68719476736),
+    - 	"tpm":                 s`{present:true  manufacturer:"IBM"  firmware_version:"8217.4131.22.13878"  spec_version:"2.0"}`,
+      	"usb_devices":         []protocmp.Message(Inverse(cmpopts.SortSlices, []protocmp.Message{{"@type": s"org.lfedge.eve.info.USBDevice", "bus_port": protocmp.Message{"@type": s"org.lfedge.eve.info.USBAddress", "port": string("0"), ...}, "driver": string("hub"), "parent": protocmp.Message{"@type": s"org.lfedge.eve.info.BusParent", "pci_parent": protocmp.Message{"@type": s"org.lfedge.eve.info.PCIAddress", "device": uint32(2)}}, ...}, {"@type": s"org.lfedge.eve.info.USBDevice", "bus_port": protocmp.Message{"@type": s"org.lfedge.eve.info.USBAddress", "port": string("0"), ...}, "driver": string("hub"), "parent": protocmp.Message{"@type": s"org.lfedge.eve.info.BusParent", "pci_parent": protocmp.Message{"@type": s"org.lfedge.eve.info.PCIAddress", "device": uint32(2)}}, ...}, {"@type": s"org.lfedge.eve.info.USBDevice", "bus_port": protocmp.Message{"@type": s"org.lfedge.eve.info.USBAddress", "port": string("0"), ...}, "driver": string("hub"), "parent": protocmp.Message{"@type": s"org.lfedge.eve.info.BusParent", "pci_parent": protocmp.Message{"@type": s"org.lfedge.eve.info.PCIAddress", "device": uint32(26)}}, ...}, {"@type": s"org.lfedge.eve.info.USBDevice", "bus_port": protocmp.Message{"@type": s"org.lfedge.eve.info.USBAddress", "port": string("0"), ...}, "driver": string("hub"), "parent": protocmp.Message{"@type": s"org.lfedge.eve.info.BusParent", "pci_parent": protocmp.Message{"@type": s"org.lfedge.eve.info.PCIAddress", "device": uint32(26), "function": uint32(1)}}, ...}, ...})),
+      	"watchdog_present":    bool(true),
+      }))
+    
+to be empty
+```
+
+##### Claude's conclusion
+
+Enough evidence gathered. This is a clear, well-corroborated recurring issue, not a new one.
+
+###### Root cause
+
+`TestHardwareInventory` rebooted `edge-dev` at 21:49:24 and captured its post-reboot hardware inventory at 21:52:10. Device logs show `zedagent` hit exactly the same TPM-probe race documented earlier **tonight** in this very ledger (run #122, same signature, same device): `vtpm`'s swtpm server only started listening on its control socket at `21:52:01.000` (after transient apparmor `DENIED` entries for `/proc/7/cgroup` and `/usr/bin/vtpm` under the `vtpm` profile), and 9 seconds later at `21:52:10.611` `zedagent` logged `could not get hardware inventory: failed to query for TPM: open [/dev/tpmrm0]: device is not a TPM 2.0` — the hardware-inventory probe ran in the narrow window before `/dev/tpmrm0` was fully ready, so the post-reboot `ZInfoHardware` published with `tpm` absent while the pre-reboot snapshot (captured while the TPM was already warm) had it populated, producing exactly the observed diff. The same transient error also appears at the device's very first boot (21:37:36), confirming this TPM-not-ready race happens on effectively every EVE boot and the test's own timing is what determines whether it gets caught.
+
+This is a byte-for-byte repeat, on the same test, same device, same day, of the failure already analyzed and recorded in `live-ledger.md` for run #122 (0.0.0-master-c7fba3b0) a short time earlier tonight — that entry already traced it to `pkg/pillar/hardware/inventory.go:48` propagating any non-`ErrNoTPM` error from `evetpm.GetSpecVersion()` straight through as a missing `Tpm` field rather than treating it as transiently unavailable. Here the build is a newer commit (`49315e43f`), so this is the same known race reproducing again on a different build the same night, not a one-off fluke — effectively two occurrences in a single day, strongly reinforcing that it's a genuine, unfixed flakiness class rather than a rare coincidence. No PR diff was provided for this investigation.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestEVEUpgradeKubevirtToKubevirt
+
+##### Failure
+
+```
+timed out after 10m0.001010912s (excluding download) waiting for app "9323d74f-e411-4981-9084-e466a579c2b7" (upgrade-test-app) on device "edge-dev" to reach RUNNING state (last state: BOOTING)
+```
+
+##### Claude's conclusion
+
+**Root cause:** `upgrade-test-app`'s volume creation/CDI upload pipeline on `edge-dev` stalled for nearly the entire 10-minute test window — `volumemgr` logs show the `virtctl image-upload` step needed 3 retries (one aborting after a `dial tcp 127.0.0.1:6443: connect: connection refused` to the local k3s apiserver at 13:22:19, i.e. a brief apiserver outage) and didn't finish until 13:26:15/346s elapsed, with `dmesg` confirming a ~3-minute gap between the backing SCSI block device being attached (13:21:36) and its filesystem actually mounting (13:24:33). `domainmgr` couldn't create the domain until the volume was ready at 13:26:21 (`handleDomainCreate` at 13:26:35), which was after the test's fixed 10-minute wait (started 13:16:14, expired ~13:26:14) had already timed out by about 20 seconds — the app is in fact fine and was observed reaching `RunningState:true` live at 13:28:01, just raced by the timeout. `evetest broker status` shows the shared Proxmox host (`pve-kratos`) at 90% CPU with load average ~140 on 96 cores and 82% of host RAM committed to 78 running VMs, consistent with host-side storage/control-plane contention driving the slow CDI/apiserver behavior rather than an EVE/pillar defect. This is not a new issue: `live-ledger.md` documents this exact "shared host storage/iowait contention stalling K3s/Longhorn/CDI bring-up past the fixed timeout" mechanism for `TestEVEUpgradeKubevirtToKubevirt` specifically and repeatedly, tracing back to **2026-10-29** and recurring in dozens of nightly runs since (explicitly called out again in runs #7, #8, #10, #14, #17, #20, #23, #31, #56, #77 and many more within this same ledger file, including several times already earlier tonight) — tonight's failure is simply the latest recurrence of that long-standing infra-capacity flake.
+
 ## [2026-12-12 -- 0.0.0-master-c7fba3b0 (run #122)](https://github.com/lf-edge/eve/actions/runs/48657568660)
 
 [Full report](https://lf-edge.github.io/eve/test/master/runs/122/)
