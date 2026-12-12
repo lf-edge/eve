@@ -5,11 +5,13 @@ package msrv_test
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,7 +23,9 @@ import (
 	"github.com/lf-edge/eve/pkg/pillar/cmd/msrv"
 	"github.com/lf-edge/eve/pkg/pillar/evetpm"
 	"github.com/lf-edge/eve/pkg/pillar/pubsub"
+	"github.com/lf-edge/eve/pkg/pillar/types"
 	"github.com/onsi/gomega"
+	uuid "github.com/satori/go.uuid"
 	"github.com/sirupsen/logrus"
 )
 
@@ -45,6 +49,33 @@ func TestTpmActivateCred(t *testing.T) {
 	logger := logrus.StandardLogger()
 	log := base.NewSourceLogObject(logger, "acitavatecred_test", os.Getpid())
 	ps := pubsub.New(pubsub.NewMemoryDriver(), logger, log)
+	publish := func(agent, key string, item interface{}) {
+		pub, err := ps.NewPublication(pubsub.PublicationOptions{
+			AgentName: agent, TopicType: item, Persistent: true})
+		g.Expect(err).ToNot(gomega.HaveOccurred())
+		g.Expect(pub.Publish(key, item)).To(gomega.Succeed())
+	}
+	appUUID := uuid.FromStringOrNil("6ba7b810-9dad-11d1-80b4-000000000000")
+	niUUID := uuid.FromStringOrNil("6ba7b810-9dad-11d1-80b4-000000000010")
+	bridgeIP := net.ParseIP("192.168.1.254")
+	publish("zedrouter", appUUID.String(), types.AppNetworkStatus{
+		UUIDandVersion: types.UUIDandVersion{UUID: appUUID},
+		AppNetAdapterList: []types.AppNetAdapterStatus{{
+			AppNetAdapterConfig: types.AppNetAdapterConfig{Network: niUUID},
+			BridgeIPAddr:        bridgeIP,
+			AssignedAddresses: types.AssignedAddrs{IPv4Addrs: []types.AssignedAddr{
+				{Address: net.ParseIP("192.168.1.1")}}},
+		}},
+	})
+	publish("zedrouter", niUUID.String(), types.NetworkInstanceStatus{
+		NetworkInstanceConfig: types.NetworkInstanceConfig{
+			UUIDandVersion: types.UUIDandVersion{UUID: niUUID},
+			Type:           types.NetworkInstanceTypeLocal},
+	})
+	onBridge := func(req *http.Request) *http.Request {
+		return req.WithContext(context.WithValue(req.Context(), http.LocalAddrContextKey,
+			&net.TCPAddr{IP: bridgeIP, Port: 80}))
+	}
 
 	srv := &msrv.Msrv{
 		Log:    log,
@@ -67,6 +98,7 @@ func TestTpmActivateCred(t *testing.T) {
 	// Get the activate credential parameters
 	pCred := httptest.NewRequest(http.MethodGet, "/eve/v1/tpm/activatecredential/", nil)
 	pCred.RemoteAddr = "192.168.1.1:0"
+	pCred = onBridge(pCred)
 	pCredRec := httptest.NewRecorder()
 
 	handler.ServeHTTP(pCredRec, pCred)
@@ -138,6 +170,7 @@ func TestTpmActivateCred(t *testing.T) {
 	// Ask TPM to activate (decrypt) the credential
 	aCred := httptest.NewRequest(http.MethodPost, "/eve/v1/tpm/activatecredential/", bytes.NewBuffer(jsonStr))
 	aCred.RemoteAddr = "192.168.1.1:0"
+	aCred = onBridge(aCred)
 	aCredRec := httptest.NewRecorder()
 
 	handler.ServeHTTP(aCredRec, aCred)

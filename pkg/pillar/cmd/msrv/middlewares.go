@@ -5,13 +5,16 @@ package msrv
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"golang.org/x/time/rate"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/lf-edge/eve/pkg/pillar/types"
+	"golang.org/x/time/rate"
 )
 
 type middlewareKeys int
@@ -19,6 +22,7 @@ type middlewareKeys int
 const (
 	patchEnvelopesContextKey middlewareKeys = iota
 	appUUIDContextKey
+	localNICallerContextKey
 )
 
 // PrometheusMetricsConf structure storing global config
@@ -68,6 +72,46 @@ func (msrv *Msrv) withPatchEnvelopesByIP() func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// withLocalNICaller admits only requests from an application on a Local
+// network instance that arrive on that network instance's bridge, and puts
+// the application's AppNetworkStatus in the request context (see
+// localNICaller). On a switch network instance an application's address is
+// one EVE learned by snooping, not one it allocated, and binding the bridge
+// stops an application on one network instance from presenting the address
+// of an application on another.
+func (msrv *Msrv) withLocalNICaller() func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			host, _, err := net.SplitHostPort(r.RemoteAddr)
+			if err != nil {
+				http.Error(w, "invalid remote address", http.StatusBadRequest)
+				return
+			}
+			var localIP net.IP
+			if addr, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr); ok {
+				localIP = addr.IP
+			}
+			st := msrv.lookupLocalNIAppByIP(net.ParseIP(host), localIP)
+			if st == nil {
+				msrv.Log.Warnf("withLocalNICaller: %s on %s is not an application on a local network instance",
+					host, localIP)
+				http.Error(w, errNotLocalNICaller.Error(), http.StatusForbidden)
+				return
+			}
+			ctx := context.WithValue(r.Context(), localNICallerContextKey, st)
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+}
+
+var errNotLocalNICaller = errors.New("only applications on a local network instance may use this endpoint")
+
+// localNICaller returns the AppNetworkStatus withLocalNICaller put in ctx.
+func localNICaller(ctx context.Context) *types.AppNetworkStatus {
+	st, _ := ctx.Value(localNICallerContextKey).(*types.AppNetworkStatus)
+	return st
 }
 
 type ipEntry struct {
@@ -143,6 +187,22 @@ func rateLimiterPerIP(conf func() (rate.Limit, int, time.Duration)) func(http.Ha
 				return
 			}
 
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// withTpmSlot holds the TPM, as acquireTpm does, for the whole of a handler
+// that opens the TPM itself.
+func (msrv *Msrv) withTpmSlot() func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			release, err := msrv.tpmAttestState().acquireTpm(r.Context())
+			if err != nil {
+				http.Error(w, err.Error(), tpmErrorStatus(err))
+				return
+			}
+			defer release()
 			next.ServeHTTP(w, r)
 		})
 	}

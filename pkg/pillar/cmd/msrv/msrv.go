@@ -725,19 +725,23 @@ func (msrv *Msrv) MakeMetadataHandler() http.Handler {
 
 		r.Get("/app/info.json", msrv.handleAppInfo())
 
-		r.Post("/tpm/signer", msrv.handleSigner(ctrlClient))
-
-		r.Post("/tpm/activatecredential/", msrv.handleActivateCredentialPost())
-		r.Get("/tpm/activatecredential/", msrv.handleActivateCredentialGet())
-
+		// Endpoints that use the TPM.
 		r.Group(func(r chi.Router) {
+			r.Use(msrv.withLocalNICaller())
 			r.Use(rateLimiterPerIP(func() (rate.Limit, int, time.Duration) {
-				return tpmQuotePerIPRate, tpmQuotePerIPBurst, tpmQuoteIdleTimeout
+				return tpmPerIPRate, tpmPerIPBurst, tpmIdleTimeout
 			}))
 			r.Use(withWriteDeadline(tpmWriteTimeout))
 			r.Post("/tpm/quote", msrv.handleTpmQuote())
 			r.Get("/tpm/identity", msrv.handleTpmIdentity())
 			r.Post("/tpm/activate", msrv.handleTpmActivate())
+
+			r.Group(func(r chi.Router) {
+				r.Use(msrv.withTpmSlot())
+				r.Post("/tpm/signer", msrv.handleSigner(ctrlClient))
+				r.Post("/tpm/activatecredential/", msrv.handleActivateCredentialPost())
+				r.Get("/tpm/activatecredential/", msrv.handleActivateCredentialGet())
+			})
 		})
 
 		r.Route("/patch", func(r chi.Router) {
