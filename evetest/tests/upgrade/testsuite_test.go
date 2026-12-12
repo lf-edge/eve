@@ -20,9 +20,20 @@ const initialEVEVersionForKubevirt = "0.0.0-master-66475696"
 // on before it is upgraded: the first published one with the etcd witness.
 const initialEVEVersionForTwoNodeHA = "0.0.0-master-19dfbb77"
 
+// initialEVEVersionForKubeUpgrade is the build the kube component upgrade
+// tests install before upgrading to the build under test. It is the most
+// recent EVE release whose kube version (KubeVersion in
+// pkg/kube/kube-init/update/version.go) differs from the one at HEAD, or
+// the most recent release when none differs yet. kube-init runs the
+// component upgrade pass only across such a difference, so this pairing is
+// what makes the tests exercise it. Revisit it whenever KubeVersion is
+// raised.
+const initialEVEVersionForKubeUpgrade = "17.12.0"
+
 // TestUpgradeSuite runs TestEVEUpgrade across multiple hypervisor combinations,
-// then the EVE-k cluster upgrades and TestDeviceAddressesAcrossUpgrade. Heavy:
-// the cluster upgrades need EVE-k devices.
+// then the EVE-k cluster upgrades, TestDeviceAddressesAcrossUpgrade, and the
+// kube component upgrade tests for a single node and a three-node cluster.
+// Heavy: the cluster upgrades need EVE-k devices.
 func TestUpgradeSuite(test *testing.T) {
 	evetest.Init(test, evetest.WithTags(evetest.TagHeavyTest))
 	defer evetest.Close()
@@ -95,6 +106,12 @@ func TestUpgradeSuite(test *testing.T) {
 		},
 		evetest.TestCase{
 			Test: TestDeviceAddressesAcrossUpgrade,
+		},
+		evetest.TestCase{
+			Test: TestKubeComponentsUpgradeSingleNode,
+		},
+		evetest.TestCase{
+			Test: TestKubeComponentsUpgradeCluster,
 		},
 	)
 }
