@@ -2,6 +2,184 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-12 -- 0.0.0-master-49315e43 (run #128)](https://github.com/lf-edge/eve/actions/runs/48884691646)
+
+[Full report](https://lf-edge.github.io/eve/test/master/runs/128/)
+
+### TestAppsSuite: failure analysis
+
+#### TestMemoryPressureEvents
+
+##### Failure
+
+```
+
+Timed out after 305.379s.
+the watcher did not force a GC on pillar's memory pressure
+Expected
+    <int>: 1
+to be >
+    <int>: 1
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence confirms this is the same known bug as every recent recurrence: `handleMemoryPressureEvents` in `pkg/pillar/cmd/watcher/watcher.go` sets a cross-event rate-limit gate (`expected = after.Alloc + max(minGrowthMemAbs, reclaimed*pct)`) after each GC, and silently skips (no log, no GC) every subsequent pressure wakeup until pillar's heap grows past that threshold. On this device, the only `"Received memory pressure event..."` log in the entire run is at **22:23:29**, from an earlier (unrelated) test, which set `expected=66902KB` (~65 MB). `memory-monitor` did fire a genuine PSI pressure event for pillar's cgroup during `TestMemoryPressureEvents`'s squeeze (`"eve/services/pillar pressure event"` at 22:46:47, right after the test's own log of `pillar memory.pressure after the squeeze: some avg10=95.17`), but live heap samples from the watcher's `InternalMemoryMonitor` through the test and timeout window stay in the 36–47 MB range — never crossing the ~65 MB gate — so the wakeup was swallowed with no forced GC, exactly matching the test's failure (`1 > 1`, i.e. the GC counter never incremented).
+
+This is not new: `live-ledger.md` documents the identical signature (watcher's gate swallowing the test's deliberate pressure event) first on **2026-12-01 (run #82)**, recurring on 2026-12-03, 2026-12-04, 2026-12-05, 2026-12-06, 2026-12-08, and now 2026-12-11 — tonight is at least the seventh consecutive recurrence of this same known, unfixed bug in `pkg/pillar/cmd/watcher`. No code change in the recent commit history (kube-init/storage-init work) touches `watcher.go`, so this is unrelated to any in-flight change — it's the long-standing gate-vs-heap-size bug still unfixed.
+
+### TestDatastoreSuite: failure analysis
+
+#### TestSFTPDatastore
+
+##### Failure
+
+```
+
+Timed out after 300.001s.
+Expected to satisfy: volume sftp-datastore-bad-sha256 reports the expected error
+uuid:"42fd7ee6-46f9-47e4-9119-90fc6ffb7f0d"  displayName:"sftp-datastore-bad-sha256"  usage:{createTime:{seconds:-62135596800}  refCount:1  lastRefcountChangeTime:{seconds:1797027328  nanos:694937508}}  state:DOWNLOAD_STARTED  progressPercentage:100
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live device logs show `TestSFTPDatastore`'s bad-sha256 volume got stuck forever in `DOWNLOAD_STARTED`/`DOWNLOADING` at 100% progress but 0 bytes transferred, because the downloader was handed an **empty filename**. At 22:15:28.621 `volumemgr` logged `populateDatastoreFields(4b5d27a4…): datastoreConfig for f5c55f5b… not found` while creating the content-tree status — the SFTP datastore config hadn't arrived yet when the blob was created (`AddBlobsToContentTreeStatus` ran at .637, *before* the datastore type was resolved at .658). As a result, when `volumemgr` called `AddOrRefcountDownloaderConfig` at 22:15:28.735 (`pkg/pillar/cmd/volumemgr/handledownloader.go:17`), the resulting `DownloaderConfig` had `Name:` empty and `DatastoreIDList:[]` (confirmed in the pillar log line listing the full struct), unlike the earlier HTTP subtest's equivalent config which correctly had `Name:http-datastore-test.bin`. With no URL/relative path to fetch, `downloader` entered `DOWNLOADING` at 22:15:28.783 and then produced **zero further log activity** for that blob for the rest of the 5-minute wait — it never completed, errored, or retried, so the volume's error/state the test was waiting for never materialized.
+
+This is compounded by the fact that all three `TestDatastoreSuite` protocol variants (HTTP/HTTPS/SFTP) deliberately use the same placeholder "bad" sha256 (`000...000`) for their negative-test blob, so the downloader/verifier dedup-by-sha path interleaves refcounting across the three subtests (visible RefCount 0→1→0 flapping within ~65ms on the shared key around 22:15:28.63–28.70). That timing window is consistent with the datastore-config-not-found race above.
+
+This is not a shared root cause with the other `TestDatastoreSuite` entries in the ledger — those were all pre-provisioning broker-gRPC-unreachable failures (`i/o timeout`/`no route to host` dialing the evetest-broker on port 50221), which happened before any EVE device existed. This run's broker connection is fine (`evetest broker status` shows a healthy, well-connected broker with 14 active sessions), and this failure happened well after device/SDN provisioning completed. I found no prior ledger entry for `TestSFTPDatastore` or this `sftp-datastore-bad-sha256`/empty-Name symptom, so this looks like a new, previously-unrecorded failure mode, not a recurring one. No PR diff was supplied for this investigation, so no relatedness verdict is given.
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestPNACWithoutProxy
+
+##### Failure
+
+```
+
+Timed out after 600.000s.
+Expected to satisfy: Device has enrolled NEW certificate for 802.1x AND deleted the obsolete certificate
+machineArch:"x86_64"  cpuArch:"x86_64"  platform:"x86_64"  ncpu:4  memory:7917  storage:40006  powerCycleCounter:-1  minfo:{manufacturer:"QEMU"  productName:"Standard PC (Q35 + ICH9, 2009)"  version:"pc-q35-11.0"  serialNumber:"WVVF7HRT"  UUID:"Not Settable"  biosVendor:"EDK II"  biosVersion:"unknown"  biosReleaseDate:"02/02/2022"}  assignableAdapters:{type:PhyIoNetEth  name:"ethernet0"  members:"ethernet0"  usedByBaseOS:true  ioAddressList:{macAddress:"da:39:78:d0:19:f2"}  usage:PhyIoUsageMgmtAndApps}  dns:{DNSservers:"127.0.0.1:53"  DNSsearch:"test."}  storageList:{mountPath:"/persist/log"}  storageList:{mountPath:"/persist/vault/downloader"}  storageList:{mountPath:"/persist/status"}  storageList:{mountPath:"/persist/vault"}  storageList:{mountPath:"/persist/vault/volumes"}  storageList:{mountPath:"/persist/tmp"}  storageList:{mountPath:"/config"  total:5}  storageList:{device:"vda9"  total:40953  partitionLabel:"P3"  partitionTypeGuid:"5f24425a-2dfa-11e8-a270-7b663faccc2c"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30059"}  storageList:{device:"nbd10"}  storageList:{mountPath:"/persist/netdump"}  storageList:{device:"nbd1"}  storageList:{device:"nbd11"}  storageList:{mountPath:"/persist/containerd-system-root"}  storageList:{device:"vda7"  total:2048  partitionLabel:"EFI System"  partitionTypeGuid:"c12a7328-f81f-11d2-ba4b-00a0c93ec93b"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30056"}  storageList:{device:"nbd15"}  storageList:{mountPath:"/persist"  total:40006  storageLocation:true}  storageList:{device:"/persist/vector/data/buffer/v2/dev_upload_socket/buffer-data-0.dat"}  storageList:{mountPath:"/persist/nettrace"}  storageList:{device:"nbd9"}  storageList:{mountPath:"/hostfs"  total:245}  storageList:{mountPath:"/persist/certs"}  storageList:{mountPath:"/persist/patchEnvelopesCache"}  storageList:{device:"nbd13"}  storageList:{device:"nbd5"}  storageList:{mountPath:"/persist/vault/verifier"}  storageList:{device:"nbd14"}  storageList:{mountPath:"/persist/lost+found"}  storageList:{mountPath:"/persist/checkpoint"}  storageList:{device:"nbd12"}  storageList:{mountPath:"/persist/newlog"}  storageList:{device:"/persist/vector/data/buffer/v2/keep_sent_queue_socket/buffer-data-0.dat"}  storageList:{device:"vda1"  total:2048  partitionLabel:"EFI System"  partitionTypeGuid:"c12a7328-f81f-11d2-ba4b-00a0c93ec93b"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30051"}  storageList:{device:"nbd4"}  storageList:{device:"nbd6"}  storageList:{mountPath:"/persist/clear/volumes"}  storageList:{device:"vda3"  total:10240  partitionLabel:"IMGB"  partitionTypeGuid:"5dfbf5f4-2848-4bac-aa5e-0d9a20b745a6"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30053"}  storageList:{device:"vda4"  total:5  partitionLabel:"CONFIG"  partitionTypeGuid:"13307e62-cd9c-4920-8f9b-91b45828b798"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30054"}  storageList:{mountPath:"/persist/vault/containerd"}  storageList:{device:"nbd2"}  storageList:{device:"nbd7"}  storageList:{mountPath:"/persist/clear"}  storageList:{mountPath:"/persist/agentdebug"}  storageList:{device:"nbd8"}  storageList:{mountPath:"/"  total:3959}  storageList:{device:"vda"  total:65536}  storageList:{mountPath:"/persist/ingested"}  storageList:{device:"nbd0"}  storageList:{mountPath:"/persist/memory-monitor/output"}  storageList:{device:"nbd3"}  storageList:{mountPath:"/persist/patchEnvelopesUsageCache"}  storageList:{device:"vda2"  total:10240  partitionLabel:"IMGA"  partitionTypeGuid:"5dfbf5f4-2848-4bac-aa5e-0d9a20b745a6"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30052"}  bootTime:{seconds:1797029259}  swList:{activated:true  partitionLabel:"IMGA"  partitionDevice:"/dev/vda2"  partitionState:"active"  status:INSTALLED  shortVersion:"0.0.0-master-49315e43-kvm-amd64"  downloadProgress:100  userStatus:UPDATED}  swList:{partitionLabel:"IMGB"  partitionDevice:"/dev/vda3"  partitionState:"unused"  status:INITIAL}  HostName:"13dff09e-7069-4e16-956b-e3dc9320a270"  lastRebootReason:"NORMAL: First boot of device - at 2026-12-11T22:48:13.685773421Z"  lastRebootTime:{seconds:1797029293  nanos:685773421}  systemAdapter:{status:{version:1  key:"zedagent"  timePriority:{seconds:1797029359  nanos:145297486}  lastSucceeded:{seconds:1797029379  nanos:1917591}  ports:{ifname:"eth0"  name:"ethernet0"  isMgmt:true  free:true  dhcpType:4  subnet:"172.20.20.0/24"  domainname:"test."  proxy:{}  macAddr:"da:39:78:d0:19:f2"  IPAddrs:"172.20.20.123"  defaultRouters:"172.20.20.1"  dns:{DNSservers:"10.16.16.25"  DNSdomain:"test."}  up:true  err:{timestamp:{seconds:1797029379  nanos:1830724}}  usage:PhyIoUsageMgmtAndApps  networkUUID:"7aa52933-101c-42b3-83fc-2f2eec64847f"  mtu:1500  config_source:{origin:NETWORK_CONFIG_ORIGIN_CONTROLLER  submitted_at:{seconds:1797029359  nanos:145297486}}  pnac_status:{enabled:true  state:SUPPLICANT_STATE_AUTHENTICATED  last_auth_timestamp:{seconds:1797029372}}}}}  HSMStatus:NOTFOUND  dataSecAtRestInfo:{status:DATASEC_AT_REST_DISABLED  info:"TPM is either absent or not in use"  vaultList:{name:"Application Data Store"  status:DATASEC_AT_REST_DISABLED  vaultErr:{description:"TPM is either absent or not in use"  timestamp:{seconds:1797029351  nanos:93206390}  severity:SEVERITY_ERROR}  pcrStatus:PCR_DISABLED  unlock_method:VAULT_UNLOCK_METHOD_NO_TPM}}  sec_info:{sha_root_ca:"\xc7}g׎uX\x0e\x9d\x88\x13\x92\xfb\xbb\x0b\x8aW \xe3\x034\xa8lBd\x9d^(\x0b\xcb\xcc\xca"}  configItemStatus:{configItems:{key:"app.allow.vnc"  value:{value:"true"}}  configItems:{key:"debug.default.loglevel"  value:{value:"debug"}}  configItems:{key:"debug.default.remote.loglevel"  value:{value:"debug"}}  configItems:{key:"debug.enable.console"  value:{value:"true"}}  configItems:{key:"debug.enable.ssh"  value:{value:"ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC+H1RQUqHjFBJgGpslC73XsLz8Fg5WpNPble9naKyWz1Um8D2bOtQK/yguCImPeBYcH7/73z8dtC6d+dT0UF26+o7Vh6RN/U2X/5nkaZr7oM5QwwZTsD7Nd2Szww9wrRhXvpV0aFgUBDM9BIF1qBQxLNd+Jp8uttrgF3zj/cm7+SXllG54sv8WFBMfTX7J8cQ1jxLyp/Sc6PXK0zBaVzZwhmCCmI6CIzJK6ahMRgXm2vSP6doYibkB3ETSskaCXSHxDiZoaQK2ZY+GqNZkUusbau43MXVPTiJknXqUcmXhQmwyMSltQ3G54jcgn4TDObSQnW7vGdLI7zIEAHnk5D1BmKzQUBh5aRLdhBtb6T3uvVtAqGgnXWKD+d2GjMiy4G31zfIlArvC3G8LxwsDoxQL0XKaFjnEmXIptVXC68zq+laIM8YGDDOCEc6RfczP7lA4p6rv0gQUfTNqy0P3a4ulvIDb4hET1Gkh+Azkuw1do9NIhXPxDBmPdkTnKwJv6XelpdCPCw1QT5o7WdOkUgorf/e03jGDnnn1QBWpSPB9gLB/oDmT/Gzm8tCYaq7ggwYUq1fSMBvnbFaclH1KVcC2Gwn8UPLt9HHa/mGywuISZYl3gy7ztlKyAjHEZH053U7I8OaMvv/CFo9aR4Teeb5848REZYAes+yJIz3lJV1K5Q=="}}  configItems:{key:"newlog.allow.fastupload"  value:{value:"true"}}  configItems:{key:"scep.retry.interval"  value:{value:"60"}}  configItems:{key:"timer.config.interval"  value:{value:"5"}}  configItems:{key:"timer.deviceinfo.interval"  value:{value:"30"}}  configItems:{key:"timer.download.retry"  value:{value:"60"}}  configItems:{key:"timer.location.app.interval"  value:{value:"20"}}  configItems:{key:"timer.location.cloud.interval"  value:{value:"300"}}  configItems:{key:"timer.metric.interval"  value:{value:"20"}}  configItems:{key:"timer.port.testbetterinterval"  value:{value:"60"}}  configItems:{key:"timer.port.testfailinterval"  value:{value:"60"}}  configItems:{key:"timer.test.baseimage.update"  value:{value:"60"}}}  last_boot_reason:BOOT_REASON_FIRST  hardware_watchdog_present:true  reboot_inprogress:true  capabilities:{HWAssistedVirtualization:true  IOVirtualization:true}  state:ZDEVICE_STATE_REBOOTING  storage_info:{pool_name:"/persist"  storage_type:STORAGE_TYPE_INFO_EXT4  storage_state:STORAGE_STATUS_ONLINE  disks:{disk_name:{name:"/dev/vda9"  serial:"unknown"}  status:STORAGE_STATUS_ONLINE  smart_status:"failed"}}  attestation_info:{state:ATTESTATION_STATE_COMPLETE  error:{description:"[ATTEST] No escrow data"  timestamp:{seconds:1797029361  nanos:26481557}  severity:SEVERITY_ERROR}}  api_capability:API_CAPABILITY_DEFERRED_QUEUE_METRICS  optional_capabilities:{hw_inventory_support:true  cpu_placement:true}  device_name:"edge-dev"  enrolled_certs:{cert_enrollment_profile_name:"scep-test"  subject:{common_name:"edge-dev"  organization:"lf-edge"  country:"US"}  issuer:{common_name:"SCEP CA"  organization:"Example"  organizational_unit:"Lab"  country:"US"}  san_uri:"urn:Name:edge-dev"  issue_timestamp:{seconds:1797028770}  expiration_timestamp:{seconds:1828565370}  renew_period_percent:50  sha256_fingerprint:"ac1fad33b6a1f2c3e9f552089554cf158030421055be06a98314289203d546de"  status:CERT_STATUS_AVAILABLE}  cpu_pools:{kind:CPU_POOL_KIND_HOUSEKEEPING  cpu_ids:0  cpu_ids:1  cpu_ids:2  cpu_ids:3  free_cpu_ids:3  total_threads:4  allocated_threads:3  free_threads:1  total_cores:4  free_whole_cores:1}  cpu_pools:{kind:CPU_POOL_KIND_DEDICATED}  cpu_pools:{kind:CPU_POOL_KIND_ISOLATED}
+```
+
+##### Claude's conclusion
+
+The device is currently stuck in `ZDEVICE_STATE_REBOOTING` after the SCEP-triggered reboot that followed the cert-rotation, matching the hostapd log. Broker host is reasonably loaded (8% CPU, load 3.6, 86% host memory assigned) but not clearly overcommitted/thrashing, so infra contention doesn't look like the driver here.
+
+**Root cause:** The test rotates the device's 802.1x/SCEP enrollment cert, triggering a reboot; after reboot the device re-authenticates once via EAP-TLS but then immediately sends an `EAPOL-Logoff`, and hostapd's live log (`/run/hostapd/*.log`) shows the subsequent re-authentication attempt dying with "Scheduled disconnection of da:39:78:d0:19:f2 after EAP-Failure" before a new EAP-Identity/EAP-TLS exchange ever completes. The device is now stuck in `ZDEVICE_STATE_REBOOTING`/parked on the pre-auth VLAN, so it can never report the newly-enrolled cert or the deleted obsolete one to the controller, which is exactly what the test's 600s `Eventually` assertion is waiting on. This is the identical, well-documented mechanism recorded in `live-ledger.md` against `TestPNACWithProxy`/`TestPNACWithoutProxy`, first seen around 2026-11-03/2026-11-09 and recurring on at least a dozen nights since (11-13, 11-16 through 11-24, 12-05, 12-06, etc.) — tonight's failure is simply the next instance of that same long-standing, unresolved 802.1x re-auth-stall bug, not a new regression. No PR diff was provided for this investigation, so no relatedness verdict applies.
+
+### TestLimitsSuite: failure analysis
+
+#### TestManyAppInterfaces
+
+##### Failure
+
+```
+
+Told to stop trying after 90.117s.
+pillar did not survive: the console shows: linuxkit-da3978d019f2:~# [6nRebooting EVE. Reason: panic: send on closed channelWatchdog report for IMGA EVE version 0.0.0-master-49315e43-kvm-amd64 at 2026-12-12T00:52:40+00:00: 3 /run/zedbox.pid
+At one point, however, the function did return successfully.
+Yet, Eventually failed because the matcher was not satisfied:
+The function passed to Eventually failed at /evetest/tests/limits/helpers_test.go:128 with:
+all 15 applications are reported running has not happened yet
+Expected
+    <bool>: false
+to be true
+```
+
+##### Claude's conclusion
+
+Confirmed live: identical crash signature to every prior occurrence.
+
+**Root cause:** `zedbox` panicked with `panic: send on closed channel` in goroutine 11028, inside `objectMetadata.func1()` at `pkg/pillar/cmd/downloader/download.go:469` (spawned from line 464), confirmed live via `/persist/reboot-stack` on the device — matching the watchdog reboot shown in the console output. This is the long-standing close-vs-send race in `pkg/pillar/cmd/downloader/handlers.go`: the per-download-object `receiveChan` is `close()`d in `downloadHandler.delete()` with no synchronization against an in-flight `objectMetadata` goroutine still writing to it. `TestManyAppInterfaces` provisions 15 apps with many interfaces, generating a burst of concurrent downloader creates/deletes that reliably triggers this race, crashing `zedbox` and leaving `all 15 applications are reported running` unsatisfied. Per `live-ledger.md`, this is a well-known, long-recurring issue — first documented 2026-11-05 and recurring repeatedly since (2026-11-08, 2026-11-12, 2026-11-20 ×2, 2026-11-25, 2026-11-30, 2026-12-03) — tonight's occurrence is at least the tenth recurrence of this same unfixed downloader bug, not a new regression, and it does not appear to share a cause with any of this run's other investigated broker-connectivity failures.
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestLocalNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.00041165s (excluding download) waiting for app "b45bcac2-6163-4aa7-8bc1-e13692c1009c" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Registry is healthy (200 from `/v2/` on device), and the broker host, while fairly busy (21/21 VMs, 86% memory, 9% CPU), isn't swapping or overloaded — the hang isn't I/O-contention driven.
+
+###### Root cause
+
+Both `acl-app-1`'s and `acl-app-2`'s content trees are wedged in `RESOLVING_TAG` (`ContentTreeStatus.State:101`, `ContentSha256` empty), confirmed live via `evetest eve app-info` (current app `b45bcac2-6163-4aa7-8bc1-e13692c1009c`) and `/run/volumemgr/ContentTreeStatus/*.json`. The downloader log shows both resolve requests (datastore IDs `ba5d74fd-0661-4aec-8f75-8f01815f8d37` and `48b04415-d538-4ab3-838f-8ce08d50a2b5`, image `lfedge/evetest-ubuntu-ctr:1.0`) fired `runResolveHandler`/`lookupResolveStatus(...) not found` at 23:03:24.3 and then logged nothing further — no `Resolve config Done`, no `runResolveHandler(...) DONE` — still hung ~6 minutes later right now, even though an earlier resolve for the same image in this same test (at 23:01:07–08) completed in well under a second, and the registry itself answers `200` on `/v2/` right now.
+
+This is a known, long-recurring bug, not a new issue. The ledger shows this exact test (`TestLocalNetInstanceACLsWithFlowLog`) hitting the identical "hung downloader `runResolveHandler` goroutine, no error/timeout, registry stays reachable" signature repeatedly — first documented 2026-10-31, and recurring on at least four other nights since (including cases where both sibling apps hang simultaneously, as seen tonight). It's the same unfixed downloader/OCI-tag-resolution hang in `pkg/pillar/cmd/downloader`, not an environment or infra problem.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestDNIDandBackupDNID
+
+##### Failure
+
+```
+timed out after 6m0.000965822s (excluding download) waiting for app "659af778-03e2-4992-b644-83b8ae2e9c07" () on device "edge-dev1" to reach RUNNING state (last state: INVALID)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence on `edge-dev1` confirms this is the well-known zedkube **`OnStartedLeading`/`OnNewLeader` leader-election race**: `kubectl get lease -n eve-kube-app eve-app-op` shows `holderIdentity: edge-dev1`, acquired at `00:40:31` and continuously renewed since (`renewTime: 01:02:24`) — the Kubernetes lease itself is perfectly healthy. But `/run/zedkube/KubeLeaderElectInfo/global.json` on edge-dev1 shows `"IsAppOpLeader":false,"AppOpLeaderIdentity":"edge-dev1"` with `LatestChange` frozen at `00:40:31.787` — 4ms after `acquireTime` and never republished since. Because `vm2` (app `659af778-...`) was deactivated on `edge-dev3` before it was powered off, reactivating it on the backup node (`edge-dev1`) requires zedmanager's `isCurrentlyBackupDNIDForApp`/`isAppOpLeader` gate, which never flips true — confirmed by `ENClusterAppStatus` on edge-dev1 showing `IsDNidNode:false, AppKubeStatus:2(NotInCluster)` and `kubectl get vmirs,vmi -A` showing no VMI/VMIRS for vm2 at all (only `vm1` and `vm3`, which didn't need reactivation since their VMIRS was simply rescheduled by Kubernetes itself).
+
+This is a known, long-recurring issue per `live-ledger.md`: the exact same `IsAppOpLeader` stuck-false callback race, including for this same `TestDNIDandBackupDNID` test, was first documented **2026-11-05 (run #8)**, and has recurred multiple times since — **2026-11-13/14 (run #16)** for this exact test, and **2026-12-07 (run #112)**. Tonight's failure is simply the next recurrence of that unresolved, intermittent zedkube bug, not a new issue.
+
+No PR diff was provided for this investigation.
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.000s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+This is exactly the same deadlock signature confirmed live and repeatedly logged in the ledger.
+
+###### Root cause
+
+Live evidence on `edge-dev2` shows the identical, unbroken `zedmanager` loop seen in every prior occurrence of this test: `getKubeAppActivateStatus(106f5c20-...): not designated, node d253e906-..., onTheDevice false, statusRunning false` firing continuously, still live at `02:04:11`. `edge-dev1` (the app's designated node) remains `EVE_DEVICE_STATE_SUSPECT` (powered off by the test for the failover scenario), and `kubectl get vmirs,vmi,vm,pod -A` on `edge-dev2` confirms zero VMIRS/VMI/VM objects exist anywhere in the cluster (only infra pods in `cdi`/`kube-system`/`kubevirt`/`longhorn-system`) — exactly matching the test's `found []`. Since `cluster.dnid.backupnode.threshold` is pinned to 7200s (per the test's design) and no node is designated, `getKubeAppActivateStatus` (`pkg/pillar/cmd/zedmanager/zedmanager.go:1858`) never authorizes `BringUp`, so no new-generation VMIRS is ever created after the purge. Broker host is healthy (8% CPU, 0.6GiB swap used out of 8GiB, 67% RAM assigned) — ruling out infra contention.
+
+This is the exact same `zedmanager`/`zedkube` purge-after-failover activation-gate deadlock already investigated earlier in this run (`TestDNIDandBackupDNID`, a related but distinct `IsAppOpLeader` stuck-false leader-election bug in the same cluster-membership subsystem — not identical mechanism, but same general area). Per `live-ledger.md`, `TestVMAppPurgeDuringFailover` failing with this identical `found []` signature is the single most-recurring entry for this test, first recorded 2026-10-29 (introduced by commit `98acf1411`) and reproducing in essentially every nightly run since, including run #112 (2026-12-07) and run #122 (2026-12-11) with the same `getKubeAppActivateStatus(...): not designated ... onTheDevice false` signature — this is a known, long-standing (6+ weeks), still-unfixed issue, not a new regression.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestThreeNodesUpgrade
+
+##### Failure
+
+```
+Timed out waiting for app "84ab27e0-0021-4171-a08f-254d8179961a" to be scheduled in cluster "test-cluster"
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The app (`84ab27e0-...`, `upgrade-app`) never got scheduled because its root volume never finished `CREATING_VOLUME`. Live checks on `edge-dev1` confirm `AppInstanceStatus`/volumemgr still at `CREATING_VOLUME`, and the CDI-upload pod's `kubectl describe pod` shows 11 repeated `AttachVolume.Attach failed ... DeadlineExceeded` events against both backing Longhorn PVCs on `edge-dev3` spanning ~9 minutes, before the attach finally succeeded only ~1 minute ago. `volumemgr`'s own log shows `RolloutDiskToPVC` gave up at `01:37:46` logging `"Failed after 601.66 seconds to convert qcow to PVC"` — literally seconds before Longhorn's attach actually completed (`SuccessfulAttachVolume` ~43s prior, pod reaching `Running` at `01:37:59`). `kubectl get nodes.longhorn.io` shows all three nodes present/ready now, and `edge-dev2`/`edge-dev3` joined only ~12m ago versus `edge-dev1`'s 16m — so this is a cold-start race: the Longhorn stack (instance-managers, replica engines) on the freshly-joined nodes wasn't fully up yet when the test immediately submitted the app config, and volumemgr's fixed ~600s timeout fired just before Longhorn caught up.
+
+This shares its general failure class with the known, previously logged `TestThreeNodesUpgrade` entry for 2026-11-12 (run #15), which also showed `FailedAttachVolume`/`DeadlineExceeded` for this same test — but that one was a permanent Longhorn node-CR deletion race (one node's `longhorn.io` Node object never recreated), whereas tonight all three Longhorn nodes exist and the attach did eventually succeed, just too slowly for the test's budget. So it's the same general "Longhorn not ready in time after cluster formation" problem class, not a byte-for-byte repeat of that specific bug, and doesn't appear to be a new mechanism on its own. The broker host is healthy right now (34% CPU, no swap, 83% memory committed with headroom), ruling out infra overload as the driver.
+
+No PR diff was supplied for this investigation.
+
 ## [2026-12-12 -- 0.0.0-master-49315e43 (run #127)](https://github.com/lf-edge/eve/actions/runs/48875584983)
 
 [Full report](https://lf-edge.github.io/eve/test/master/runs/127/)
