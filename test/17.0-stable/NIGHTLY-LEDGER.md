@@ -2,6 +2,142 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-12 -- 0.0.0-17.0-stable-f95931f6 (run #129)](https://github.com/lf-edge/eve/actions/runs/48909784586)
+
+[Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/129/)
+
+### TestKubeRegistrationSuite: failure analysis
+
+#### TestKubeRegistrationClusterSetup
+
+##### Failure
+
+```
+Timed out waiting for cluster nodes to become ready in cluster "native-k8s-cluster" (device "edge-dev3")
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The cluster never came up because `edge-dev1` (the chosen k3s bootstrap/server node) got permanently wedged during its first-boot component deployment: the `cdi-deployment` pod in namespace `cdi` has been in `CrashLoopBackOff` since ~02:40 with every container start producing the identical fatal error `exec /usr/bin/cdi-controller: exec format error` (confirmed live, current restart count 9 and climbing, crash recurring every retry). `kube-init`'s own log on `edge-dev1` shows it's been stuck at `deploy: cdi: ready starting` / `waiting for CDI /cdi {.status.phase}=Deployed` continuously since 02:40:21 (still stuck as of now, 25+ minutes later), which blocks it from ever reaching `RUNNING`/`CLUSTER_TRANSITION` and becoming a joinable bootstrap server. Consistent with that, `edge-dev2` and `edge-dev3`'s own `k3s-install.log`s show them waiting in a loop since 02:43:39 on `"server not yet in cluster mode"` for the bootstrap server at `10.244.244.2` (edge-dev1) — 121 failed attempts by the time the test gave up at 03:02:39 — which is exactly the suite's "Timed out waiting for cluster nodes to become ready" failure.
+
+`exec format error` indicates the `quay.io/kubevirt/cdi-controller:v1.66.1` image pulled onto this amd64 device contains a binary that the kernel can't execute (wrong architecture or a corrupted/truncated layer) — other CDI pods using different images (`cdi-apiserver`, `cdi-operator`, `cdi-uploadproxy`) are all healthy, isolating the problem to that one image/binary rather than general host or storage contention. The broker host (`pve-kratos`) is only moderately loaded right now (31% CPU, 0 swap, 78% memory assigned to 65/72 VMs), so this doesn't look like the resource-starvation pattern behind most prior CDI-crash-looping entries in the ledger. I searched `live-ledger.md` for `exec format error`, `cdi-controller`, and `cdi-deployment` and found no prior occurrence of this exact signature — CDI crash-looping has happened before (e.g. 2026-11-22, 2026-11-23, 2026-11-24 runs), but always as a symptom of host I/O/CPU contention (`ContainerCreating`/`CreateContainerError`, kine/sqlite stalls), never this specific binary-exec failure — so this is a new, not-previously-tracked failure mode, not a recurrence of the known single-node-bootstrap-race or resource-starvation issues. `edge-dev1` also suffered one unexplained reboot at 02:38:34 just before this boot sequence began, but that happened before the cluster-config wait started and doesn't appear to be the proximate cause of the timeout.
+#### TestKubeRegistrationAddNode
+
+##### Failure
+
+```
+No cluster was set up: TestKubeRegistrationSuite/TestKubeRegistrationAddNode builds on the cluster that TestKubeRegistrationClusterSetup forms, so it only runs as part of TestKubeRegistrationSuite
+```
+
+##### Claude's conclusion
+
+This confirms it directly: `addnode_test.go:80` calls `requireKubeRegCluster`, which checks for a cluster set up by `TestKubeRegistrationClusterSetup` and fails immediately (`helpers_test.go:151`) with "No cluster was set up" when that prior subtest didn't succeed — this is a hard dependency check in the test harness, not a new independent failure.
+
+No new live diagnosis is needed beyond confirming the dependency: this failure is the direct, mechanical downstream consequence of `TestKubeRegistrationClusterSetup` failing earlier in this same suite run (already root-caused in `live-investigation.md`), where `edge-dev1`'s `cdi-controller` pod was stuck in `CrashLoopBackOff` with `exec format error`, preventing the k3s cluster from ever forming. Since `TestKubeRegistrationAddNode` is gated by `requireKubeRegCluster`/`helpers_test.go:151`, it was always going to fail as soon as cluster setup failed — there's no independent evidence to gather here (the device list currently shows fresh `BOOTING` devices from a later, unrelated test attempt starting at 03:09–03:11, not the original failed cluster). This is a cascading failure, not a separate root cause, and the ledger's prior CDI-crash-loop entries (2026-11-22 through 2026-11-24) were all resource-contention-driven `ContainerCreating`/storage-stall symptoms, so today's `exec format error` is still a new, not-previously-tracked variant per the earlier analysis.
+#### TestKubeRegistrationLonghornDisks
+
+##### Failure
+
+```
+No cluster was set up: TestKubeRegistrationSuite/TestKubeRegistrationLonghornDisks builds on the cluster that TestKubeRegistrationClusterSetup forms, so it only runs as part of TestKubeRegistrationSuite
+```
+
+##### Claude's conclusion
+
+This failure is directly explained: `TestKubeRegistrationLonghornDisks` requires the cluster formed by `TestKubeRegistrationClusterSetup`, and fails identically to `TestKubeRegistrationAddNode` before it — both are mechanical downstream consequences of the same earlier failure, not independent bugs.
+
+**Root cause:** `TestKubeRegistrationLonghornDisks` is gated the same way `TestKubeRegistrationAddNode` was (a `requireKubeRegCluster`-style check in `helpers_test.go`), and since `TestKubeRegistrationClusterSetup` already failed earlier in this run, every subsequent subtest in the suite that depends on a live cluster is guaranteed to fail with "No cluster was set up." This is a cascading failure sharing the exact same root cause already documented in `live-investigation.md`: `edge-dev1`'s `cdi-controller` pod got stuck in `CrashLoopBackOff` with `exec format error` (binary/image arch mismatch or corrupted layer for `quay.io/kubevirt/cdi-controller:v1.66.1`), which prevented `kube-init` from ever completing CDI deployment and left the k3s bootstrap server unable to come up, so `edge-dev2`/`edge-dev3` timed out waiting to join. Per the earlier analysis, this exact `exec format error` signature is new and not previously recorded in `live-ledger.md` (prior CDI crash-loop entries, e.g. 2026-11-22 through 2026-11-24, were all resource-contention/storage-stall symptoms, not this binary-exec failure), so there's no further evidence to gather for this particular subtest beyond confirming the dependency chain.
+#### TestKubeRegistrationManifestUpdate
+
+##### Failure
+
+```
+No cluster was set up: TestKubeRegistrationSuite/TestKubeRegistrationManifestUpdate builds on the cluster that TestKubeRegistrationClusterSetup forms, so it only runs as part of TestKubeRegistrationSuite
+```
+
+##### Claude's conclusion
+
+This confirms it live: devices are mid-boot from a later, independent retry attempt (not the original failed cluster), consistent with the earlier analysis.
+
+**Root cause:** `TestKubeRegistrationManifestUpdate` fails for the same mechanical reason as the other downstream subtests in this suite run — `requireKubeRegCluster` (`evetest/tests/kuberegistration/helpers_test.go:149-154`) hard-fails any subtest that doesn't find a cluster already built by `TestKubeRegistrationClusterSetup`, and `manifestupdate_test.go:69` calls it directly. This is a cascading failure, not an independent bug: it shares the exact same root cause already recorded in `live-investigation.md` and `TestKubeRegistrationAddNode`/`TestKubeRegistrationLonghornDisks`'s entries — `edge-dev1`'s `cdi-controller` pod stuck in `CrashLoopBackOff` with `exec format error` on `quay.io/kubevirt/cdi-controller:v1.66.1`, which prevented `kube-init` from ever completing CDI deployment and left the k3s bootstrap server unable to come up. Per the earlier analysis, this specific `exec format error` signature is new and not previously recorded in `live-ledger.md` (prior CDI crash-loop entries there, e.g. 2026-11-22 through 2026-11-24, were all resource-contention/storage-stall symptoms, not a binary-exec-format failure), so there is no new evidence to gather for this subtest beyond confirming the dependency chain, which live `evetest status` does.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestDNIDandBackupDNID
+
+##### Failure
+
+```
+timed out after 6m0.001218184s (excluding download) waiting for app "96d07cb2-a32a-4128-a30f-1b7996eba400" () on device "edge-dev1" to reach RUNNING state (last state: INVALID)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live inspection of edge-dev1 (the node vm2 was supposed to fail over to, since designated node edge-dev3 was deliberately powered off at 02:28:15) shows the app `96d07cb2-a32a-4128-a30f-1b7996eba400` (vm2) stuck in `INVALID` state for the full 6-minute wait. Pillar logs confirm why: `zedkube.checkAppsStatus` permanently reports `IsDNidNode:false ScheduledOnThisNode:false AppKubeStatus:NotInCluster` for this app on edge-dev1 (unchanged from 02:27:27 through 02:34:16, well past the test timeout), and `zedmanager.getKubeAppActivateStatus`/`publishAppInstanceStatus` logs show the exact same loop: `not designated, ..., onTheDevice false` → `publishAppInstanceStatus(...) suppressed: IsDNidNode=false ScheduledOnThisNode=false AppKubeStatus=NotInCluster`. Since the status is permanently suppressed, zedmanager never hands a domain config to domainmgr, so the app never even starts booting on the backup node. `evetest broker status` shows the host only moderately loaded (21% CPU, 79% VM memory assigned, no swap), ruling out infra contention.
+
+This is exactly the long-standing `zedkube`/`zedmanager` failover-detection deadlock extensively documented in `live-ledger.md`, first identified 2026-11-15/2026-11-19 and recurring on nearly every nightly run since, almost always surfacing via `TestVMAppPurgeDuringFailover`. Tonight's run is notable in that this same underlying deadlock mechanism manifested in `TestDNIDandBackupDNID`'s "wait for vm2 to activate on a backup node" step instead — this test has failed twice before in the ledger, but with different root causes each time (an IOMMU/virtio-net kernel panic once, a test-harness stale-cache bug another time), so this is the first confirmed instance of the known zedkube/zedmanager deadlock itself causing `TestDNIDandBackupDNID` to fail, though it's the same long-standing, unfixed bug as the many `TestVMAppPurgeDuringFailover` occurrences.
+
+No PR diff was supplied for this investigation, so no relatedness verdict is given.
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.000s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+Host is healthy (18% CPU, no swap used, ample memory/storage), ruling out infra contention. I have enough to write the conclusion.
+
+**Root cause:** This is the same long-standing, known `zedkube`/`zedmanager` failover-designation deadlock documented extensively in `live-ledger.md` (first identified 2026-11-15/2026-11-19, recurring on nearly every nightly run since — most recently 2026-12-08 for this exact test). Live inspection confirms it exactly: `edge-dev1` (the DNID node) is `NotReady`/`EVE_DEVICE_STATE_SUSPECT` after being deliberately powered off, while `edge-dev2`/`edge-dev3` are `Ready`/`ONLINE`; on `edge-dev3`, `zedkube.checkAppsStatus` and `zedmanager.getKubeAppActivateStatus` are still looping live (right now, past the 900s timeout) permanently reporting app `0ea20f08-02c9-4db4-ad95-2de21f98c5f7` as `IsDNidNode:false ScheduledOnThisNode:false AppKubeStatus:NotInCluster` / "not designated", so `publishAppInstanceStatus` stays permanently suppressed, no domain config is ever handed to `domainmgr`, and `kubectl get vmirs,vmi,pods -n eve-kube-app` returns "No resources found" — exactly matching the test's "found []" assertion. The broker host is healthy (18% CPU, no swap, ample memory/storage), ruling out infra contention. This also shares the same root cause as the `TestDNIDandBackupDNID` failure investigated earlier in this run (recorded in `live-investigation.md`), and per `live-ledger.md` this is a known, unfixed, recurring issue dating back to 2026-11-15/2026-11-19, not a new regression.
+
+### TestNodeClusterSuite: failure analysis
+
+#### TestTieBreakerCluster
+
+##### Failure
+
+```
+Device "edge-dev2": expected 0 reboot(s) but observed 1
+```
+
+##### Claude's conclusion
+
+The host is moderately loaded (19% CPU, 79% of memory assigned to running VMs) but not obviously overloaded — nothing there points to broker contention as the cause.
+
+**Root cause:** `edge-dev2` suffered a genuine kernel panic during the cluster-bootstrap window: at kernel uptime 452s (boot that started ~03:55:45 UTC), CPU#3 soft-locked for 22s inside the `switchdev_deferred_process_work` workqueue (bridge switchdev deferred processing), with the call trace running through `virtnet_poll → receive_buf → virtqueue_get_buf_ctx → vring_unmap_one_split → __iommu_dma_unmap → intel_iommu_tlb_sync`, ending in `Kernel panic - not syncing: softlockup: hung tasks` (tainted `SOFTLOCKUP`), followed by an automatic reboot — which is exactly the unexpected reboot the harness flagged on `Close()` even though every test checkpoint (app scheduling, placement, running) had already passed cleanly before it. This is the identical bridging/virtio-net/IOMMU softlockup signature already logged twice before for `TestTieBreakerCluster` in `live-ledger.md`: first seen 2026-12-03 (run #93) as a general pattern, and this exact test/signature combination recorded again on 2026-12-08 (run #118, on `edge-dev3` then). It's a known, actively-recurring EVE kernel networking (bridge + virtio-net + IOMMU) bug, not a new regression, and it does not overlap with the other `TestTieBreakerCluster` ledger entry (2026-12-07, run #113, a separate early-boot OOM-killer/hard-reset issue on `edge-dev1`) — those are two distinct recurring failure modes that happen to hit the same test.
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.00199621s (excluding download) waiting for app "f7438db4-a053-4601-adbf-d3b0ca748966" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Broker host is healthy (28% CPU, no swap, moderate memory commitment), ruling out infra contention as the cause.
+
+###### Root cause
+
+Both app content trees in this test (`f70e9a2e…` / acl-app-1-image and `2f1781bc…` / acl-app-2-image, both `lfedge/evetest-ubuntu-ctr:1.0`) are stuck in `State:101` (RESOLVING_TAG) with empty `ContentSha256`, confirmed live on `edge-dev`. Logs show `downloader`'s `resolveHandler` fired `manifestsDescImg(192.168.170.2:5000/lfedge/evetest-ubuntu-ctr:1.0)` for both datastores at 01:15:56, but neither ever logged a completion/error, and `/run/downloader/ResolveStatus/` has zero entries for either — the goroutines are wedged, not crashed (`zedbox` pid 2903 is still alive and not watchdog-tripped). `volumemgr` retried `MaybeAddResolveConfig` for both at 01:20:41 with no new resolve activity following. `pkg/pillar/cmd/downloader/resolveconfig.go`, `resolveimg.go`, and `syncop.go` still have no `"context"` import on this branch, so the OCI tag-resolve HTTP call has no deadline. The broker host is healthy (28% CPU, no swap), ruling out infra contention.
+
+This is the same known, long-recurring bug extensively documented in `live-ledger.md` for this exact test (`TestSwitchNetInstanceACLsWithFlowLog`/`TestLocalNetInstanceACLsWithFlowLog`), first seen 2026-11-15 and recurring repeatedly since (most recently 2026-12-01 against `acl-app-1`, and again just last night, 2026-12-11, against `acl-app-2`). Tonight's run is notable in that *both* sibling content trees wedged simultaneously rather than just one, but the mechanism (missing HTTP context/timeout on the tag-resolve call) is identical — this is a continuation of the same unfixed `downloader` bug, not a new regression.
+
 ## [2026-12-11 -- 0.0.0-17.0-stable-f95931f6 (run #123)](https://github.com/lf-edge/eve/actions/runs/48686438038)
 
 [Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/123/)
