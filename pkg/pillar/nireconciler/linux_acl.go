@@ -738,6 +738,11 @@ func (r *LinuxNIReconciler) getIntendedAppConnRawIptables(vif vifInfo,
 	// Put ACL rules into the VIF-specific chain.
 	// We have already applied physdev filter and get only traffic coming from the VIF.
 	var aclRules []iptables.Rule
+	// 0. Drop packets with a source address not assigned to the VIF.
+	if srcIpset, srcRule := r.getIntendedSrcFilter(vif, forIPv6); srcRule != nil {
+		items = append(items, srcIpset)
+		aclRules = append(aclRules, *srcRule)
+	}
 	// 1. Essential protocols allowed implicitly.
 	var essentialProtos []essentialProto
 	if forIPv6 {

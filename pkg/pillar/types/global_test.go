@@ -250,6 +250,7 @@ func TestNewConfigItemSpecMap(t *testing.T) {
 		IgnoreDiskCheckForApps,
 		AllowLogFastupload,
 		EnableARPSnoop,
+		AppAllowAnySourceAddr,
 		WwanQueryVisibleProviders,
 		WwanModemRecoveryWatchdog,
 		WwanModemRecoveryReloadDrivers,

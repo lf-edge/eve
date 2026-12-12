@@ -1759,8 +1759,11 @@ func TestIPv4LocalAndSwitchNIs(test *testing.T) {
 	}
 
 	// 2 VIFs and one device port are connected to switch NI.
-	t.Expect(itemCountWithType(linuxitems.TCIngressTypename)).To(Equal(1 * 3))
+	// VIFs connected to Local NIs have tc-ingress for the ARP guard, which keeps
+	// them from announcing the bridge IP.
+	t.Expect(itemCountWithType(linuxitems.TCIngressTypename)).To(Equal(1*3 + 2))
 	t.Expect(itemCountWithType(linuxitems.TCMirrorTypename)).To(Equal(4 * 3))
+	t.Expect(itemCountWithType(linuxitems.ARPGuardTypename)).To(Equal(2))
 
 	ni1PortMapRule1 := iptables.Rule{
 		RuleLabel: "User-configured PORTMAP ACL rule 1 for port eth0 IP 192.168.10.5 from inside",
@@ -4617,4 +4620,98 @@ func TestTCPMSSClampingConfig(test *testing.T) {
 
 	t.Expect(itemIsCreated(ipv4ClampingRuleRef)).To(BeFalse())
 	t.Expect(itemIsCreated(ipv6ClampingRuleRef)).To(BeFalse())
+}
+
+func intendedItem(itemRef dg.ItemRef) dg.Item {
+	item, _, _, found := niReconciler.GetIntendedState().Item(itemRef)
+	if !found {
+		return nil
+	}
+	return item
+}
+
+func intendedSrcIPSetEntries(hostIfName string) []string {
+	item := intendedItem(dg.Reference(linuxitems.IPSet{SetName: "ipv4.src." + hostIfName}))
+	if item == nil {
+		return nil
+	}
+	return item.(linuxitems.IPSet).Entries
+}
+
+func intendedARPGuardDenied(hostIfName string) []string {
+	item := intendedItem(dg.Reference(linuxitems.ARPGuard{
+		NetIf: genericitems.NetworkIf{IfName: hostIfName}}))
+	if item == nil {
+		return nil
+	}
+	var denied []string
+	for _, ip := range item.(linuxitems.ARPGuard).DeniedSenderIPs {
+		denied = append(denied, ip.String())
+	}
+	return denied
+}
+
+func TestVIFSourceAddrFilter(test *testing.T) {
+	t := initTest(test, false)
+	networkMonitor.AddOrUpdateInterface(eth0)
+	networkMonitor.UpdateRoutes(eth0Routes)
+	ctx := reconciler.MockRun(context.Background())
+	niReconciler.RunInitialReconcile(ctx)
+	_, err := niReconciler.AddNI(ctx, ni1Config, ni1Bridge)
+	t.Expect(err).ToNot(HaveOccurred())
+	networkMonitor.AddOrUpdateInterface(ni1BridgeIf)
+
+	// Second app on the same Local NI as app1.
+	appXUUID := makeUUID("5b5c5d2e-1a77-4b3e-9a64-3b2c2f3c9e11")
+	appXNum := 9
+	appXNetConfig := types.AppNetworkConfig{
+		UUIDandVersion: appXUUID,
+		DisplayName:    "appX",
+		Activate:       true,
+		AppNetAdapterList: []types.AppNetAdapterConfig{
+			{Name: "adapter1", Network: ni1UUID.UUID},
+		},
+	}
+	appXVIFs := []nirec.AppVIF{
+		{
+			App:            appXUUID.UUID,
+			NI:             ni1UUID.UUID,
+			NetAdapterName: "adapter1",
+			VIFNum:         1,
+			GuestIfMAC:     macAddress("02:00:00:00:04:09"),
+			GuestIP:        ipAddress("10.10.10.3"),
+		},
+	}
+	_, err = niReconciler.AddAppConn(ctx, app1NetConfig, app1Num, cnirpc.AppPod{}, app1VIFs)
+	t.Expect(err).ToNot(HaveOccurred())
+	_, err = niReconciler.AddAppConn(ctx, appXNetConfig, appXNum, cnirpc.AppPod{}, appXVIFs)
+	t.Expect(err).ToNot(HaveOccurred())
+
+	srcRuleRef := dg.Reference(iptables.Rule{
+		RuleLabel: "Drop source address of another endpoint",
+		Table:     "raw",
+		ChainName: "PREROUTING-nbu1x1",
+	})
+	srcRule := intendedItem(srcRuleRef)
+	t.Expect(srcRule).ToNot(BeNil())
+	t.Expect(srcRule.String()).To(ContainSubstring(
+		"-m set --match-set ipv4.src.nbu1x1 src -j DROP"))
+	t.Expect(intendedSrcIPSetEntries("nbu1x1")).To(ConsistOf("10.10.10.1", "10.10.10.3"))
+	t.Expect(intendedSrcIPSetEntries("nbu1x9")).To(ConsistOf("10.10.10.1", "10.10.10.2"))
+	t.Expect(intendedARPGuardDenied("nbu1x1")).To(ConsistOf("10.10.10.1", "10.10.10.3"))
+	t.Expect(intendedARPGuardDenied("nbu1x9")).To(ConsistOf("10.10.10.1", "10.10.10.2"))
+
+	// Once appX is gone, app1 is denied only the bridge IP.
+	_, err = niReconciler.DelAppConn(ctx, appXUUID.UUID)
+	t.Expect(err).ToNot(HaveOccurred())
+	t.Expect(intendedSrcIPSetEntries("nbu1x1")).To(ConsistOf("10.10.10.1"))
+	t.Expect(intendedARPGuardDenied("nbu1x1")).To(ConsistOf("10.10.10.1"))
+
+	// Kill switch removes both filters.
+	gcp := types.DefaultConfigItemValueMap()
+	gcp.SetGlobalValueBool(types.AppAllowAnySourceAddr, true)
+	niReconciler.ApplyUpdatedGCP(ctx, *gcp)
+	t.Expect(intendedItem(srcRuleRef)).To(BeNil())
+	t.Expect(intendedSrcIPSetEntries("nbu1x1")).To(BeNil())
+	t.Expect(intendedARPGuardDenied("nbu1x1")).To(BeNil())
 }

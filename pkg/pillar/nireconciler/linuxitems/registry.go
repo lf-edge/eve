@@ -33,6 +33,7 @@ func RegisterItems(log *base.LogObject, registry *reconciler.DefaultRegistry,
 		{c: &BPDUGuardConfigurator{Log: log, NetworkMonitor: monitor}, t: BPDUGuardTypename},
 		{c: &TCIngressConfigurator{Log: log, NetworkMonitor: monitor}, t: TCIngressTypename},
 		{c: &TCMirrorConfigurator{Log: log, NetworkMonitor: monitor}, t: TCMirrorTypename},
+		{c: &ARPGuardConfigurator{Log: log}, t: ARPGuardTypename},
 	}
 	for _, configurator := range configurators {
 		err := registry.Register(configurator.c, configurator.t)

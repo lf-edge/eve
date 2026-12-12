@@ -363,6 +363,21 @@ header, to identify the assigned IPv6 address.
 EVE is capable of detecting multiple IPs assigned to the same VIF MAC address. This is commonly
 seen when applications use VLAN sub-interfaces, which share the parent interface's MAC address.
 
+### Source Address Filtering
+
+On a Local network instance, EVE assigns every IP address: the bridge IP and one address per
+application interface, allocated from the subnet or configured statically. EVE drops IP packets
+sent by an application from the bridge IP or from an address assigned to another application
+interface on the same network instance, and ARP packets announcing one of those addresses.
+This keeps one application from impersonating another, for example towards the metadata
+server, which identifies the caller by source address. Any other source address is allowed,
+so an application can still route or NAT traffic for networks behind it.
+
+Switch network instances are not filtered. Addresses there come from the external network, and
+EVE knows them only from snooping, which cannot tell the rightful owner of an address.
+
+Both filters are disabled with the configuration item `network.app.allow.any.source.address`.
+
 ### Network Instance Ports
 
 Network instances can be configured with one or more network adapters, which will be used

@@ -327,6 +327,9 @@ const (
 	// packet carrying this address was seen. After that EVE only stops reporting
 	// the address, it is not removed from the application.
 	ARPSnoopIPExpiry GlobalSettingKey = "network.switch.arpsnoop.expiry"
+	// AppAllowAnySourceAddr : disable the per-VIF filters on Local NIs that drop
+	// IP and ARP packets using an address of the bridge or of another application.
+	AppAllowAnySourceAddr GlobalSettingKey = "network.app.allow.any.source.address"
 	// WwanQueryVisibleProviders : periodically query visible cellular service providers
 	WwanQueryVisibleProviders GlobalSettingKey = "wwan.query.visible.providers"
 	// WwanModemRecoveryWatchdog : trigger watchdog when cellular modem crashes and fails to recover.
@@ -1310,6 +1313,7 @@ func NewConfigItemSpecMap() ConfigItemSpecMap {
 	configItemSpecMap.AddBoolItem(VncShimVMAccess, false)
 	configItemSpecMap.AddBoolItem(EnableARPSnoop, true)
 	configItemSpecMap.AddIntItem(ARPSnoopIPExpiry, 10*MinuteInSec, 5, 24*HourInSec)
+	configItemSpecMap.AddBoolItem(AppAllowAnySourceAddr, false)
 	configItemSpecMap.AddBoolItem(WwanQueryVisibleProviders, false)
 	configItemSpecMap.AddBoolItem(WwanModemRecoveryWatchdog, false)
 	configItemSpecMap.AddBoolItem(WwanModemRecoveryReloadDrivers, false)
