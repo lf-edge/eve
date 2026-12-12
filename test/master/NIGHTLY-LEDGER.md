@@ -2,6 +2,390 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-12 -- 0.0.0-master-c7fba3b0 (run #122)](https://github.com/lf-edge/eve/actions/runs/48657568660)
+
+[Full report](https://lf-edge.github.io/eve/test/master/runs/122/)
+
+### TestAppNICsSuite: failure analysis
+
+#### TestAppNICsSuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+Only this one instance is running, so I can't corroborate via a sibling test whether the broker is down for everyone right now. The gotest.json and live checks already give a clear, consistent picture though.
+
+###### Root cause
+
+`TestAppNICsSuite` never got past harness `Init()`: at 22:13:31 the harness stood up Adam/image-server locally, then 20 seconds later (22:13:51) failed dialing the evetest-broker gRPC endpoint at `10.208.13.88:50221` with an `i/o timeout` (`harness.go:941`). Live checks right now confirm no EVE device was ever onboarded (`evetest eve info` → "no EVE devices are currently onboarded") and the SDN client was never initialized (`evetest sdn status` → "SDN client is not initialized"), and Adam's on-disk `device/`/`onboard/` directories are empty — consistent with the failure occurring before any device/SDN provisioning began, not an EVE/pillar defect. `evetest broker status` itself also times out dialing the same address right now, confirming the broker host is still unreachable live, not just a one-off stall. The `live-ledger.md` history shows this exact class of failure — "`failed to connect to the broker at <ip>:50221`" at/near `Init()`, with symptoms ranging from `i/o timeout` to `no route to host` to `network is unreachable` — is a well-established recurring infrastructure issue first flagged on 2026-11-03 and recorded repeatedly since (most often against a different broker IP, `10.208.13.244`, but the exact same signature and port). Tonight's failure is against a new IP (`10.208.13.88`), so it isn't a byte-for-byte repeat of the previously logged incidents, but it is the same recurring broker-connectivity failure mode, not a new mechanism. No PR diff was provided for this investigation.
+
+### TestAppRoutingSuite: failure analysis
+
+#### TestAppRoutingSuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+No prior ledger entry mentions this exact broker IP (10.208.13.88) — it's a new/reused address, distinct from the previously-documented `10.208.13.244` incidents.
+
+###### Root cause
+
+**Infrastructure-level broker outage, not an EVE/pillar code defect.** The suite failed 21 seconds after harness startup (22:13:47 → 22:14:08), before any EVE device or SDN was ever provisioned: `evetest status` right now still shows "No EVE devices found" and `evetest sdn status` reports "SDN client is not initialized" — there's no device/guest state to investigate because provisioning never began. The local Adam controller came up fine (`adam-stdout` shows it listening on 245.245.245.245:443 at 22:13:48), but the harness's attempt to reach the separate broker RPC service at `10.208.13.88:50221` timed out (`i/o timeout`), and live checks I just ran (`evetest status`, `evetest broker status`) confirm that endpoint is *still* completely unreachable right now, well after the failure — this is an ongoing outage, not a transient blip.
+
+This matches a well-known recurring failure class in `live-ledger.md`: broker/SDN-gRPC connectivity dying or being unreachable at harness `Init`, before any device exists, has happened repeatedly (e.g. lines 5548–5921, first documented as this exact "unreachable at Init" signature around 2026-11-03/run #6, and recurring under various broker IPs/hosts since). However, tonight's specific broker IP (`10.208.13.88`) doesn't appear anywhere in the ledger, so while it's the same general recurring *class* of broker-infrastructure instability, this is a fresh instance against what looks like a different/reused broker host address rather than a continuation of the same tracked incident.
+
+### TestAppsSuite: failure analysis
+
+#### TestMemoryPressureEvents
+
+##### Failure
+
+```
+
+Timed out after 300.735s.
+the watcher did not force a GC on pillar's memory pressure
+Expected
+    <int>: 1
+to be >
+    <int>: 1
+```
+
+##### Claude's conclusion
+
+Only this test failed so far in the run — no other TestAppsSuite sub-test failures to correlate. This is sufficient to confirm the diagnosis.
+
+###### Root cause
+
+This is the identical, well-documented `handleMemoryPressureEvents` gate-vs-heap mismatch bug in `pkg/pillar/cmd/watcher/watcher.go:205` (`if before.Alloc < expected`). Live device logs show the watcher's rate-limit gate was last set at 20:52:29 by an earlier, unrelated pressure event ("next GC when MemStats.Alloc=76296KB is reached", ~74.5MB), but throughout the test's `memory.high` squeeze window (20:59:16–21:00:06, with `memory-monitor` logging genuine pressure events at 20:59:19, 20:59:37, and 21:00:22), pillar's own heap never rose above ~44.7MB per the watcher's periodic heap samples — so every pressure wakeup was silently swallowed by the stale gate and no forced GC occurred, exactly matching the "Expected 1 to be > 1" failure.
+
+Per `live-ledger.md` this is a known, unfixed, recurring issue — first seen 2026-12-01 (run #82), recurring on 2026-12-03, 2026-12-04, 2026-12-05, 2026-12-06, and 2026-12-08 (run #117) — tonight is at least the 7th consecutive recurrence of the same root cause, not a new regression. No other test in this run has failed yet to compare for a shared root cause, and the broker/infrastructure is unrelated here (the device was fully provisioned and reused from a prior test successfully).
+
+### TestBootstrapSuite: failure analysis
+
+#### TestBootstrapSuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+No prior record of this exact broker IP (10.208.13.88), but the failure class — "failed to connect to the broker" at harness Init, before any device/SDN exists — is well documented and recurring.
+
+###### Root cause
+
+This failed at harness `Init()`, ~20s after startup, before any EVE device or SDN was provisioned (`evetest status` shows "No EVE devices found", `evetest sdn status` reports "SDN client is not initialized"). The broker at `10.208.13.88:50221` is still unreachable right now, live — `evetest broker status` and `evetest status` both hit the identical `dial tcp 10.208.13.88:50221: i/o timeout`, confirming this is a persistent, ongoing connectivity failure to the broker host itself, not a transient blip or an EVE/pillar code defect (there's no device state to inspect since provisioning never started).
+
+This is a known, recurring class of failure per `live-ledger.md`, though not against this exact IP: the broker-unreachable-at-Init signature was first seen 2026-11-03 (run #6) against `10.208.13.244:50221`, recurring multiple times since with varying symptoms (`i/o timeout`, `no route to host`, `network is unreachable`) and varying broker IPs — consistent with recurring instability/outages of the Proxmox broker host or its network path rather than a single persistent incident. Tonight's occurrence (a different IP, `10.208.13.88`, immediate `i/o timeout` on the very first dial) is a fresh instance of that same recurring broker-infrastructure instability, not a brand-new mechanism.
+
+No PR diff was given for this investigation, so no relatedness verdict is produced.
+
+### TestControllerFaultsSuite: failure analysis
+
+#### TestControllerFaultsSuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live `evetest status`/`evetest broker status`/`evetest sdn status`/`evetest eve info` all confirm the broker at `10.208.13.88:50221` is still unreachable right now (same `i/o timeout` as the original failure), and "No EVE devices found" / "SDN client is not initialized" confirm no device or SDN VM was ever provisioned. `gotest.json` shows the failure happened inside the harness's own `Init()` (`harness.go:941`), just 20 seconds after Adam/image-server startup, while making the very first gRPC connection to the Proxmox/VM-provisioning broker — before any EVE device, SDN, or pillar code ever ran. This is a pure infrastructure-level broker-unreachability failure, not an EVE/pillar defect; there's no application state to investigate because nothing ever got that far.
+
+This is a known, recurring failure class per `live-ledger.md`: the identical "`failed to connect to the broker at <IP>:50221`, `Init()` dies before any device/SDN is provisioned" signature was seen repeatedly on 2026-11-05 (run #8, hitting `TestThreeNodesUpgrade` and `TestPcibackErrorSuite` in the same run, with `no route to host` rather than tonight's `i/o timeout`), and a related variant (broker connection dying mid-run rather than at startup, same port 50221) occurred on 2026-11-03/04 (run #6). It hasn't recurred in the ledger since 2026-11-05, so there's roughly a 5-week gap since the last occurrence — it's a known but infrequent infra flake, not a new failure mode or a pillar/EVE regression, and no part of the test's own device/network state could be examined since the suite never got that far.
+
+### TestDatastoreSuite: failure analysis
+
+#### TestDatastoreSuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+**Root cause:** `TestDatastoreSuite` died 24 seconds after harness startup trying to open its first gRPC connection to the device/VM broker at `10.208.13.88:50221`, which timed out. This is before any EVE device or SDN was ever provisioned (`gotest.json` shows only Adam/image-server startup logs, no device-setup activity), and live right now `evetest status` and `evetest broker status` both still fail against that same `10.208.13.88:50221` with the identical `i/o timeout` — confirming the broker is genuinely unreachable at the network layer, not just slow, and hasn't recovered since the failure. This never reached EVE/pillar code, so it isn't a device/SDN-side bug. Per the ledger, broker-unreachable-at-startup failures are a known recurring class first seen 2026-11-05 (run #8, `no route to host` at a different broker IP `10.208.13.244`), and the specific "timeout on the broker connection itself" variant (vs. the more common SDN-VM-uplink unreachability) was also seen once before on 2026-11-03 (run #6, `TestProfile`/`TestRadioSilence`, same `10.208.13.244:50221` port). So this is a recurring class of broker-infrastructure instability dating back to at least 2026-11-03, not a new mechanism, though tonight's exact broker host/IP differs from prior occurrences. No PR diff was provided for this task, so no relatedness verdict applies.
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestPNACWithoutProxy
+
+##### Failure
+
+```
+
+curl failed: curl: (6) Could not resolve host: http-server.test
+
+Unexpected error:
+    <*fmt.wrapError | 0x3077ed40e2c0>: 
+    failed to execute script over SSH for EVE device edge-dev: Process exited with status 6 (stderr: curl: (6) Could not resolve host: http-server.test
+    )
+    {
+        msg: "failed to execute script over SSH for EVE device edge-dev: Process exited with status 6 (stderr: curl: (6) Could not resolve host: http-server.test\n)",
+        err: <*ssh.ExitError | 0x3077ed08f640>{
+            Waitmsg: {status: 6, signal: "", msg: "", lang: ""},
+        },
+    }
+occurred
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The failure is a timing race in the test itself, not a device defect. Live device logs show that at 20:54:33 nim started a DHCP reacquire triggered by `"Enrolled certificates changed"` (the final PNAC re-enrollment step of the test). At 20:54:44.322 nim released the eth0 DHCP lease, tearing down the IP/routes and reconfiguring the management dnsmasq with **zero upstream DNS servers** (`"DPC Reconciler executed modify for Mgmt-Dnsmasq/mgmt, content: MgmtDnsmasq{ports: }"`, `"No resolv.conf for eth0"`). The test's SSH session connected at 20:54:44 (right as this teardown began) and issued its `curl http://http-server.test/helloworld` check, which hit `/etc/resolv.conf`→127.0.0.1 with no upstream nameserver and failed with `Could not resolve host`. A new lease wasn't obtained and the mgmt dnsmasq reconfigured with `nameserver 10.16.16.25` until 20:54:47.596 — i.e. the curl landed squarely inside a ~3.2s DNS-outage window that is a normal, expected side effect of the PNAC cert-reenrollment-triggered DHCP release/reacquire cycle, not a bug in DNS/networking itself. Confirming this, the device is now healthy (`EVE_DEVICE_STATE_ONLINE`) and re-running the identical `curl http://http-server.test/helloworld` over SSH right now resolves and succeeds immediately.
+
+This exact `Could not resolve host` / `curl: (6)` signature does not appear anywhere in `live-ledger.md`, so it is not a previously-logged recurring failure for this test. It is, however, the same general *class* of problem as an earlier `TestPNACWithoutProxy` entry in the ledger (a "curl helloworld" timing race right after a PNAC VLAN transition, logged as a first-occurrence flake) — both are cases where the test's post-reauth connectivity check fires before the network is fully settled. This appears to be a new instance of that narrow timing-sensitivity in the test's post-reenrollment check, not a pillar/EVE regression.
+
+No PR diff was provided for this investigation.
+#### TestPNACWithProxy
+
+##### Failure
+
+```
+
+Timed out after 600.000s.
+Expected to satisfy: Device has enrolled NEW certificate for 802.1x AND deleted the obsolete certificate
+machineArch:"x86_64"  cpuArch:"x86_64"  platform:"x86_64"  ncpu:4  memory:7919  storage:40006  powerCycleCounter:-1  minfo:{manufacturer:"QEMU"  productName:"Standard PC (Q35 + ICH9, 2009)"  version:"pc-q35-10.1"  serialNumber:"DYKHC7US"  UUID:"Not Settable"  biosVendor:"EDK II"  biosVersion:"unknown"  biosReleaseDate:"02/02/2022"}  assignableAdapters:{type:PhyIoNetEth  name:"ethernet0"  members:"ethernet0"  usedByBaseOS:true  ioAddressList:{macAddress:"da:39:78:d0:19:f2"}  usage:PhyIoUsageMgmtAndApps}  dns:{DNSservers:"127.0.0.1:53"  DNSsearch:"test."}  storageList:{mountPath:"/persist/nettrace"}  storageList:{device:"vda4"  total:5  partitionLabel:"CONFIG"  partitionTypeGuid:"13307e62-cd9c-4920-8f9b-91b45828b798"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30054"}  storageList:{device:"nbd3"}  storageList:{device:"nbd9"}  storageList:{device:"nbd5"}  storageList:{mountPath:"/persist/vault"}  storageList:{device:"nbd1"}  storageList:{mountPath:"/persist/log"}  storageList:{device:"nbd12"}  storageList:{device:"nbd2"}  storageList:{mountPath:"/persist/status"}  storageList:{device:"nbd11"}  storageList:{device:"nbd6"}  storageList:{mountPath:"/persist/patchEnvelopesUsageCache"}  storageList:{device:"nbd8"}  storageList:{mountPath:"/config"  total:5}  storageList:{device:"vda"  total:65536}  storageList:{mountPath:"/persist/vault/verifier"}  storageList:{mountPath:"/persist/vault/containerd"}  storageList:{mountPath:"/persist/vault/volumes"}  storageList:{device:"nbd13"}  storageList:{device:"vda9"  total:40953  partitionLabel:"P3"  partitionTypeGuid:"5f24425a-2dfa-11e8-a270-7b663faccc2c"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30059"}  storageList:{device:"nbd14"}  storageList:{device:"nbd10"}  storageList:{mountPath:"/persist/agentdebug"}  storageList:{device:"/persist/vector/data/buffer/v2/keep_sent_queue_socket/buffer-data-0.dat"}  storageList:{mountPath:"/persist/vault/downloader"}  storageList:{mountPath:"/persist/netdump"}  storageList:{mountPath:"/persist/checkpoint"}  storageList:{mountPath:"/hostfs"  total:245}  storageList:{mountPath:"/persist/containerd-system-root"}  storageList:{device:"vda3"  total:10240  partitionLabel:"IMGB"  partitionTypeGuid:"5dfbf5f4-2848-4bac-aa5e-0d9a20b745a6"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30053"}  storageList:{mountPath:"/persist/newlog"}  storageList:{device:"nbd4"}  storageList:{mountPath:"/persist/ingested"}  storageList:{mountPath:"/persist/tmp"}  storageList:{device:"nbd0"}  storageList:{mountPath:"/persist/clear/volumes"}  storageList:{mountPath:"/persist/memory-monitor/output"}  storageList:{device:"vda7"  total:2048  partitionLabel:"EFI System"  partitionTypeGuid:"c12a7328-f81f-11d2-ba4b-00a0c93ec93b"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30056"}  storageList:{mountPath:"/persist/certs"}  storageList:{device:"vda2"  total:10240  partitionLabel:"IMGA"  partitionTypeGuid:"5dfbf5f4-2848-4bac-aa5e-0d9a20b745a6"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30052"}  storageList:{device:"/persist/vector/data/buffer/v2/dev_upload_socket/buffer-data-0.dat"}  storageList:{device:"nbd15"}  storageList:{mountPath:"/persist/patchEnvelopesCache"}  storageList:{mountPath:"/persist/lost+found"}  storageList:{mountPath:"/persist/clear"}  storageList:{mountPath:"/"  total:3960}  storageList:{mountPath:"/persist"  total:40006  storageLocation:true}  storageList:{device:"nbd7"}  storageList:{device:"vda1"  total:2048  partitionLabel:"EFI System"  partitionTypeGuid:"c12a7328-f81f-11d2-ba4b-00a0c93ec93b"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30051"}  bootTime:{seconds:1797022781}  swList:{activated:true  partitionLabel:"IMGA"  partitionDevice:"/dev/vda2"  partitionState:"active"  status:INSTALLED  shortVersion:"0.0.0-master-c7fba3b0-kvm-amd64"  downloadProgress:100  userStatus:UPDATED}  swList:{partitionLabel:"IMGB"  partitionDevice:"/dev/vda3"  partitionState:"unused"  status:INITIAL}  HostName:"8e12bc85-7dd2-4b90-be02-4655ad6d3022"  lastRebootReason:"NORMAL: First boot of device - at 2026-12-11T21:00:23.747474923Z"  lastRebootTime:{seconds:1797022823  nanos:747474923}  systemAdapter:{status:{version:1  key:"zedagent"  timePriority:{seconds:1797022909  nanos:904472218}  lastSucceeded:{seconds:1797022915  nanos:600801024}  ports:{ifname:"eth0"  name:"ethernet0"  isMgmt:true  free:true  dhcpType:4  subnet:"172.20.20.0/24"  domainname:"test."  proxy:{}  macAddr:"da:39:78:d0:19:f2"  IPAddrs:"172.20.20.123"  defaultRouters:"172.20.20.1"  dns:{DNSservers:"10.16.16.25"  DNSdomain:"test."}  up:true  err:{timestamp:{seconds:1797022915  nanos:600652556}}  usage:PhyIoUsageMgmtAndApps  networkUUID:"bae31b2c-0e70-4023-a6e9-c953b5c3202e"  mtu:1500  config_source:{origin:NETWORK_CONFIG_ORIGIN_CONTROLLER  submitted_at:{seconds:1797022909  nanos:904472218}}  pnac_status:{enabled:true  state:SUPPLICANT_STATE_AUTHENTICATED  last_auth_timestamp:{seconds:1797022918}}}}}  HSMStatus:NOTFOUND  dataSecAtRestInfo:{status:DATASEC_AT_REST_DISABLED  info:"TPM is either absent or not in use"  vaultList:{name:"Application Data Store"  status:DATASEC_AT_REST_DISABLED  vaultErr:{description:"TPM is either absent or not in use"  timestamp:{seconds:1797022890  nanos:578245494}  severity:SEVERITY_ERROR}  pcrStatus:PCR_DISABLED  unlock_method:VAULT_UNLOCK_METHOD_NO_TPM}}  sec_info:{sha_root_ca:"Q\x94*SK\x8e\xf9\xe2\xa1S!\xac\xb9UL\x9e\x8a\xa5\x07\x0e*nL\x96\x8dx\xe8\xc1^ܘa"}  configItemStatus:{configItems:{key:"app.allow.vnc"  value:{value:"true"}}  configItems:{key:"debug.default.loglevel"  value:{value:"debug"}}  configItems:{key:"debug.default.remote.loglevel"  value:{value:"debug"}}  configItems:{key:"debug.enable.console"  value:{value:"true"}}  configItems:{key:"debug.enable.ssh"  value:{value:"ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC+H1RQUqHjFBJgGpslC73XsLz8Fg5WpNPble9naKyWz1Um8D2bOtQK/yguCImPeBYcH7/73z8dtC6d+dT0UF26+o7Vh6RN/U2X/5nkaZr7oM5QwwZTsD7Nd2Szww9wrRhXvpV0aFgUBDM9BIF1qBQxLNd+Jp8uttrgF3zj/cm7+SXllG54sv8WFBMfTX7J8cQ1jxLyp/Sc6PXK0zBaVzZwhmCCmI6CIzJK6ahMRgXm2vSP6doYibkB3ETSskaCXSHxDiZoaQK2ZY+GqNZkUusbau43MXVPTiJknXqUcmXhQmwyMSltQ3G54jcgn4TDObSQnW7vGdLI7zIEAHnk5D1BmKzQUBh5aRLdhBtb6T3uvVtAqGgnXWKD+d2GjMiy4G31zfIlArvC3G8LxwsDoxQL0XKaFjnEmXIptVXC68zq+laIM8YGDDOCEc6RfczP7lA4p6rv0gQUfTNqy0P3a4ulvIDb4hET1Gkh+Azkuw1do9NIhXPxDBmPdkTnKwJv6XelpdCPCw1QT5o7WdOkUgorf/e03jGDnnn1QBWpSPB9gLB/oDmT/Gzm8tCYaq7ggwYUq1fSMBvnbFaclH1KVcC2Gwn8UPLt9HHa/mGywuISZYl3gy7ztlKyAjHEZH053U7I8OaMvv/CFo9aR4Teeb5848REZYAes+yJIz3lJV1K5Q=="}}  configItems:{key:"newlog.allow.fastupload"  value:{value:"true"}}  configItems:{key:"scep.retry.interval"  value:{value:"60"}}  configItems:{key:"timer.config.interval"  value:{value:"5"}}  configItems:{key:"timer.deviceinfo.interval"  value:{value:"30"}}  configItems:{key:"timer.download.retry"  value:{value:"60"}}  configItems:{key:"timer.location.app.interval"  value:{value:"20"}}  configItems:{key:"timer.location.cloud.interval"  value:{value:"300"}}  configItems:{key:"timer.metric.interval"  value:{value:"20"}}  configItems:{key:"timer.port.testbetterinterval"  value:{value:"60"}}  configItems:{key:"timer.port.testfailinterval"  value:{value:"60"}}  configItems:{key:"timer.test.baseimage.update"  value:{value:"60"}}}  last_boot_reason:BOOT_REASON_FIRST  hardware_watchdog_present:true  reboot_inprogress:true  capabilities:{HWAssistedVirtualization:true  IOVirtualization:true}  state:ZDEVICE_STATE_REBOOTING  storage_info:{pool_name:"/persist"  storage_type:STORAGE_TYPE_INFO_EXT4  storage_state:STORAGE_STATUS_ONLINE  disks:{disk_name:{name:"/dev/vda9"  serial:"unknown"}  status:STORAGE_STATUS_ONLINE  smart_status:"failed"}}  attestation_info:{state:ATTESTATION_STATE_COMPLETE}  api_capability:API_CAPABILITY_DEFERRED_QUEUE_METRICS  optional_capabilities:{hw_inventory_support:true  cpu_placement:true}  device_name:"edge-dev"  enrolled_certs:{cert_enrollment_profile_name:"scep-test"  subject:{common_name:"edge-dev"  organization:"lf-edge"  country:"US"}  issuer:{common_name:"SCEP CA"  organization:"Example"  organizational_unit:"Lab"  country:"US"}  san_uri:"urn:Name:edge-dev"  issue_timestamp:{seconds:1797022316}  expiration_timestamp:{seconds:1828558916}  renew_period_percent:50  sha256_fingerprint:"8f66b1fb15bcda14861d1971baee0f206a02eb85f83b8ff7a472da892418746d"  status:CERT_STATUS_AVAILABLE}  cpu_pools:{kind:CPU_POOL_KIND_HOUSEKEEPING  cpu_ids:0  cpu_ids:1  cpu_ids:2  cpu_ids:3  free_cpu_ids:3  total_threads:4  allocated_threads:3  free_threads:1  total_cores:4  free_whole_cores:1}  cpu_pools:{kind:CPU_POOL_KIND_DEDICATED}  cpu_pools:{kind:CPU_POOL_KIND_ISOLATED}
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is the same known, long-recurring bug documented repeatedly in `live-ledger.md` against `TestPNACWithProxy`/`TestPNACWithoutProxy`, going back to at least 2026-11-03/2026-11-09 and recurring on dozens of nights since (11-13, 11-16, 11-17, 11-18, 11-20, 11-21, 11-23, 11-24, and many later dates). The device info snapshot matches the ledger's signature exactly (`reboot_inprogress:true`, `state:ZDEVICE_STATE_REBOOTING`, still parked on the pre-auth VLAN at `172.20.20.123`).
+
+Live evidence confirms it: the test (`net_adapter_test.go:526`) deliberately reboots the device while swapping the SCEP profile to verify EVE resyncs config after boot. The reboot was requested at 21:02:18 (`ONLINE -> REBOOTING`), and the SDN's live `hostapd` log on `br-bridge0` shows the device (`da:39:78:d0:19:f2`) sent an `EAPOL-Logoff` as part of that reboot, got de-authorized, and when hostapd issued a fresh `EAP-Request` (identifier 103) for re-authentication, the client never answered it — `IEEE 802.1X: Scheduled disconnection of da:39:78:d0:19:f2 after EAP-Failure`, followed by deauthentication. The device never completes the EAP re-handshake, so it never reaches the post-auth VLAN needed to report the new SCEP cert, and the device itself appears to hang mid-reboot: it stopped contacting the Adam controller after 21:04:19, has had zero new console output since, shows no IP and refuses SSH 12+ minutes later, and evetest marked it `SUSPECT` at 21:09:48 — consistent with the broader pattern already seen across many nights.
+
+Broker host load is moderate (81% of host memory assigned to VMs, 20% CPU) but not clearly overcommitted, so this looks like the deterministic EAP-Failure/reboot-timing bug rather than infra contention. No earlier failure has yet been investigated in this suite run to compare against, but this failure itself is a continuation of the same unresolved, long-standing issue — not a new regression.
+
+### TestKonvertSuite: failure analysis
+
+#### TestKonvertSuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+This confirms the failure occurred entirely within harness startup/broker-provisioning phase (last device/SDN action logged was starting the image/OCI servers at 22:10:53, then a dial timeout to the broker 20s later) — no EVE device or SDN was ever provisioned (`No EVE devices found`, `SDN client is not initialized`), and the broker is still unreachable right now with the identical `i/o timeout` error live. There's no device/SDN state to inspect since provisioning never got that far.
+
+This is a known, recurring class of failure in the ledger: identical "failed to connect to the broker at `<broker-ip>`:50221" errors (first seen 2026-11-05, run #8, as `no route to host`, escalating from an earlier 2026-11-03 occurrence that was an `i/o timeout` after the broker went silent mid-run) have hit multiple other suites before any device/SDN provisioning began. Tonight's broker IP (`10.208.13.88`) differs from the previously logged `10.208.13.244`, consistent with the broker being re-provisioned/rotated between runs, but the symptom — gRPC dial timeout to the broker's port 50221 before test setup — is the same recurring broker-infrastructure instability, not a new EVE/pillar code defect.
+
+**Root cause:** Broker-side infrastructure unreachability (gRPC dial timeout to `10.208.13.88:50221`) at harness startup, before any EVE/SDN provisioning occurred — this is a recurring, known class of broker connectivity flake dating back to at least 2026-11-03/2026-11-05, not a new regression or an EVE/pillar code issue.
+
+### TestLimitsSuite: failure analysis
+
+#### TestLimitsSuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The suite never actually started testing: it failed inside `evetest.Init` (`harness.go:941`) just 24 seconds after the harness booted its local Adam/image servers, while dialing the infra broker at `10.208.13.88:50221` — `evetest status` confirms "No EVE devices found" (no device/SDN was ever provisioned), and `evetest broker status` right now, live, fails with the *exact same* `i/o timeout` dialing that same broker address, confirming this isn't a transient blip but a broker/network path that is still down.
+
+This is a known, recurring failure class, not new: the ledger shows the identical signature — "failed to connect to the broker at `<ip>:50221`" before any device/SDN provisioning, `No EVE devices found` / `SDN client is not initialized` — first as a mid-run `i/o timeout` on 2026-11-03 (run #6, `TestRadioSilence`/`TestProfile`), escalating to immediate `no route to host` on 2026-11-05 (run #8, `TestApplicationConnectivitySuite`/`TestDiagSuite`), each time attributed to broker/infra-host instability rather than an EVE/pillar code defect. Tonight's occurrence uses a different broker IP (`10.208.13.88` vs. the historical `10.208.13.244`), consistent with infra having since moved to a new broker host, but the mechanism — the broker being unreachable before test provisioning can even begin — is the same recurring pattern. Since the failure occurs entirely outside EVE/pillar code (no device ever booted), it shares no root cause with the other TestLimitsSuite sub-failures seen on prior nights (e.g. the `TestManyAppInterfaces` downloader panic), and is purely broker/network-infrastructure-side.
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestLocalNIUplinkFlap
+
+##### Failure
+
+```
+
+guest's own `ip addr` must agree with EVE's published IP
+Expected
+    <string>: 
+to equal
+    <string>: 10.1.0.100
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The test's own timeline (`gotest.json`) shows the app got a DHCP lease (`10.1.0.100`) from dnsmasq on the EVE device at `21:27:20.199` (confirmed in the device logs: `DHCPACK(bn1) 10.1.0.100 ... 31790105-e79a-4223-95b4-3f77187a8d3a`), but SSH into the guest didn't start succeeding until `21:27:29`, after ~30s of `i/o timeout`/`no route to host`/`connection refused` retries — consistent with the guest OS/sshd still finishing boot. The very next SSH attempt, made within the *same second* to read `ip addr` for the `guestIP()` check, got `connection refused` on all 3 attempts, so the assertion compared an empty string against the published `10.1.0.100` and failed.
+
+Live checks confirm this was a transient guest-boot race, not a persistent EVE/network defect: right now, `evetest sdn ssh "nc -zv 172.20.21.42 2222"` succeeds (port open), and an SSH handshake against it gets as far as `Permission denied (publickey,password,keyboard-interactive)` — i.e. the NAT port-forward, FORWARD/DNAT iptables rules, and the guest's sshd are all working correctly post-failure. (An initial test of mine against `172.20.21.42:2222` from the EVE host's own loopback was a false lead — locally-originated traffic to a local address bypasses PREROUTING DNAT, so that "connection refused" was expected and unrelated.) `evetest broker status` shows the broker host fairly loaded (96 CPUs at 62%, load ~51, 79 VMs using 82% of host memory, though no swapping), which plausibly explains extra scheduling jitter around the guest's SSH-readiness window.
+
+This is the only failure in tonight's run (no other suite/test failed), so there's no shared root cause to correlate with. The `live-ledger.md` entry that mentions `TestLocalNIUplinkFlap` is from 2026-11-02 and is a completely different, unrelated failure (a cascading broker/device-agent outage caused by a separate qemu guest wedging in `D` state); this exact "guest's own `ip addr`" assertion failure does not appear anywhere in the ledger, so it is not a known/recurring issue — it looks like a new instance of test flakiness: `guestIP()` is called once, immediately after the SSH-readiness `Eventually` loop succeeds, with no retry of its own, so a brief sshd hiccup right at that boundary (plausible right after heavy repeated connection attempts during boot) fails the test outright.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.001s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+This confirms: `PurgeInprogress(...) bringing it up` logged at 21:02:11 on `edge-dev2`, followed immediately by the sustained `getKubeAppActivateStatus: not designated... onTheDevice false, statusRunning false` loop that's still firing live, 14+ minutes later — exactly the "BringUp never triggers because activation is gated on being the designated/currently-running node, which the test deliberately prevents" deadlock already diagnosed in this run's own earlier failure and recorded repeatedly in the ledger.
+
+###### Root cause
+
+Live evidence on `edge-dev2` shows the purge entered `BringUp` ("`PurgeInprogress(...) bringing it up`" at 21:02:11) and then `zedmanager` has been stuck ever since in an unbroken loop ("`getKubeAppActivateStatus(...): not designated, node ..., onTheDevice false, statusRunning false`") still firing live at 21:16:36 — matching the test's `found []` (no VMIRS exists because `BringUp` never progresses far enough to create one). `edge-dev1`, the app's designated node, is still shown as `EVE_DEVICE_STATE_SUSPECT` (powered off for the failover scenario), so `getKubeAppActivateStatus` can never see itself as designated or currently-running and never authorizes creating the new-generation VMIRS — the same activation-gate deadlock mechanism already identified for this failure class.
+
+This is a known, long-recurring issue: `TestVMAppPurgeDuringFailover` appears failing with this identical signature in nearly every nightly run recorded in `live-ledger.md` going back to the very first entry, 2026-10-29 (run #1), through the most recent prior run today (run #122, earlier on 2026-12-11) — so it has been failing essentially continuously for over 6 weeks and is not a new regression. It also shares the same root-cause mechanism as that earlier run-#122 occurrence of this same test (the zedmanager/zedkube purge-after-failover activation-gate deadlock), though it is a distinct, unrelated issue from the separate `TestClusterPVCRedownload` failure also logged in run #122. No PR diff was provided for this investigation, so no relatedness verdict applies.
+
+### TestNodeClusterSuite: failure analysis
+
+#### TestAppInstancePurge
+
+##### Failure
+
+```
+app "d7413e4f-6725-45f3-af7e-d8ea80de2cc9" (purge-app) on device "edge-dev" download stalled at 0% for more than 5m0s
+```
+
+##### Claude's conclusion
+
+All 6 child blobs have `DatastoreIDList:null`, `State:103` (DOWNLOADER_INITIAL), `Progress:0`, `TotalSize:0` — exactly the stalled-at-0% signature with no datastore to pull from. This matches the live evidence perfectly. No need to check broker status since this is clearly a code-level bug, not infra, and the ledger already ruled out infra for this exact bug pattern.
+
+**Root cause:** This is the known `volumemgr` "datastore-ID-loss" bug, reproduced again on `edge-dev`. The `purge-app-image` content tree's root OCI manifest blob (`333e5cba9...`) was reused from a prior pull and sits in `VERIFIED` state (`BlobStatus.State:106`) with `DatastoreIDList:null`. In `pkg/pillar/cmd/volumemgr/updatestatus.go:151-158`, the code only repopulates a reused root blob's `DatastoreIDList` when its state is `LOADED` (108), not `VERIFIED` (106), so the empty `DatastoreIDList` propagates to all 6 child blobs. Live `DownloaderStatus` for every child blob confirms this exactly: `DatastoreIDList:null`, `State:103` (initial), `Progress:0`, `TotalSize:0` — the downloader has nothing to pull from and never starts, producing the observed "download stalled at 0% for more than 5m0s." This is a well-documented, long-recurring bug (first diagnosed 2026-11-06/run #9, recurring 2026-11-27, 2026-11-29, 2026-12-03/run #92 with the identical signature and even the identical blob hash `333e5cba9...`), roughly bi-weekly and still unfixed — tonight's failure is simply the next instance, not a new mechanism or infra flake.
+#### TestTwoNodeHACluster
+
+##### Failure
+
+```
+Timed out waiting for app "812dae80-1864-41fe-9653-a6dc35a356a2" to be scheduled in cluster "test-two-node-ha-cluster"
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The broker host is severely overcommitted right now: `evetest broker status` shows 91% CPU used with load averages of 158/171/127 on a 96-core box, 65 of 70 VM slots running, and 80% of host RAM committed. On `edge-dev1`'s embedded k3s, `/persist/kubelog/k3s.log` shows etcd apply/read requests repeatedly blowing past their 100ms budget (300–500ms, "apply request took too long") from ~23:37 onward, culminating in the kube-scheduler losing leader election and the whole k3s server process restarting twice (at 23:41:48 and 23:48:17, matching the `k3s.log.restart.*` files) — right in the middle of the test's wait window (app config submitted 23:41:53, timeout at 23:51:53). Live `kubectl get pods -A` confirms the fallout: virt-controller, virt-operator, cdi-operator/deployment, and all three Longhorn csi-attacher/provisioner/resizer/snapshotter pods each restarted 1–4 times within the last ~18 minutes, and the app's `cdi-upload-...-pvc-0` pod sat with repeated `FailedScheduling`/"PVC not found" events for ~4 minutes before finally getting scheduled — consistent with etcd-backed API objects not being reliably visible during the control-plane churn. No VMI was ever created for the app, i.e. it never got past the volume/PVC stage, exactly matching "Timed out waiting for app ... to be scheduled."
+
+This does not share a root cause with this run's earlier `TestAppInstancePurge` investigation (an unrelated volumemgr datastore-ID bug). It is, however, the same broad pattern documented repeatedly in the ledger for `TestTwoNodeHACluster` specifically — "host storage/iowait/CPU contention stalling cluster/volume work past fixed test timeouts," known and recurring since at least 2026-10-29 with 5–6+ prior instances (the most recent logged one stalled in `CREATING_VOLUME` via a slow rsync rather than etcd/scheduler thrashing, but the underlying cause — a heavily overcommitted shared Proxmox broker host — is the same). So while the precise failure mechanism this time (etcd/k3s leader-election restarts from CPU starvation) differs slightly from the previously logged rsync/iowait variant, it's the same known, recurring infra-capacity issue, not a new EVE/pillar regression.
+
+### TestPcibackErrorSuite: failure analysis
+
+#### TestPcibackErrorSuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+This confirms Adam started fine but the harness never got past connecting to the Proxmox broker — consistent with gotest.json and evetest status.
+
+**Root cause:** `TestPcibackErrorSuite` failed at harness `Init()`, ~20 seconds into the run, before any EVE device or SDN VM was ever provisioned (`evetest status` shows "No EVE devices found," `evetest sdn status` reports "SDN client is not initialized," Adam's local components came up fine per `adam-stdout`, but the broker gRPC dial at `10.208.13.88:50221` timed out). Right now, live, `evetest broker status` still fails with the identical `dial tcp 10.208.13.88:50221: i/o timeout` — the broker is still unreachable from this harness, confirming it's a persistent infra-connectivity gap, not a transient blip that already cleared. This never reached pillar/EVE code at all, so it isn't a product bug.
+
+This is the same class of failure as the `TestPcibackErrorSuite` entry already in the ledger from 2026-11-05 (run #8): `failed to connect to the broker ... no route to host` at `Init()` before any device/SDN provisioning, just with a different broker IP (`10.208.13.244` then vs `10.208.13.88` tonight) and a different low-level dial error (`no route to host` vs tonight's `i/o timeout`). So this is a recurring known issue — the evetest harness losing/never establishing its connection to the Proxmox broker host at startup — first seen on this test 2026-11-05, not a new regression.
+
+### TestSecuritySuite: failure analysis
+
+#### TestSecuritySuite
+
+##### Failure
+
+```
+failed to connect to the broker at 10.208.13.88:50221: rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.208.13.88:50221: i/o timeout"
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence confirms the failure is purely infrastructure-level, not an EVE/pillar defect: `evetest status`, `evetest sdn status`, and `evetest broker status` all fail *right now* with the identical `dial tcp 10.208.13.88:50221: i/o timeout`, and `evetest status` reports "No EVE devices found" — meaning no device or SDN was ever provisioned. `gotest.json` shows the harness failed on its very first broker dial, only 20s after starting (22:13:35 → 22:13:55), before Adam, any device, or the SDN existed, so this is an "Init"-stage broker-connectivity failure rather than anything touching pillar code paths.
+
+This matches a known *class* of recurring issue in `live-ledger.md`: the identical "broker unreachable at harness `Init`, before any device/SDN was provisioned" signature was previously recorded against a different broker IP, `10.208.13.244:50221`, first on 2026-11-03 (run #6) and recurring 2026-11-04 (run #7), alternating between `i/o timeout` and `no route to host`. Tonight's failure is against a new IP (`10.208.13.88`) never seen before in the ledger, so it isn't an exact repeat, but it is the same recurring failure mode (broker/evetest-broker VM unreachable at test start) rather than a new mechanism. Since no device/SDN was ever created, there's nothing in EVE's own logs to correlate this to a pillar bug — it points to the broker host/VM itself being down or network-unreachable at the time the test ran.
+
+No PR diff was supplied for this investigation, so no RELATED line.
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.001150044s (excluding download) waiting for app "cae8d366-c2c4-4e94-aa82-9858a5a40f17" (acl-app-2) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Host load looks normal (many sessions, nothing obviously overcommitted). No PR diff was given for this investigation.
+
+**Root cause:** `acl-app-2`'s content tree (`134842a9-cc30-4b63-a4a1-3b39d0703d5c`, `lfedge/evetest-ubuntu-ctr:1.0`) is wedged in `RESOLVING_TAG` (`ContentTreeStatus.State:101`, `ContentSha256` empty, `HasResolverRef:true`), while sibling `acl-app-1`'s identical-shaped resolve completed fully (`State:108`, 100% downloaded). Live logs show `volumemgr` repeatedly calling `MaybeAddResolveConfig(...) Done` for this content ID every few minutes, but `/run/downloader/ResolveConfig/` doesn't even exist on disk and there is zero `downloader`-sourced log activity mentioning resolve/`runResolveHandler`/`lookupResolveStatus` for this request — the downloader process is otherwise alive and healthy (it's actively handling DNS/port updates), it simply never received or acted on this particular resolve request. The SDN local registry itself is confirmed healthy (`curl http://192.168.170.2:5000/v2/` → `200`), ruling out a registry/network outage.
+
+This is a well-known, long-recurring issue per `live-ledger.md`, first documented 2026-10-31 and recurring repeatedly since (at least 2026-11-02, 2026-11-20, and many other nights), hitting this exact test (`TestSwitchNetInstanceACLsWithFlowLog`) and close siblings (`TestFlowLog`, `TestSwitchNIDeletedWithAppsAttached`) with the identical "one of two concurrent tag-resolve requests for the same image silently vanishes, the sibling resolves fine" signature. Tonight's instance adds a new detail not previously nailed down as cleanly: the resolve request appears to never reach the downloader side at all (no `ResolveConfig` file, no downloader log trace), consistent with earlier entries' theory that pubsub treats a republished-but-unchanged `ResolveConfig` as a no-op so `handleResolveCreate` never fires — an unfixed downloader/volumemgr resolve-handoff bug, not a new regression.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestEVEUpgradeKubevirtToKubevirt
+
+##### Failure
+
+```
+timed out after 10m0.000975874s (excluding download) waiting for app "024e19a1-7fc4-4bac-a9df-94443641c1f2" (upgrade-test-app) on device "edge-dev" to reach RUNNING state (last state: CREATING_VOLUME)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live inspection shows the app (`024e19a1-...`) is genuinely still stuck exactly where the harness reported — `evetest eve app-info` confirms it's still parked in `CREATING_VOLUME`. Looking at the timeline in `gotest.json`, the real stall isn't in `CREATING_VOLUME` itself (only ~3 min there before timeout) but in the preceding `INITIAL` state: the app sat in `INITIAL` for **6 minutes** (21:10:06→21:16:11) immediately after the k3s-ready checkpoint was reached at 21:09:18, before even resolving its image tag — and that, combined with the `CREATING_VOLUME` time, blew through the 10-minute (excluding-download) budget. Live `kubectl get events` on the device shows the CDI/Longhorn/kubevirt stack only finished actually bootstrapping in the last ~2-3 minutes (`csi-attacher`/`csi-provisioner`/`csi-resizer`/`virt-controller`/`cdi-operator` pods all restarted ~3 min ago, Longhorn hit transient `404`/`500 already exists` provisioning errors before the volume attached, and the node is only 13 minutes old) — i.e. the K3s/Longhorn/CDI control plane was still settling when the app's volume work was scheduled, delaying everything downstream of it. The broker host is at 72/80 VMs and 79% of host memory committed, consistent with contributing contention, though not extreme.
+
+This is not a new failure mode: `live-ledger.md` documents this exact "shared host storage/iowait contention stalling K3s/Longhorn/CDI bring-up past the test's fixed timeout" mechanism for `TestEVEUpgradeKubevirtToKubevirt` specifically, repeatedly, dating back to **2026-10-29**, recurring in many subsequent runs (explicitly called out again as recently as entries referencing runs #7, #8, #10, #14, #17, #20, #23, #31, #56, #77 in this same ledger file). Tonight's instance (stall landing in the pre-`CREATING_VOLUME` `INITIAL`/tag-resolution phase rather than mid-volume-copy) is a slightly different manifestation point of the same underlying class of flake rather than a brand-new bug.
+
+No PR diff was supplied for this investigation, so no relatedness verdict is given.
+#### TestThreeNodesUpgrade
+
+##### Failure
+
+```
+Timed out waiting for cluster nodes [edge-dev1 edge-dev2 edge-dev3] to become ready in cluster "test-cluster" (device "edge-dev2")
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live inspection of `edge-dev2` shows it never joined the cluster — `evetest cluster info` shows `edge-dev1` and `edge-dev3` reaching `NODE_ADMISSION_JOINED`, while `edge-dev2` is last seen stuck in `NODE_ADMISSION_JOINING` and then drops out of the reported node list entirely. Its install log (`/persist/kubelog/k3s-install.log`) shows the smoking gun: `"Single node mode prepare config.yaml for edge-dev2"` at 21:28:35, even though the correct cluster config (`EdgeNodeClusterConfig`/`EdgeNodeClusterStatus`, `IsWorkerNode:false, BootstrapNode:false, JoinServerIP:10.244.244.2`) was already written to disk 25 seconds earlier at 21:28:10 — i.e. kube-init's install script bootstrapped the node standalone instead of joining the cluster, never retried, and the node's own k3s/apiserver then sat spinning on unrelated Longhorn-webhook/kubevirt-aggregation errors against its orphaned single-node control plane.
+
+This is not a new bug: it's the identical "kube-init bootstraps each node standalone despite correct zedkube cluster config" mechanism (literally the same `"Single node mode prepare config.yaml for <node>"` log signature) documented repeatedly in `live-ledger.md` for `TestThreeNodesUpgrade` since **2026-11-16 (run #20)**, recurring again on 2026-11-17 (#21) and multiple later nights — all against the same pinned pre-upgrade base image `0.0.0-master-66475696` used again tonight, which the ledger notes has not been bumped since. This failure doesn't appear related to the earlier-investigated failure in this run (that one — `TestEVEUpgradeKubevirtToKubevirt` — was a storage/CDI-bring-up timing stall, a different mechanism). The broker host is heavily loaded (95% CPU, load 148/96, 82% RAM committed) which could be a secondary aggravating factor, but the root mechanism (standalone bootstrap despite valid cluster config already on disk) is a deterministic kube-init install-path bug, not primarily a resource-contention symptom.
+
 ## [2026-12-11 -- 0.0.0-master-c7fba3b0 (run #122)](https://github.com/lf-edge/eve/actions/runs/48657568660)
 
 [Full report](https://lf-edge.github.io/eve/test/master/runs/122/)
