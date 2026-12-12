@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"sync"
@@ -31,12 +30,12 @@ const (
 
 	// The TPM is shared with tpmmgr, vaultmgr and vcomlink and executes one
 	// command at a time; these keep apps from starving them and each other.
-	tpmQuotePerIPRate   = rate.Limit(1)
-	tpmQuotePerIPBurst  = 5
-	tpmQuoteGlobalRate  = rate.Limit(4)
-	tpmQuoteGlobalBurst = 8
-	tpmQuoteIdleTimeout = 10 * time.Minute
-	tpmBusyWait         = 10 * time.Second
+	tpmPerIPRate   = rate.Limit(1)
+	tpmPerIPBurst  = 5
+	tpmGlobalRate  = rate.Limit(4)
+	tpmGlobalBurst = 8
+	tpmIdleTimeout = 10 * time.Minute
+	tpmBusyWait    = 10 * time.Second
 	// tpmWriteTimeout replaces the metadata server's 5 s write timeout:
 	// tpmBusyWait to get the TPM, then as long for the commands.
 	tpmWriteTimeout = 2 * tpmBusyWait
@@ -71,7 +70,7 @@ type TpmQuoteResponse struct {
 	EventLog []byte `json:"event_log,omitempty"`
 }
 
-// tpmAttest holds what the TPM quote and identity handlers share.
+// tpmAttest holds what the TPM handlers share.
 type tpmAttest struct {
 	busy     chan struct{}
 	global   *rate.Limiter
@@ -83,26 +82,36 @@ func (msrv *Msrv) tpmAttestState() *tpmAttest {
 	msrv.tpmAttestOnce.Do(func() {
 		msrv.tpmAttest = &tpmAttest{
 			busy:   make(chan struct{}, 1),
-			global: rate.NewLimiter(tpmQuoteGlobalRate, tpmQuoteGlobalBurst),
+			global: rate.NewLimiter(tpmGlobalRate, tpmGlobalBurst),
 		}
 	})
 	return msrv.tpmAttest
 }
 
-// withTpm serializes TPM access from these handlers and applies the global
-// rate limit, so many callers on many IPs cannot monopolize the TPM.
-func (ta *tpmAttest) withTpm(ctx context.Context, fn func(rw io.ReadWriter) error) error {
+// acquireTpm applies the global rate limit and waits up to tpmBusyWait for
+// exclusive use of the TPM among msrv handlers, so many callers on many IPs
+// cannot monopolize it. The caller must call release when done.
+func (ta *tpmAttest) acquireTpm(ctx context.Context) (release func(), err error) {
 	if !ta.global.Allow() {
-		return errTpmBusy
+		return nil, errTpmBusy
 	}
 	ctx, cancel := context.WithTimeout(ctx, tpmBusyWait)
 	defer cancel()
 	select {
 	case ta.busy <- struct{}{}:
+		return func() { <-ta.busy }, nil
 	case <-ctx.Done():
-		return errTpmBusy
+		return nil, errTpmBusy
 	}
-	defer func() { <-ta.busy }()
+}
+
+// withTpm runs fn with the TPM open, holding it as acquireTpm does.
+func (ta *tpmAttest) withTpm(ctx context.Context, fn func(rw io.ReadWriter) error) error {
+	release, err := ta.acquireTpm(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	rw, err := tpm2.OpenTPM(TPMDevicePath)
 	if err != nil {
 		return fmt.Errorf("opening TPM: %w", err)
@@ -183,14 +192,9 @@ func (msrv *Msrv) handleTpmQuote() http.HandlerFunc {
 				TpmQuoteCallerDataMax), http.StatusBadRequest)
 			return
 		}
-		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		caller, err := msrv.resolveCaller(r.Context(), localNICaller(r.Context()))
 		if err != nil {
-			http.Error(w, "invalid remote address", http.StatusBadRequest)
-			return
-		}
-		caller, err := msrv.resolveCaller(r.Context(), net.ParseIP(host))
-		if err != nil {
-			msrv.Log.Warnf("handleTpmQuote: caller %s: %v", host, err)
+			msrv.Log.Warnf("handleTpmQuote: caller %s: %v", r.RemoteAddr, err)
 			http.Error(w, err.Error(), http.StatusForbidden)
 			return
 		}

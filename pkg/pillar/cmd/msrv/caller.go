@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
+
+	"github.com/lf-edge/eve/pkg/pillar/types"
+	uuid "github.com/satori/go.uuid"
 )
 
 // Caller kinds.
@@ -26,6 +28,8 @@ type CallerIdentity struct {
 	AppUUID    string `json:"app_uuid,omitempty"`
 	AppVersion string `json:"app_version,omitempty"`
 	AppName    string `json:"app_name,omitempty"`
+	// Images are the images the app's volumes were created from.
+	Images []ImageIdentity `json:"images,omitempty"`
 
 	// Kubernetes pod (EVE-k).
 	Namespace      string              `json:"namespace,omitempty"`
@@ -44,6 +48,17 @@ type ContainerIdentity struct {
 	ImageID string `json:"image_id"`
 }
 
+// ImageIdentity is the content tree an EVE app volume was created from.
+type ImageIdentity struct {
+	ContentTreeUUID string `json:"content_tree_uuid"`
+	Name            string `json:"name"`
+	URL             string `json:"url"`
+	// SHA256 is the digest volumemgr resolved the image to, for an OCI
+	// image its manifest digest. EVE reports the same value to the
+	// controller.
+	SHA256 string `json:"sha256"`
+}
+
 func (c CallerIdentity) String() string {
 	if c.Kind == CallerKindPod {
 		return fmt.Sprintf("%s/%s (%s)", c.Namespace, c.PodName, c.PodUID)
@@ -53,16 +68,12 @@ func (c CallerIdentity) String() string {
 
 var errUnknownCaller = errors.New("source address is not an application on a network instance of this device")
 
-// resolveCaller maps a source IP to the application zedrouter assigned it
-// to. A Kubernetes workload attached to a network instance (see
+// resolveCaller names the application behind st, the caller withLocalNICaller
+// matched. A Kubernetes workload attached to a network instance (see
 // docs/EVE-K-NETWORK-INSTANCES.md) has an AppNetworkStatus with KubeApp set;
 // for it the pod, its service account and its image digests come from the
 // Kubernetes API.
-func (msrv *Msrv) resolveCaller(ctx context.Context, ip net.IP) (*CallerIdentity, error) {
-	if ip == nil {
-		return nil, errUnknownCaller
-	}
-	st := msrv.lookupAppNetworkStatusByAppIP(ip)
+func (msrv *Msrv) resolveCaller(ctx context.Context, st *types.AppNetworkStatus) (*CallerIdentity, error) {
 	if st == nil {
 		return nil, errUnknownCaller
 	}
@@ -73,6 +84,7 @@ func (msrv *Msrv) resolveCaller(ctx context.Context, ip net.IP) (*CallerIdentity
 		AppName:    st.DisplayName,
 	}
 	if st.KubeApp == nil {
+		id.Images = msrv.appImages(st.UUIDandVersion.UUID)
 		return id, nil
 	}
 	id.Kind = CallerKindPod
@@ -82,4 +94,39 @@ func (msrv *Msrv) resolveCaller(ctx context.Context, ip net.IP) (*CallerIdentity
 			st.KubeApp.Namespace, st.KubeApp.OwnerName, err)
 	}
 	return id, nil
+}
+
+// appImages lists the content trees behind the app's volumes, skipping
+// volumes without one or whose status volumemgr has not published.
+func (msrv *Msrv) appImages(appUUID uuid.UUID) []ImageIdentity {
+	obj, err := msrv.subAppInstanceStatus.Get(appUUID.String())
+	if err != nil {
+		return nil
+	}
+	var images []ImageIdentity
+	for _, vr := range obj.(types.AppInstanceStatus).VolumeRefStatusList {
+		key := types.VolumeStatus{VolumeID: vr.VolumeID,
+			GenerationCounter:      vr.GenerationCounter,
+			LocalGenerationCounter: vr.LocalGenerationCounter}.Key()
+		vobj, err := msrv.subVolumeStatus.Get(key)
+		if err != nil {
+			continue
+		}
+		contentID := vobj.(types.VolumeStatus).ContentID
+		if contentID == uuid.Nil {
+			continue
+		}
+		cobj, err := msrv.subContentTreeStatus.Get(contentID.String())
+		if err != nil {
+			continue
+		}
+		ct := cobj.(types.ContentTreeStatus)
+		images = append(images, ImageIdentity{
+			ContentTreeUUID: ct.ContentID.String(),
+			Name:            ct.DisplayName,
+			URL:             ct.RelativeURL,
+			SHA256:          ct.ContentSha256,
+		})
+	}
+	return images
 }
