@@ -2,6 +2,67 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-12 -- 0.0.0-16.0-stable-659fa781 (run #130)](https://github.com/lf-edge/eve/actions/runs/48922500088)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/130/)
+
+### TestDatastoreSuite: failure analysis
+
+#### TestDownloadBurstWithDeadMgmtPorts
+
+##### Failure
+
+```
+
+Timed out after 300.000s.
+the downloader did not report a transport with 1 worker(s) after the reboot, so the downloader.transport.handlers property did not take effect
+Expected
+    <[]evetest.LogMsg | len:0, cap:0>: nil
+not to be empty
+```
+
+##### Claude's conclusion
+
+**Root cause:** Confirmed live — the same device-side `newlogd`→`vector` log-pipeline stall documented on 2026-12-06 and 2026-12-08. After the test's reboot (device ONLINE at 03:20:55, boot time 03:20:00), `newlogd` began logging `keepSockWriter`/`uploadSockWriter dropped N logs due to a write error: buffer full` starting at 03:21:29, with drop counts doubling 1→2→4→…→4096 (identical signature to the two prior nights). Live inspection shows the local newlog collect file `/persist/newlog/collect/dev.log.keep.821753850` stopped growing at 03:20:42 and still hadn't advanced 6 minutes later at 03:26:51, and a full `/proc/*/fd` scan shows `vector` (pid 3036, running) holds no file descriptor on `/run/devKeep_sink.sock` or `/run/devUpload_sink.sock` — nothing is draining newlogd's output. `zedbox`/downloader (pid 2920) is alive and actively handling DNS/DPC updates, so this isn't a pillar hang; the `"zedUpload transport handlers: 1"` Notice line was very likely emitted locally but dropped by the stalled pipeline before ever reaching the controller, exactly as the test observed (empty log result from `device.GetLogs`).
+
+This is a **known, recurring issue**: first seen with this exact newlogd/vector-stall mechanism on 2026-12-06 (run #109), recurred on 2026-12-08 (run #119), and now recurs again today — three occurrences of this identical fingerprint (plus an earlier 2026-11-25 occurrence of the same test/symptom, then attributed to slow Adam-side log ingestion rather than this local pipeline stall). No PR diff was provided for this investigation.
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestDNSFunctionality
+
+##### Failure
+
+```
+timed out after 5m0.000315075s (excluding download) waiting for app "0f25e9ed-e6db-422b-a2e2-d4474a2fb269" () on device "edge-dev" to reach RUNNING state (last state: INVALID)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The test got through its first three phases fine (DPC-fallback-on-broken-DNS verified at 03:16:13), then in Phase 4 the harness pushed a new device config (version 3) adding the `local-ni` network instance (on `ethernet1`, a shared mgmt+app port) plus the `dns-test-app`. Adam's log (`adam-stdout`) shows the device's **last ever successful request was at 03:16:16** (an `/info` call); `gotest.json` shows the NI transitioning `UNSPECIFIED -> INIT` at 03:16:16 and then nothing — the app never left `INVALID` and the NI never left `INIT` for the full 5-minute wait.
+
+Live right now, this is confirmed as an ongoing total outage, not a stale log: `evetest eve metrics`/`info` both return data frozen at device uptime 144s (i.e. ~03:16, over 9 minutes ago, vs. ~700s actual elapsed), `evetest eve ssh` fails with "failed to detect any IP address for EVE device" (the broker can no longer locate the device at all), and 15s of `evetest eve logs -f` produced zero new lines. Yet the surrounding infrastructure is healthy: `evetest sdn status` shows no SDN errors, and from the SDN host I confirmed the tunnel to the broker/Adam is fully functional (`ping` and a raw TCP connect to the controller's literal IP `245.245.245.245:443` both succeed instantly). So the controller and network fabric are reachable — the EVE device itself has gone completely silent across *all four* interfaces (not just the one with the intentionally-broken `bad-dns3`), right at the moment it began applying the new NI config on the shared mgmt/app port `ethernet1`.
+
+This looks like NIM/zedrouter getting stuck or breaking all networking while reconciling the `local-ni` network instance on a port also used for management, rather than a DNS-specific bug. I found no prior ledger entry for `TestDNSFunctionality`, so this is not a previously known/recurring failure in this suite, though it echoes a past, unconfirmed theme from 2026-11-xx (`TestSwitchNetworkInstanceSuite`/`TestSwitchNIDeletedWithAppsAttached`) where NIM applying NI-related iptables/ACL rules on a mgmt interface coincided with a network "black hole" — suggestive but not proven to be the same underlying bug. No PR diff was provided for this investigation.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestEVEUpgradeKVMtoKVMWithOCIDatastore
+
+##### Failure
+
+```
+Timed out waiting for device "edge-dev" to upgrade to 0.0.0-16.0-stable-659fa781-kvm-amd64
+```
+
+##### Claude's conclusion
+
+This background task (170s live-tail of device logs filtered for `baseosmgr`) has now completed — it ended at the same 960-line mark with no new output beyond the `03:18:59.509` `validatePartition(...)` line, reconfirming that `baseosmgr` has produced no further log activity in real time. This doesn't change my conclusion, just adds a second independent confirmation of the stall.
+
+**Root cause (final):** `baseosmgr` on device "edge-dev" hung permanently after logging entry into `validatePartition(081d1c96...)` at `03:18:59.509`, right after the base-os `ContentTreeStatus` reached `LOADED`/100%. Two independent live tails of the full device log (run minutes apart) both stop at that identical line with zero new output since, and as of now (~30 minutes later) `BaseOsStatus` is still live-stuck at `LOADING` with no error, the device never rebooted, and the broker/host show no resource contention. This is a genuine, ongoing silent hang in EVE's `baseosmgr`, distinct from the ledger's known slow-unpack/`CREATING_VOLUME` timeout flakes, and I found no matching prior entry in the ledger — this looks like a new, previously unrecorded failure mode.
+
 ## [2026-12-11 -- 0.0.0-16.0-stable-659fa781 (run #124)](https://github.com/lf-edge/eve/actions/runs/48702458546)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/124/)
