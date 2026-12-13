@@ -409,7 +409,7 @@ type AppNetAdapterStatus struct {
 	BridgeMac         net.HardwareAddr
 	BridgeIPAddr      net.IP        // The address for DNS/DHCP service in zedrouter
 	AssignedAddresses AssignedAddrs // IPv4 and IPv6 addresses assigned to domU
-	IPv4Assigned      bool          // Set to true once DHCP has assigned it to domU
+	IPv4Assigned      bool          // Set to true once an IPv4 address of domU is known (DHCP lease or ARP)
 	IPAddrMisMatch    bool
 	HostName          string
 }

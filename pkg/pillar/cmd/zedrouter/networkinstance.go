@@ -45,12 +45,13 @@ func (z *zedrouter) getArgsForNIStateCollecting(niID uuid.UUID) (
 		}
 		for _, adapterStatus := range appNetStatus.GetAdaptersStatusForNI(niID) {
 			vifs = append(vifs, nistate.AppVIF{
-				App:            appNetStatus.UUIDandVersion.UUID,
-				NI:             niID,
-				AppNum:         appNetStatus.AppNum,
-				NetAdapterName: adapterStatus.Name,
-				HostIfName:     adapterStatus.Vif,
-				GuestIfMAC:     adapterStatus.Mac,
+				App:                appNetStatus.UUIDandVersion.UUID,
+				NI:                 niID,
+				AppNum:             appNetStatus.AppNum,
+				NetAdapterName:     adapterStatus.Name,
+				HostIfName:         adapterStatus.Vif,
+				GuestIfMAC:         adapterStatus.Mac,
+				StaticIPConfigured: !netutils.IsEmptyIP(adapterStatus.AppIPAddr),
 			})
 		}
 	}

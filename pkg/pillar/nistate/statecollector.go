@@ -132,6 +132,10 @@ type AppVIF struct {
 	HostIfName string
 	// GuestIfMAC : MAC address assigned to VIF on the guest side (inside the app).
 	GuestIfMAC net.HardwareAddr
+	// StaticIPConfigured is true if the application config assigns a static IP address
+	// to the VIF. In a Local NI the guest may then set the address itself without DHCP,
+	// and ARP snooping is the only way to learn it.
+	StaticIPConfigured bool
 }
 
 // VIFAddrsList : list of VIFs with addresses assigned to them.

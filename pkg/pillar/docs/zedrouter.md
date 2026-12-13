@@ -296,8 +296,9 @@ The main entry point is the interface `Collector`, which is expected to eventual
 have multiple implementations, one for every supported network stack.
 
 The default Linux-based implementation, watches `dnsmasq` lease file to learn
-IP assignments for Local network instances, sniffs DHCP, ARP and ICMPv6 packets
-to learn IP assignments for Switch network instances, sniffs DNS traffic to collect
+IP assignments for Local network instances (plus ARP packets of applications with
+a manually selected IP address, which may set it without DHCP), sniffs DHCP, ARP and
+ICMPv6 packets to learn IP assignments for Switch network instances, sniffs DNS traffic to collect
 records of DNS queries, reads conntrack table to build records of network flows and
 finally uses `github.com/shirou/gopsutil/net` package to collect interface counters.
 
@@ -311,6 +312,12 @@ application IP addresses. This includes IP addresses:
 * Provided by an external DHCP(v6) server,
 * Assigned by a DHCP(v6) server running inside one of the applications, or
 * IPv6 addresses configured using SLAAC.
+
+In Local network instances, ARP packets are captured only while the NI has an application VIF
+with a manually selected IP address and ARP snooping is enabled. The packets are captured from
+the bridge itself, which stays out of the promiscuous mode unless DNS capturing is also needed.
+`AppNetAdapterStatus.IPAddrMisMatch` is set if the VIF is configured with an IP address,
+IPv4 addresses were observed for it (DHCP lease or ARP), and none of them is the configured one.
 
 Additionally, when flow logging is enabled, the Collector captures DNS replies across all
 network instances (including Local ones) to collect DNS request information.
