@@ -2,6 +2,31 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-13 -- 0.0.0-14.5-stable-39f5d328 (run #137)](https://github.com/lf-edge/eve/actions/runs/49064344481)
+
+[Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/137/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+
+Timed out after 180.001s.
+EVE should get device metrics through to the controller via the app-routed management path (mgmt path migrated to the gateway app)
+Expected
+    <<-chan *metrics.DeviceMetric | len:0, cap:100>: 0x26378280ba40
+to receive something.
+```
+
+##### Claude's conclusion
+
+Host is lightly loaded (4% CPU, plenty free memory/storage, only 2 sessions), ruling out broker contention as a cause.
+
+**Root cause:** This is the same known, recurring `TestMgmtTrafficRoutedViaApp` DPC-reconciler-stall documented in the ledger continuously since **2026-11-20 (run #29)**, and recurring repeatedly since (2026-11-30, 2026-12-03, 2026-12-06, 2026-12-07, and others). Live device logs show the identical mechanism: nim computed the new static DPC for eth1 (`10.60.20.5/24`, gateway `10.60.20.150`, DNS `10.16.16.25`, migrating mgmt traffic to the gateway app) by 04:34:59, and by the time of the test's 180s timeout the OS-level config had actually already been applied (live SSH confirms `/etc/resolv.conf` has `nameserver 10.16.16.25` and `eth1` carries `10.60.20.5/24`), yet nim's own connectivity test kept failing with `"All attempts to connect to adam.evetest:443/... ping failed: send via eth1 with src IP 10.60.20.5: context deadline exceeded"` through at least 04:39:05 — well past the test's wait budget — while `CurrentIndex` stayed pinned on the older DHCP-based DPC (index 1, `DPC_IPDNS_WAIT`, reporting `eth0: link not up`). This is the same "nim DPC reconciler converges correctly but outruns the test's 180s wait" pattern seen every prior occurrence in the ledger — only this time, as of my live check, it is still actively retrying/failing rather than having already flipped to `DPC_SUCCESS`, consistent with the "still failing at investigation time" variant also noted in the ledger (e.g. the 2026-11-30 entry). `evetest broker status` shows the host essentially idle (4% CPU, ample free memory/swap/storage), ruling out host contention as a contributing factor. No PR diff was supplied for this investigation, so no relatedness verdict is given.
+
 ## [2026-12-11 -- 0.0.0-14.5-stable-39f5d328 (run #125)](https://github.com/lf-edge/eve/actions/runs/48709928248)
 
 [Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/125/)
