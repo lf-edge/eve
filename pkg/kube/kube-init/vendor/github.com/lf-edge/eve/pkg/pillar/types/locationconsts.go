@@ -39,6 +39,11 @@ const (
 	SnapshotAppInstanceConfigFilename = "appInstanceConfig.json"
 	// SnapshotVolumesSnapshotStatusFilename - file to store volume snapshot status
 	SnapshotVolumesSnapshotStatusFilename = "volumesSnapshotStatus.json"
+	// SnapshotVolumesSnapshotCreatingFilename - file to store the volume snapshot
+	// status of a snapshot that is not created. A version that only knows
+	// SnapshotVolumesSnapshotStatusFilename takes that file for a snapshot
+	// that exists.
+	SnapshotVolumesSnapshotCreatingFilename = "volumesSnapshotStatus.creating.json"
 	// SnapshotInstanceStatusFilename - file to store SnapshotInstanceStatus
 	SnapshotInstanceStatusFilename = "snapshotInstanceStatus.json"
 	// PersistCachePatchEnvelopes - folder to store inline patch envelopes

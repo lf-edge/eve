@@ -39,6 +39,11 @@ const (
 	SnapshotAppInstanceConfigFilename = "appInstanceConfig.json"
 	// SnapshotVolumesSnapshotStatusFilename - file to store volume snapshot status
 	SnapshotVolumesSnapshotStatusFilename = "volumesSnapshotStatus.json"
+	// SnapshotVolumesSnapshotCreatingFilename - file to store the volume snapshot
+	// status of a snapshot that is not created. A version that only knows
+	// SnapshotVolumesSnapshotStatusFilename takes that file for a snapshot
+	// that exists.
+	SnapshotVolumesSnapshotCreatingFilename = "volumesSnapshotStatus.creating.json"
 	// SnapshotInstanceStatusFilename - file to store SnapshotInstanceStatus
 	SnapshotInstanceStatusFilename = "snapshotInstanceStatus.json"
 	// PersistCachePatchEnvelopes - folder to store inline patch envelopes
@@ -137,6 +142,13 @@ const (
 	OVMFSettingsTemplate = "/usr/share/ovmf/OVMF_VARS.fd"
 	// CustomOVMFSettingsDir - directory for custom OVMF settings (for different resolutions)
 	CustomOVMFSettingsDir = "/hostfs/etc/ovmf"
+
+	// HostKernel - kernel of the running rootfs, which the VMs container
+	// apps run in boot with
+	HostKernel = "/hostfs/boot/kernel"
+	// RunxInitrd - initrd of the VMs container apps run in. It ships in
+	// pillar's rootfs, which services reach through their /:/hostfs bind.
+	RunxInitrd = "/hostfs/containers/services/pillar/rootfs/boot/runx-initrd"
 
 	// CoverageDir - directory where coverage-instrumented zedbox binaries
 	// write their binary coverage files (GOCOVERDIR).  Only used when EVE
