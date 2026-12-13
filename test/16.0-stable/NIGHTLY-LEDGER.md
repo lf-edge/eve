@@ -2,6 +2,62 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-13 -- 0.0.0-16.0-stable-659fa781 (run #136)](https://github.com/lf-edge/eve/actions/runs/49059214252)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/136/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestStaticIPv4Only
+
+##### Failure
+
+```
+Device "edge-dev" failed to confirm the latest config (version 3): timed out waiting for LastProcessedConfig >= 2026-12-13 03:23:28.600883395 +0000 UTC
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The device switched from DHCP (`172.20.20.123`, used by the immediately-preceding `TestDHCPIPv4Only`, which passed) to the static IP `172.20.20.100` specified in config version 3. NIM applied the new static IP cleanly at 03:23:34 (`dhcpcd --static ip_address=172.20.20.100/24...` finalized), and `/config`, `/info`, and `/newlogs` traffic from the device continued normally throughout on the new IP per `adam-stdout`. However, `adam-stdout`'s `/metrics` traffic went completely silent from 03:23:15 until 03:25:32 — exactly the test's 2-minute wait window. The device's own log explains why: at 03:25:32.793 zedagent logged `sendMetricsProtobufByURL status 0 failed: ... send via eth0 with src IP 172.20.20.123: ... context deadline exceeded (Client.Timeout exceeded while awaiting headers)`, immediately followed by `publishMetrics handler in zedagentmetrics took a long time ... 120`. So the metrics-publish path kept trying to bind its outbound connection to the now-gone DHCP source address `172.20.20.123` instead of the new static `172.20.20.100`, hung for the full 120s client timeout, and only succeeded once it retried (at 03:25:32, in the new config's `172.20.20.100`). Since `LastProcessedConfig` is carried inside that same `DeviceMetric` message, the controller had no way to see it had already been correctly updated (confirmed by Adam's locally-stored metrics snapshot at 03:25:32, which already shows `lastProcessedConfig` matching the version-3 timestamp) until that stuck POST finally cleared — right as the test gave up.
+
+This looks like a genuine EVE bug: zedagent's zedcloud client for the metrics-report path caches/binds a stale source IP across a DHCP→static reconfiguration, while the config/info/newlogs paths re-resolve correctly. I found no matching entry in `live-ledger.md` (no prior `TestStaticIPv4Only` failures, and no `sendMetricsProtobufByURL`/stale-source-IP signature anywhere in the ledger), so this is a new, not previously recorded, failure mode. Broker status wasn't checked since the live device evidence already fully explains the timing; nothing suggests host overcommit is involved.
+
+### TestLPSSuite: failure analysis
+
+#### TestRadioSilence
+
+##### Failure
+
+```
+Timed out waiting for device "edge-dev" to reboot
+```
+
+##### Claude's conclusion
+
+I have enough evidence to write the root cause.
+
+**Root cause:** `TestRadioSilence`'s final step requested a controller-initiated reboot at 03:14:30; the device acknowledged (state→`REBOOTING`, app `HALTING`→`HALTED` by 03:15:03) and the kernel/linuxkit boot proceeded completely normally through containerd startup and all `onboot`/service-shim reconnects, reaching the console login prompt at 03:16:29 — but it has sat there completely idle ever since (console output unchanged, confirmed on two separate checks ~4 minutes apart). Live right now, `evetest eve ssh` and `evetest eve collect-info` both fail with "failed to detect any IP address for EVE device," and the SDN's own ARP/neighbor table shows only a `STALE` IPv6 link-local entry for the device's MAC on `br-bridge0` — no IPv4 ARP entry, no fresh traffic — meaning eth0 never came back up and pillar/zedrouter/NIM evidently never progressed far enough post-boot to request a DHCP lease, despite getty/login succeeding. There's no kernel panic, oops, or repeated-reboot signature in the console (ruling out the previously-documented containerd-socket reboot-loop), and the broker host itself is healthy (5% CPU, load 2.3, 78% of RAM assigned, no swap pressure), so this doesn't look like host overcommit either. I found no prior `TestRadioSilence` entries in the ledger and no entry matching this specific "clean single boot to login, then total silence/no network" signature — it echoes the general theme of post-reboot device unresponsiveness seen in other tests (`TestDevLocalInfo` on 2026-11-30, a containerd-socket reboot loop; `TestDNSFunctionality` yesterday, a total post-NI-config network blackout), but the proximate mechanism here (successful boot, dead network/pillar afterward) doesn't match either of those, so I'm treating it as a new, not-yet-recurring failure mode rather than a confirmed repeat.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestEVEUpgradeKVMtoKVMWithOCIDatastore
+
+##### Failure
+
+```
+Timed out waiting for device "edge-dev" to upgrade to 0.0.0-16.0-stable-659fa781-kvm-amd64
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live inspection shows `baseosmgr` on device "edge-dev" permanently stalled mid-install: after the base-os content tree reached `LOADED`, `doBaseOsActivate` started the install worker (`installWorker to install ... to IMGB`, `WriteToPartition IMGB, /dev/vda3`) and logged `Waiting for image to be mounted` at `03:19:22.296` — and that is the *last* `baseosmgr` log line in the full tail of device logs through now (~23 minutes later, well past the test's timeout). Simultaneously, `volumemgr` logged a tight burst of ~15 `updateVolumeStatusFromContentID(...) NOT FOUND` warnings within a 40ms window at `03:19:22.3xx` and then also went silent for that content ID — consistent with a stuck pubsub/channel handshake between `baseosmgr` and `volumemgr` right after content-tree activation, not a disk problem: I confirmed `/dev/vda3` already contains a valid squashfs superblock (`hsqs` magic), so the actual write to the partition completed, it's the control-flow afterward that never advances. `zedbox` (pid 2868) is still alive and accumulating CPU, and no process is blocked in D-state on I/O, so this is a logical/goroutine-level hang inside the running process, not a crash or disk stall. The broker host is healthy (3% CPU, 78 GiB free RAM, plenty of free storage, only 4/10 sessions), ruling out an overcommitted-environment cause.
+
+This is a **known, recurring issue**: the exact same test, same commit (`659fa781`), failed with the same symptom (silent `baseosmgr` hang during base-os install/activate, `BaseOsStatus` stuck `LOADING`, device never reboots) in last night's run (2026-12-12, run #130), where the hang was pinned one step earlier (right after entering `validatePartition`). Tonight it progressed one step further (through `validatePartition`/`WriteToPartition`, with the write itself completing) before stalling at the same functional boundary — i.e., installing/activating the new base-os image. This looks like the same underlying bug recurring for a second consecutive night rather than a new failure mode. No PR diff was provided for this investigation.
+
 ## [2026-12-12 -- 0.0.0-16.0-stable-659fa781 (run #130)](https://github.com/lf-edge/eve/actions/runs/48922500088)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/130/)
