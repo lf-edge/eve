@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000016 Mon Sep 17 00:00:00 2001
+From: eriknordmark <erik@zededa.com>
+Date: Sun, 13 Dec 2026 20:00:00 +0100
+Subject: [PATCH] efi: accept a chainloaded image without shim_lock
+
+A GRUB image built with --disable-shim-lock registers no shim_lock
+verifier, so under Secure Boot nothing authenticates the files that
+lockdown defers, and a device without a TPM (no tpm verifier either)
+cannot chainload anything. Register a verifier in that case, only when
+firmware Secure Boot is enabled, that accepts a chainloaded EFI image:
+the EFI chainloader hands the image to firmware LoadImage, which checks
+its signature against db. Other deferred file types stay refused.
+
+Signed-off-by: eriknordmark <erik@zededa.com>
+---
+ grub-core/kern/efi/sb.c | 41 ++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 40 insertions(+), 1 deletion(-)
+
+diff --git a/grub-core/kern/efi/sb.c b/grub-core/kern/efi/sb.c
+index 8d3e413..45dea01 100644
+--- a/grub-core/kern/efi/sb.c
++++ b/grub-core/kern/efi/sb.c
+@@ -201,6 +201,41 @@ struct grub_file_verifier shim_lock_verifier =
+     .write = shim_lock_verifier_write
+   };
+ 
++/*
++ * A GRUB image built with --disable-shim-lock has no shim_lock to authenticate
++ * what lockdown defers. A chainloaded image reaches firmware LoadImage, which
++ * checks it against db, so accept that one type. Every other deferred type
++ * stays refused.
++ */
++static grub_err_t
++fw_db_verifier_init (grub_file_t io __attribute__ ((unused)),
++		     enum grub_file_type type,
++		     void **context __attribute__ ((unused)),
++		     enum grub_verify_flags *flags)
++{
++  *flags = GRUB_VERIFY_FLAGS_SKIP_VERIFICATION;
++
++  if ((type & GRUB_FILE_TYPE_MASK) == GRUB_FILE_TYPE_EFI_CHAINLOADED_IMAGE)
++    *flags = GRUB_VERIFY_FLAGS_NONE;
++
++  return GRUB_ERR_NONE;
++}
++
++static grub_err_t
++fw_db_verifier_write (void *context __attribute__ ((unused)),
++		      void *buf __attribute__ ((unused)),
++		      grub_size_t size __attribute__ ((unused)))
++{
++  return GRUB_ERR_NONE;
++}
++
++static struct grub_file_verifier fw_db_verifier =
++  {
++    .name = "fw_db_verifier",
++    .init = fw_db_verifier_init,
++    .write = fw_db_verifier_write
++  };
++
+ void
+ grub_shim_lock_verifier_setup (void)
+ {
+@@ -214,7 +249,11 @@ grub_shim_lock_verifier_setup (void)
+       FOR_MODULES (header)
+ 	{
+ 	  if (header->type == OBJ_TYPE_DISABLE_SHIM_LOCK)
+-	    return;
++	    {
++	      if (grub_efi_get_secureboot () == GRUB_EFI_SECUREBOOT_MODE_ENABLED)
++		grub_verifier_register (&fw_db_verifier);
++	      return;
++	    }
+ 	}
+     }
+ 
+-- 
+2.43.0
+
