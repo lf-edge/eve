@@ -2,6 +2,231 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-13 -- 0.0.0-master-b1c37349 (run #134)](https://github.com/lf-edge/eve/actions/runs/49031626570)
+
+[Full report](https://lf-edge.github.io/eve/test/master/runs/134/)
+
+### TestAppsSuite: failure analysis
+
+#### TestMemoryPressureEvents
+
+##### Failure
+
+```
+
+Timed out after 300.559s.
+the watcher did not force a GC on pillar's memory pressure
+Expected
+    <int>: 1
+to be >
+    <int>: 1
+```
+
+##### Claude's conclusion
+
+Host is healthy (15% CPU, no swap), ruling out infra contention. I have a confirmed root cause.
+
+**Root cause:** This is the same known `watcher` gate-vs-heap bug recorded repeatedly in the ledger. Live device logs show the only "Received memory pressure event" log in this device's lifetime fired at 22:17:33 — from an earlier, unrelated test — which set `handleMemoryPressureEvents`'s rate-limit gate to "next GC when MemStats.Alloc=72088KB is reached" (`pkg/pillar/cmd/watcher/watcher.go:209-232`). `TestMemoryPressureEvents` then squeezed pillar's cgroup at 22:24:37 (confirmed real PSI stall, `avg10=93.81`) and waited until the 300.559s timeout at 22:29:37, but no further "Received memory pressure event" log appears anywhere in that window — the watcher's heap never crossed the ~70.4MB gate set by the earlier event, so every pressure wakeup from the test's own squeeze was silently skipped (no `runtime.GC()` call), leaving the forced-GC count at 1 instead of >1.
+
+This failure shares its root cause with the identical `TestMemoryPressureEvents` failure logged earlier tonight in this same ledger for run #127 (same exact message, same mechanism). Per `live-ledger.md`, this is a long-recurring, unfixed issue first documented 2026-12-01 (run #82) and recurring on 2026-12-03, 2026-12-04, 2026-12-05, 2026-12-06 (run #107), 2026-12-08 (run #117), and 2026-12-12 (run #127 earlier tonight) — this is at least the eighth occurrence. The broker host is healthy (15% CPU, no swap), ruling out infrastructure contention as a contributing factor.
+#### TestCPUPlacementStability
+
+##### Failure
+
+```
+SoftReboot: failed to run reboot over SSH: SSH handshake with 172.20.20.123:22 failed: ssh: handshake failed: read tcp 250.250.250.1:45548->172.20.20.123:22: read: connection reset by peer
+```
+
+##### Claude's conclusion
+
+**Root cause confirmed with direct live evidence.** The device's own debug log (`logread`) shows at 23:03:30.155Z: `srclimit_penalise: 172.20.20.1/32: activating ipv4 penalty of 15.375 seconds for penalty: connections without attempting authentication`, immediately followed by `drop connection #0 from [172.20.20.1]:45548 on [172.20.20.123]:22 penalty: ...` — port 45548 is the exact source port from the failure message. In the preceding ~5 seconds the log shows roughly 20 `Accepted publickey for root` sessions arriving milliseconds apart (the test's per-app CPU-placement SSH checks right before the baseline-recorded reboot), which tripped OpenSSH's `PerSourcePenalties` limiter and caused sshd to proactively RST the very next connection — the `SoftReboot` confirmation handshake. The device is healthy now (fresh SSH works fine), and the broker host is not overloaded (11% CPU, 83% memory assigned but no heavy swap), ruling out infra contention.
+
+This is the identical mechanism already diagnosed for `TestCPUPlacementStability` earlier in this same run (per `live-ledger.md`'s run #133 entries) and is a known, long-recurring issue in the ledger — first documented 2026-11-12 (run #15, under `TestNativeKubeAppNetworking`) and recurring intermittently since, including repeatedly tonight across multiple `TestCPUPlacement*` tests. It is unrelated to this run's separately-diagnosed `TestMemoryPressureEvents` watcher-gate bug. No code defect in EVE — it's the test harness's own rapid per-app SSH probing self-tripping sshd's anti-flood protection.
+#### TestCPUPlacementParkedSiblings
+
+##### Failure
+
+```
+
+failed to sample where the applications' threads run (stderr: )
+Unexpected error:
+    <*fmt.wrapError | 0x2195a7708d20>: 
+    failed to execute script over SSH for EVE device edge-dev: SSH handshake with 172.20.20.123:22 failed: ssh: handshake failed: read tcp 250.250.250.1:37714->172.20.20.123:22: read: connection reset by peer (stderr: )
+    {
+        msg: "failed to execute script over SSH for EVE device edge-dev: SSH handshake with 172.20.20.123:22 failed: ssh: handshake failed: read tcp 250.250.250.1:37714->172.20.20.123:22: read: connection reset by peer (stderr: )",
+        err: <*fmt.wrapError | 0x2195a7708d00>{
+            msg: "SSH handshake with 172.20.20.123:22 failed: ssh: handshake failed: read tcp 250.250.250.1:37714->172.20.20.123:22: read: connection reset by peer",
+            err: <*fmt.wrapError | 0x2195a7708ce0>{
+                msg: "ssh: handshake failed: read tcp 250.250.250.1:37714->172.20.20.123:22: read: connection reset by peer",
+                err: <*net.OpError | 0x2195a54a74f0>{
+                    Op: "read",
+                    Net: "tcp",
+                    Source: <*net.TCPAddr | 0x2195a5a07b00>{
+                        IP: [250, 250, 250, 1],
+                        Port: 37714,
+                        Zone: "",
+                    },
+                    Addr: <*net.TCPAddr | 0x2195a5a07b30>{
+                        IP: [172, 20, 20, 123],
+                        Port: 22,
+                        Zone: "",
+                    },
+                    Err: <*os.SyscallError | 0x2195a7708be0>{
+                        Syscall: "read",
+                        Err: <syscall.Errno>0x68,
+                    },
+                },
+            },
+        },
+    }
+occurred
+```
+
+##### Claude's conclusion
+
+Confirmed: port 37714 — the exact source port from the failure message — was dropped at 23:09:03.694, immediately following `srclimit_penalise: 172.20.20.1/32: activating ipv4 penalty of 15.407 seconds` at 23:09:02.056, which itself followed a burst of ~25 `Accepted publickey` sessions in the preceding ~5 seconds (23:08:57–23:09:02). The device is still within the active penalty window (my own subsequent SSH probe at 23:09:15 was likewise dropped, ports 51160/51174), consistent with this being a transient rate-limit artifact rather than a device failure.
+
+**Root cause:** `TestCPUPlacementParkedSiblings`'s per-thread sampling phase (its SSH-heavy `/proc` polling across multiple apps) drove a rapid burst of SSH connections from the harness (`172.20.20.1`) that tripped OpenSSH's `PerSourcePenalties` rate limiter on `edge-dev`, causing sshd to proactively RST the very next connection attempt — the thread-sampling script's handshake — exactly as described in the test's own failure message.
+
+This is the identical mechanism already diagnosed twice earlier tonight in this same run for `TestCPUPlacementStability` and an earlier `TestCPUPlacementParkedSiblings` failure (both in `live-investigation.md`), and it's a known, long-recurring issue per `live-ledger.md` — first documented 2026-11-12 (run #15) and recurring intermittently across many runs since, including multiple times tonight specifically in `TestCPUPlacement*` tests. No device defect: the harness's own rapid SSH probing self-trips sshd's anti-flood protection.
+
+### TestLimitsSuite: failure analysis
+
+#### TestManyAppInterfaces
+
+##### Failure
+
+```
+
+Told to stop trying after 100.107s.
+pillar did not survive: the console shows: linuxkit-da3978d019f2:~# [6nRebooting EVE. Reason: panic: send on closed channelWatchdog report for IMGA EVE version 0.0.0-master-b1c37349-kvm-amd64 at 2026-12-12T22:20:12+00:00: 3 /run/zedbox.pid
+At one point, however, the function did return successfully.
+Yet, Eventually failed because the matcher was not satisfied:
+The function passed to Eventually failed at /evetest/tests/limits/helpers_test.go:128 with:
+all 15 applications are reported running has not happened yet
+Expected
+    <bool>: false
+to be true
+```
+
+##### Claude's conclusion
+
+Confirmed — this matches the ledger's pattern exactly.
+
+**Root cause:** `zedbox` panicked with `panic: send on closed channel` in goroutine 10883, inside `objectMetadata.func1()` at `pkg/pillar/cmd/downloader/download.go:469` (spawned from line 464), confirmed live via `/persist/reboot-stack` on the device — matching the watchdog reboot shown in the console output. This is the long-standing close-vs-send race in `pkg/pillar/cmd/downloader/handlers.go`: the per-download-object `receiveChan` is `close()`d in `downloadHandler.delete()` with no synchronization against an in-flight `objectMetadata` goroutine still writing to it. `TestManyAppInterfaces` provisions 15 apps with many interfaces, generating a burst of concurrent downloader creates/deletes that reliably triggers this race, crashing `zedbox` mid-run and leaving `all 15 applications are reported running` unsatisfied.
+
+This is a **known, long-recurring issue** per `live-ledger.md` — first documented **2026-11-05** and recurring repeatedly since (2026-11-08, 2026-11-12, 2026-11-20 ×2, 2026-11-25, 2026-11-30, 2026-12-03, 2026-12-04, and again twice earlier tonight at 2026-12-12), always at the identical line (`download.go:469`/`473`, the `objectMetadata` helper goroutine writing `receiveChan <- nil`). Tonight's occurrence is at least the twelfth recorded recurrence of this same unfixed downloader concurrency bug, not a new regression, and it has no relation to the other, distinct TestLimitsSuite broker-connectivity failures also logged tonight.
+
+No PR diff was supplied for this investigation, so no relatedness verdict applies.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestDNIDandBackupDNID
+
+##### Failure
+
+```
+timed out after 30m0.007325394s (excluding download) waiting for app "b55ebbfe-abbd-4b74-9a38-ce81cbf46d00" (vm1) on device "edge-dev1" to reach RUNNING state (last state: BOOTING)
+```
+
+##### Claude's conclusion
+
+This is a very well-established, long-recurring issue — the exact match (last entry, line 5818) confirms the same signature.
+
+**Root cause:** `vm1`'s VMIRS declares only a *preferred* (not required) node affinity toward its DNID `edge-dev1`, so KubeVirt's scheduler placed the VMI on `edge-dev3` instead — confirmed live: `kubectl get vmi -A -o wide` shows `vm1-b55eb-0qbtkk` `Running`/`Ready` on `edge-dev3` since 22:23:43, and `edge-dev1`'s zedkube repeatedly logs `AppKubeStatus:4(RunningState)` / `ScheduledOnThisNode:false`, with `zedbox` logging `Info(b55ebbfe...): vm1-b55eb-0 scheduled on a different node` every ~20s continuously up to the timeout. By the current design of `zedmanager`'s `publishAppInstanceStatus` (`pkg/pillar/cmd/zedmanager/zedmanager.go:900-947`), the DNID node (`edge-dev1`) suppresses status upload whenever the app is healthy-but-running-elsewhere (not scheduled locally, not `NotInCluster`, and not itself a backup-DNID stand-in), so `AppInstanceStatus` on `edge-dev1` stays permanently wedged at `BOOTING` even though the guest is genuinely healthy on `edge-dev3`. Since `evetest`'s `dev1.WaitUntilAppIsRunning` watches `edge-dev1`'s own reported info stream specifically (not any device in the cluster), it times out after 30 minutes — this failure occurred during the very first step of the test (initial `vm1` deploy), before any power-off/failover had even begun.
+
+This is a long-standing, well-documented recurring issue in `live-ledger.md`: first seen 2026-10-29 (run #1, introduced by commit `98acf1411`), and it has reproduced in the overwhelming majority of nightly runs since, including multiple times earlier in this same run (e.g. lines 1932, 4270, 5356, 5818). The broker host is healthy (15% CPU, 42GB free of 125GB, load ~2 on 32 CPUs), ruling out infra contention. This failure does not share its root cause with the other `TestVMIRSStrandedReplicasRecovery` failure also paused in this run — that is an unrelated subsystem.
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.000s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence confirms the designated‑node activation‑gate deadlock already documented repeatedly for this test. `evetest status` shows `edge-dev1` (the app's original designated node) in `EVE_DEVICE_STATE_SUSPECT` (deliberately powered off by the test to simulate failover) while `edge-dev2`/`edge-dev3` are online. On `edge-dev2`, `/run/zedkube/ENClusterAppStatus/210a1964-....json` for the app shows `IsDNidNode:false, ScheduledOnThisNode:false, AppKubeStatus:2 (NotInCluster)`, and `zedmanager`'s live log is still actively looping at the moment of the pause: `backupDNID: node 4c5a0ee3-...-unhealthy for 22m43s, under threshold 2h0m0s` followed by `publishAppInstanceStatus(210a1964-...) suppressed: IsDNidNode=false ScheduledOnThisNode=false AppKubeStatus=NotInCluster`. Because the backup‑DNID takeover threshold is 2 hours and the failed‑over node has only been down ~23 minutes, no surviving node is ever considered "designated," so the purge's BringUp is never authorized and no VMIRS is ever recreated — exactly matching the test's `found []` assertion.
+
+This is a well-known, long-recurring issue: per `live-ledger.md` it was first introduced by commit `98acf1411` on 2026-10-29 and has reproduced in the large majority of nightly runs since, including identically twice already tonight in this very ledger (runs #127 and #133, both logged before this run started). This is simply the latest occurrence of that unfixed ~6+ week streak, not a new regression. It does not share a root cause with the earlier `TestDNIDandBackupDNID` failure already investigated in this run (recorded in `live-investigation.md`) — that one is a soft-affinity VMI-scheduling/status-suppression issue on initial deploy, whereas this is the purge-after-failover "no node ever becomes designated" deadlock; both live in the same general `zedkube`/`zedmanager` designated-node subsystem but are distinct mechanisms. Broker host is healthy (5% CPU, 0.6 GiB swap, 67% RAM assigned to VMs), ruling out infra contention.
+#### TestClusterPVCRedownload
+
+##### Failure
+
+```
+
+vm1's content tree is in state LOADED, not REMOTELOADED -- it was re-downloaded despite the PVC already being complete
+Expected
+    <types.SwState>: 108
+to equal
+    <types.SwState>: 125
+```
+
+##### Claude's conclusion
+
+Live evidence matches the signature exactly: `volumemgr` logs on `edge-dev1` show `doUpdateContentTree(e0815f6b-...)` for `vm1-image` at `00:40:21.311` logging `contentTreeSatisfiedByPVCs(...): no local volumes reference this content tree` (the `vm1-root` PVC hadn't been republished to volumemgr yet), so it falls through the ordinary non-PVC path, finds all blobs already verified in CAS, and self-completes `INITIAL→VERIFIED→LOADING→LOADED` by `00:40:21.500` ("image ...pvc-redownload-alpine.qcow2 exists in CAS, Content Tree load is completely LOADED"). The live on-disk `ContentTreeStatus` for `e0815f6b-...` confirms `"State":108`, `IsLocal:true`, exactly matching the failing assertion (expected 125/REMOTELOADED).
+
+This is the `contentTreeSatisfiedByPVCs`/`doUpdateContentTree` PVC-adoption-timing race in `pkg/pillar/cmd/volumemgr`, not a new bug. Per `live-ledger.md`, this is the extremely well-known, long-recurring issue specific to `TestClusterPVCRedownload`, first seen 2026-10-30 (run #2) and reproducing in the large majority of nightly runs since (dozens of logged occurrences with this identical log signature). The broker host is healthy. This does not share a root cause with the earlier `TestDNIDandBackupDNID` failure investigated in this run (an unrelated VMI-scheduling/status-suppression issue on `zedmanager`/`zedkube`'s DNID subsystem) — this is purely the `volumemgr` PVC-adoption race. Tonight's failure is simply the next instance of that unbroken, still-unfixed streak dating back over 6 weeks, not a new regression.
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNIDeletedWithAppsAttached
+
+##### Failure
+
+```
+timed out after 5m0.000277222s (excluding download) waiting for app "c2bcdd8b-4178-4692-a2fb-898974b9a0b4" (app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+I have enough evidence now. No PR diff was given for this task, so no relatedness verdict is needed.
+
+**Root cause:** App `app-1` (UUID `c2bcdd8b-...`) is stuck live in `RESOLVING_TAG` because its content-tree `app-1-image` (`015466f5-...`, resolving `lfedge/evetest-ubuntu-ctr:1.2`) never got a tag resolved. Device logs show two concurrent `ResolveConfig` requests fired together at 22:42:17.1 — one for `app-2-image` (`38f5e3de-...`) and one for `app-1-image` (`8fdda653-...`). The `app-2-image` resolve completed normally half a second later (`Resolve config Done`, `Resolve status create`, cleanup). The `app-1-image` resolve's `runResolveHandler` started, logged the datastore-cipherblock check, and then produced no further log line ever — no completion, no error — leaving `ContentTree(app-1-image)` permanently reporting "has not (yet) latched sha" even 5+ minutes later when volumemgr's retry timer fired another `MaybeAddResolveConfig` at 22:48:08, which also produced no completion by the time of the pause.
+
+This is the exact "one of two concurrent tag-resolve requests for the same/sibling images silently vanishes while the other resolves fine" signature extensively documented in `live-ledger.md` as a known, long-recurring, unfixed downloader/volumemgr resolve-handoff bug, first seen **2026-10-31** (and specifically on this same test, `TestSwitchNIDeletedWithAppsAttached`, first on **2026-11-02**), recurring on dozens of nights since including multiple times earlier tonight (run #127/#128, affecting `TestFlowLog`, `TestSwitchNetInstanceACLsWithFlowLog`, and this same test). This is simply the latest occurrence of that unresolved bug, not a new regression.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestEVEUpgradeKVMtoKVMWithOCIDatastore
+
+##### Failure
+
+```
+Timed out waiting for device "edge-dev" to upgrade to 0.0.0-master-b1c37349-kvm-amd64
+```
+
+##### Claude's conclusion
+
+Host is lightly loaded (10% CPU, no swap), so infra overload isn't an obvious contributor either. I have enough evidence.
+
+**Root cause:** Live evidence matches the pathology exactly. `BaseOsStatus` for `edge-dev` is permanently stuck at `State:107` (`LOADING`), and the last `baseosmgr` log line ever produced was `Waiting for image to be mounted` at 22:22:31.223 — right after `installWorker to install ... to IMGB` → `WriteToPartition IMGB, /dev/vda3` → `installDownloadedObjects(...) done false`. No `installWorker DONE ...` completion ever arrived in the ~20 minutes since (still missing now, live). `zedbox` (pid 2907) is alive and healthy, dmesg shows nothing relevant since early boot, and the broker host is lightly loaded (10% CPU, no swap) — ruling out infra overload or a crash, pointing instead to an in-process hang in the install-worker goroutine's write/mount path that never reports a result back to `baseosmgr`.
+
+This is a **known, recurring issue**: the identical signature (same test, same `WriteToPartition`→`Waiting for image to be mounted` dead-end, same stuck `LOADING` state, device otherwise healthy) was already recorded in the ledger for this exact test on **2026-11-26** (run #56), where it was first flagged as a new, not-previously-seen failure mode — so this is its second known occurrence, roughly 2.5 weeks apart, not a new bug. No other suite/test failure is recorded in tonight's run so far to compare for a shared root cause.
+#### TestTwoNodeHAUpgrade
+
+##### Failure
+
+```
+Timed out waiting for app "cf6d4528-3c77-43bf-9c48-4a20744a7e74" to be scheduled in cluster "test-two-node-ha-cluster"
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The app `upgrade-ha-app` (cf6d4528-...) is stuck on its designated node `edge-dev2` in `CREATING_VOLUME` (confirmed via `evetest eve app-info`). Live SSH into `edge-dev2` shows the volume's `copy-image-to-qcow.sh`/`rsync` conversion (PID 2033/2977-2979) still actively running, with the output `.img` growing from 47,710,208 → 48,562,176 bytes in 15s live — genuinely making forward progress, not hung. The guest itself shows `load average: 6.82, 6.64, 4.16` and `21.8% wa` (iowait) on its 8 vCPUs, with one rsync worker parked in `D` state — classic I/O-starvation stalling the conversion past the test's fixed scheduling timeout. The broker host itself is lightly loaded this time (8% CPU, no swap, only 2/20 client sessions), so the contention here is internal to the device VM's storage stack (nested longhorn/qcow conversion) rather than host overcommit.
+
+This does **not** share a root cause with the earlier failure in this run (`TestEVEUpgradeKVMtoKVMWithOCIDatastore`, a `baseosmgr` install-worker hang stuck at `WriteToPartition`/mount — an unrelated subsystem). It **is** the same mechanism as one recorded earlier *today* for this exact test in `live-ledger.md` (run #133, 2026-12-12): "slow-but-alive `copy-image-to-qcow.sh`/rsync stalls `CREATING_VOLUME` past the fixed scheduling timeout," which itself is a long-established, recurring infra pattern since 2026-10-29 (5+ instances, mostly `TestTwoNodeHACluster`). That run-#133 occurrence was the first time this mechanism hit `TestTwoNodeHAUpgrade` specifically; tonight's is its second occurrence for this test, on the very same day — so this is a known, recurring, still-unfixed infrastructure-capacity/IO-contention issue, not a new EVE/pillar regression.
+
 ## [2026-12-12 -- 0.0.0-master-613f9e51 (run #133)](https://github.com/lf-edge/eve/actions/runs/48978177762)
 
 [Full report](https://lf-edge.github.io/eve/test/master/runs/133/)
