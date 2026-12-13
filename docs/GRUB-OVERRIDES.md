@@ -17,9 +17,8 @@ which of them are applied.
 |---|---|
 | Upstream (unsigned) | Sourced as a GRUB script; any command works |
 | Signed, firmware Secure Boot off | As upstream |
-| Signed, Secure Boot on, `/config/grub.cfg.sig` present | Sourced, provided the signature verifies against a GPG key embedded in stage-2 |
-| Signed, Secure Boot on, no `.sig`, TPM present | Read as data by `eve_overrides --require-tpm`; only allow-listed lines are applied |
-| Signed, Secure Boot on, no `.sig`, no TPM | Ignored |
+| Signed, Secure Boot on, TPM present | Read as data by `eve_overrides --require-tpm`; only allow-listed lines are applied |
+| Signed, Secure Boot on, no TPM | Ignored |
 
 The file is measured in every case: GRUB measures it into PCR 9 (and, when
 sourced, its commands into PCR 8; a file `eve_overrides` refuses as too large is
@@ -111,8 +110,8 @@ in `dom0_console`):
 
 Not accepted, among others: `eve_root`, `eve_soft_serial`, `eve_disable_verify`,
 `init=`, `getty` and `set_getty`, a custom `initrd`, `devicetree`, and any GRUB
-command other than the forms above. On a signed image these need a
-`/config/grub.cfg` signed by the image's GPG key.
+command other than the forms above. On a signed image under Secure Boot they
+cannot be set through `/config/grub.cfg`.
 
 ## Rejected lines
 

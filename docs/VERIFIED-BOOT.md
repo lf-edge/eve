@@ -50,10 +50,12 @@ its own keys.
 ```text
 firmware --db--> stage-1 GRUB (ESP)
                   gptprio picks IMGA or IMGB
-                  --GPG + db--> stage-2 GRUB (EFI/BOOT/BOOTX64.EFI in the rootfs)
-                                 rootfs.cfg from its memdisk, /config/grub.cfg overrides
-                                 --GPG + db--> kernel (lockdown, signed modules and kexec)
-                                 --GPG-------> ucode.img + verity initrd (failure -> reboot)
+                  --db--> stage-2 GRUB (EFI/BOOT/BOOTX64.EFI in the rootfs)
+                           memdisk: grub.cfg, kernel (db-signed), ucode.img,
+                                    verity initrd, cmdline, release files
+                           /config/grub.cfg overrides
+                           --memdisk--> kernel (lockdown, signed modules and kexec)
+                           --memdisk--> ucode.img + verity initrd
 initrd: dm-verity on IMGx, root hash signature checked against db
         --> root=/dev/mapper/eve-root
 ```
@@ -61,58 +63,55 @@ initrd: dm-verity on IMGx, root hash signature checked against db
 - **db key** (X.509, in the firmware's db): signs stage-1, stage-2 and the
   kernel (Authenticode), and the dm-verity root hash (PKCS#7). Linux loads db
   certificates into its platform keyring, which dm-verity checks the root hash
-  signature against.
-- **GPG key** (RSA, embedded in both GRUB stages): signs every file GRUB opens,
-  which firmware cannot check. A signer needs it for every release, in addition
-  to the db private key; see [The GPG key](#the-gpg-key).
-- Both GRUB stages set `check_signatures=enforce`. Under firmware Secure Boot
-  stage-2 also locks the menu editor and command line; the boot entry is
-  unrestricted. Without firmware Secure Boot the menu is open, as in the
-  unsigned image.
+  signature against. It is the only key a signer manages.
+- GRUB has no signature module. Both stages set `check_signatures=enforce`,
+  which only tells `rootfs.cfg` that it runs as a Secure Boot stage. Under
+  firmware Secure Boot stage-2 also locks the menu editor and command line; the
+  boot entry is unrestricted. Without firmware Secure Boot the menu is open, as
+  in the unsigned image.
 
-## The GPG key
+## What the db signature covers
 
-A signer manages two private keys, the db key and a GPG key, and signs every
-release with both. The GPG key is needed whether or not a device uses
-`/config/grub.cfg` overrides: it signs the boot files GRUB reads. Signing
-`/config/grub.cfg` is its least common use.
+Firmware checks a db signature only on an EFI binary it loads. GRUB reads the
+other boot files itself and, with no shim, cannot check them. The signer
+therefore puts every file stage-2 boots from in stage-2's memdisk. Firmware's
+db check on stage-2 covers the whole image, memdisk included, and GRUB skips
+its verifiers for memdisk files.
 
-**Why it is needed.** Firmware checks a db signature only on an EFI binary it
-loads. GRUB reads the other boot files itself, and this GRUB has no db check for
-them: its only file verifier is the `pgp` module (there is no shim, so no
-shim-lock verifier). With `check_signatures=enforce`, GRUB opens a file only if
-the `<file>.sig` beside it verifies against the GPG public key embedded in the
-GRUB image. Signing with the db key alone leaves the files below unchecked.
+| File in stage-2's memdisk | Read by |
+|---|---|
+| `grub.cfg` (the rootfs's `rootfs.cfg`, with `boot_dev` set to the memdisk) | stage-2 |
+| `boot/kernel`, db-signed | `linux`; firmware checks the db signature when it loads the kernel |
+| `boot/initrd.img` (the verity initrd), `boot/ucode.img` | `initrd` |
+| `boot/cmdline`, `etc/eve-release`, `etc/eve-hv-type` | `rootfs.cfg` |
 
-| File | Opened by | Why it needs a GPG signature |
-|---|---|---|
-| `EFI/BOOT/BOOTX64.EFI` (stage-2) | stage-1 `chainloader` | Without the `.sig` the chainload fails and stage-1 reboots. Firmware also checks its db signature. |
-| `boot/kernel` | stage-2 `linux` | GRUB checks the `.sig` as it reads the file, then passes the same buffer to firmware, which checks the db signature under Secure Boot. A kernel image with a PE image version below 1 is booted by GRUB's own loader, and then the GPG signature is the only check. |
-| `boot/initrd.img` | stage-2 `initrd` | Nothing else checks the initrd before it runs, and it enforces the signed dm-verity root hash. A bad or missing `.sig` rejects it and reboots. |
-| `boot/ucode.img`, `boot/cmdline`, `etc/eve-release`, `etc/eve-hv-type` | stage-2 | Read by GRUB; refused without a `.sig`. |
-| `grub.cfg` in stage-2's memdisk | stage-2 | Same. It is signed when the signer builds stage-2. |
+Stage-1 chainloads stage-2 from the rootfs. GRUB's lockdown refuses a file
+unless a verifier accepts it, and a device without a TPM has none, so
+`pkg/grub/patches-2.12/0016-efi-accept-a-chainloaded-image-without-shim_lock.patch`
+adds one. It accepts only a chainloaded EFI image, and only under firmware
+Secure Boot, because the chainloader hands the image to firmware, which checks
+it against db. Every other file type GRUB opens under lockdown stays refused.
 
-The dm-verity root hash is signed with the db key only. It is checked by the
-kernel, not by GRUB.
+The dm-verity root hash is signed with the db key and checked by the kernel, not
+by GRUB.
 
 **What follows for the signer.**
 
-- The public key is embedded in stage-1 and stage-2. Stage-1 stays on the ESP
-  across updates and checks stage-2 against its embedded key, so later releases
-  must be signed with the same GPG key. A different key means replacing stage-1
-  on every device.
-- A device's `/config/grub.cfg` needs a GPG signature only under firmware Secure
-  Boot, and then only for lines outside the allow-list of
-  [GRUB-OVERRIDES.md](GRUB-OVERRIDES.md) or on a device without a TPM.
-- A network-boot bundle's per-deployment `config.img` is GPG-signed with the
-  deployment's key ([Network boot](#network-boot)).
+- A signer needs only the db key. Stage-1 embeds no key, so later releases can
+  be signed with another key the firmware's db holds.
+- The memdisk files sit in the stage-2 image, which grows from about 1 MB to
+  about 34 MB. The signed rootfs squashfs holds them only there, so it stays
+  about the size of the upstream one.
+- A device's `/config/grub.cfg` is read as data under firmware Secure Boot, and
+  only on a device with a TPM; see [GRUB-OVERRIDES.md](GRUB-OVERRIDES.md).
+- A network-boot bundle's per-deployment `config.img` is bound to the signed
+  boot loader by its hash ([Network boot](#network-boot)).
 
-**With firmware Secure Boot off.** Stage-1 sets `check_signatures=enforce`
-whatever the firmware setting, so a device with stage-1 installed boots only a
-rootfs whose files carry the GPG signatures, and an unsigned rootfs reboots.
-This adds no protection beyond measured boot and attestation: whoever can write
-the ESP can replace stage-1, which nothing verifies in that state. Stage-2 turns
-enforcement off in that state and leaves the menu editor and command line
+**With firmware Secure Boot off.** Nothing checks a db signature, and stage-1
+chainloads whichever stage-2 the rootfs holds, so a device with stage-1
+installed boots an unsigned rootfs too. This adds no protection beyond measured
+boot and attestation: whoever can write the ESP can replace stage-1, which
+nothing verifies in that state. Stage-2 leaves the menu editor and command line
 open.
 
 ## Two images from one build
@@ -122,9 +121,9 @@ signed image from it with `tools/secureboot/sign.sh`.
 
 | | Upstream image | Signed image |
 |---|---|---|
-| GRUB | unsigned | stage-1 on the ESP, stage-2 in the rootfs, both db-signed with the GPG key embedded |
-| Kernel | as built | plus db signature and GPG `.sig` |
-| initrd, `ucode.img` | as built | plus GPG `.sig` |
+| GRUB | unsigned | stage-1 on the ESP, stage-2 in the rootfs, both db-signed |
+| Kernel | as built | db-signed copy in stage-2's memdisk, left out of the squashfs |
+| initrd, `ucode.img` | as built | in stage-2's memdisk, left out of the squashfs |
 | dm-verity root hash | unsigned | signed by the db key; the kernel gets `dm_verity.require_signatures=1` |
 | `/config/grub.cfg` | sourced | see [GRUB-OVERRIDES.md](GRUB-OVERRIDES.md) |
 
@@ -133,8 +132,8 @@ eve_root=PARTUUID=...`). Jetson images leave the initrd out. The rootfs content
 is otherwise the same, including the version string.
 
 On a device with firmware Secure Boot off, the signed image boots as the upstream
-one does: stage-2 turns off signature enforcement, sources `/config/grub.cfg`,
-and does not require a root hash signature.
+one does: stage-2 sources `/config/grub.cfg` and does not require a root hash
+signature.
 
 ## Signing a release
 
@@ -143,10 +142,6 @@ and does not require a root hash signature.
    | Path | Content |
    |---|---|
    | `db.key`, `db.crt` | db signing key and certificate, PEM |
-   | `gnupg/` | a GnuPG home holding the GPG signing key |
-   | `GPG_KEY` | optional, the key id to sign with |
-
-   Signatures are SHA-512. Use an RSA GPG key; GRUB does not accept others.
 
 2. Verify the release as in [SIGNING.md](SIGNING.md#verifying-a-release), by
    digest, and use that digest from here on:
@@ -180,10 +175,12 @@ and does not require a root hash signature.
    ```
 
    `sign.sh` builds GRUB from `pkg/grub` of the tree it runs in, so the tree
-   must be the release's. It db-signs the kernel, GPG-signs the files GRUB
-   opens, builds stage-2 with the rootfs `grub.cfg` in its memdisk, repacks the
-   squashfs, appends the dm-verity tree and signs its root hash, then builds
-   stage-1. `<out dir>` receives:
+   must be the release's. It db-signs the kernel, builds stage-2 with the boot
+   files and the rootfs `grub.cfg` in its memdisk, repacks the squashfs without
+   them, appends the dm-verity tree and signs its root hash, then builds
+   stage-1. It refuses a rootfs whose `grub.cfg` does not read its boot files
+   from `boot_dev`, which a release built without this tree's `rootfs.cfg` does
+   not. `<out dir>` receives:
 
    | Output | Use |
    |---|---|
@@ -221,9 +218,9 @@ The rootfs then carries `/boot/initrd.img` from `pkg/verity-initrd`, and
 1. Update the device through the controller to the signed `rootfs.img`. Its
    unsigned stage-1 chainloads the signed stage-2, which boots as an upstream
    image does while firmware Secure Boot is off.
-2. Replace `EFI/BOOT/BOOTX64.EFI` on the ESP with `stage1.efi`. Stage-1
-   enforces GPG signatures with or without firmware Secure Boot, so this has to
-   follow step 1: on an unsigned rootfs it finds no `.sig` and reboots. EVE does
+2. Replace `EFI/BOOT/BOOTX64.EFI` on the ESP with `stage1.efi`. This has to
+   follow step 1: stage-1 chainloads the stage-2 of the rootfs it finds, and
+   firmware Secure Boot, once on, refuses one without a db signature. EVE does
    not do this step yet; `TestSecureBootStage1Swap` does it over SSH.
 3. Enroll the db certificate and turn Secure Boot on.
 
@@ -268,30 +265,33 @@ reports the new one as failed.
 
 ## Network boot
 
-The unsigned net installer loads `installer.iso` over HTTP and mounts it, which
-GRUB refuses under enforcement: it wants a GPG signature for every file it
-opens, and `test -f` is always false on network paths. The signed bundle has no
-ISO. Firmware PXE loads a db-signed `ipxe.efi`, which runs the unsigned
-`ipxe.efi.cfg` and chains a db-signed GRUB `EFI/BOOT/BOOTX64.EFI` (the net
-stage). The net stage carries in its memdisk a db-signed kernel, the installer's
-initrd, microcode, `cmdline` and a `grub.cfg`, each with a GPG signature. That
-`grub.cfg` enforces signatures, then loads the installer root,
-`rootfs_installer.img` (re-squashed with the signed `rootfs.img` and stage-1),
-and `config.img` from the server GRUB booted from (`cmddevice`). Neither is
-dm-verity protected; GRUB checks the GPG signature over the whole file.
+The unsigned net installer loads `installer.iso` over HTTP and mounts it, but
+`test -f` is always false on network paths, and nothing authenticates a file
+fetched over HTTP. The signed bundle has no ISO. Firmware PXE loads a db-signed
+`ipxe.efi`, which runs the unsigned `ipxe.efi.cfg` and chains a db-signed GRUB
+`EFI/BOOT/BOOTX64.EFI` (the net stage). The net stage carries in its memdisk a
+db-signed kernel, the installer's initrd, microcode, `cmdline` and a
+`grub.cfg`. That `grub.cfg` loads the installer root, `rootfs_installer.img`
+(re-squashed with the signed `rootfs.img` and stage-1), and `config.img` from
+the server GRUB booted from (`cmddevice`). GRUB cannot check either, so the
+kernel command line in the signed `grub.cfg` carries their sha256 as
+`verifysha256=<file>:<sha256>`, and the initrd compares them before it mounts
+anything and crashes the boot on a mismatch. Neither file is dm-verity
+protected; the hash covers the whole file. `sign.sh` refuses a bundle whose
+initrd does not check hashes, so the bundle must be built with this tree.
 
 ```shell
 tools/secureboot/sign.sh <keys dir> <out dir> - <dir>/installer.net
 ```
 
 Serve `<out dir>/net1/` as the original bundle is, TFTP for `ipxe.efi`,
-`ipxe.efi.cfg` and `EFI/BOOT/BOOTX64.EFI`, and HTTP for the rest, including the
-`.sig` beside `rootfs_installer.img` and `config.img`.
+`ipxe.efi.cfg` and `EFI/BOOT/BOOTX64.EFI`, and HTTP for the rest.
 
-`config.img` carries the deployment's controller configuration, so whoever
-produces the bundle for a deployment signs it with the deployment's GPG key. The
-evetest harness generates `config.img` on every run and signs it then, which is
-why `EVETEST_NETBOOT_SIGNING_KEYS` must hold a lab key.
+`config.img` carries the deployment's controller configuration, and the net
+stage holds its hash, so a signer produces the bundle for each deployment from
+that deployment's `config.img`. The evetest harness generates `config.img` on
+every run and signs the bundle then, which is why `EVETEST_NETBOOT_SIGNING_KEYS`
+must hold a lab key.
 
 The evetest `TestSecureBootNetbootInstall` (`evetest/tests/security`) PXE boots
 this bundle on a blank disk under the lab firmware, checks the installer kernel
@@ -311,14 +311,18 @@ Stage-1 picks IMGA or IMGB with `gptprio` and boots either one signed with the
 same keys, so a signed image upgrades to the next as an upstream one does. A new
 image that does not come up during its trial falls back to the previous signed
 image; once it commits, the other partition is `unused` and no fallback remains.
-Stage-1 enforces signatures with or without firmware Secure Boot, so it does not
-boot an unsigned image from either partition.
+With firmware Secure Boot on, firmware refuses an unsigned image's stage-2, so
+stage-1 boots only signed images from either partition.
 
 ## PCRs and the vault
 
 Moving a device from the upstream image to the signed one changes PCR 4, 7, 8,
-9 and 13 once. PCR 13 (`measurefs` over the rootfs) differs per signer, because
-the signed objects sit inside the squashfs. The operator accepts the new values,
+9 and 13 once. PCR 4 covers stage-2's image, and with it the kernel,
+microcode and initrd in its memdisk. PCR 9 holds the hash of that image, which
+stage-1 reads before it chainloads it, and the kernel's own events for its
+command line and initrd; GRUB does not measure the memdisk files separately.
+PCR 13 (`measurefs` over the rootfs) differs per signer, because the signed
+objects sit inside the squashfs. The operator accepts the new values,
 and the controller then releases the backup vault key, as for any base image
 update. A controller that checks PCRs against reference values needs them from
 the signer, for each signed release.
@@ -326,9 +330,6 @@ the signer, for each signed release.
 ## Not covered yet
 
 - The installer ISO and arm64.
-- A signer needs a GPG key besides the db key. Alternatives that need only the
-  db key, such as a db-signed unified kernel image that still allows the
-  allow-listed `/config/grub.cfg` overrides, are being explored.
 - The installer's GRUB menu (`grub_include.cfg`) is skipped under Secure Boot.
 - Signed images without a TPM keep no `/config/grub.cfg` overrides.
 - Replacing stage-1 on a fielded device, and reporting its version to the
