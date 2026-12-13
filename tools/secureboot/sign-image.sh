@@ -4,90 +4,90 @@
 #
 # Produces the Secure Boot (signed) image from an upstream EVE rootfs, for
 # the two-stage GRUB design: stage-1 on the ESP and stage-2 in the rootfs,
-# both db-signed and enforcing GPG signatures on every file they open; a
-# db-signed kernel; and a dm-verity root hash signed by the db key.
+# both db-signed. Stage-2 carries the files it boots from (db-signed kernel,
+# initrd, microcode, command line, release files and grub.cfg) in its memdisk,
+# so the firmware's db check on the stage-2 image authenticates all of them and
+# GRUB verifies no file. The dm-verity root hash is signed by the db key.
 #
 # Runs in the image built from this directory. Mounts:
 #   /in    rootfs.img (upstream), and optionally disk*.raw: live.raw or
 #          installer.raw images built with that rootfs.img, and net*.tar:
 #          installer.net bundles (make installer-net). Without rootfs.img the
 #          first bundle supplies it.
-#   /keys  db.key, db.crt (PEM), gnupg/ (GNUPGHOME holding the GPG signing
-#          key), optional GPG_KEY file naming the key
+#   /keys  db.key, db.crt (PEM)
 #   /out   signed rootfs.img, stage1.efi, live.raw / installer.raw for the
 #          disks in /in, and net<N>/ for each net<N>.tar: the signed bundle,
-#          to be served as the original is. The server must serve the .sig
-#          files beside rootfs_installer.img and config.img
+#          to be served as the original is
 # Only amd64 for now.
 
 set -euo pipefail
 
-export GNUPGHOME=/tmp/gnupg
-cp -r /keys/gnupg "$GNUPGHOME"
-chmod 700 "$GNUPGHOME"
-GPG_KEY=$(cat /keys/GPG_KEY 2>/dev/null || true)
 DB_KEY=/keys/db.key
 DB_CRT=/keys/db.crt
 W=/tmp/work
 mkdir -p $W
 
-gpgsig() {
-   gpg --batch --yes --quiet --digest-algo SHA512 ${GPG_KEY:+--local-user "$GPG_KEY"} \
-      --detach-sign -o "$1.sig" "$1"
-}
 dbsign() {
    sbsign --key $DB_KEY --cert $DB_CRT --output "$2" "$1"
 }
+sha256() {
+   sha256sum "$1" | cut -d' ' -f1
+}
 
-gpg --export ${GPG_KEY:+"$GPG_KEY"} > $W/pub.gpg
-[ -s $W/pub.gpg ] || { echo "no GPG public key exported" >&2; exit 1; }
 printf '%s\n%s\n' \
    'sbat,1,SBAT Version,sbat,1,https://github.com/rhboot/shim/blob/main/SBAT.md' \
    'grub,4,Free Software Foundation,grub,2.12,https://www.gnu.org/software/grub/' > $W/sbat.csv
 
-MODS1="part_gpt fat squash4 gptprio chain pgp gcry_rsa gcry_sha256 gcry_sha512 tpm boot reboot serial terminal"
+MODS1="part_gpt fat squash4 gptprio chain tpm boot reboot serial terminal"
 # pkg/grub's portable and amd64 modules, less network, loopback and filesystems
-# the boot path never reads
+# the boot path never reads. measurefs hashes with sha256, which needs
+# gcry_sha256.
 MODS2="$MODS1 eve_overrides getenv normal linux configfile memdisk tar gzio xzio acpi cpio crypto disk crc64 \
 search_disk_uuid search_part_uuid search_part_label search_label video gfxterm probe regexp smbios \
-part_msdos cat echo test true measurefs efi_gop efi_uga gpt"
+part_msdos cat echo test true measurefs gcry_sha256 efi_gop efi_uga gpt"
 # the network stage reaches the installer root and config.img over HTTP
 MODS_NET="$MODS2 efinet net tftp http"
 mkimage() {
    grub-mkimage -d /usr/lib/grub/x86_64-efi -O x86_64-efi -p /EFI/BOOT --disable-shim-lock \
-      --pubkey $W/pub.gpg --sbat $W/sbat.csv "$@"
+      --sbat $W/sbat.csv "$@"
 }
 
-# sign_root <dir> <out image> <squashfs image it came from>: signs the boot
-# files of an unpacked EVE root, replaces its GRUB with a stage-2, and writes it
-# as a squashfs with a dm-verity tree and a db-signed root hash. The root must
-# boot through the verity initrd, or it would be mounted unverified.
+# memdisk_tar <dir> <out tar>: the files under <dir> as a GRUB memdisk
+memdisk_tar() {
+   (cd "$1" && find . -type f | sed 's|^\./||' | tar -cf "$2" -T -)
+}
+
+# sign_root <dir> <out image> <squashfs image it came from>: replaces the GRUB
+# of an unpacked EVE root with a stage-2 whose memdisk holds the boot files, and
+# writes the root as a squashfs without them, with a dm-verity tree and a
+# db-signed root hash. The root must boot through the verity initrd, or it would
+# be mounted unverified. <dir> keeps its boot files.
 sign_root() {
    local R=$1 OUT=$2 SRC=$3 M=$W/memdisk f
    local BLOCK BYTES DOFF ROOT_HASH SIG_LEN
    [ -f "$R/boot/initrd.img" ] || { echo "$SRC has no verity initrd (boot/initrd.img)" >&2; exit 1; }
+   grep -q boot_dev "$R/EFI/BOOT/grub.cfg" ||
+      { echo "$SRC boots from the root device, not boot_dev; sign a release built with this tree" >&2; exit 1; }
    BLOCK=$(od -An -tu4 -j12 -N4 "$SRC" | tr -d ' ')
 
-   dbsign "$R/boot/kernel" $W/kernel && mv $W/kernel "$R/boot/kernel"
-   for f in boot/kernel boot/initrd.img boot/ucode.img boot/cmdline etc/eve-release etc/eve-hv-type; do
-      [ -f "$R/$f" ] && gpgsig "$R/$f"
+   # stage-2: its grub.cfg and the files it boots from, in its memdisk
+   rm -rf $M && mkdir -p $M/boot $M/etc
+   dbsign "$R/boot/kernel" $M/boot/kernel
+   for f in boot/initrd.img boot/ucode.img boot/cmdline etc/eve-release etc/eve-hv-type; do
+      if [ -f "$R/$f" ]; then cp "$R/$f" "$M/$f"; fi
    done
-
-   # stage-2: the root's grub.cfg runs from its memdisk under signature enforcement
-   rm -rf $M && mkdir -p $M
    {
       # shellcheck disable=SC2016 # $cmddevice is a GRUB variable
-      printf 'if [ "$lockdown" = y ]; then set superusers="eve"; export superusers; fi\nset check_signatures=enforce\nset root=$cmddevice\n'
+      printf 'if [ "$lockdown" = y ]; then set superusers="eve"; export superusers; fi\nset check_signatures=enforce\nset root=$cmddevice\nset boot_dev=(memdisk)\n'
       cat "$R/EFI/BOOT/grub.cfg"
    } > $M/grub.cfg
-   gpgsig $M/grub.cfg
-   tar -C $M -cf $W/memdisk.tar grub.cfg grub.cfg.sig
+   memdisk_tar $M $W/memdisk.tar
    # shellcheck disable=SC2086
    mkimage -c /stage2.cfg -m $W/memdisk.tar -o $W/stage2.efi $MODS2
    dbsign $W/stage2.efi "$R/EFI/BOOT/BOOTX64.EFI"
-   gpgsig "$R/EFI/BOOT/BOOTX64.EFI"
 
-   mksquashfs "$R" "$OUT" -noappend -comp xz -Xbcj x86,arm -b "$BLOCK" -no-recovery -quiet
+   printf '%s\n' boot/kernel boot/initrd.img boot/ucode.img > $W/squash-exclude
+   mksquashfs "$R" "$OUT" -noappend -comp xz -Xbcj x86,arm -b "$BLOCK" -no-recovery -quiet -ef $W/squash-exclude
    /verity-append "$OUT"
    BYTES=$(od -An -tu8 -j40 -N8 "$OUT" | tr -d ' ')
    DOFF=$(( ( (BYTES + 4095) / 4096 * 4096 + 1048575) / 1048576 * 1048576 ))
@@ -141,11 +141,12 @@ net_unpack() {
 # sign_netboot <installer.net> <out dir>: the bundle for a PXE netboot of the
 # installer under Secure Boot. iPXE and a network stage GRUB are db-signed. The
 # stage carries the kernel and the simple initrd in its memdisk, and takes the
-# installer root and config.img over HTTP, which it accepts only with a GPG
-# signature (the HTTP server serves the .sig files). The installer root carries
-# the signed rootfs and stage-1 for the target's ESP.
+# installer root and config.img over HTTP. Nothing in GRUB authenticates those,
+# so the stage's kernel command line carries their sha256 and the initrd stops
+# the boot on a mismatch. The stage is therefore specific to the config.img.
+# The installer root carries the signed rootfs and stage-1 for the target's ESP.
 sign_netboot() {
-   local D OUT=$2 R M f
+   local D OUT=$2 R M f N
    D=$W/net/$(basename "$1" .tar)
    net_unpack "$1" "$D"
    R=$D/root
@@ -157,10 +158,11 @@ sign_netboot() {
    mksquashfs "$R" "$OUT/rootfs_installer.img" -noappend -comp xz -Xbcj x86,arm \
       -b "$(cat "$D/block")" -no-recovery -quiet
    cp "$D/iso/config.img" "$OUT/config.img"
-   gpgsig "$OUT/rootfs_installer.img"
-   gpgsig "$OUT/config.img"
 
    cp "$D/iso/boot/initrd.img" "$D/iso/boot/ucode.img" "$D/iso/boot/cmdline" "$M/boot/"
+   N=$(zcat "$M/boot/initrd.img" | grep -ac 'verifysha256=') || N=0
+   [ "$N" -gt 0 ] ||
+      { echo "$1: its initrd does not check file hashes; build the bundle with this tree" >&2; exit 1; }
    dbsign "$D/iso/boot/kernel" "$M/boot/kernel"
    for f in etc/eve-release etc/eve-hv-type; do
       if [ -f "$R/$f" ]; then cp "$R/$f" "$M/$f"; fi
@@ -171,13 +173,12 @@ sign_netboot() {
          'echo "netboot stage: cmddevice=$cmddevice"' \
          "regexp --set 1:srv '^[a-z0-9]+,(.+)\$' \"\$cmddevice\"" \
          'set root=memdisk' 'set rootfs_title_suffix="-installer"' 'set eve_flavor=kvm' \
-         'set rootfs_root="/rootfs_installer.img rootaddmount=/config.img:/config.img"' \
+         "set rootfs_root=\"/rootfs_installer.img rootaddmount=/config.img:/config.img verifysha256=/rootfs_installer.img:$(sha256 "$OUT/rootfs_installer.img") verifysha256=/config.img:$(sha256 "$OUT/config.img")\"" \
          'set initrd="/boot/initrd.img newc:/rootfs_installer.img:(http,$srv)/rootfs_installer.img newc:/config.img:(http,$srv)/config.img"' \
          'set dom0_extra_args="getty rootwait"'
       cat "$R/EFI/BOOT/grub.cfg"
    } > "$M/grub.cfg"
-   (cd "$M" && find . -type f | sed 's|^\./||' | while read -r f; do gpgsig "$f"; done)
-   (cd "$M" && find . -type f | sed 's|^\./||' | tar -cf "$D/memdisk.tar" -T -)
+   memdisk_tar "$M" "$D/memdisk.tar"
    # shellcheck disable=SC2086
    mkimage -c /stage2.cfg -m "$D/memdisk.tar" -o "$D/net.efi" $MODS_NET
    dbsign "$D/net.efi" "$OUT/EFI/BOOT/BOOTX64.EFI"

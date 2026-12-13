@@ -10,7 +10,7 @@ FROM ${GRUB_BUILD} AS grub
 
 FROM alpine:3.22
 # hadolint ignore=DL3018
-RUN apk add --no-cache bash coreutils cryptsetup gnupg libarchive-tools libintl mtools openssl sbsigntool sgdisk squashfs-tools util-linux xz xz-libs
+RUN apk add --no-cache bash coreutils cryptsetup libarchive-tools libintl mtools openssl sbsigntool sgdisk squashfs-tools util-linux xz xz-libs
 COPY --from=grub /grub/grub-mkimage /usr/bin/grub-mkimage
 COPY --from=grub /grub-lib/grub /usr/lib/grub
 # hadolint ignore=DL3022
