@@ -59,9 +59,11 @@ memdisk_tar() {
 
 # sign_root <dir> <out image> <squashfs image it came from>: replaces the GRUB
 # of an unpacked EVE root with a stage-2 whose memdisk holds the boot files, and
-# writes the root as a squashfs without them, with a dm-verity tree and a
-# db-signed root hash. The root must boot through the verity initrd, or it would
-# be mounted unverified. <dir> keeps its boot files.
+# writes the root as a squashfs with a dm-verity tree and a db-signed root hash.
+# The squashfs omits the initrd and microcode, which only stage-2 reads, and
+# keeps /boot/kernel, which pillar passes to QEMU as the guest kernel of
+# container apps. The root must boot through the verity initrd, or it would be
+# mounted unverified. <dir> keeps its boot files.
 sign_root() {
    local R=$1 OUT=$2 SRC=$3 M=$W/memdisk f
    local BLOCK BYTES DOFF ROOT_HASH SIG_LEN
@@ -86,7 +88,7 @@ sign_root() {
    mkimage -c /stage2.cfg -m $W/memdisk.tar -o $W/stage2.efi $MODS2
    dbsign $W/stage2.efi "$R/EFI/BOOT/BOOTX64.EFI"
 
-   printf '%s\n' boot/kernel boot/initrd.img boot/ucode.img > $W/squash-exclude
+   printf '%s\n' boot/initrd.img boot/ucode.img > $W/squash-exclude
    mksquashfs "$R" "$OUT" -noappend -comp xz -Xbcj x86,arm -b "$BLOCK" -no-recovery -quiet -ef $W/squash-exclude
    /verity-append "$OUT"
    BYTES=$(od -An -tu8 -j40 -N8 "$OUT" | tr -d ' ')

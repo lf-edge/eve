@@ -100,8 +100,9 @@ by GRUB.
 - A signer needs only the db key. Stage-1 embeds no key, so later releases can
   be signed with another key the firmware's db holds.
 - The memdisk files sit in the stage-2 image, which grows from about 1 MB to
-  about 34 MB. The signed rootfs squashfs holds them only there, so it stays
-  about the size of the upstream one.
+  about 34 MB. The signed rootfs squashfs omits the initrd and `ucode.img`, and
+  keeps `/boot/kernel`, which pillar passes to QEMU as the guest kernel of
+  container apps.
 - A device's `/config/grub.cfg` is read as data under firmware Secure Boot, and
   only on a device with a TPM; see [GRUB-OVERRIDES.md](GRUB-OVERRIDES.md).
 - A network-boot bundle's per-deployment `config.img` is bound to the signed
@@ -122,7 +123,7 @@ signed image from it with `tools/secureboot/sign.sh`.
 | | Upstream image | Signed image |
 |---|---|---|
 | GRUB | unsigned | stage-1 on the ESP, stage-2 in the rootfs, both db-signed |
-| Kernel | as built | db-signed copy in stage-2's memdisk, left out of the squashfs |
+| Kernel | as built | db-signed copy in stage-2's memdisk, which boots; the as-built file stays in the squashfs |
 | initrd, `ucode.img` | as built | in stage-2's memdisk, left out of the squashfs |
 | dm-verity root hash | unsigned | signed by the db key; the kernel gets `dm_verity.require_signatures=1` |
 | `/config/grub.cfg` | sourced | see [GRUB-OVERRIDES.md](GRUB-OVERRIDES.md) |
@@ -177,7 +178,7 @@ signature.
    `sign.sh` builds GRUB from `pkg/grub` of the tree it runs in, so the tree
    must be the release's. It db-signs the kernel, builds stage-2 with the boot
    files and the rootfs `grub.cfg` in its memdisk, repacks the squashfs without
-   them, appends the dm-verity tree and signs its root hash, then builds
+   the initrd and microcode, appends the dm-verity tree and signs its root hash, then builds
    stage-1. It refuses a rootfs whose `grub.cfg` does not read its boot files
    from `boot_dev`, which a release built without this tree's `rootfs.cfg` does
    not. `<out dir>` receives:
