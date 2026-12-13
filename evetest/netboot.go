@@ -135,9 +135,9 @@ func (th *TestHarness) extractNetbootBundle(bundleTar string) {
 // signNetbootBundle replaces the installer.net tar at bundleTar with its Secure
 // Boot form in the image server root: the signer (NetbootSignerEnv, run with
 // the keys of NetbootSigningKeysEnv) db-signs iPXE and the boot loader, and
-// signs the installer root and the per-run config.img the loader fetches over
-// HTTP. The bundle's EFI/BOOT/grub.cfg is not served: the signed loader embeds
-// its own.
+// binds the installer root and the per-run config.img the loader fetches over
+// HTTP to the loader by sha256. The bundle's EFI/BOOT/grub.cfg is not served:
+// the signed loader embeds its own.
 func (th *TestHarness) signNetbootBundle(ctx context.Context, logger *logrus.Entry,
 	bundleTar string) error {
 

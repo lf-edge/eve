@@ -26,8 +26,8 @@ const (
 // firmware Secure Boot still off: it installs a released EVE, upgrades it to a
 // signed image (tools/secureboot/sign.sh), then replaces the stage-1 GRUB on the
 // ESP with the signed stage-1. The upgrade has to come first: the signed stage-1
-// enforces GPG signatures with or without Secure Boot, so on an unsigned rootfs
-// it finds no BOOTX64.EFI.sig and reboots forever. Enabling Secure Boot in
+// chainloads EFI/BOOT/BOOTX64.EFI from the booted IMGx, which only a signed
+// image carries as a stage-2 with its own memdisk. Enabling Secure Boot in
 // firmware is the step after this one.
 //
 // The signed image comes as a local live build (EVETEST_EVE_LIVE_IMAGE,
