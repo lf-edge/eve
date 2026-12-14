@@ -2,6 +2,53 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-14 -- 0.0.0-16.0-stable-659fa781 (run #141)](https://github.com/lf-edge/eve/actions/runs/49202221232)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/141/)
+
+### TestDatastoreSuite: failure analysis
+
+#### TestDownloadBurstWithDeadMgmtPorts
+
+##### Failure
+
+```
+
+Timed out after 300.000s.
+the downloader did not report a transport with 1 worker(s) after the reboot, so the downloader.transport.handlers property did not take effect
+Expected
+    <[]evetest.LogMsg | len:0, cap:0>: nil
+not to be empty
+```
+
+##### Claude's conclusion
+
+Host is healthy (2% CPU, no swap pressure, only 3/10 sessions) — this isn't an environment/overcommit issue.
+
+**Likely root cause:** Confirmed live — this is the same device-side `newlogd`→`vector` log-pipeline stall seen in prior nightly runs. The device rebooted around 03:15:3x; its current collect file `/persist/newlog/collect/dev.log.keep.3364054629` stopped growing at 03:15:59 (69 lines, 45238 bytes — well short of the normal ~550KB rotation size) and still hadn't advanced 6+ minutes later. Checking `/proc/net/unix` and both processes' open file descriptors shows neither `newlogd` (pid 2954) nor `vector` (pid 3077) currently holds any fd on the `devKeep_sink.sock` / `devUpload_sink.sock` listening sockets (inodes 8899/8897) — nothing is connected to drain newlogd's output into vector's upload pipeline, so logs (including the downloader's `"transport handlers: 1"` notice that the test waits for) never reach the controller.
+
+This is a **known, recurring issue**: the identical fingerprint (same test, same failure message, device-side newlogd/vector pipeline stall) previously occurred on 2026-12-06 (run #109), 2026-12-08 (run #119), and again just last night, 2026-12-12 (run #130) — all logged in the ledger — plus an earlier, differently-attributed 2026-12-25... (2026-11-25) occurrence of the same test/symptom. Tonight's failure does not share a cause with anything else in this run (it's the only entry so far); it's the fourth consecutive-ish recurrence of this specific bug since 2026-12-06, now four nights deep without a fix.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestEVEUpgradeKVMtoKVMWithOCIDatastore
+
+##### Failure
+
+```
+Timed out waiting for device "edge-dev" to upgrade to 0.0.0-16.0-stable-659fa781-kvm-amd64
+```
+
+##### Claude's conclusion
+
+Broker host is healthy (10% CPU, no swap, ample free storage/memory) with only 4 sessions — ruling out environment overcommit.
+
+###### Root cause
+
+Live inspection confirms `baseosmgr` on device "edge-dev" has again hung permanently mid-install: after reaching `doBaseOsActivate` → `installWorker`/`WriteToPartition IMGB, /dev/vda3`, it logged `Waiting for image to be mounted` at `03:39:46.593` and has produced **zero further log lines since** (checked live, ~19 minutes later at `03:58:45`), while `zedagent`/`zedrouter` continue logging normally in the same period — confirming a localized stall, not a general device freeze. `zedbox` (pid 2872) is alive and sleeping (not crashed/panicked), and `/dev/vda3` exists but shows no mount, consistent with the process stuck waiting on a mount that never completes. The broker host is healthy (10% CPU, no swap, 695 GiB free RAM, plenty of storage), ruling out host overcommit.
+
+This is a **known, recurring issue**: the identical `TestEVEUpgradeKVMtoKVMWithOCIDatastore` test has now failed with this same `baseosmgr` install/activate hang on three consecutive nights — 2026-12-12 (run #130, stalled in `validatePartition`), 2026-12-13 (run #136, stalled right after `WriteToPartition` at "Waiting for image to be mounted"), and tonight 2026-12-14, stalled at the exact same "Waiting for image to be mounted" point as last night. Each night the stall point has been at or just past the same functional boundary (base-os content-tree activation → partition write → mount), strongly suggesting this is the same underlying EVE bug persisting across commit `659fa781` rather than a new or environment-caused failure.
+
 ## [2026-12-13 -- 0.0.0-16.0-stable-659fa781 (run #136)](https://github.com/lf-edge/eve/actions/runs/49059214252)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/136/)
