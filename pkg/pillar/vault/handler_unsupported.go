@@ -50,6 +50,11 @@ func (h *UnsupportedHandler) TrimVault(_ time.Duration) error {
 	return nil
 }
 
+// TrimmableBytes is dummy for UnsupportedHandler
+func (h *UnsupportedHandler) TrimmableBytes() (uint64, error) {
+	return 0, nil
+}
+
 // SetupDefaultVault creates directory for UnsupportedHandler
 func (h *UnsupportedHandler) SetupDefaultVault() error {
 	_, err := os.Stat(defaultVault)
