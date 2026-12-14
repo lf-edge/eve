@@ -2,6 +2,165 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-14 -- 0.0.0-17.0-stable-f95931f6 (run #140)](https://github.com/lf-edge/eve/actions/runs/49188687594)
+
+[Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/140/)
+
+### TestAppsSuite: failure analysis
+
+#### TestWorkerPoolSaturation
+
+##### Failure
+
+```
+Device "edge-dev" failed to confirm the latest config (version 53): timed out waiting for LastProcessedConfig >= 2026-12-14 01:44:02.296307575 +0000 UTC
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The suite's own device crashed, not just missed a timeout. At `2026-12-14 01:44:06.811` the device logs show `zedbox` (the monolithic pillar binary) panicking: `panic: send on closed channel` in `github.com/lf-edge/eve/pkg/pillar/cmd/downloader.objectMetadata.func1()` (`pillar/cmd/downloader/download.go:469`), a goroutine spawned from `objectMetadata` (`download.go:464`).
+
+Tracing the code: `resolveHandler.delete()` (`pkg/pillar/cmd/downloader/resolvehandler.go:122-124`) closes a handler's `receiveChan`, while the long-lived goroutine spawned inside `objectMetadata`/`sendMetaDataRequest` (`download.go:459-482`) still holds and sends on that same channel (`receiveChan <- nil`) once its `doneChan` fires. There's no synchronization preventing `delete()` from closing the channel while that goroutine is mid-flight, so a send-after-close race panics the whole `zedbox` process whenever a resolve-handler teardown overlaps with an in-flight download's completion. The surrounding volumemgr/downloader logs right before the panic (rapid-fire `Resolve status create`/`deleteResolveConfig ... Done` across many content trees, six apps across two images) match exactly the burst of concurrent CAS-ingest/resolve activity that `TestWorkerPoolSaturation` deliberately creates by shrinking `volumemgr.worker.pool.size` to 1 — this stress is very good at hitting that timing window, even though the race itself isn't specific to the worker-pool code the test was written to exercise.
+
+Once zedbox died, the watchdog detected `/run/zedbox.pid` gone (`01:44:07`), retried for 61s, its repair script (`watchdog-report.sh`) itself timed out, and it forced a device reboot (`01:46:10`) — well after the test's own 2‑minute `ApplyConfig` confirm-timeout had already fired at `01:46:04` (exactly 2 minutes after the config was fetched), so the reported "failed to confirm config version 53" is a direct symptom of this crash, not an unrelated slowness.
+
+This is not in the nightly ledger — no prior entry for `TestWorkerPoolSaturation` exists — and `evetest/tests/apps/workerpool_saturation_test.go` itself was only introduced into `17.0-stable` by the "Copy evetest from master" commit, so this looks like the first run of this test on this branch, surfacing a pre-existing, previously-undetected `resolveHandler` channel-close race in the downloader rather than a known/recurring flake or a broker/host resource issue (the broker's host load/memory looked unremarkable).
+#### TestVMAppPurgeReplacesVMIRS
+
+##### Failure
+
+```
+Device "edge-dev": expected 0 reboot(s) but observed 1
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is not a new failure — it's the same crash as `TestWorkerPoolSaturation`, which ran immediately before it in this suite and panicked `zedbox` at 01:44:06 with `panic: send on closed channel` in `downloader.objectMetadata.func1()` (the resolveHandler/`receiveChan` close race documented in `live-investigation.md`), triggering a reboot at 01:45:08.
+
+`TestVMAppPurgeReplacesVMIRS` runs on the KVM device (`HYPERVISOR=kvm`), so per its own code (`purge_replaces_vmirs_test.go:88`) it `Skipf`'s immediately — before ever calling `evetest.Setup()` to get its own device. Its deferred `evetest.Close()` then runs `checkRebootCounts` against the suite's still-shared `edge-dev` device, and since that device's `restartCounter` already incremented from the prior test's crash/reboot (`lastRebootReason`/`lastRebootStack` in the live `evetest eve info` output are byte-for-byte the same panic and stack as `TestWorkerPoolSaturation`'s), it reports "expected 0 reboot(s) but observed 1." No new bug was exercised here; this test effectively just inherited and surfaced the prior test's already-diagnosed crash because it skipped before isolating itself onto a fresh device.
+
+This does not appear in `live-ledger.md` under either test name, consistent with the earlier finding that the underlying downloader race is a newly-surfaced, previously-unrecorded bug rather than a known recurring issue.
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestApplicationNTPConfig
+
+##### Failure
+
+```
+Device "edge-dev" failed to confirm the latest config (version 1): timed out waiting for LastProcessedConfig >= 2026-12-14 01:47:45.779700857 +0000 UTC
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The device *did* fetch and fully process config version 1 within 2 seconds of submission (`zedagent` logs show `parseConfig`/`parseNetworkXObjectConfig`/`parseSystemAdapterConfig` completing at 01:47:47.666, right after the 01:47:45.779 submission), so `lastProcessedConfig` was correctly set locally. The test failure comes from the device then being unable to report that fact back to Adam in time: switching to the new network config (DHCP + explicit NTP override, which dropped the DHCP-provided DNS server/domain) triggered a ~114-second stall in zedagent's single-threaded deferred-send queue — the watchdog itself flagged this (`"DeferredEvent handler in zedagent took a long time... : 114"`, `"StillRunning(zedagentDeferredEvent) took a long time... : 114"`), and the underlying HTTP POST to `/info` ultimately failed with `read tcp 172.20.20.123:...->245.245.245.245:443: read: connection reset by peer` at 01:49:42 rather than failing fast. Adam's own access log confirms a complete ~114s blackout in contact from the device (last request at 01:47:48, next at 01:49:42), and a `/metrics` POST shortly after that also needed the full 120s `timer.send.timeout` before failing with `context deadline exceeded`. All of this happened just past the test's own ~122s wait window (submitted 01:47:45.78, timed out 01:49:47), i.e. the device was only seconds away from successfully reporting the already-processed config. The broker host is healthy (96 CPUs at 26% use, no swap, 81% of memory assigned but not overcommitted), so this isn't host contention — it looks like a transient SDN/connection-tracking hang tied to the mid-test DPC/DNS switchover rather than a pillar config-processing bug. I found no mention of this signature (`TestApplicationNTPConfig`, this "connection reset by peer"/114s-stall pattern) anywhere in `live-ledger.md`, so this is a new, not-previously-recorded failure mode, and it doesn't share a root cause with any other failure noted for tonight's run (none have been logged yet in this session). No PR diff was supplied for this investigation, so I can't assess relatedness to a specific change.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestDNIDandBackupDNID
+
+##### Failure
+
+```
+Device "edge-dev3": expected 1 reboot(s) but observed 2
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+`edge-dev3` took one extra, unplanned reboot in the middle of the test (well before any deliberate power-cycle), which is what the harness's final check flagged as "expected 1 reboot(s) but observed 2." Live/archived newlog evidence shows the device's pillar logs run completely normally up to `01:28:46.858Z` (a routine `domainmgr`/`watcher` memory-diff log line), then go **totally silent** — zero log output of any kind, not even watchdog heartbeat/`watcher` heap samples that normally fire every few seconds — until `01:40:04.05Z`, when a brand-new `Linux version 6.12.96-linuxkit...` boot message appears (confirmed via `evetest eve info`'s `lastRebootReason: "Unknown reboot reason - power failure or crash" at 2026-12-14T01:40:49Z`). Just before the gap, the on-device `watchdog` daemon had printed a full restart banner (`watchdog now set to 60 seconds`, `hardware watchdog identity: iTCO_wdt`) at `01:28:29`, consistent with the daemon having been killed/restarted shortly before the whole VM froze and the hardware watchdog eventually force-reset it — there's no `/persist/kcrashes` dmesg on the device and no panic/oops/softlockup text anywhere in the salvaged logs, so this was a silent freeze-then-hard-reset, not a kernel panic. `evetest broker status` currently shows the host moderately loaded (18% CPU but load average 19–27 on 96 CPUs, 79% of host memory committed to VMs) — not conclusive for the time of the incident, but consistent with possible host-side contention.
+
+This is a known, recurring class of flakiness in the `live-ledger.md`: "expected N reboot(s) but observed N+1" caused by an unexplained hard reset has hit multiple different cluster tests on 2026-12-03, 2026-12-04 (×2, run #98 — including an edge-dev1 case with the *exact* same signature: clean logs up to a point, then silence, then a fresh boot with `Unknown reboot reason - power failure or crash` and no panic trace), 2026-12-05 (run #103, an OOM-storm variant), 2026-12-07, and 2026-12-08. Tonight's occurrence hits `TestDNIDandBackupDNID` specifically for the first time with this exact "silent freeze, no kcrash" sub-signature, but it is clearly the same long-standing, unresolved environment/infrastructure issue, not a new regression — every subsequent test checkpoint (`vm2-failed-back`, `vm2-failback-placement-verified`, etc.) completed successfully, and the suite only failed on the trailing reboot-count assertion.
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.001s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+Broker host is loaded (80% VM memory, load ~21 on 96 CPUs) but not swapping — not an obvious infra cause, consistent with prior nights' investigations where this same deadlock occurred under healthy and loaded hosts alike.
+
+###### Root cause
+
+This is the well-known, long-standing `zedkube`/`zedmanager` failover-designation deadlock documented extensively in the ledger (first seen 2026-11-15/19, recurring on nearly every nightly run since, most recently 2026-12-12 run #129 and 2026-12-08). Live evidence on `edge-dev3` confirms the exact signature: `edge-dev1` (DNID node) is `EVE_DEVICE_STATE_SUSPECT`/deliberately powered off, while `edge-dev2`/`edge-dev3` are `ONLINE`; the app `failover-purge-app` (UUID `f6b1955c-5eff-4199-9294-4cf4b72053c9`) permanently reports `IsDNidNode:false ScheduledOnThisNode:false` from `zedkube.checkAppsStatus`, `zedmanager.getKubeAppActivateStatus` logs "not designated... onTheDevice false" continuously, and `publishAppInstanceStatus` stays permanently "suppressed" — so no new-generation domain config is ever handed to `domainmgr` and no VMIRS is ever created. `kubectl get vmirs,vmi,pods -n eve-kube-app` on `edge-dev3` confirms "No resources found," exactly matching the test's "found []" assertion.
+
+This is a distinct failure from the `TestDNIDandBackupDNID` issue already recorded tonight in `live-investigation.md` (that was a silent host freeze/hard-reboot, unrelated subsystem) — this one is purely the recurring `zedkube`/`zedmanager` deadlock. Per the ledger this has now recurred on nearly every nightly run for almost a month; it is a known, unfixed bug, not a new regression. The broker host is under moderate load (80% VM memory assigned, load ~21/96 CPUs, no swap) but this signature has appeared under both loaded and idle hosts previously, so infra contention is not implicated.
+#### TestClusterPVCRedownload
+
+##### Failure
+
+```
+Device "edge-dev1": expected 1 reboot(s) but observed 2
+Device "edge-dev2": expected 1 reboot(s) but observed 2
+Device "edge-dev3": expected 1 reboot(s) but observed 2
+```
+
+##### Claude's conclusion
+
+**Root cause:** All three devices (`edge-dev1`, `edge-dev2`, `edge-dev3`) took an unplanned extra reboot during initial cluster bootstrap, well before the test's own deliberate `PowerOff`/`PowerOn` cycle (checkpoints `nodes-powered-off`→`nodes-powered-on` at 04:04:17–19, which produced the expected single restart). Live console evidence shows two distinct, already-known failure modes landed simultaneously on different nodes: `edge-dev1` and `edge-dev3` each hit a genuine `Kernel panic - not syncing: softlockup: hung tasks` on CPU#3 around uptime ~340–472s (the same IOMMU/virtio-net `switchdev_deferred_process_work` softlockup panic documented in the ledger since 2026-12-03/2026-12-04, including a prior hit on this very test on 2026-12-04), while `edge-dev2` instead ran into the chronic early-boot `mdev`/udev-coldplug OOM-killer storm (123 consecutive `mdev invoked oom-killer` cycles from uptime 11s–113s) that never self-resolved and forced a hard reset with no panic trace — exactly the mechanism the ledger already recorded as fatal against this same test on 2026-12-05. Both are known, recurring, unfixed infrastructure/kernel reliability issues, not a new regression and not specific to this test's logic — every one of the test's own assertions (vm1 reactivation, no-redownload verification) completed and passed cleanly afterward (`no-redownload-verified` at 04:17:57); only the harness's trailing reboot-count check at `Close()` failed. This is a different manifestation from this run's earlier `TestDNIDandBackupDNID` failure (which showed a silent freeze with no OOM/panic evidence at all), so it does not share that specific root cause, though it belongs to the same broad, long-standing "extra reboot during early boot" flakiness family extensively logged in `live-ledger.md`. `evetest broker status` currently shows the host moderately loaded (14% CPU, load 11–13/96 CPUs, 78% memory committed to 68 running VMs, no swap) — not conclusive for the time of the incident but consistent with the background OOM-storm pattern that has recurred under both loaded and idle hosts previously.
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000985874s (excluding download) waiting for app "c0047936-9755-48a8-a7fe-4b7ab88247f4" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Device time is 01:16:14 — resolve calls fired at 01:10:43/44 and `/run/downloader/ResolveStatus/` is empty aside from a stale `restarted` marker file, confirming the resolve for both content trees never completed (~5.5 minutes stuck), while `zedbox` (pid 2888) is still alive and not watchdog-tripped, i.e. wedged rather than crashed.
+
+This is the same known, long-recurring `downloader`/`ociutil.manifestsDescImg` tag-resolve hang documented repeatedly in `live-ledger.md` for this exact test (`TestSwitchNetInstanceACLsWithFlowLog`/`TestLocalNetInstanceACLsWithFlowLog`), first seen 2026-11-15 and recurring on 2026-12-01 and again 2026-12-11 — the resolve HTTP call to the registry has no context/timeout, so when it stalls the content tree sits forever in `RESOLVING_TAG`, which is exactly the "last state: RESOLVING_TAG" seen in this run's timeout. This is a continuation of that unfixed bug, not a new regression, and the broker host looked healthy (no indication of resource contention), further supporting the same root cause rather than an infra issue.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestThreeNodesUpgrade
+
+##### Failure
+
+```
+
+Timed out after 900.001s.
+The function passed to Eventually failed at /evetest/tests/upgrade/cluster_upgrade_test.go:191 with:
+Unexpected error:
+    <*fmt.wrapError | 0x339308b4b7a0>: 
+    unable to reach app "71edd736-e3c5-49c1-886e-8e1333f2184e" SSH on device "edge-dev1": no reachable endpoint among [172.20.20.226:2222]
+    {
+        msg: "unable to reach app \"71edd736-e3c5-49c1-886e-8e1333f2184e\" SSH on device \"edge-dev1\": no reachable endpoint among [172.20.20.226:2222]",
+        err: <*errors.errorString | 0x339306e10130>{
+            s: "no reachable endpoint among [172.20.20.226:2222]",
+        },
+    }
+occurred
+```
+
+##### Claude's conclusion
+
+Host is healthy (19% CPU, no swap pressure, 76% memory assigned but not overcommitted). This rules out environment/resource causes.
+
+**Root cause:** The app `upgrade-app` (`71edd736…`) migrated off `edge-dev1` during the rolling cluster upgrade — live inspection confirms it's now `Running` on `edge-dev2` (`kubectl get vmi` shows `upgrade-app-71edd-0chhhh` on node `edge-dev2`, and its `virt-launcher` pod there is `3/3 Running`), while `edge-dev1`'s own `app-info` history ends in `state:INITIAL` with no further boot events. The test (`cluster_upgrade_test.go:191`) kept polling the fixed SSH endpoint `edge-dev1:172.20.20.226:2222`, which genuinely has nothing to serve the app anymore, hence the 900s timeout. The 3-node k3s cluster itself formed correctly (`kubectl get nodes` on edge-dev1 shows all three nodes `Ready control-plane,etcd`), ruling out the test's other known k3s-bootstrap-race and Proxmox ZFS-lock failure modes, and the broker host is not under resource pressure (19% CPU, no swap, memory not overcommitted).
+
+This is the same mechanism already documented twice before in the ledger for `TestThreeNodesUpgrade` (lines ~2008 and ~1364-ish entries show identical "SSH-reach timeout against edge-dev1:172.20.20.226:2222" with the app relocated to a different node — edge-dev2 in one case, edge-dev3 in another), attributed to a harness gap: the test polls a fixed device instead of resolving which node currently hosts a migrated/rescheduled app (a `FindDeviceHostingApp`-style bug). This is a well-established, recurring known issue for this test, not a new regression.
+
 ## [2026-12-13 -- 0.0.0-17.0-stable-f95931f6 (run #135)](https://github.com/lf-edge/eve/actions/runs/49048668313)
 
 [Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/135/)
