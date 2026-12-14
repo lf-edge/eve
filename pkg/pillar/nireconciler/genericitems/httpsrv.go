@@ -149,7 +149,8 @@ func (c *HTTPServerConfigurator) Create(ctx context.Context, item dg.Item) error
 	}
 	c.httpServers[httpServer.Name()] = goRoutine
 	go c.runServer(goRoutineCtx, httpServer.Name(), httpServer.Handler,
-		httpServer.ListenIP, httpServer.Port, listenDoneFn, serveDoneFn)
+		httpServer.ListenIP, httpServer.ListenIf.IfName, httpServer.Port,
+		listenDoneFn, serveDoneFn)
 	return nil
 }
 
@@ -187,7 +188,8 @@ func (c *HTTPServerConfigurator) NeedsRecreate(oldItem, newItem dg.Item) (recrea
 }
 
 func (c *HTTPServerConfigurator) runServer(ctx context.Context, srvName string,
-	handler http.Handler, listenIP net.IP, port uint16, listenDoneFn, serveDoneFn func(error)) {
+	handler http.Handler, listenIP net.IP, ifName string, port uint16,
+	listenDoneFn, serveDoneFn func(error)) {
 	w := c.Logger.Writer()
 	defer w.Close()
 	srv := http.Server{
@@ -200,6 +202,19 @@ func (c *HTTPServerConfigurator) runServer(ctx context.Context, srvName string,
 	// No need for http keepalives for the cloud-init API endpoints
 	srv.SetKeepAlivesEnabled(false)
 
+	// Accept only connections that arrive on ifName. Bound to listenIP alone,
+	// the socket would also accept a connection to listenIP arriving on any
+	// other interface.
+	lc := net.ListenConfig{Control: func(_, _ string, rc syscall.RawConn) error {
+		var bindErr error
+		err := rc.Control(func(fd uintptr) {
+			bindErr = syscall.BindToDevice(int(fd), ifName)
+		})
+		if err != nil {
+			return err
+		}
+		return bindErr
+	}}
 	var listener net.Listener
 	logPrefix := fmt.Sprintf("HTTPServerConfigurator (%s)", srvName)
 
@@ -218,7 +233,7 @@ func (c *HTTPServerConfigurator) runServer(ctx context.Context, srvName string,
 				logPrefix, len(ubSockets), ubSockets)
 		}
 		var err error
-		listener, err = net.Listen("tcp", srv.Addr)
+		listener, err = lc.Listen(ctx, "tcp", srv.Addr)
 		if err == nil {
 			break
 		}
