@@ -419,6 +419,10 @@ Each of the above components defines control plane components in kubernetes depl
 
 ### Volume replica scheduling
 
+In a cluster with a tie breaker node, each app volume requests two replicas instead of three.
+The replicas are scheduled only on the nodes which are not the tie breaker, so each of those two
+nodes is expected to hold one copy of the volume, and the tie breaker holds none.
+
 Volume replicas are blocked from scheduling onto a tie breaker node to decrease network resources and disk space needed on that node.  The changes which are set to enable this are:
 
 1. New kubernetes Storage Class is defined with only 2 replicas, this storage class is named 'lh-sc-rep2'.
