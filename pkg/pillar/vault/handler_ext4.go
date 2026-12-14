@@ -144,6 +144,12 @@ func (h *Ext4Handler) TrimVault(_ time.Duration) error {
 	return nil
 }
 
+// TrimmableBytes is dummy for the ext4/fscrypt handler: it has no blocks to
+// give back.
+func (h *Ext4Handler) TrimmableBytes() (uint64, error) {
+	return 0, nil
+}
+
 func (h *Ext4Handler) SetupDeprecatedVaults() error {
 	if err := h.setupFscryptEnv(); err != nil {
 		return fmt.Errorf("error in setting up fscrypt environment: %s",
