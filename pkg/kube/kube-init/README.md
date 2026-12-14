@@ -66,6 +66,28 @@ that side's test.
 | `kubeinitstatus` | Self-published topic: kube-init's own lifecycle phase (currently `AllComponentsInitialized`). Used by the cluster-config monitor to wake event-driven instead of polling state markers. |
 | `kubectlx` | Thin wrappers around `k3s kubectl` / `k3s ctr` / `crictl`. |
 
+## Volume replica counts during a Longhorn upgrade
+
+Longhorn upgrades the engine of an attached volume only while the volume is
+healthy, and a volume that asks for more replicas than its nodes can hold never
+is. While the component pass waits for Longhorn to be ready,
+`longhornReplicaStep` (`update/longhornreplicas.go`) lowers the count of such
+volumes on every poll:
+
+- Single node: a degraded volume is lowered to its running replicas. The
+  original count is kept in the annotation
+  `eve.lfedge.org/replicas-before-engine-upgrade` and restored once the volume
+  runs the new engine, or when the wait gives up.
+- Cluster with a tie-breaker node: a volume asking for more than two replicas
+  is lowered to two, for good. It was created before the tie-breaker was
+  labelled, with a three-replica storage class instead of `lh-sc-rep2`, and only
+  two nodes take replicas.
+- Cluster without a tie-breaker node: nothing is changed. A degraded volume
+  there has lost a replica.
+
+The step runs only during that wait, so a cluster already at the target Longhorn
+version keeps its counts.
+
 ## Pubsub migration status
 
 As of Phase 5 of the port, all five pillar-published JSON files that
