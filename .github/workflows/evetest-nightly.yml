@@ -9,8 +9,13 @@ permissions:
   contents: read
   actions: read
 
+# A rerun (github.run_attempt > 1) would publish a report mixing the previous
+# attempt's results with a restart-only-failed pass, replacing the nightly
+# report on gh-pages. Every job is therefore guarded by
+# github.run_attempt == 1, and rerun-disabled fails loudly instead.
 jobs:
   discover-suites:
+    if: ${{ github.run_attempt == 1 }}
     runs-on: ubuntu-latest
     outputs:
       suites: ${{ steps.list.outputs.suites }}
@@ -96,6 +101,7 @@ jobs:
   evetest:
     name: Run suite ${{ matrix.test-suite }}
     needs: discover-suites
+    if: ${{ github.run_attempt == 1 }}
     runs-on: ${{ fromJSON(contains(fromJSON(needs.discover-suites.outputs.heavy-suites || '[]'), matrix.test-suite) && '["self-hosted","evetest-runner"]' || '["self-hosted","evetest-runner-light"]') }}
     timeout-minutes: 360
     strategy:
@@ -135,6 +141,21 @@ jobs:
           anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
           ledger-branch: ${{ github.ref_name }}
 
+  # Fails any rerun with an explanation, since every other job is skipped then.
+  # "Re-run failed jobs" only reruns failed jobs and their dependents, so this
+  # depends on the last job of the chain (publish-report) to be rerun along
+  # with whichever job failed.
+  rerun-disabled:
+    name: Reruns are disabled
+    needs: [evetest, publish-report]
+    if: ${{ !cancelled() && github.run_attempt > 1 }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Explain
+        run: |
+          echo "::error::Reruns are disabled for evetest-nightly: a rerun would replace the published nightly report with a partial one. Dispatch a new run instead."
+          exit 1
+
   # Combines every suite's JUnit results into one Allure report, appends a
   # ledger entry summarizing any failures, and publishes both to GitHub
   # Pages (gh-pages branch, under test/<branch>/) in one commit. Carries
@@ -142,7 +163,7 @@ jobs:
   # pass/fail trend and flakiness across nightly runs.
   publish-report:
     needs: [discover-suites, evetest]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.run_attempt == 1 }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
