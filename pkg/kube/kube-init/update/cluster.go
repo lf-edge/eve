@@ -249,10 +249,10 @@ func upgradeComponent(ctx context.Context, comp string) error {
 	if atVersion {
 		log.Printf("update: component %s already at expected version", comp)
 		// A pass interrupted after the version moved comes back
-		// here, its post-upgrade step possibly still owed. The
-		// version can move before the component has converged
-		// (Longhorn's does before the engines are upgraded), so a
-		// pass this node was in the middle of waits for that first.
+		// here, its post-upgrade step possibly still owed. Longhorn
+		// records its deployed version before its volume engines
+		// are upgraded, so a pass this node was in the middle of
+		// waits for them first.
 		if interruptedUpgrade(comp) {
 			log.Printf("update: resuming the interrupted update of %s", comp)
 			PublishUpdateStatus(comp, StatusInProgress, "")
@@ -557,9 +557,9 @@ func componentIsInstalled(ctx context.Context, comp string) (bool, error) {
 	return false, fmt.Errorf("get namespace %s: %w", ns, err)
 }
 
-// compIsRunningExpectedVersion asks update-component to compare the
-// in-cluster manifest of comp against the expected_versions.yaml
-// manifest. Returns (true, nil) on exit 0, (false, nil) when the
+// compIsRunningExpectedVersion asks update-component whether the
+// version comp has deployed, not only configured, is the one in
+// expected_versions.yaml. Returns (true, nil) on exit 0, (false, nil) when the
 // helper ran and reported a mismatch (any non-zero ExitError), and
 // (false, err) when the helper itself could not be executed —
 // distinguishing "helper says drift" from "helper is broken" so
