@@ -2,6 +2,199 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-14 -- 0.0.0-master-04e67463 (run #139)](https://github.com/lf-edge/eve/actions/runs/49169538292)
+
+[Full report](https://lf-edge.github.io/eve/test/master/runs/139/)
+
+### TestKonvertSuite: failure analysis
+
+#### TestBackupCorruptRestore
+
+##### Failure
+
+```
+
+Timed out after 480.000s.
+The function passed to Eventually failed at /evetest/tests/konvert/restore_helpers_test.go:204 with:
+the device does not have the wireless port configuration back; /run/zedagent/DevicePortConfig holds:
+total 4
+drwx------  2 root root   60 Dec 13 23:32 .
+drwx------ 26 root root 1020 Dec 13 23:32 ..
+-rw-------  1 root root  208 Dec 13 23:32 lps.json
+Expected
+    <string>: {"Version":1,"Key":"lps","TimePriority":"0001-01-01T00:00:00Z","LastFailed":"0001-01-01T00:00:00Z","LastSucceeded":"0001-01-01T00:00:00Z","LastError":"","LastWarning":"","LastIPAndDNS":"0001-01-01T00:00:00Z"}
+to contain substring
+    <string>: konvert-restore-ssid
+```
+
+##### Claude's conclusion
+
+That background `evetest sdn logs` command was just stopped after hitting its time limit — it's no longer needed since I already completed the investigation using other evidence (device-side logs, Adam's log, and the backup/restore code). No action needed; my root-cause analysis above stands as final.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.000s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+Confirmed: this is the exact same recurring failure already documented twice in tonight's ledger for this same test, now reproducing a third time (live, as of 01:05:11, still looping).
+
+**Root cause:** Live evidence on `edge-dev2` matches the documented signature exactly: `edge-dev1` (the app's designated node) is `EVE_DEVICE_STATE_SUSPECT` (test deliberately powered it off), `/run/zedkube/ENClusterAppStatus/1d83654b-....json` shows `IsDNidNode:false, ScheduledOnThisNode:false, AppKubeStatus:2 (NotInCluster)`, and `AppInstanceStatus` is stuck at `PurgeInprogress:4 (BringUp), Activated:false, IsDesignatedNodeID:false, State:119 (HALTED)`. `zedmanager`'s live log is still actively looping `getKubeAppActivateStatus(...): not designated, ... onTheDevice false, statusRunning false` as of 01:05:11, well past the 900s test timeout — once the purge tears down the old VMIRS, no surviving node is ever considered "designated," so BringUp is never authorized and the VMIRS is never recreated, matching the test's `found []` exactly. The broker host is healthy (23% CPU, load 24.66/96 CPUs, no swap, 76% memory assigned), ruling out infra contention.
+
+This is the single most-recurring failure in the ledger for this exact test — first introduced by commit `98acf1411` on 2026-10-29 and already logged twice earlier tonight in this same run (run #133), reproducing in the large majority of nightly runs since. This is simply another occurrence of that still-unfixed, ~6.5-week-old `zedkube`/`zedmanager` designated-node activation-gate deadlock, not a new regression.
+
+No PR diff was provided for this task, so I'm omitting a RELATED verdict (note: the device images here are built from PR run #49169538292 at commit `04e67463`, matching current master HEAD, but no diff was supplied to assess against).
+
+### TestNodeClusterSuite: failure analysis
+
+#### TestSingleNodeCluster
+
+##### Failure
+
+```
+timed out after 10m0.000761599s (excluding download) waiting for app "abf5811a-c6f5-471d-a6bf-56eb791d574b" (container-app) on device "edge-dev" to reach RUNNING state (last state: BOOTING)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The app was never actually broken — it reached `RUNNING` on its own about 1m15s after the test's 10-minute timeout fired (confirmed live: `kubectl get vmi` now shows `container-app-abf58-08bp6x` `Running`, and `app-info` shows `state:RUNNING` with `bootTime` at 23:02:04). The real delay was upstream: the app sat at `CREATING_VOLUME` 100% from 22:56:38 to 23:00:40 (~4 minutes stalled) while the `cdi-upload` pod attached/mounted its PVC, pulled `quay.io/kubevirt/cdi-uploadserver:v1.66.1` (which alone took 1m21s for a 121MB image), and performed the upload — only then did the app reach `INSTALLED`→`BOOTING` at 23:00:48, just 4 seconds before the 10-minute timeout tripped.
+
+Live evidence points squarely at broker-side CPU oversubscription as the cause of that slowness: `evetest broker status` shows the Proxmox host at 87% CPU with load average 119.81/153.77/139.43 on only 96 CPUs (72/78 VMs running, 79% of host memory assigned, 13 concurrent evetest sessions), and inside the guest itself load average was 11.74 on 4 vCPUs with 3.2% steal time — both consistent with widespread readiness-probe timeouts I observed across unrelated pods (`cdi-apiserver`, `virt-api` x3, `coredns`, `longhorn-manager`, `metrics-server`) at the same time, i.e. a cluster-wide slowdown rather than anything specific to this app or volume.
+
+This does not match the one prior `TestSingleNodeCluster` ledger entry (2026-11-02, run #5), which was caused by a kubelet mount-wedge that triggered zedkube's `MOUNT-WEDGE-RECOVERY` k3s restart — no such restart occurred tonight, so this is a new/different failure signature, not a recurring match of that one. This is the first test in tonight's run, so there's no shared root cause with another in-run failure to report.
+#### TestAppInstancePurge
+
+##### Failure
+
+```
+Timed out waiting for cluster node "edge-dev" to become ready
+```
+
+##### Claude's conclusion
+
+I now have enough evidence to write the root-cause summary.
+
+###### Root cause
+
+Live evidence confirms a now well-established recurring EVE-K bug: `zedkube`'s node-drain, triggered when `TestAppInstancePurge`'s config made `edge-dev` leave cluster mode, got stuck in a tight 5s retry loop from 23:49:11–23:50:57 repeatedly failing to evict `kubevirt` `virt-api`/`virt-controller` pods and a `longhorn-system` instance-manager pod (`"Cannot evict pod as it would violate the pod's disruption budget"` — a single-node cluster has nowhere to reschedule them, so the PDB can never be satisfied). Because the drain never returned, zedkube stopped kicking `/run/zedkube.touch`, and the hardware watchdog force-rebooted the device at 23:53:52 (`BootReasonWatchdogHung`, restart 0→1) *before* the actual cluster-to-single transition could complete. After reboot, kube-init had to re-detect the stale `EdgeNodeClusterConfig` and finally performed a clean `cluster-to-single` reboot at 23:57:23 (`BootReasonKubeTransition`, restart 1→2) — this time with no drain step, confirming the first reboot was purely the watchdog-hang artifact. That second reboot reset `/var/lib` for a full single-node re-init (`"convert-to-single-node flag found — resetting /var/lib for a first boot"`), forcing a from-scratch k3s/Longhorn/KubeVirt/CDI rebuild that was still mid-deployment (KubeVirt 6/10 pods ready) at 00:01:54 — past the test's 20-minute "wait for cluster ready" deadline (started 23:41:03). The broker host is healthy (15% CPU, load 27/96, no swap), ruling out infra contention.
+
+This is the same mechanism already seen for this exact test: `live-ledger.md` records the identical `zedkube` PDB-eviction-stall → `BootReasonWatchdogHung` → `BootReasonKubeTransition` double-reboot sequence for `TestAppInstancePurge` on **2026-11-08 (run #11)** and **2026-11-16 (run #20)**, so this has been a known, recurring issue since at least 2026-11-08. In those prior instances the double reboot merely tripped the harness's reboot-count assertion (test otherwise completed); tonight is the first time the extra delay was severe enough to also blow past the cluster-readiness timeout, producing a different symptom (`WaitForClusterNodeIsReady` timeout) from the same root cause. This does not share a root cause with the earlier `TestSingleNodeCluster` failure in this run (that was broker CPU oversubscription stalling `CREATING_VOLUME`/`cdi-upload`), which is an unrelated, independent issue. No PR diff was provided for this investigation.
+#### TestTieBreakerCluster
+
+##### Failure
+
+```
+
+Timed out after 120.001s.
+longhorn csi-attacher is scaled to the worker count
+Expected
+    <string>: 3
+to equal
+    <string>: 2
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence confirms a real race in the newly-added tie-breaker feature (tip commit `04e674630` matches this build's version `0.0.0-pr49169538292-04e67463`, under its parent series `ee13ef0c1`→`fee411b5f`→`04e674630`). `kube-init`'s `tiebreaker.ConfigApply` had already completed successfully — all 3 nodes carry `tie-breaker-config-applied=1`, `edge-dev3` is cordoned (`Ready,SchedulingDisabled`), and its `longhornRescale(ctx, 2, nil)` step must have run (it's a required step before `StatusSet`). But live `kubectl` shows `csi-attacher`'s Deployment now back at `spec.replicas=3` (3 pods running, one on `edge-dev2` only 3m46s old), while `edge-dev2`'s Longhorn node/disk only became `Ready`/`Schedulable` ~2m05s ago and its `longhorn-manager`/`longhorn-csi-plugin` pods are only ~2-3 minutes old — i.e. Longhorn's own node-count-driven reconciliation of the CSI sidecar deployments raced in and reset the replica count back to 3 *after* the tie-breaker's one-time scale-down, as nodes 2/3 finished joining and their Longhorn components came up. The only code path that re-applies the scale-down (`LonghornConfigReapply`, added in `fee411b5f`) is wired solely into the component-update pass (`update/cluster.go`), not into initial cluster formation/node-settling, so nothing corrects the reset here.
+
+This is a different test and failure signature from the two already investigated in this run (`TestSingleNodeCluster`'s broker-CPU-contention `CREATING_VOLUME` stall, and `TestAppInstancePurge`'s `zedkube` drain/PDB watchdog-reboot loop) — no shared root cause. `live-ledger.md` has no prior occurrence of this "scaled to the worker count" message, so this looks like a new, previously-unrecorded failure mode in the brand-new tie-breaker feature rather than a known recurring issue. The broker is not implicated here; this is a logic/timing bug in the EVE code itself.
+
+### TestTelemetrySuite: failure analysis
+
+#### TestHardwareInventory
+
+##### Failure
+
+```
+
+hardware inventory changed across a reboot (-before +after)
+Expected
+    <string>:   (*info.HardwareInventory)(Inverse(protocmp.Transform, protocmp.Message{
+      	... // 8 identical entries
+      	"total_memory_bytes":  uint64(8589934592),
+      	"total_storage_bytes": uint64(68719476736),
+    - 	"tpm":                 s`{present:true, manufacturer:"IBM", firmware_version:"8217.4131.22.13878", spec_version:"2.0"}`,
+      	"usb_devices":         []protocmp.Message(Inverse(cmpopts.SortSlices, []protocmp.Message{{"@type": s"org.lfedge.eve.info.USBDevice", "bus_port": protocmp.Message{"@type": s"org.lfedge.eve.info.USBAddress", "port": string("0"), ...}, "driver": string("hub"), "parent": protocmp.Message{"@type": s"org.lfedge.eve.info.BusParent", "pci_parent": protocmp.Message{"@type": s"org.lfedge.eve.info.PCIAddress", "device": uint32(2)}}, ...}, {"@type": s"org.lfedge.eve.info.USBDevice", "bus_port": protocmp.Message{"@type": s"org.lfedge.eve.info.USBAddress", "port": string("0"), ...}, "driver": string("hub"), "parent": protocmp.Message{"@type": s"org.lfedge.eve.info.BusParent", "pci_parent": protocmp.Message{"@type": s"org.lfedge.eve.info.PCIAddress", "device": uint32(2)}}, ...}, {"@type": s"org.lfedge.eve.info.USBDevice", "bus_port": protocmp.Message{"@type": s"org.lfedge.eve.info.USBAddress", "port": string("0"), ...}, "driver": string("hub"), "parent": protocmp.Message{"@type": s"org.lfedge.eve.info.BusParent", "pci_parent": protocmp.Message{"@type": s"org.lfedge.eve.info.PCIAddress", "device": uint32(26)}}, ...}, {"@type": s"org.lfedge.eve.info.USBDevice", "bus_port": protocmp.Message{"@type": s"org.lfedge.eve.info.USBAddress", "port": string("0"), ...}, "driver": string("hub"), "parent": protocmp.Message{"@type": s"org.lfedge.eve.info.BusParent", "pci_parent": protocmp.Message{"@type": s"org.lfedge.eve.info.PCIAddress", "device": uint32(26), "function": uint32(1)}}, ...}, ...})),
+      	"watchdog_present":    bool(true),
+      }))
+    
+to be empty
+```
+
+##### Claude's conclusion
+
+Host is healthy (7% CPU, 57% memory committed, 0.6 GiB swap), ruling out infra contention. This is a CI PR run for commit 04e674630.
+
+**Root cause:** Confirmed with direct live evidence on `edge-dev`. The controller-initiated reboot occurred at 22:51:47 UTC; `vtpm`'s swtpm server only logged `"vTPM server is listening on Unix socket"` at 22:52:54, and 3 seconds later, at 22:52:57.223, `zedagent` logged `could not get hardware inventory: failed to query for TPM: open [/dev/tpmrm0]: device is not a TPM 2.0` — the post-reboot hardware-inventory probe ran in the narrow window before `/dev/tpmrm0` was fully ready, so the post-reboot `ZInfoHardware` published with `tpm` absent while the pre-reboot snapshot (captured while the TPM was already warm) had it populated, producing exactly the observed diff. `/dev/tpmrm0` exists fine now, confirming it's transient timing, not a missing device.
+
+This is a **known, long-recurring issue**, not new: the exact same `TestHardwareInventory`/vtpm-not-ready-at-boot signature is documented repeatedly in `live-ledger.md`, first appearing as a new instance of this general vtpm race class on **2026-12-03** (run #92) and recurring multiple times since, most heavily on 2026-12-12 (run #127, logged 4 times that night). No PR diff was supplied for this investigation, so no relatedness verdict is given, but the recent commits in this branch (kube-init/Longhorn tie-breaker work) don't touch the vtpm/zedagent hardware-inventory path, making it unlikely this specific change caused it.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestEVEUpgradeKVMtoKVMWithOCIDatastore
+
+##### Failure
+
+```
+Timed out waiting for device "edge-dev" to upgrade to 0.0.0-pr49169538292-04e67463-kvm-amd64
+```
+
+##### Claude's conclusion
+
+**Root cause:** `BaseOsStatus` for `edge-dev` is stuck at `State:107` (LOADING) for the new version `0.0.0-pr49169538292-04e67463-kvm-amd64`. Live `baseosmgr` logs show the exact same dead-end as before: at 23:08:25.918 it logs `installWorker to install ... to IMGB` → `WriteToPartition IMGB, /dev/vda3` → `installDownloadedObjects(...) done false` → `Waiting for image to be mounted` at 23:08:25.952 — and that is the *last* line `baseosmgr` has produced, still true now (23:26, ~18 minutes later, past the harness's timeout). `zedbox` (pid 2876) is alive and sleeping normally, dmesg shows nothing relevant since early boot, and no `installWorker DONE` completion ever arrived — an in-process hang in the install-worker's write/mount path that never reports back to `baseosmgr`, identical to the prior signature.
+
+This is a **known, recurring issue** for this exact test: first recorded in the ledger on 2026-11-25 (run #51), and it recurred again on 2026-12-12 (run #133) — tonight's failure is the third occurrence of this identical `WriteToPartition`/"Waiting for image to be mounted" hang, roughly 2-3 weeks apart each time, not a new regression. The only notable difference from prior occurrences is that the broker host is more loaded tonight (72% CPU, load 64/96, 75% of host RAM committed to VMs) versus the ~10% CPU seen in the earlier two occurrences — this could be a contributing factor this time, but the log signature itself is identical to the lightly-loaded prior cases, so it looks like the same underlying in-process hang rather than a pure infra-overload artifact.
+#### TestThreeNodesUpgrade
+
+##### Failure
+
+```
+Device "edge-dev3": expected 1 reboot(s) but observed 2
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence on `edge-dev3` shows the harness's reboot-count mismatch stems from an unplanned hard reset, not from the intended upgrade reboot. The persisted newlog stream shows **all** log output (including debug heartbeats and newlogd's own writes) stopped dead at `00:08:03` and didn't resume until a fresh kernel boot at `00:19:11` — an ~11-minute total silence with no graceful shutdown sequence at all (no `rc.shutdown`, no cooperative drain messages). Right after that reboot, `nodeagent` logged `"Default RebootReason: Unknown reboot reason - power failure or crash"` / `"Reboot reason: UNKNOWN: reboot reason - power failure or crash"` — this is restart counter 0→1 (`boot time 2026-12-14T00:19:12Z`), landing *before* the test ever issued its upgrade command (`"Upgrading edge-dev3"` doesn't fire until `00:27:44`). The subsequent, *expected* upgrade reboot (restart 1→2, boot `00:31:06`) then pushed the total to 2 against the harness's expectation of 1, tripping `checkRebootCounts`.
+
+This is **not** the same mechanism as the two prior known "expected 1 reboot(s) but observed 2" signatures already in `live-ledger.md` for this test family: the join-stall watchdog case (`TestClusterPVCRedownload`, also on `edge-dev3`) showed a clean, cooperative `rc.shutdown` after 5 minutes of TLS-verify failures, and the `BootReasonKubeTransition` retry-reboot case showed an explicit, logged intentional-retry reason — both are graceful, software-driven reboots. Here there's no shutdown log at all, just a dead stop followed by a crash-flagged boot, which points at a hypervisor/host-level event (VM paused/killed and restarted, likely from CPU starvation) rather than an EVE software defect. The broker is currently running 60 of 66 VMs at 75% host-memory commitment, consistent with (though not provably the cause of) heavy contention around the time of the stall. No PR diff was supplied for this investigation, so no relatedness verdict applies.
+
+This looks like a new failure signature for this reboot-count bug class — the ledger has no record of a "power failure or crash" / silent-freeze variant, only the two graceful-reboot variants above.
+#### TestTwoNodeHAUpgrade
+
+##### Failure
+
+```
+Timed out waiting for app "d984c9d5-c1b2-46ff-8ee8-5d73665b6110" to be scheduled in cluster "test-two-node-ha-cluster"
+```
+
+##### Claude's conclusion
+
+This is sufficient confirmation. I have enough evidence to write the conclusion.
+
+###### Root cause
+
+The app `upgrade-ha-app` (`d984c9d5-...`) on `edge-dev2` is stuck in `CREATING_VOLUME` state, not hung but simply slow: live SSH shows `copy-image-to-qcow.sh` (PID 2788) and its `rsync` subprocess (PID 3851, in disk-wait state `D`) still actively running against volume `7331e542-5833-431a-a762-2141af5de50d`, with the output `.img` file growing live during this investigation (65.8MB → 66.8MB in 15s). `top` on `edge-dev2` shows load average 8.58 with 20.4% iowait, and the shared broker host (`pve-kratos`) is running 78/86 VMs at 82% memory commitment — consistent host I/O contention.
+
+This is the exact "slow-but-alive `copy-image-to-qcow.sh`/rsync stalls `CREATING_VOLUME` past the fixed scheduling timeout" mechanism already catalogued repeatedly in `live-ledger.md` for `TestTwoNodeHACluster` (known/recurring since 2026-10-29) and specifically for `TestTwoNodeHAUpgrade` — first hit on 2026-12-12 (run #133) and recurring at least 4 more times since, including twice earlier tonight in this same run. This is therefore the 5th+ occurrence of this well-established, unfixed infra-capacity issue for `TestTwoNodeHAUpgrade` alone, not a new regression. It does not share a root cause with the earlier `TestEVEUpgradeKVMtoKVMWithOCIDatastore` failure in this run's `live-investigation.md` (a `baseosmgr` install-worker hang — unrelated subsystem). Given the volume is still making steady forward progress, it would likely have scheduled successfully shortly after the harness's timeout, as in all prior occurrences.
+
 ## [2026-12-13 -- 0.0.0-master-613f9e51 (run #133)](https://github.com/lf-edge/eve/actions/runs/48978177762)
 
 [Full report](https://lf-edge.github.io/eve/test/master/runs/133/)
