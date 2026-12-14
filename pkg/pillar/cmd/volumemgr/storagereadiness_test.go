@@ -7,7 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lf-edge/eve/pkg/pillar/base"
 	"github.com/lf-edge/eve/pkg/pillar/types"
+	uuid "github.com/satori/go.uuid"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -114,4 +117,76 @@ func TestClusterStorageReadyUsesCacheWhenNothingPending(t *testing.T) {
 	clusterStorageReadyCache = true
 	controllerRestartPending = func() bool { return false }
 	assert.True(t, clusterStorageReady(&volumemgrContext{hvTypeKube: true}))
+}
+
+// tieBreakerCluster is the cluster config of a cluster with a tie-breaker.
+func tieBreakerCluster() types.EdgeNodeClusterConfig {
+	return types.EdgeNodeClusterConfig{
+		Initialized:      true,
+		Valid:            true,
+		ClusterID:        types.UUIDandVersion{UUID: uuid.Must(uuid.NewV4())},
+		TieBreakerNodeID: types.UUIDandVersion{UUID: uuid.Must(uuid.NewV4())},
+	}
+}
+
+// Storage that came up before the tie-breaker config is applied must not
+// read as ready, and must say what it waits for.
+func TestVolumeMgrStatusReportsTieBreakerPending(t *testing.T) {
+	log = base.NewSourceLogObject(logrus.StandardLogger(), "test-volumemgr", 0)
+	ctx := volumemgrContext{statusTrigger: make(chan struct{}, 1)}
+	ctx.setStorageReadiness(types.StorageStateReady, "")
+	<-ctx.statusTrigger
+	ctx.setTieBreakerPending("tie-breaker config not applied on node tb yet")
+	assert.Len(t, ctx.statusTrigger, 1, "status not woken on the change")
+	status := ctx.volumeMgrStatus(diskSpace{remaining: 1024})
+	assert.False(t, status.Initialized)
+	assert.Equal(t, types.StorageStateNotReady, status.StorageState)
+	assert.Equal(t, "tie-breaker config not applied on node tb yet",
+		status.UnmetCondition)
+}
+
+// Volume creation waits until the tie-breaker's stamp is read, re-reads
+// it no more than every clusterStorageProbeTTL, and once it is applied
+// stays open for that cluster and tie-breaker only.
+func TestTieBreakerReady(t *testing.T) {
+	savedProbe, savedFor, savedAt := tieBreakerConfigApplied,
+		tieBreakerAppliedFor, tieBreakerCheckAt
+	t.Cleanup(func() {
+		tieBreakerConfigApplied = savedProbe
+		tieBreakerAppliedFor = savedFor
+		tieBreakerCheckAt = savedAt
+	})
+	log = base.NewSourceLogObject(logrus.StandardLogger(), "test-volumemgr", 0)
+	tieBreakerAppliedFor, tieBreakerCheckAt = tieBreakerKey{}, time.Time{}
+	applied, probes := false, 0
+	tieBreakerConfigApplied = func(string) (bool, string) {
+		probes++
+		if applied {
+			return true, ""
+		}
+		return false, "tie-breaker config not applied on node tb yet"
+	}
+	ctx := &volumemgrContext{statusTrigger: make(chan struct{}, 1)}
+
+	assert.True(t, tieBreakerReady(ctx, types.EdgeNodeClusterConfig{}), "single node")
+	assert.Zero(t, probes)
+
+	encc := tieBreakerCluster()
+	assert.False(t, tieBreakerReady(ctx, encc))
+	assert.Equal(t, "tie-breaker config not applied on node tb yet", ctx.tieBreakerPending)
+	assert.False(t, tieBreakerReady(ctx, encc))
+	assert.Equal(t, 1, probes, "stamp re-read within the probe TTL")
+
+	applied = true
+	tieBreakerCheckAt = time.Time{}
+	assert.True(t, tieBreakerReady(ctx, encc))
+	assert.Empty(t, ctx.tieBreakerPending)
+	applied = false
+	assert.True(t, tieBreakerReady(ctx, encc), "applied tie-breaker closed again")
+	assert.Equal(t, 2, probes)
+
+	other := encc
+	other.TieBreakerNodeID = types.UUIDandVersion{UUID: uuid.Must(uuid.NewV4())}
+	assert.False(t, tieBreakerReady(ctx, other), "new tie-breaker opened unchecked")
+	assert.Equal(t, 3, probes)
 }
