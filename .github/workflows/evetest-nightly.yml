@@ -19,8 +19,13 @@ env:
   # evetest-pr.yml.
   EVE_IMAGE_REPO: ghcr.io/${{ github.repository_owner }}/eve-pr
 
+# A rerun (github.run_attempt > 1) would publish a report mixing the previous
+# attempt's results with a restart-only-failed pass, replacing the nightly
+# report on gh-pages. Every job is therefore guarded by
+# github.run_attempt == 1, and rerun-disabled fails loudly instead.
 jobs:
   discover-suites:
+    if: ${{ github.run_attempt == 1 }}
     runs-on: ubuntu-latest
     outputs:
       suites: ${{ steps.list.outputs.suites }}
@@ -115,7 +120,7 @@ jobs:
   # Builds a COVER=y EVE image on the builder fleet, for the evetest job
   # below to use instead of publish.yml's regular one.
   build-cover-pkgs:
-    if: ${{ inputs.collect-coverage }}
+    if: ${{ github.run_attempt == 1 && inputs.collect-coverage }}
     runs-on: zededa-ubuntu-2204
     steps:
       - name: Clean stale state from previous runs
@@ -138,7 +143,7 @@ jobs:
 
   build-cover-eve-kvm:
     name: Build COVER=y EVE (kvm)
-    if: ${{ inputs.collect-coverage }}
+    if: ${{ github.run_attempt == 1 && inputs.collect-coverage }}
     needs: build-cover-pkgs
     runs-on: zededa-ubuntu-2204
     outputs:
@@ -161,7 +166,7 @@ jobs:
 
   build-cover-eve-k:
     name: Build COVER=y EVE (kubevirt)
-    if: ${{ inputs.collect-coverage }}
+    if: ${{ github.run_attempt == 1 && inputs.collect-coverage }}
     needs: build-cover-pkgs
     runs-on: zededa-ubuntu-2204
     outputs:
@@ -187,7 +192,7 @@ jobs:
   # the push.
   relay-cover-eve-images:
     name: Relay the COVER=y EVE ${{ matrix.hypervisor }} image to the registry
-    if: ${{ inputs.collect-coverage }}
+    if: ${{ github.run_attempt == 1 && inputs.collect-coverage }}
     needs: [build-cover-eve-kvm, build-cover-eve-k]
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -218,7 +223,8 @@ jobs:
     name: Run suite ${{ matrix.test-suite }}
     needs: [discover-suites, build-cover-eve-kvm, build-cover-eve-k, relay-cover-eve-images]
     if: >-
-      !cancelled() && needs.discover-suites.result == 'success' &&
+      !cancelled() && github.run_attempt == 1 &&
+      needs.discover-suites.result == 'success' &&
       (needs.build-cover-eve-kvm.result == 'success' || needs.build-cover-eve-kvm.result == 'skipped') &&
       (needs.build-cover-eve-k.result == 'success' || needs.build-cover-eve-k.result == 'skipped') &&
       (needs.relay-cover-eve-images.result == 'success' || needs.relay-cover-eve-images.result == 'skipped')
@@ -267,6 +273,21 @@ jobs:
           anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
           ledger-branch: ${{ github.ref_name }}
 
+  # Fails any rerun with an explanation, since every other job is skipped then.
+  # "Re-run failed jobs" only reruns failed jobs and their dependents, so this
+  # depends on the last job of the chain (publish-report) to be rerun along
+  # with whichever job failed.
+  rerun-disabled:
+    name: Reruns are disabled
+    needs: [evetest, publish-report]
+    if: ${{ !cancelled() && github.run_attempt > 1 }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Explain
+        run: |
+          echo "::error::Reruns are disabled for evetest-nightly: a rerun would replace the published nightly report with a partial one. Dispatch a new run instead."
+          exit 1
+
   # Combines every suite's JUnit results into one Allure report, appends a
   # ledger entry summarizing any failures, and publishes both to GitHub
   # Pages (gh-pages branch, under test/<branch>/) in one commit. Carries
@@ -274,7 +295,7 @@ jobs:
   # pass/fail trend and flakiness across nightly runs.
   publish-report:
     needs: [discover-suites, evetest]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.run_attempt == 1 }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
