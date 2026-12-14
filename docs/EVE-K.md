@@ -438,6 +438,15 @@ Volume replicas are blocked from scheduling onto a tie breaker node to decrease 
 
 Volumemgr queries the kubernetes node objects to determine if a tie breaker node exists.  If found then all volume instances are created using the above mentioned storage class 'lh-sc-rep2' which ensures that all volumes only contain 2 replicas and schedule to only nodes not set as a tie breaker.
 
+Volumemgr creates a cluster volume only once the tie breaker config is applied.
+It reads the `tie-breaker-config-applied=1` label that kube-init puts on the
+nodes once all of the tie breaker config is applied, and only on the node
+carrying the tie breaker UUID from its EdgeNodeClusterConfig, so replacing a
+storage node does not hold up volume creation. Until the label is there,
+volumemgr reads it again about every 25 seconds, shows the reason as its unmet
+condition, and creates the held volumes as soon as it sees the label. A single
+node and a cluster without a tie breaker do not wait.
+
 ## 2-Node HA
 
 A cluster of only two devices can survive the failure of either one of them

@@ -150,6 +150,9 @@ type volumemgrContext struct {
 	storageState  types.StorageState
 	storageUnmet  string
 	statusTrigger chan struct{}
+	// tieBreakerPending says why volume creation waits for the
+	// tie-breaker config, empty when it does not.
+	tieBreakerPending string
 
 	globalConfig       *types.ConfigItemValueMap
 	GCInitialized      bool
@@ -241,6 +244,16 @@ func (ctxPtr *volumemgrContext) IsTwoNodeHACluster() bool {
 // pass (EVE-k), or nil, which is always ready, off EVE-k.
 func (ctxPtr *volumemgrContext) GetKubeComponentsGate() *kubeapi.KubeComponentsGate {
 	return ctxPtr.kubeComponentsGate
+}
+
+// clusterConfig returns the cluster config zedagent published, empty
+// when there is none.
+func (ctxPtr *volumemgrContext) clusterConfig() types.EdgeNodeClusterConfig {
+	item, err := ctxPtr.subEdgeNodeClusterConfig.Get("global")
+	if err != nil {
+		return types.EdgeNodeClusterConfig{}
+	}
+	return item.(types.EdgeNodeClusterConfig)
 }
 
 // AddAgentSpecificCLIFlags adds CLI options
@@ -1074,6 +1087,11 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 			// The pool can refuse work while a worker is between two
 			// jobs, and then no result may come to retry on.
 			driveSnapshots(&ctx)
+			// Otherwise volumes held for the tie-breaker config wait
+			// for the gc tick.
+			if ctx.getTieBreakerPending() != "" && clusterVolumeCreateReady(&ctx) {
+				reevaluatePendingVolumes(&ctx)
+			}
 		}
 		ps.StillRunning(agentName, warningTime, errorTime)
 	}
