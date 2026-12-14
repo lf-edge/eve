@@ -17,25 +17,41 @@ import (
 const (
 	cdiNamespace              = "cdi"
 	compCdiDeploymentOperator = "cdi-operator"
+	cdiCRName                 = "cdi"
+	cdiOperatorVersionEnv     = "OPERATOR_VERSION"
 )
 
 type cdiComponent struct {
 	commonComponent
 }
 
-func (ctx *cdiComponent) GetVersion() (string, error) {
-	cs := ctx.cs
-	cdiDeployment, err := cs.AppsV1().Deployments(cdiNamespace).Get(context.Background(), compCdiDeploymentOperator, metav1.GetOptions{})
-	if cdiDeployment == nil || err != nil {
+// ConfiguredVersion returns the version in the cdi-operator Deployment,
+// the one the manifest applied last asks for.
+func (ctx *cdiComponent) ConfiguredVersion() (string, error) {
+	dep, err := ctx.cs.AppsV1().Deployments(cdiNamespace).
+		Get(context.Background(), compCdiDeploymentOperator, metav1.GetOptions{})
+	if err != nil {
 		return "", fmt.Errorf("failed to get cdi deployment/%s: %v", compCdiDeploymentOperator, err)
 	}
-	env := cdiDeployment.Spec.Template.Spec.Containers[0].Env
-	for _, e := range env {
-		if e.Name == "OPERATOR_VERSION" {
-			return e.Value, nil
-		}
+	return containerEnv(dep.Spec.Template.Spec.Containers, cdiOperatorVersionEnv), nil
+}
+
+// DeployedVersion returns the version the CDI operator reports as
+// observed in the CDI CR, "" before its first deployment completes. Like
+// KubeVirt's, it keeps the old version until a rollout completes. A
+// missing CR is an error, not "": kube-init applies the operator before
+// the CR, and a pass must wait for the CR rather than resume without it.
+func (ctx *cdiComponent) DeployedVersion() (string, error) {
+	kvClient, err := kubevirtClient()
+	if err != nil {
+		return "", err
 	}
-	return "", nil
+	cr, err := kvClient.CdiClient().CdiV1beta1().CDIs().
+		Get(context.Background(), cdiCRName, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("failed to get cdi/%s: %v", cdiCRName, err)
+	}
+	return cr.Status.ObservedVersion, nil
 }
 
 func (ctx *cdiComponent) UpgradeSupported(sourceVer string, destVer string) error {
@@ -82,6 +98,13 @@ func (ctx *cdiComponent) Ready(version string) error {
 	}
 	if cdiDeployment.Status.ReadyReplicas != cdiDeployment.Status.Replicas {
 		return fmt.Errorf("insufficient cdi readiness for deployment: %s", compCdiDeploymentOperator)
+	}
+	deployed, err := ctx.DeployedVersion()
+	if err != nil {
+		return err
+	}
+	if deployed != version {
+		return fmt.Errorf("cdi has deployed version %q, not %s", deployed, version)
 	}
 	return nil
 }
