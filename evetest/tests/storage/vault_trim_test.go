@@ -81,29 +81,7 @@ func TestVaultZvolTrimReclaimsBlocks(test *testing.T) {
 	device.WaitForClusterNodeIsReady(20 * time.Minute)
 	evetest.Checkpoint("k3s-is-ready")
 
-	// Gate the test on vault readiness before touching /persist/vault, otherwise
-	// the write lands on the parent persist dataset's mountpoint directory (the
-	// ext4-on-zvol is not mounted yet) and logicalused on the zvol never moves.
-
-	// Wait for vaultmgr to report the default vault ConversionComplete.
-	t.Eventually(func() bool {
-		var status pillartypes.VaultStatus
-		if err := evetest.ReadPublication(device, "vaultmgr", false,
-			pillartypes.DefaultVaultName, &status); err != nil {
-			return false // status not published yet
-		}
-		return status.ConversionComplete
-	}, 5*time.Minute, 5*time.Second).Should(BeTrue(),
-		"vaultmgr must report the default vault ConversionComplete before writing")
-
-	// The ext4-on-zvol must actually be mounted at /persist/vault; this is the
-	// decisive guard for where the write lands.
-	t.Eventually(func() error {
-		_, _, err := device.RunShellScript(
-			"eve exec pillar mountpoint -q /persist/vault", 15*time.Second, 0)
-		return err
-	}, 2*time.Minute, 5*time.Second).Should(Succeed(),
-		"/persist/vault ext4-on-zvol must be mounted before writing test data")
+	waitForVaultMounted(t, device)
 
 	const mib = 1024 * 1024
 
@@ -162,6 +140,32 @@ func TestVaultZvolTrimReclaimsBlocks(test *testing.T) {
 	t.Expect(trimmedBytes).To(BeNumerically(">=", 200*mib),
 		"fstrim should reclaim at least ~256 MiB of ghost blocks; trimmed %d bytes (output: %q)",
 		trimmedBytes, trimOut)
+}
+
+// waitForVaultMounted gates a test on vault readiness before it touches
+// /persist/vault. Otherwise a write lands on the parent persist dataset's
+// mountpoint directory (the ext4-on-zvol is not mounted yet) and logicalused
+// on the zvol never moves.
+func waitForVaultMounted(t *WithT, device *evetest.EdgeDevice) {
+	// Wait for vaultmgr to report the default vault ConversionComplete.
+	t.Eventually(func() bool {
+		var status pillartypes.VaultStatus
+		if err := evetest.ReadPublication(device, "vaultmgr", false,
+			pillartypes.DefaultVaultName, &status); err != nil {
+			return false // status not published yet
+		}
+		return status.ConversionComplete
+	}, 5*time.Minute, 5*time.Second).Should(BeTrue(),
+		"vaultmgr must report the default vault ConversionComplete before writing")
+
+	// The ext4-on-zvol must actually be mounted at /persist/vault; this is the
+	// decisive guard for where the write lands.
+	t.Eventually(func() error {
+		_, _, err := device.RunShellScript(
+			"eve exec pillar mountpoint -q /persist/vault", 15*time.Second, 0)
+		return err
+	}, 2*time.Minute, 5*time.Second).Should(Succeed(),
+		"/persist/vault ext4-on-zvol must be mounted before writing test data")
 }
 
 // vaultLogicalUsed returns the current logicalused value for persist/vault in
