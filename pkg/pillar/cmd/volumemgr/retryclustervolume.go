@@ -8,6 +8,7 @@ import (
 
 	"github.com/lf-edge/eve/pkg/pillar/kubeapi"
 	"github.com/lf-edge/eve/pkg/pillar/types"
+	uuid "github.com/satori/go.uuid"
 )
 
 // Cache for the EVE-k cluster-storage readiness probe (single-threaded volumemgr
@@ -19,10 +20,22 @@ var (
 	clusterStorageReadyCache   bool
 	clusterStorageReadyCheckAt time.Time
 
+	// The tie-breaker config last seen applied, which stays applied, and
+	// when it was last read while it was not.
+	tieBreakerAppliedFor tieBreakerKey
+	tieBreakerCheckAt    time.Time
+
 	// controllerRestartPending is indirected so tests can drive it without a
 	// marker on /run.
 	controllerRestartPending = kubeapi.ControllerRestartPending
+	// tieBreakerConfigApplied is indirected so tests need no cluster.
+	tieBreakerConfigApplied = kubeapi.TieBreakerConfigApplied
 )
+
+// tieBreakerKey names the tie-breaker config of one cluster.
+type tieBreakerKey struct {
+	cluster, tieBreaker uuid.UUID
+}
 
 const clusterStorageProbeTTL = 15 * time.Second
 
@@ -97,6 +110,42 @@ func clusterStorageReady(ctx *volumemgrContext) bool {
 	return clusterStorageReadyCache
 }
 
+// clusterVolumeCreateReady reports whether an app volume can be created
+// now: cluster storage is ready and, in a cluster with a tie-breaker,
+// kube-init has applied the tie-breaker config. A volume created before
+// that can get the three-replica storage class or a replica on the
+// tie-breaker. Always true off EVE-k.
+func clusterVolumeCreateReady(ctx *volumemgrContext) bool {
+	if !clusterStorageReady(ctx) {
+		return false
+	}
+	return tieBreakerReady(ctx, ctx.clusterConfig())
+}
+
+// tieBreakerReady reports whether the tie-breaker config of encc is
+// applied, true for a config without a tie-breaker. While it is not, the
+// stamp is read at most every clusterStorageProbeTTL.
+func tieBreakerReady(ctx *volumemgrContext, encc types.EdgeNodeClusterConfig) bool {
+	key := tieBreakerKey{encc.ClusterID.UUID, encc.TieBreakerNodeID.UUID}
+	if !encc.Valid || key.tieBreaker == uuid.Nil || key == tieBreakerAppliedFor {
+		ctx.setTieBreakerPending("")
+		return true
+	}
+	if time.Since(tieBreakerCheckAt) < clusterStorageProbeTTL {
+		return false
+	}
+	tieBreakerCheckAt = time.Now()
+	applied, why := tieBreakerConfigApplied(key.tieBreaker.String())
+	if !applied {
+		ctx.setTieBreakerPending(why)
+		return false
+	}
+	tieBreakerAppliedFor = key
+	tieBreakerCheckAt = time.Time{}
+	ctx.setTieBreakerPending("")
+	return true
+}
+
 // retryFailedClusterVolumeCreate re-drives volumes parked in a CREATING_VOLUME
 // error that kubeapi classified as a transient EVE-k cluster-storage failure
 // (longhorn/CDI/k8s-API not ready yet, common right after a kvm->k conversion).
@@ -111,7 +160,7 @@ func retryFailedClusterVolumeCreate(ctx *volumemgrContext) {
 	// Until the cluster storage stack is back, a retry would just re-run a
 	// RolloutDiskToPVC that blocks for minutes and re-fails, wasting a worker
 	// slot; wait for readiness before re-driving.
-	if !clusterStorageReady(ctx) {
+	if !clusterVolumeCreateReady(ctx) {
 		return
 	}
 	for _, st := range ctx.pubVolumeStatus.GetAll() {
