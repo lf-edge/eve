@@ -32,6 +32,17 @@ import (
 //     the kernel, lockdown integrity, root on dm-verity with signatures
 //     required, and no maintenance mode.
 func TestSecureBootSignedInstall(test *testing.T) {
+	signedInstall(test, true)
+}
+
+// TestSecureBootSignedInstallNoTPM is TestSecureBootSignedInstall onto a device
+// without a TPM. There is no vault to open, so the installed device has booted
+// when it answers over SSH.
+func TestSecureBootSignedInstallNoTPM(test *testing.T) {
+	signedInstall(test, false)
+}
+
+func signedInstall(test *testing.T, tpm bool) {
 	evetestT := evetest.Init(test)
 	t := NewGomegaWithT(evetestT)
 	defer evetest.Close()
@@ -40,7 +51,7 @@ func TestSecureBootSignedInstall(test *testing.T) {
 		evetest.RequireEdgeDevice{
 			Name:              devName,
 			WithHypervisor:    evetest.HypervisorKVM,
-			WithTPM:           true,
+			WithTPM:           tpm,
 			WithFilesystem:    evetest.FilesystemEXT4,
 			DeviceReusePolicy: evetest.CreateFromScratchWithInstaller,
 		},
@@ -50,19 +61,20 @@ func TestSecureBootSignedInstall(test *testing.T) {
 	)
 	device := evetest.GetEdgeDevice(devName)
 
-	checkVerifiedFirstBoot(t, device)
+	checkVerifiedFirstBoot(t, device, tpm)
 }
 
 // checkVerifiedFirstBoot applies a management port config to a freshly
 // installed device and checks it booted verified: it onboarded, its vault
-// opened on the local TPM seal, and on that boot firmware Secure Boot is on,
+// opened on the local TPM seal (with a TPM), and on that boot firmware Secure Boot is on,
 // the signer's certificate is loaded by the kernel, lockdown is integrity, root
 // is on dm-verity with signatures required, and the device is not in
 // maintenance mode.
-func checkVerifiedFirstBoot(t *WithT, device *evetest.EdgeDevice) {
+func checkVerifiedFirstBoot(t *WithT, device *evetest.EdgeDevice, tpm bool) {
 	device.ApplyConfig(vaultMgmtPortConfig(), true, true)
-	waitForVaultOpen(t, device, evetest.FilesystemEXT4, "after onboarding")
-	settleVaultSeal(t, device, evetest.FilesystemEXT4)
+	sbAwaitBoot(t, device, tpm, "after onboarding")
+	sbSettleBoot(t, device, tpm)
+	sbExpectTPM(t, device, tpm)
 	evetest.Checkpoint("onboarded")
 
 	sh := func(cmd string) string {

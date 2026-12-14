@@ -44,6 +44,17 @@ const (
 //     the controller sees the target image FAILED.
 //  4. rebooted: the initial image is still running from IMGA.
 func TestSecureBootSignedFallback(test *testing.T) {
+	signedFallback(test, true)
+}
+
+// TestSecureBootSignedFallbackNoTPM is TestSecureBootSignedFallback on a device
+// without a TPM. There is no vault to open, so the device is up when it answers
+// over SSH.
+func TestSecureBootSignedFallbackNoTPM(test *testing.T) {
+	signedFallback(test, false)
+}
+
+func signedFallback(test *testing.T, tpm bool) {
 	evetestT := evetest.Init(test)
 	t := NewGomegaWithT(evetestT)
 	defer evetest.Close()
@@ -62,7 +73,7 @@ func TestSecureBootSignedFallback(test *testing.T) {
 		evetest.RequireEdgeDevice{
 			Name:              devName,
 			WithHypervisor:    evetest.HypervisorKVM,
-			WithTPM:           true,
+			WithTPM:           tpm,
 			WithFilesystem:    evetest.FilesystemEXT4,
 			DeviceReusePolicy: evetest.CreateFromScratchWithLiveImage,
 		},
@@ -78,8 +89,9 @@ func TestSecureBootSignedFallback(test *testing.T) {
 	props.SetGlobalValueInt(pillartypes.MintimeUpdateSuccess, fallbackCommitWindow)
 	config.SetConfigProperties(props)
 	device.ApplyConfig(config, true, true)
-	waitForVaultOpen(t, device, evetest.FilesystemEXT4, "after onboarding")
-	settleVaultSeal(t, device, evetest.FilesystemEXT4)
+	sbAwaitBoot(t, device, tpm, "after onboarding")
+	sbSettleBoot(t, device, tpm)
+	sbExpectTPM(t, device, tpm)
 	evetest.Checkpoint("onboarded")
 	initial := sbShell(t, device, "cat /run/eve-release")
 	log.Infof("running %s", initial)
@@ -113,7 +125,7 @@ func TestSecureBootSignedFallback(test *testing.T) {
 	log.Infof("power cut while %s is on trial", targetVersion)
 	device.PowerOff()
 	device.PowerOn(false)
-	waitForVaultOpen(t, device, evetest.FilesystemEXT4, "after the fallback")
+	sbAwaitBoot(t, device, tpm, "after the fallback")
 	device.ApplyConfig(device.GetConfig(), true, true)
 	evetest.Checkpoint("fallen-back")
 	t.Expect(sbShell(t, device, "cat /run/eve-release")).To(Equal(initial))
@@ -137,7 +149,7 @@ func TestSecureBootSignedFallback(test *testing.T) {
 		"the controller must see the target image as failed")
 
 	device.RequestReboot(false, true)
-	waitForVaultOpen(t, device, evetest.FilesystemEXT4, "after a reboot on the initial image")
+	sbAwaitBoot(t, device, tpm, "after a reboot on the initial image")
 	evetest.Checkpoint("rebooted")
 	t.Expect(sbShell(t, device, "cat /run/eve-release")).To(Equal(initial))
 	t.Expect(sbCurpart(t, device)).To(Equal("IMGA"))

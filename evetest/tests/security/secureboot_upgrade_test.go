@@ -67,6 +67,38 @@ func expectSBVerifiedBoot(t *WithT, device *evetest.EdgeDevice, when string) {
 		Equal("Y"), "dm-verity signatures required "+when)
 }
 
+// sbAwaitBoot waits until the device is up after a boot: until its vault is open
+// on a device with a TPM, until it answers over SSH on one without.
+func sbAwaitBoot(t *WithT, device *evetest.EdgeDevice, tpm bool, when string) {
+	if tpm {
+		waitForVaultOpen(t, device, evetest.FilesystemEXT4, when)
+		return
+	}
+	t.Eventually(func() error {
+		_, _, err := device.RunShellScript("true", shellCmdTimeout, 0)
+		return err
+	}, vaultOpenTimeout, pollingInterval).Should(Succeed(),
+		"the device must answer "+when)
+}
+
+// sbSettleBoot lets the local TPM seal settle on a device with a TPM; a device
+// without one has nothing to settle.
+func sbSettleBoot(t *WithT, device *evetest.EdgeDevice, tpm bool) {
+	if tpm {
+		settleVaultSeal(t, device, evetest.FilesystemEXT4)
+	}
+}
+
+// sbExpectTPM checks that the device has the TPM the test asked for, or none.
+func sbExpectTPM(t *WithT, device *evetest.EdgeDevice, tpm bool) {
+	want := "none"
+	if tpm {
+		want = "tpm"
+	}
+	t.Expect(sbShell(t, device, "test -e /dev/tpm0 && echo tpm || echo none")).To(
+		Equal(want), "the TPM the device was given")
+}
+
 // TestSecureBootSignedUpgrade upgrades a device running a signed image
 // (tools/secureboot/sign.sh) to another image signed with the same keys, with
 // firmware Secure Boot on. Stage-1 on the ESP stays as installed and must accept
@@ -85,6 +117,17 @@ func expectSBVerifiedBoot(t *WithT, device *evetest.EdgeDevice, when string) {
 //     stage-1 on the ESP is unchanged, and the vault opens.
 //  3. rebooted: the target image is still running from IMGB.
 func TestSecureBootSignedUpgrade(test *testing.T) {
+	signedUpgrade(test, true)
+}
+
+// TestSecureBootSignedUpgradeNoTPM is TestSecureBootSignedUpgrade on a device
+// without a TPM, where Secure Boot is the only protection of the boot chain.
+// There is no vault to open, so the device is up when it answers over SSH.
+func TestSecureBootSignedUpgradeNoTPM(test *testing.T) {
+	signedUpgrade(test, false)
+}
+
+func signedUpgrade(test *testing.T, tpm bool) {
 	evetestT := evetest.Init(test)
 	t := NewGomegaWithT(evetestT)
 	defer evetest.Close()
@@ -103,7 +146,7 @@ func TestSecureBootSignedUpgrade(test *testing.T) {
 		evetest.RequireEdgeDevice{
 			Name:              devName,
 			WithHypervisor:    evetest.HypervisorKVM,
-			WithTPM:           true,
+			WithTPM:           tpm,
 			WithFilesystem:    evetest.FilesystemEXT4,
 			DeviceReusePolicy: evetest.CreateFromScratchWithLiveImage,
 		},
@@ -115,8 +158,9 @@ func TestSecureBootSignedUpgrade(test *testing.T) {
 	log := evetest.Logger()
 
 	device.ApplyConfig(vaultMgmtPortConfig(), true, true)
-	waitForVaultOpen(t, device, evetest.FilesystemEXT4, "after onboarding")
-	settleVaultSeal(t, device, evetest.FilesystemEXT4)
+	sbAwaitBoot(t, device, tpm, "after onboarding")
+	sbSettleBoot(t, device, tpm)
+	sbExpectTPM(t, device, tpm)
 	evetest.Checkpoint("onboarded")
 	initial := sbShell(t, device, "cat /run/eve-release")
 	log.Infof("running %s", initial)
@@ -130,20 +174,22 @@ func TestSecureBootSignedUpgrade(test *testing.T) {
 	device.UpgradeEVE(targetVersion, evetest.HypervisorKVM, evetest.BaseOSDatastoreHTTP,
 		true, false)
 	evetest.Checkpoint("upgrade-complete")
-	waitForVaultOpen(t, device, evetest.FilesystemEXT4, "after the upgrade")
+	sbAwaitBoot(t, device, tpm, "after the upgrade")
 	upgraded := sbShell(t, device, "cat /run/eve-release")
 	log.Infof("running %s", upgraded)
 	t.Expect(upgraded).To(HavePrefix(targetVersion))
 	t.Expect(sbCurpart(t, device)).To(Equal("IMGB"))
 	expectSBVerifiedBoot(t, device, "after the upgrade")
 	t.Expect(sbStage1Sum(t, device)).To(Equal(stage1), "the upgrade must leave stage-1 as installed")
-	st := readVaultStatus(t, device)
-	log.Infof("vault after the upgrade: unlockMethod=%d mismatchingPCRs=%v",
-		st.UnlockMethod, st.MismatchingPCRs)
+	if tpm {
+		st := readVaultStatus(t, device)
+		log.Infof("vault after the upgrade: unlockMethod=%d mismatchingPCRs=%v",
+			st.UnlockMethod, st.MismatchingPCRs)
+	}
 	log.Infof("partitions: IMGA=%s IMGB=%s",
 		sbPartState(t, device, "IMGA"), sbPartState(t, device, "IMGB"))
 
-	settleVaultSeal(t, device, evetest.FilesystemEXT4)
+	sbSettleBoot(t, device, tpm)
 	evetest.Checkpoint("rebooted")
 	t.Expect(sbShell(t, device, "cat /run/eve-release")).To(Equal(upgraded))
 	t.Expect(sbCurpart(t, device)).To(Equal("IMGB"))

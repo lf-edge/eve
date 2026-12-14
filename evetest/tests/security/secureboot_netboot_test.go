@@ -82,7 +82,7 @@ func TestSecureBootNetbootInstall(test *testing.T) {
 	t.Expect(console[start:end]).To(ContainSubstring("Secure boot enabled"),
 		"the installer kernel must have booted under firmware Secure Boot")
 
-	checkVerifiedFirstBoot(t, device)
+	checkVerifiedFirstBoot(t, device, true)
 }
 
 // TestSecureBootUntrustedNetboot checks that firmware Secure Boot refuses a
