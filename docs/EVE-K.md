@@ -295,6 +295,16 @@ image. No replica is placed on the tie-breaker either way: that is a setting
 on its Longhorn node, which an upgrade keeps. A failure to set them again is
 logged and does not fail the upgrade.
 
+A volume created before the tie-breaker node was labelled has three replicas
+instead of the two of `lh-sc-rep2`. The two storage nodes cannot hold them, so
+the volume stays degraded, and Longhorn upgrades the engine of an attached
+volume only while it is healthy. The replica count repair,
+`longhornReplicaStep` in `pkg/kube/kube-init/update/longhornreplicas.go`,
+fixes such volumes: on every poll of the wait for the Longhorn engines, in a
+cluster with a tie-breaker node, it lowers every volume asking for more than
+two replicas to two, for good. It runs only during a Longhorn upgrade, so a
+cluster already at the target Longhorn version keeps such a volume as it is.
+
 #### KubeVirt
 
 KubeVirt supports upgrading from the latest patch of one minor version to the
