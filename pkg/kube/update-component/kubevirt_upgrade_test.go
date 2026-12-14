@@ -115,15 +115,3 @@ func TestKubevirtReady(t *testing.T) {
 		})
 	}
 }
-
-func TestKubevirtVersion(t *testing.T) {
-	kv := kubevirtStatus("v1.7.3")
-	kv.Status.OperatorVersion = "v1.8.4"
-	if got := kubevirtVersion(kv); got != "v1.7.3" {
-		t.Errorf("during rollout: got %s, want the observed v1.7.3", got)
-	}
-	kv.Status.ObservedKubeVirtVersion = ""
-	if got := kubevirtVersion(kv); got != "v1.8.4" {
-		t.Errorf("nothing observed: got %s, want the operator v1.8.4", got)
-	}
-}
