@@ -374,6 +374,59 @@ func (h *ZFSHandler) TrimVault(timeout time.Duration) error {
 	return nil
 }
 
+// TrimmableBytes estimates the ghost blocks TrimVault would reclaim: what the
+// vault zvol holds in ZFS minus the part of the zvol that ext4 uses, which
+// includes its own metadata (journal, inode tables, bitmaps) that a trim never
+// gives back. It is 0 when the vault is not an EVE-k zvol.
+func (h *ZFSHandler) TrimmableBytes() (uint64, error) {
+	if !base.IsHVTypeKube() {
+		return 0, nil
+	}
+	isZvol, err := zfs.IsDatasetTypeZvol(types.SealedDataset)
+	if err != nil {
+		return 0, fmt.Errorf("vault dataset type: %w", err)
+	}
+	if !isZvol {
+		return 0, nil
+	}
+	logicalUsed, err := zfs.GetDatasetLogicalUsedBytes(types.SealedDataset)
+	if err != nil {
+		return 0, err
+	}
+	volsize, err := zfs.GetDatasetVolsizeBytes(types.SealedDataset)
+	if err != nil {
+		return 0, err
+	}
+	var st unix.Statfs_t
+	if err := unix.Statfs("/"+types.SealedDataset, &st); err != nil {
+		return 0, fmt.Errorf("statfs /%s: %w", types.SealedDataset, err)
+	}
+	fsUsed := fsUsedBytes(volsize, st.Bfree*uint64(st.Bsize))
+	return trimmableFromUsage(logicalUsed, fsUsed), nil
+}
+
+// fsUsedBytes is how much of the zvol the filesystem on it uses: everything
+// except its free blocks. mkfs formats the whole zvol, so this includes the
+// filesystem's own metadata, which statfs leaves out of the block count.
+// Metadata that has not been written yet is counted as used too, so the
+// trimmable estimate errs on the low side.
+func fsUsedBytes(volsize, freeBytes uint64) uint64 {
+	if freeBytes >= volsize {
+		return 0
+	}
+	return volsize - freeBytes
+}
+
+// trimmableFromUsage is the difference between the storage-side and the
+// filesystem-side usage. The two are read at slightly different moments, so a
+// filesystem that grew in between yields a negative difference, reported as 0.
+func trimmableFromUsage(logicalUsed, fsUsed uint64) uint64 {
+	if logicalUsed <= fsUsed {
+		return 0
+	}
+	return logicalUsed - fsUsed
+}
+
 // MountVaultZvol Wrapper with wait for device
 func MountVaultZvol(log *base.LogObject, datasetPath string) error {
 	devPath := zfs.GetZvolPath(datasetPath)

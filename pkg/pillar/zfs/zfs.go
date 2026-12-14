@@ -143,6 +143,43 @@ func GetDatasetAvailableBytes(datasetName string) (uint64, error) {
 	return size, nil
 }
 
+// GetDatasetLogicalUsedBytes Read Zfs dataset 'logicalused' space property, the
+// space the dataset and its descendants hold before compression, parse as uint64
+func GetDatasetLogicalUsedBytes(datasetName string) (uint64, error) {
+	ds, err := libzfs.DatasetOpen(datasetName)
+	if err != nil {
+		return 0, fmt.Errorf("Open dataset %s failure: %v", datasetName, err)
+	}
+	defer ds.Close()
+	prop, err := ds.GetProperty(libzfs.DatasetPropLogicalused)
+	if err != nil {
+		return 0, fmt.Errorf("Read dataset %s logical used space failure: %v", datasetName, err)
+	}
+	size, err := strconv.ParseUint(prop.Value, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("dataset %s logical used space parse failure: %v", datasetName, err)
+	}
+	return size, nil
+}
+
+// GetDatasetVolsizeBytes Read Zfs zvol 'volsize' property, parse as uint64
+func GetDatasetVolsizeBytes(datasetName string) (uint64, error) {
+	ds, err := libzfs.DatasetOpen(datasetName)
+	if err != nil {
+		return 0, fmt.Errorf("Open dataset %s failure: %v", datasetName, err)
+	}
+	defer ds.Close()
+	prop, err := ds.GetProperty(libzfs.DatasetPropVolsize)
+	if err != nil {
+		return 0, fmt.Errorf("Read dataset %s volsize failure: %v", datasetName, err)
+	}
+	size, err := strconv.ParseUint(prop.Value, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("dataset %s volsize parse failure: %v", datasetName, err)
+	}
+	return size, nil
+}
+
 // GetZvolPath Helper to build the /dev/zvol/<dataset> path
 func GetZvolPath(datasetName string) string {
 	return types.ZVolDevicePrefix + "/" + datasetName
