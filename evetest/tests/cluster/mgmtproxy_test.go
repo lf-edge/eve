@@ -441,7 +441,7 @@ func TestMgmtProxy(test *testing.T) {
 	const mgmtProxyTestNamespace = "default"
 
 	const (
-		testAppImageName = "milan4zededa/evetest-ubuntu-ctr"
+		testAppImageName = "lfedge/evetest-ubuntu-ctr"
 		testAppImageTag  = "1.2"
 	)
 
