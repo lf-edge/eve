@@ -2,6 +2,33 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-15 -- 0.0.0-14.5-stable-39f5d328 (run #147)](https://github.com/lf-edge/eve/actions/runs/49459467229)
+
+[Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/147/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+
+Timed out after 180.001s.
+EVE should get device metrics through to the controller via the app-routed management path (mgmt path migrated to the gateway app)
+Expected
+    <<-chan *metrics.DeviceMetric | len:0, cap:100>: 0x9601b19f420
+to receive something.
+```
+
+##### Claude's conclusion
+
+Host is lightly loaded (8% CPU, ample free memory/storage), ruling out broker contention. This confirms the pattern matches exactly what's in the ledger.
+
+No PR diff was given for this investigation, so no relatedness verdict is needed. Here's the conclusion:
+
+**Root cause:** This is the same long-standing, recurring `TestMgmtTrafficRoutedViaApp` DPC-reconciler-stall documented in the ledger continuously since **2026-11-20 (run #29)**, recurring repeatedly since, and most recently just yesterday (2026-12-14, run #142). Live evidence matches the exact same mechanism: `gotest.json` shows the test fetched the mgmt-migration config (version 3) at 04:39:31 and began its 180s wait; live SSH into the device now shows `/persist/status/nim/DevicePortConfigList/global.json` still pinned on `CurrentIndex: 1` — the old DHCP-based DPC, which is failing because `eth0` reports `"link not up"` and `eth1` reports `"no DNS server available"` — while the new DPC (index 0, the static `eth1` config `10.60.20.5/24`, gateway `10.60.20.150`, DNS `10.16.16.25` needed for the gateway-app mgmt path) is stuck failing with `"All attempts to connect to adam.evetest:443/... send via eth1 with src IP 10.60.20.5: context deadline exceeded"`. `evetest broker status` shows the host essentially idle (8% CPU, ample free memory/swap/storage), ruling out host contention as a contributing factor. This is the identical "nim DPC reconciler converges correctly at the OS level but outruns the test's 180s wait while both management ports are briefly down" signature seen in every prior occurrence in the ledger (2026-11-20, 11-30, 12-01, 12-03, 12-06, 12-07, 12-13, 12-14). No PR diff was supplied for this investigation, so no relatedness verdict applies.
+
 ## [2026-12-14 -- 0.0.0-14.5-stable-39f5d328 (run #142)](https://github.com/lf-edge/eve/actions/runs/49209165754)
 
 [Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/142/)
