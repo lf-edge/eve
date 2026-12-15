@@ -2,6 +2,261 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-15 -- 0.0.0-master-d53beb89 (run #144)](https://github.com/lf-edge/eve/actions/runs/49403457877)
+
+[Full report](https://lf-edge.github.io/eve/test/master/runs/144/)
+
+### TestAppsSuite: failure analysis
+
+#### TestMemoryPressureEvents
+
+##### Failure
+
+```
+
+Timed out after 300.000s.
+the watcher did not force a GC on pillar's memory pressure
+Expected
+    <int>: 1
+to be >
+    <int>: 1
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence confirms this is the same known `watcher` gate-vs-heap bug, not a new issue. In `pkg/pillar/cmd/watcher/watcher.go:200-232`, `handleMemoryPressureEvents` only calls `runtime.GC()` (and only then logs "Received memory pressure event") if the current heap `Alloc` has grown past a gate set by the *previous* GC. On this device, the only such log in the whole run fired at **22:32:06** (from an earlier, unrelated test), setting the gate to `next GC when MemStats.Alloc=83006KB is reached` (~81 MB).
+
+`memory-monitor` did detect genuine PSI pressure for pillar's cgroup during `TestMemoryPressureEvents`'s squeeze — two `"eve/services/pillar pressure event"` log lines at 22:41:57 and 22:42:58, right around the test's own confirmed squeeze/stall log (`pillar memory.pressure ... avg10=93.82` at 22:42:38). But pillar's own heap never got anywhere near the 81 MB gate: watcher's `InternalMemoryMonitor` heap samples through and after the test window stay in the 32–43 MB range. So every pressure wakeup the test generated was silently swallowed (no log, no `runtime.GC()`), leaving the forced-GC counter at 1 instead of >1 — exactly the test's failure.
+
+This is a long-recurring, unfixed issue documented repeatedly in `live-ledger.md` (first seen 2026-12-01, run #82, recurring through at least 2026-12-12/run #127), not a new regression from this run. No PR diff was supplied, so no relatedness verdict applies.
+
+### TestControllerFaultsSuite: failure analysis
+
+#### TestDeferredQueueDropsReported
+
+##### Failure
+
+```
+
+Timed out after 480.000s.
+When passed a matcher, ReceiveMatcher's channel *must* receive something.
+```
+
+##### Claude's conclusion
+
+Host is under heavy load (94% CPU, load avg 173) with 88 VMs running — but the device-side evidence is deterministic and timing-exact enough to not need that as the explanation. I have sufficient evidence.
+
+Root cause: this is the same test-harness fault-clear race documented repeatedly in the ledger. Live `zedagent` logs on `edge-dev` show the app transition to HALTED and the `PublishAppInfoToZedCloud` HALTED report generated at 22:27:00.013, attempted at 22:27:00.036, and dropped at 22:27:00.081 with `controller responded 404 Not Found` — matching the test's own "Last message given up on at 22:27:00.082398282" exactly. The harness's `ClearControllerFaults()` only ran afterward (22:27:01.267), by which point that terminal HALTED report was already discarded as non-retriable, and no further `PublishAppInfoToZedCloud` HALTED attempt was ever made (no periodic resync), so the test's 8-minute wait for a HALTED `ZInfoApp` event timed out exactly as designed by the race.
+
+This is a known, recurring issue, not new: the identical mechanism (deactivate-while-404-faulted, fault cleared a moment too late, terminal HALTED report dropped non-retriably) is documented in `live-ledger.md` for this exact test first on 2026-11-06 (run #9), recurring again on 2026-11-22 (run #36) and 2026-11-24 (run #46). It is attributed to a race in the test harness's own fault-clear timing relative to the device's single terminal-state report, not a pillar/EVE regression. The broker host is heavily loaded right now (94% CPU, load 173/96 CPUs, 88 VMs running) but the failure's timing is exactly deterministic down to the millisecond matching the device's own log, so infra overload is not the cause here, just a possibly-busy night.
+
+### TestLimitsSuite: failure analysis
+
+#### TestManyStaticDNSEntries
+
+##### Failure
+
+```
+Device "edge-dev" failed to confirm the latest config (version 1): timed out waiting for LastProcessedConfig >= 2026-12-14 22:12:48.543382898 +0000 UTC
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence shows DPC convergence itself was fine — `nim`'s `DevicePortConfigList` shows config v1 (submitted 22:12:48.543) reached `LastSucceeded` at 22:13:26, well inside the harness's window. The actual blocker is visible in Adam's live request log: after config v1 was fetched, the device kept POSTing `/config`, `/info`, and `/newlogs` every few seconds, but its **first `/metrics` POST didn't arrive until 22:14:49.271** — the same instant `gotest.json` shows the test's `Fatalf` firing (wait window expired at 22:14:48.543+2m). Since `LastProcessedConfig` is only surfaced to the controller via the periodic metrics report (not `/info` or `/config`), the metrics cadence simply didn't land inside the 2‑minute wait window, even though zedagent had already processed config v1 internally.
+
+This is the identical, long-documented recurring signature in `live-ledger.md` — the exact string `"failed to confirm the latest config (version 1): timed out waiting for LastProcessedConfig"` tied to a metrics-POST cadence/stall race, first recorded 2026‑11‑07 and recurring repeatedly since (11‑09, 11‑12, 11‑18, 11‑24, twice on 11‑25, 11‑26, 11‑30, and again 2026‑12‑04 on `TestMgmtProxy`). It has previously hit several different tests (`TestZVolProvisionedSizeReported`, `TestVMAppPurgeAfterPowerCycle`, `TestManyAppInterfaces`, `TestMgmtProxy`, `TestLotsOfApps`); tonight is simply the first time it's landed on `TestManyStaticDNSEntries`, but it's the same underlying harness/timing race, not a new bug. The broker host is moderately loaded (67-82% CPU across 96 CPUs, 79/91 VMs running) but the fast DPC convergence (38s) argues against host overload being the dominant driver here — this looks like the plain metrics-cadence miss, consistent with the mechanism documented since 2026-11-07.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestDNIDandBackupDNID
+
+##### Failure
+
+```
+Waiting for app "00dc15c8-0e75-4c6a-b20a-9dfcfff10c2d" on device "edge-dev1" to reach state(s) [RUNNING]: context deadline exceeded
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence on `edge-dev1` confirms the identical failure signature already recorded in the ledger. The app `00dc15c8-...` (`vm2`) went through a purge (`PurgeInprogress:4`, started 23:28:14) while its DNID node `edge-dev3` was powered off/`SUSPECT` for the test's failover scenario. The purge's new-generation VIF setup then failed permanently: `zedrouter` logs `failed to move veth peer pod6c270ef2f25 to net namespace cni-12236b88-...: file exists`, and `AppInstanceStatus` is wedged at `State:HALTED`, `Activated:false`, `ActivateInprogress:true` with that exact `AppNetworkStatus` error — a stale veth/netns artifact left over from the just-purged prior generation blocks VIF recreation, so the app can never reach `RUNNING`, matching the harness's timeout exactly (`domainmgr`/`zedkube` continuously logging "unheard DomainMetrics" and `HALTING` confirms no new workload is ever actually brought up).
+
+This is a known, recurring issue for `TestDNIDandBackupDNID`, though a distinct mechanism from this test's more common soft-affinity/node-suppression failure mode. The identical `failed to move veth peer ... file exists` signature during a purge-while-backup-DNID-down scenario was first recorded 2026-12-04 (run #97), then recurred twice more on 2026-12-12 (run #133), and now again tonight — at least its 4th occurrence, an unfixed zedrouter/CNI veth-cleanup race rather than a new regression.
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.002s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+Broker host is healthy (46% CPU, no swap pressure), ruling out infra contention as a factor.
+
+###### Root cause
+
+This is the same recurring `zedkube`/`zedmanager` designated-node activation-gate deadlock already confirmed earlier in this run (same nightly, test `TestVMAppPurgeDuringFailover`). Live evidence matches exactly: app `f84d6b9d-0305-4634-aa43-3531246a5ef9` ("failover-purge-app") failed over to `edge-dev3` at 00:59:47, a purge was issued at 00:59:50 (`PurgeInprogress:4`), and `edge-dev1` (the original DNID node) is `NotReady`/`EVE_DEVICE_STATE_SUSPECT`. `AppInstanceStatus` on `edge-dev2` is stuck at `State:119 (HALTED)`, `IsDesignatedNodeID:false`, with `ENClusterAppStatus` showing `IsDNidNode:false, ScheduledOnThisNode:false, AppKubeStatus:2 (NotInCluster)`. The live `zedmanager` log is still looping `getKubeAppActivateStatus(...): not designated, ... onTheDevice false, statusRunning false` and `publishAppInstanceStatus(...) suppressed` as of 01:15:47 — well past the 900s timeout — and no VMI/VMIRS/pod for the app exists anywhere in the cluster (`kubectl get vmirs/vmi/pods -A` show nothing for it). Broker host is healthy, ruling out infra contention.
+
+This is the same root cause as the earlier `TestVMAppPurgeDuringFailover` failure already recorded in `live-investigation.md` for this run, and per `live-ledger.md` it is the single most-recurring failure signature for this test, first introduced by commit `98acf1411` on 2026-10-29 and reproducing in most nightly runs since — an unfixed designated-node/purge interaction in `zedkube`/`zedmanager`, not a new regression.
+#### TestClusterPVCRedownload
+
+##### Failure
+
+```
+
+vm1's content tree is in state LOADED, not REMOTELOADED -- it was re-downloaded despite the PVC already being complete
+Expected
+    <types.SwState>: 108
+to equal
+    <types.SwState>: 125
+```
+
+##### Claude's conclusion
+
+Broker host is healthy (34% CPU, no swap pressure), ruling out infra contention. Everything confirms the known root cause.
+
+###### Root cause
+
+Live evidence on `edge-dev1` confirms the exact same `volumemgr` signature cataloged repeatedly in the ledger: for `vm1-image` (content tree `bb5bc1af-c6dd-4e3d-bfe8-819f2eacab57`), `contentTreeSatisfiedByPVCs(bb5bc1af-...)` logs "no local volumes reference this content tree" at 02:07:46.480 (the `vm1-root` PVC hadn't been republished to volumemgr yet), so `doUpdateContentTree` falls through the ordinary non-PVC path, finds all blobs already verified in CAS, and self-completes `INITIAL→VERIFIED→LOADING→LOADED` by 02:07:47.352 ("image ...pvc-redownload-alpine.qcow2 exists in CAS, Content Tree load is completely LOADED"). The live on-disk `ContentTreeStatus` confirms `"State":108, "IsLocal":true`, exactly matching the failing assertion (expected 125/REMOTELOADED). The broker host is healthy (34% CPU, no swap), ruling out infra contention.
+
+This is the `contentTreeSatisfiedByPVCs`/`doUpdateContentTree` PVC-adoption-timing race in `pkg/pillar/cmd/volumemgr`, not a new bug — it does not share a root cause with the earlier `TestNodeClusterResilienceSuite` failures in this run's `live-investigation.md` (`TestDNIDandBackupDNID`'s zedrouter/CNI veth-cleanup race and `TestVMAppPurgeDuringFailover`'s zedkube/zedmanager designated-node deadlock), which are unrelated subsystems. Per `live-ledger.md`, this is the extremely well-known, long-recurring issue specific to `TestClusterPVCRedownload`, first seen 2026-10-30 (run #2) and reproducing in the large majority of nightly runs since (dozens of logged occurrences with this identical log signature, as recently as runs #122, #127/#128, and #133). Tonight's failure is simply the next instance of that unbroken, still-unfixed streak dating back over 6 weeks, not a new regression.
+
+### TestNodeClusterSuite: failure analysis
+
+#### TestNativeKubeAppNetworking
+
+##### Failure
+
+```
+timed out after 10m0.001252883s (excluding download) waiting for app "09cf02b8-6ef7-4d6b-8a80-70f281eb9c54" (eve-app) on device "edge-dev" to reach RUNNING state (last state: CREATING_VOLUME)
+```
+
+##### Claude's conclusion
+
+I have enough evidence to form a conclusion. No PR diff was provided for this investigation, so I'll omit the RELATED line.
+
+**Likely root cause:** The Proxmox broker host (`pve-kratos`) is severely overcommitted right now (94% CPU, load averages 158/161/137 on 96 cores, 85 of 91 VM slots running) — nearly identical numbers to past ledger entries ("91% CPU, load 158/171/127"). On `edge-dev`'s embedded k3s, `/persist/kubelog/k3s.log` shows etcd `apply request took too long` warnings 3,333 times and repeated `slow fdatasync` events (up to 1.85s vs. a 1s budget), causing the apiserver to cycle between "not serving"/"connection refused" and "serving again" throughout the test window. Live `kubectl get pods -n longhorn-system` confirms the fallout: `longhorn-manager`, `longhorn-driver-deployer`, `longhorn-ui`, and all three CSI attacher/provisioner/resizer/snapshotter pods have been stuck in `ContainerCreating`/`Init` for 12–14 minutes, with `longhorn-manager`'s own events showing its pod sandbox being torn down and recreated twice (`AddedInterface` fired twice) — so `WaitForLonghornReady` in volumemgr never succeeded, the PVC for the app's volume was never created ("not found" on every poll), and the app sat stuck at `CREATING_VOLUME` until the harness's 10-minute timeout.
+
+This is a **known, long-recurring issue**: the identical mechanism (broker-host overload → slow etcd disk I/O → apiserver/control-plane churn → CSI/Longhorn pods stuck or crash-looping → app stuck in `CREATING_VOLUME`/unscheduled past timeout) is documented in `live-ledger.md` first on **2026-11-01** (run #4) and recurring repeatedly since, including as recently as **2026-12-12** (runs #127/#133) with near-identical broker load figures. It is not a code defect in EVE/pillar — it's infrastructure contention on the shared Proxmox broker host.
+#### TestMgmtProxy
+
+##### Failure
+
+```
+
+wait for the raw container pod to become Ready
+Unexpected error:
+    <*fmt.wrapError | 0xe2f18c141e0>: 
+    failed to execute script over SSH for EVE device edge-dev1: SSH command on 172.20.20.226:22: context deadline exceeded (stderr: )
+    {
+        msg: "failed to execute script over SSH for EVE device edge-dev1: SSH command on 172.20.20.226:22: context deadline exceeded (stderr: )",
+        err: <*fmt.wrapError | 0xe2f18c141c0>{
+            msg: "SSH command on 172.20.20.226:22: context deadline exceeded",
+            err: <context.deadlineExceededError>{},
+        },
+    }
+occurred
+```
+
+##### Claude's conclusion
+
+That's blocked (reading process environ could expose secrets) — I have enough evidence already without it.
+
+**Likely root cause:** `mgmtproxy-test-container`'s pod on `edge-dev1` is stuck in `ImagePullBackOff` — `kubectl describe pod` shows `Failed to pull image "milan4zededa/evetest-ubuntu-ctr:1.2": ... pull access denied, repository does not exist or may require authorization`. Live evidence confirms the exact same mechanism documented repeatedly in the ledger for this test: `/run/mgmtproxy-containerd-env` on `edge-dev1` only sets `HTTPS_PROXY=http://127.0.0.1:5443` (no `HTTP_PROXY`, no `hosts.toml` registry-mirror config found), while `ip route get 192.168.170.2` and `ip route get 1.1.1.1` both resolve via `eth1`/cluster-network rather than through mgmtproxy's loopback listener — i.e. the test's deliberately-poisoned main routing table is still in effect and the image pull bypasses mgmtproxy entirely. The reported "SSH context deadline exceeded" is simply the harness's SSH-based `kubectl wait`/poll call tripping its own timeout while polling a pod that can never become Ready, not an independent SSH/connectivity bug. This is the same `TestMgmtProxy`-registry-routing-gap root cause recorded many times in `live-ledger.md` going back to the first nightly run on 2026-10-29 and recurring repeatedly since (most often manifesting as `no route to host` rather than tonight's `pull access denied`, which is a cosmetically different symptom of the same bypass — presumably the pull this time reached the real docker.io registry over `eth1` and was rejected by Docker Hub instead of hitting a dead route). This is a known, ~7-week-old recurring infra/test-design issue, not a new EVE regression.
+
+No PR diff was provided for this investigation, so I'll omit the RELATED line.
+#### TestTwoNodeHACluster
+
+##### Failure
+
+```
+
+surviving non-seed "edge-dev2" to report quorum lost within 3m0s of the seed's loss, last report: cluster_id:"7105178a-96f7-451c-b92c-a30a5090fdc2" error:{description:"etcdctl endpoint status -w json: exit status 1 ({\"level\":\"warn\",\"ts\":\"2026-12-15T01:48:21.931Z\",\"logger\":\"etcd-client\",\"caller\":\"v3/retry_interceptor.go:62\",\"msg\":\"retrying of unary invoker failed\",\"target\":\"etcd-endpoints://0xc0002e2a80/127.0.0.1:2379\",\"attempt\":0,\"error\":\"rpc error: code = DeadlineExceeded desc = context deadline exceeded\"}\nFailed to get the status of endpoint https://127.0.0.1:2379 (context deadline exceeded))" timestamp:{seconds:1797299301 nanos:936335610} severity:SEVERITY_ERROR}
+Expected
+    <bool>: false
+to be true
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The test powered off the seed (`edge-dev1`) at 01:45:30, and `edge-dev2`'s own embedded etcd correctly detected the loss and "stepped down to follower since quorum is not active" at 01:45:39 — the expected behavior. However, `edge-dev2`'s k3s server process itself then crashed/restarted at 01:46:12 (`"Starting k3s v1.34.2+k3s1 (8dac81b2)"` is a fresh process start, confirmed live by `ps` showing `k3s server` PID 27219 with start time 01:46). On restart, k3s tried to reconcile with the datastore via the now-dead seed (`https://10.244.244.2:6443: ... no route to host`) and fell into its "Starting temporary etcd to reconcile with datastore" bootstrap path, which force-created a throwaway single-member etcd and then restarted the real etcd fresh. From that point through at least 01:49:47 (still broken when I checked live), every attempt to talk to etcd fails with `"authentication handshake failed: context deadline exceeded"` — including `kube-init`'s own `etcdctl endpoint status` quorum probe (`pkg/kube/kube-init/etcd/etcd.go`), whose design explicitly assumes this call "answers at once even without quorum" and only errors when the member is truly unreachable. That assumption was violated here: the member really was unreachable (TLS layer broken) for the whole 3-minute test window, so `edge-dev2` never cleanly reported `ClusterQuorumLost` — it just kept emitting the connection-error seen in the failure.
+
+This is a new, previously-uncatalogued failure signature (no match in the ledger for "quorum lost", "surviving non-seed", "force-new-cluster", or "authentication handshake failed"), and it does not share a root cause with this run's two other investigated failures (`TestNativeKubeAppNetworking`'s Longhorn/CSI stall and `TestMgmtProxy`'s registry-routing bypass — both unrelated subsystems). The broker is only moderately loaded (53% CPU, load 45–59/96 cores), so infra overload is a plausible contributor to the earlier raft/ReadIndex slowness seen throughout the test but doesn't look like the proximate cause of the k3s restart/temporary-etcd sequence itself.
+
+No PR diff was supplied for this investigation, so I'm omitting the RELATED line.
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000826074s (excluding download) waiting for app "8019cb1c-d006-453c-860e-e85337062093" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: CREATING_VOLUME)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Both `acl-app-1` and `acl-app-2` reference the identical container image digest (`lfedge/evetest-ubuntu-ctr@sha256:333e5cba9272...`) and were deployed concurrently. Live device logs show both apps' `CreateSnapshotForImage`/`UnpackClientImage` calls failed within 23ms of each other at 22:40:35 with an identical error: `UnpackClientImage: unable to unpack image: ...: mismatched image rootfs and manifest layers`. `VolumeStatus` for both volumes shows this error recorded permanently (`ErrorRetryCondition` empty, no further activity since), so the apps are stuck forever in `CREATING_VOLUME` — matching the harness's 5-minute timeout exactly. The content store no longer has the image under `eve-user-apps` namespace at all, consistent with cleanup after the failed unpack.
+
+This looks like a variant of a known class of bug in this code path: `pkg/pillar/cas` has an existing fix (commit `a4b7e5b8e`, "make IngestBlob idempotent when the verified file is gone") specifically for the race where two apps sharing the same deduplicated layer blob are deployed simultaneously, and the second content tree's ingest loses a race against the first's cleanup of the shared verified-file copy. That fix covered the blob-ingest stage; this failure shows the same "two concurrent content-trees sharing one image" scenario tripping a different, apparently still-unhandled race one layer up, at the manifest/rootfs-unpack stage in containerd — causing a transient layer-count mismatch rather than a missing-file error.
+
+This specific error string (`mismatched image rootfs and manifest layers`) does **not** appear anywhere in `live-ledger.md`, so it is a new failure signature, not a previously-logged recurrence. However, this exact test (`TestSwitchNetInstanceACLsWithFlowLog`) and its siblings have a long, well-documented history (since 2026-10-31) of failures specifically tied to this same "two apps resolving/unpacking the same shared image concurrently" scenario (previously manifesting as one resolve silently hanging in `RESOLVING_TAG`). So while the exact symptom is new, it shares the same two-apps-one-shared-image root trigger as that chronic, still-unresolved class of bug — it's plausibly the same underlying race surfacing at a different step in the pipeline, not an unrelated new defect. The broker host is heavily loaded (93% CPU, load 184/162/128 on 96 CPUs, 81% of memory assigned to 88 VMs), which could plausibly widen the race window, but I found no direct evidence (I/O errors, disk pressure) tying this specific failure to host contention.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestThreeNodesUpgrade
+
+##### Failure
+
+```
+Timed out waiting for cluster nodes [edge-dev1 edge-dev2 edge-dev3] to become ready in cluster "test-cluster" (device "edge-dev1")
+```
+
+##### Claude's conclusion
+
+Noted — that earlier backgrounded log-tail command (on the `kube.log` FIFO) was killed after hitting its time limit. It's no longer needed: I already completed the investigation via other means (the `k3s.log` file, config.yaml, and process namespace inspection on `edge-dev2`), and the root-cause analysis I posted above stands as final.
+#### TestKubeComponentsUpgradeSingleNode
+
+##### Failure
+
+```
+
+Timed out after 4800.001s.
+The function passed to Eventually failed at /evetest/tests/upgrade/helpers_test.go:415 with:
+volume pvc-0b5d3678-1fa1-447d-8062-54a9038bc002 replica count not restored
+Expected
+    <map[string]string | len:1>: {
+        "eve.lfedge.org/replicas-before-engine-upgrade": "3",
+    }
+not to have key
+    <string>: eve.lfedge.org/replicas-before-engine-upgrade
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live inspection of the paused device confirms the test's own diagnosis is accurate, not a timing fluke: the Longhorn volume `pvc-0b5d3678-...` is fully converged — only one `EngineImage` exists (`v1.12.2`, `deployed`, refcount 6, age 72m) and its single live replica has been `running`/healthy on that same image since `02:27` (~64 minutes before the test gave up) — yet `numberOfReplicas` is still `1` and the `eve.lfedge.org/replicas-before-engine-upgrade: "3"` annotation is still present. Per `pkg/kube/kube-init/update/longhornreplicas.go`, that annotation/count is only ever restored by `longhornReplicaStep`, which is invoked solely from inside `waitComponentReady`'s polling loop (`cluster.go:420-444`) — and that loop stops calling it the instant `compCheckReady` reports the Longhorn component "ready" (based on engine-image rollout state, not per-volume replica restoration), with no further retries afterward. Since the volume here was already fully upgraded, the one restore patch attempt in that exiting iteration should have fired, so either it hit a transient API error (logged but non-fatal, `cluster.go:441-443`) or `compCheckReady` turned ready before this specific volume's `upgraded` condition was true in that same pass — either way, once the loop exits there is no mechanism left to ever retry the restore, leaving the volume permanently stuck at the lowered single-node replica count.
+
+This is a newly-introduced code path (sole commit touching the file: `a4b5c51ee`, "kube-init: run the component pass in WAIT_UPGRADE, once all nodes commit") and does not appear anywhere in `live-ledger.md` as a prior failure signature — this looks like the first time this logic gap has surfaced, not a known/recurring issue. It's unrelated to the only other failure already investigated in this run (`live-investigation.md`'s `TestThreeNodesUpgrade`, a cluster-node-readiness timeout — a completely different mechanism). The same commit was already implicated in this run's earlier `TestKubeComponentsUpgradeCluster` version-skew failure, but that was a different bug (missing cross-node gating) in the same general feature, not the same root cause as this one.
+
 ## [2026-12-14 -- 0.0.0-master-613f9e51 (run #133)](https://github.com/lf-edge/eve/actions/runs/48978177762)
 
 [Full report](https://lf-edge.github.io/eve/test/master/runs/133/)
