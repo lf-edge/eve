@@ -2,6 +2,120 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-15 -- 17.0.2-rc2 (run #145)](https://github.com/lf-edge/eve/actions/runs/49434248675)
+
+[Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/145/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestActiveBackupBond
+
+##### Failure
+
+```
+Device "edge-dev" failed to confirm the latest config (version 1): timed out waiting for LastProcessedConfig >= 2026-12-15 02:41:49.351904843 +0000 UTC
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The test timed out waiting for `DeviceMetric.LastProcessedConfig` (reported only via the device's periodic **metrics** POST), and live evidence shows exactly why that POST never landed in time. The active-backup bond (`bond1`) itself worked fine — DHCP completed at `02:41:57.745` (172.20.20.123) and `nim` logged "DPC verify: DPC passed network test" by `02:42:28.245`, and Adam's `adam-stdout` shows the device's `/config` GETs succeeding every few seconds throughout. The problem is isolated to zedagent's metrics-send path: at `02:41:51.46x` (just as `dhcpcd --release eth1` tore down `eth1`'s standalone lease of `172.20.20.42`), zedagent started a metrics POST attempt that picked `eth1` with that now-stale, released IP as its source address. That attempt didn't fail fast — it hung for the full configured 120s client timeout, only erroring at `02:43:51.465` ("`client.Do (timeout 120000000000) fail: ... context deadline exceeded`"), confirmed by zedagent's own self-reported watchdog warnings "`publishMetrics handler ... took a long time: 120`" / "`StillRunning(zedagentmetrics) took a long time: 138`". The test's wait window was exactly 120s (`02:41:50.442` → `02:43:50.443`), so this single stuck attempt on a dead interface consumed essentially the entire budget by itself, and `bond1` (which had a working IP/DNS by then) was never reached in that cycle.
+
+This is the same general *failure class* already logged in the ledger for `TestLACPBond` (2026-12-14, further back pattern noted from 2026-11-20 onward): a stale/cached state left over from the pre-bond interface setup colliding with a fixed timer/timeout and landing right on top of a test's fixed wait window — there it was `DpcMinTimeSinceFailure`'s 5-minute retry gate, here it's a 120s HTTP client timeout wasted on a stale cached source IP for a just-released interface. However, I found no prior ledger entry for `TestActiveBackupBond` itself, so this specific test/mechanism pairing is new, not a repeat.
+
+No PR diff was given, so no RELATED line.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.001s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+Everything checks out. Here's the analysis.
+
+**Root cause:** This is the same long-standing `zedkube`/`zedmanager` failover-detection deadlock documented extensively in `live-ledger.md` for `TestVMAppPurgeDuringFailover` — first identified 2026-11-15/2026-11-19, recurring on nearly every nightly run since (including both of the last two consecutive runs, 2026-12-13 and 2026-12-12). I confirmed it live: `edge-dev1` is `NotReady` in `kubectl get nodes` (powered off by the test to force failover) while `edge-dev2`/`edge-dev3` are `Ready`; `kubectl get vmirs,vmi,pods -n eve-kube-app` on `edge-dev3` returns "No resources found" (zero VMIRS), exactly matching the assertion failure. `edge-dev3`'s `zedbox` logs are, right now, still looping the exact known signature well past the 900s timeout: `zedkube.checkAppsStatus` permanently reports app `bcd1ed66-efe4-4004-a458-03acf0d888fb` (`failover-purge-app`) as `IsDNidNode:false ScheduledOnThisNode:false AppKubeStatus:NotInCluster`, and `zedmanager.getKubeAppActivateStatus`/`publishAppInstanceStatus` log it as permanently "not designated"/"suppressed" — so no new-generation domain config is ever handed to `domainmgr` and no VMIRS of any generation gets created. `evetest broker status` shows the host healthy (15% CPU, no swap pressure), ruling out an infra/resource-driven flake. This is a known, unfixed, recurring bug, not a new regression, and shares no root cause with other suites currently in progress on this broker.
+
+### TestNodeClusterSuite: failure analysis
+
+#### TestMgmtProxy
+
+##### Failure
+
+```
+
+wait for the raw container pod to become Ready
+Unexpected error:
+    <*fmt.wrapError | 0xfe5504f7a40>: 
+    failed to execute script over SSH for EVE device edge-dev1: SSH command on 172.20.20.226:22: context deadline exceeded (stderr: time="2026-12-15T02:17:00Z" level=warning msg="DEPRECATION: The support for cgroup v1 is deprecated since containerd v2.2 and will be removed by no later than May 2029. Upgrade the host to use cgroup v2."
+    )
+    {
+        msg: "failed to execute script over SSH for EVE device edge-dev1: SSH command on 172.20.20.226:22: context deadline exceeded (stderr: time=\"2026-12-15T02:17:00Z\" level=warning msg=\"DEPRECATION: The support for cgroup v1 is deprecated since containerd v2.2 and will be removed by no later than May 2029. Upgrade the host to use cgroup v2.\"\n)",
+        err: <*fmt.wrapError | 0xfe5504f7a20>{
+            msg: "SSH command on 172.20.20.226:22: context deadline exceeded",
+            err: <context.deadlineExceededError>{},
+        },
+    }
+occurred
+```
+
+##### Claude's conclusion
+
+Not a meaningful match — nothing in the ledger describes this specific routing issue. I have enough evidence for a root-cause writeup.
+
+###### Root cause
+
+`TestMgmtProxy` was waiting for the raw k8s pod `default/mgmtproxy-test-container` to become `Ready`; it never did because its container image (`milan4zededa/evetest-ubuntu-ctr:1.2`, pulled directly from Docker Hub by kubelet, not via pillar's downloader) stayed in `ImagePullBackOff` (`kubectl describe pod` shows repeated `pull access denied ... insufficient_scope: authorization failed`), which drove the overall 3-minute test timeout and, incidentally, the SSH command that was polling it past its own context deadline.
+
+Live investigation of `edge-dev1` found the actual cause: the device has **two default routes** — `via 10.244.245.1 dev eth1 metric 5000` (the cluster/pod overlay network) and `via 172.20.20.1 dev eth0 metric 5001` (the mgmt network where DNS/internet egress actually lives). Because the cluster-network route has the lower metric, it wins for any destination outside both local subnets — including the device's own DNS server, `10.16.16.25` (learned via DHCP on eth0, per `resolv.conf`'s "From eth0" comment). Pinging `10.16.16.25` with the default route gets 100% packet loss, but the identical ping forced out `eth0` succeeds instantly (0.7ms) — confirming traffic is being routed out the dead-end cluster interface instead of mgmt. This intermittently blackholes DNS lookups for external hosts like `registry-1.docker.io`, explaining the image-pull auth failure (an attempt that got through) and my own reproduction (a fresh curl to `registry-1.docker.io` from the device timed out on DNS resolution just now, while the SDN host itself reaches the same registry fine).
+
+This does not match any prior `TestMgmtProxy` ledger entries — those were a volumemgr `CREATING_VOLUME`/CDI-uploadproxy-503 race and an apiserver REST-mapper cache bug, neither involving Docker Hub pulls or routing. Searching the ledger for this image, the `insufficient_scope` error, `ImagePullBackOff`, and route/metric signatures turned up nothing, so this is a new failure mode, not a known/recurring issue. It also doesn't share a root cause with any other failure collected in this run's artifact directories. No PR diff was supplied, so no relatedness verdict is given.
+#### TestTieBreakerCluster
+
+##### Failure
+
+```
+Device "edge-dev3": expected 0 reboot(s) but observed 1
+```
+
+##### Claude's conclusion
+
+This confirms the 2026-12-07 entry is the matching prior pattern (OOM-killer hard-reset, not the softlockup panic variant). I have enough evidence.
+
+**Root cause:** `edge-dev3` suffered a silent hard reset, not a captured kernel panic. Its device info shows `restartCounter: 1` with `lastRebootReason: "Unknown reboot reason - power failure or crash" at 2026-12-15T02:51:30Z`, and the live console-output confirms the mechanism: starting at kernel uptime ~119s (right at udev/mdev coldplug), `mdev` repeatedly invokes the OOM-killer in an unbroken loop (hundreds of `Out of memory: Killed process ... (mdev)` entries) that never self-resolves, followed directly by a fresh GRUB/kernel boot at 02:51:12 UTC with no panic, oops, or sysrq text anywhere in between — i.e. the device was externally reset, not crash-dumped. Every tie-breaker-specific test checkpoint (workload exclusion, Longhorn, drain, app scheduling/placement) passed cleanly, so this is purely the harness's reboot-count check firing on an unrelated boot-time instability.
+
+This is a known, recurring issue per `live-ledger.md`: the identical chronic mdev/udev-coldplug OOM-killer storm leading to an unexplained hard reset was first noted 2026-12-03 (run #93), and this exact test (`TestTieBreakerCluster`) hit the identical signature before on 2026-12-07 (run #113, then on `edge-dev1`). It does not share a root cause with this run's earlier `TestTieBreakerCluster`-adjacent investigation in this artifact set (`TestMgmtProxy`, a Docker Hub image-pull/routing issue) — those are unrelated. This is a distinct, separately-recurring failure mode from the 2026-12-08 softlockup-panic variant of the same test, but the same long-standing, unfixed early-boot OOM-killer bug as 2026-12-07, not a new regression.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestThreeNodesUpgrade
+
+##### Failure
+
+```
+Timed out waiting for device "edge-dev1" to upgrade to 17.0.2-rc2-k-amd64
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+`edge-dev1`'s baseos upgrade to `17.0.2-rc2-k-amd64` is stuck: its `BaseOsStatus` has been parked in `LOADING` (state 107, fully-downloaded content tree already at state 108) since `02:35:59`, deferred by `baseosmgr`'s `shouldDeferForNodeDrain`. Live device logs show `zedkube` cordoned `edge-dev1` at `02:36:00` and has been retrying pod eviction every 5s ever since (still failing as of `02:56`, 20+ minutes) with the identical error: `evicting pod longhorn-system/instance-manager-1bd9b2528895d5758d8d542f68fae9c2 ... Cannot evict pod as it would violate the pod's disruption budget`. The broker shows the host at only 14% CPU with no swap, ruling out resource contention — this is a genuine wedge in the Longhorn instance-manager PDB blocking node drain, not an environment slowdown.
+
+This is the identical mechanism, including the same pod name (`instance-manager-1bd9b2528895d5758d8d542f68fae9c2`), as the ledger's entry for `TestThreeNodesUpgrade` first recorded on 2026-12-04 (run #98, against `17.0.2-rc1`) — at that time flagged as a new, not-previously-tracked signature distinct from the test's other known failure modes (k3s single-node-bootstrap race, Proxmox `qmcreate` ZFS-lock timeout, two Longhorn-engine-stall variants). Tonight's run is a recurrence of that same unfixed Longhorn-instance-manager-PDB-vs-node-drain bug, first seen 2026-12-04 and now recurring again. I did not find evidence this shares a root cause with any other failure already logged earlier in tonight's run.
+
 ## [2026-12-14 -- 0.0.0-17.0-stable-f95931f6 (run #140)](https://github.com/lf-edge/eve/actions/runs/49188687594)
 
 [Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/140/)
