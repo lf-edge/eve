@@ -2,6 +2,74 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-15 -- 0.0.0-16.0-stable-659fa781 (run #146)](https://github.com/lf-edge/eve/actions/runs/49451389469)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/146/)
+
+### TestAppRoutingSuite: failure analysis
+
+#### TestLocalNIWithMultiplePorts
+
+##### Failure
+
+```
+
+Told to stop trying after 1.900s.
+Stop waiting for: NI ONLINE with both static routes via ethernet0 and all connected routes present
+Network instance is in error state
+networkID:"0bccec19-58e4-4725-8ed2-568f95a1d2d7"  networkVersion:"1"  instType:2  displayname:"multi-port-ni"  activated:true  CurrentUplinkIntf:"eth0"  ports:"eth0"  ports:"eth1"  ports:"eth2"  ports:"eth3"  bridgeNum:1  bridgeName:"bn1"  bridgeIPAddr:"10.50.0.1"  ipAssignments:{macAddress:"00:16:3e:06:00:01"  ipAddress:"10.50.0.1"}  networkErr:{description:"IP Route: {dst=0.0.0.0/0, gw=<nil>, port=internet, probe={enabledGwPing=true, gwPingMaxCost=5, userProbe=<none>}, preferLowerCost=true, preferStrongerWwanSignal=false} is not matching any port\nIP Route: {dst=10.88.88.0/24, gw=<nil>, port=httpserver, probe={enabledGwPing=true, gwPingMaxCost=0, userProbe=tcp://10.88.88.70:80}, preferLowerCost=true, preferStrongerWwanSignal=false} is not matching any port"  timestamp:{seconds:1797304384  nanos:909889444}  severity:SEVERITY_ERROR}  state:ZNETINST_STATE_ERROR  mtu:1500  ip_routes:{destination_network:"0.0.0.0/0"  gateway:"192.168.30.1"  port:"eth2"}  ip_routes:{destination_network:"0.0.0.0/0"  gateway:"172.22.10.1"  port:"eth0"}  ip_routes:{destination_network:"172.22.10.0/24"  port:"eth0"}  ip_routes:{destination_network:"192.168.30.0/24"  port:"eth2"}
+```
+
+##### Claude's conclusion
+
+Live table 801 (the NI's routing table) now shows all expected routes converged: default via eth0 (172.22.10.1), default via eth2 (192.168.30.1), plus the eth0/eth1/eth2 connected routes — confirming the NI resolved itself shortly after the test gave up, exactly as in the ledger's prior occurrences.
+
+**Root cause:** This is the same known, recurring transient NI route-convergence race seen repeatedly in the ledger. `gotest.json` shows `multi-port-ni` transitioned `INIT → ERROR` at 03:13:05 with the identical "internet"/"httpserver" static-route "not matching any port" errors, then self-resolved `ERROR → ONLINE` just 7 seconds later at 03:13:12 — well after the test's harness gave up waiting at only 1.900s (`routing_test.go:665`). Live inspection just now confirms table 801 is fully converged (default routes via eth0 and eth2, plus all connected routes), matching the "resolves moments after timeout" pattern.
+
+This is a **known, recurring issue**, first logged 2026-11-21 and recurring on 2026-11-25, 2026-11-26, and 2026-12-04 — all in this same ledger, all attributed to `TestLocalNIWithMultiplePorts` (`evetest/tests/networking/routing_test.go`) using `.StopIf(niHasError)` on its initial NI-online wait without the tolerance for brief transient `ERROR` states that its sibling `TestLocalNI` deliberately has. The product/device-side convergence itself is working correctly within seconds; the test is simply too impatient. No other failure occurred earlier in this run to share a root cause with. No PR diff was provided for this investigation, so I'm omitting the RELATED line.
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+
+Expected
+    <[]string | len:1, cap:1>: [
+        "fe80::16:3eff:fe02:1",
+    ]
+to contain element matching
+    <string>: 10.60.20.150
+```
+
+##### Claude's conclusion
+
+Host is healthy (19% CPU, 72% RAM assigned, no swap pressure) — not an environment overcommit issue. This is a pure test-timing race, fully confirmed by live data.
+
+**Root cause:** Live `evetest eve app-info mgmt-gw-app -t=5` shows the exact sequence: vif1 (ni-lan) first reports only its IPv6 link-local address (`fe80::16:3eff:fe02:1`, from SLAAC) — this satisfied the test's `Eventually` predicate at `routing_test.go:1627-1640`, which only checks `len(vif.IPAddrs) != 0` per VIF rather than waiting for the specific expected IP. The very next published `ZInfoApp` update, moments later, adds the real DHCP-assigned IPv4 `10.60.20.150` to that same VIF — but by then the test had already captured `appInfo` from the premature IPv6-only snapshot and failed the subsequent strict `ContainElement(lanAppIP)` check at line 1644. This is a race in the test itself (IPv6 SLAAC beating IPv4 DHCP to be the "first non-empty IPAddrs" update), not an EVE functional bug — the device correctly assigned both IPs within ~1 polling cycle.
+
+This is a new failure signature, not previously seen: the ledger's only prior `TestMgmtTrafficRoutedViaApp` entry (2026-11-23, run #43) was an unrelated cascading orphaned-Proxmox-VM provisioning failure, not this IP-race. It doesn't share a cause with anything else in tonight's run either (no other suite/test entries yet). No PR diff was provided for this investigation.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestEVEUpgradeKVMtoKVMWithOCIDatastore
+
+##### Failure
+
+```
+Timed out waiting for device "edge-dev" to upgrade to 0.0.0-16.0-stable-659fa781-kvm-amd64
+```
+
+##### Claude's conclusion
+
+TestEVEUpgradeKVMtoKVM passed, so this failure doesn't share a cause with another failure earlier in this run.
+
+**Root cause:** `baseosmgr` on device "edge-dev" hung permanently mid-install. Logs show the base-os content tree downloaded and verified successfully (reached 100%/`LOADED` by 03:24:27), then `doBaseOsActivate` → `installWorker` began `WriteToPartition IMGB, /dev/vda3`, logged `Waiting for image to be mounted` at 03:24:27.312, and produced **zero further `baseosmgr` log lines** for the remaining ~19 minutes of the run (through 03:43:49). `IMGB` stayed stuck at `partitionState:"unused", status:INITIAL` the whole time. Meanwhile `zedagent`/`zedrouter`/`volumemgr` kept logging normally (e.g. periodic disk-metric updates), confirming this is a localized goroutine/pubsub stall in `baseosmgr`, not a general device freeze, disk failure, or broker overload — so the device never finished activating the new partition and never rebooted, causing the test's upgrade-wait to time out.
+
+This is a **known, recurring issue**: the ledger shows the identical `TestEVEUpgradeKVMtoKVMWithOCIDatastore` test has failed with this exact `baseosmgr` install/activate hang (stalling right at or near "Waiting for image to be mounted" after `WriteToPartition`) on at least three prior nights — 2026-12-12, 2026-12-13, and 2026-12-14 — all under the same commit `659fa781`. Tonight's failure matches that signature precisely (same stall point, same version), making this at least the fourth consecutive night of the same underlying EVE bug rather than a new or environment-caused failure.
+
 ## [2026-12-14 -- 0.0.0-16.0-stable-659fa781 (run #141)](https://github.com/lf-edge/eve/actions/runs/49202221232)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/141/)
