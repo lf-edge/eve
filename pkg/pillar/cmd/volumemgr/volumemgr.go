@@ -93,6 +93,7 @@ type volumemgrContext struct {
 	pubVolumesSnapStatus    pubsub.Publication
 	pubVolumeMgrStatus      pubsub.Publication
 	diskMetricsTickerHandle interface{}
+	statusTickerHandle      interface{}
 	gc                      *time.Ticker
 	deferDelete             *time.Ticker
 
@@ -356,7 +357,12 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 	// a node stuck on that wait still says which gate is outstanding instead of
 	// staying silent for as long as the wait runs.
 	initStatusPublications(ps, &ctx)
-	go volumeMgrStatusTask(&ctx)
+	statusMax := float64(time.Duration(ctx.globalConfig.GlobalValueInt(
+		types.DiskScanMetricInterval)) * time.Second)
+	statusTicker := flextimer.NewRangeTicker(time.Duration(statusMax*0.3),
+		time.Duration(statusMax))
+	ctx.statusTickerHandle = statusTicker
+	go volumeMgrStatusTask(&ctx, statusTicker)
 
 	// wait for kubernetes up if in kube mode, if gets error, move on
 	if ctx.hvTypeKube {
@@ -1107,15 +1113,22 @@ func maybeUpdateConfigItems(ctx *volumemgrContext, newConfigItemValueMap *types.
 		log.Functionf("maybeUpdateConfigItems: Updating DiskScanMetricInterval from %d to %d",
 			oldConfigItemValueMap.GlobalValueInt(types.DiskScanMetricInterval),
 			newConfigItemValueMap.GlobalValueInt(types.DiskScanMetricInterval))
+		diskMetricInterval := time.Duration(newConfigItemValueMap.
+			GlobalValueInt(types.DiskScanMetricInterval)) * time.Second
+		maxInterval := float64(diskMetricInterval)
+		minInterval := maxInterval * 0.3
+		// The status ticker exists before the disk metrics one, which only
+		// starts after the EVE-k cluster-storage wait.
+		if ctx.statusTickerHandle != nil {
+			flextimer.UpdateRangeTicker(ctx.statusTickerHandle,
+				time.Duration(minInterval), time.Duration(maxInterval))
+			flextimer.TickNow(ctx.statusTickerHandle)
+		}
 		if ctx.diskMetricsTickerHandle == nil {
 			log.Warnf("maybeUpdateConfigItems: no diskMetricsTickerHandle yet")
 		} else {
-			diskMetricInterval := time.Duration(newConfigItemValueMap.
-				GlobalValueInt(types.DiskScanMetricInterval)) * time.Second
-			max := float64(diskMetricInterval)
-			min := max * 0.3
 			flextimer.UpdateRangeTicker(ctx.diskMetricsTickerHandle,
-				time.Duration(min), time.Duration(max))
+				time.Duration(minInterval), time.Duration(maxInterval))
 			// Force an immediate timeout since timer could have decreased
 			flextimer.TickNow(ctx.diskMetricsTickerHandle)
 		}
