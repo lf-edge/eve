@@ -356,13 +356,14 @@ func verifyDiskMarker(t *WithT, cluster *evetest.EdgeCluster, appUUID uuid.UUID,
 //     leader-election lease renewals in time, crashing k3s outright.
 //   - ClusterConfig with two ClusterNode entries: Edge-Dev1 (seed,
 //     BootstrapNode=true, 10.244.244.2/24) and edge-dev2 (non-seed,
-//     10.244.244.3/24), ClusterInterface="ethernet1".
+//     10.244.244.3/24), ClusterInterface="ethernet1". The cluster starts
+//     with the seed only; edge-dev2 and the witness are added later.
 //     The seed's name has upper-case letters on purpose: its Kubernetes node
 //     is registered under the lower-cased name, which kube-init must address
 //     for the witness status (checkpoints witness-is-ready and
 //     cluster-reported-healthy) but not report, since the API documents the
 //     name of a reported node as the device name.
-//   - Witness configured via SetWitness(10.244.244.5) - co-locates with
+//   - Witness added via SetWitness(10.244.244.5) - co-locates with
 //     whichever device currently owns JoinServerIp (initially edge-dev1).
 //     Each quorum recovery moves it between 10.244.244.5 and 10.244.244.6
 //     (by the parity of the generation), as the controller does.
@@ -407,9 +408,13 @@ func verifyDiskMarker(t *WithT, cluster *evetest.EdgeCluster, appUUID uuid.UUID,
 // Phases
 // ------
 //  1. setup-done
-//  2. initial-config-applied
-//  3. nodes-are-ready
-//  4. witness-is-ready: ZInfoKubeCluster.Witness reports JOINED at the
+//  2. initial-config-applied: the cluster starts as a one-node cluster of the
+//     seed alone, which becomes Ready (one-node-cluster-ready).
+//  3. second-node-added / nodes-are-ready: the non-seed is added to the
+//     running cluster, and both nodes become Ready.
+//  4. witness-added / witness-is-ready: the witness is added once both nodes
+//     are members, converting the cluster to 2-node HA.
+//     ZInfoKubeCluster.Witness reports JOINED at the
 //     configured IP, with no recovery error/in-progress. The report must
 //     then classify as a healthy cluster (two Ready nodes, witness JOINED),
 //     a controller deriving its HA state from the last report would.
@@ -572,11 +577,13 @@ func TestTwoNodeHACluster(test *testing.T) {
 			ClusterInterface: "ethernet1",
 		},
 	}
+	// The cluster starts as a one-node cluster of the seed. The non-seed
+	// and then the witness are added to it later, the way a one-node
+	// cluster is converted to 2-node HA.
 	clusterConfig := evetest.NewEdgeClusterConfig(
 		eveconfig.ClusterType_CLUSTER_TYPE_REPLICATED_STORAGE,
-		nodes[:]...,
+		nodes[0],
 	)
-	clusterConfig.SetWitness(evetest.IPAddress(witnessIP))
 
 	// kubernetes.vmi.deschedule.events is deliberately left unset: in a
 	// 2-node HA cluster every move of an app back to its designated node
@@ -610,15 +617,30 @@ func TestTwoNodeHACluster(test *testing.T) {
 			Usage:         evecommon.PhyIoMemberUsage_PhyIoUsageShared,
 		})
 
-	// Apply the initial configuration to each device in parallel.
+	// Apply the initial configuration to the seed.
 	cluster := evetest.NewEdgeCluster("test-two-node-ha-cluster")
 	cluster.ApplyConfig(clusterConfig, true, true)
 	evetest.Checkpoint("initial-config-applied")
+	cluster.WaitUntilNodesAreReady(30 * time.Minute)
+	evetest.Checkpoint("one-node-cluster-ready")
 
+	// Add the non-seed. It joins the running cluster, which has no witness
+	// yet.
+	clusterConfig.AddNode(nodes[1])
+	cluster.ApplyConfig(clusterConfig, true, true)
+	evetest.Checkpoint("second-node-added")
 	cluster.WaitUntilNodesAreReady(30 * time.Minute)
 	evetest.Checkpoint("nodes-are-ready")
 
-	cluster.WaitUntilClusterInfoSatisfies(5*time.Minute, false,
+	// Add the witness only now that the seed is a cluster member. A witness
+	// that starts together with the seed, as in a cluster created as 2-node
+	// HA from the start, does not exercise the witness starting on a node
+	// that has been a member for a while; TestTwoNodeHAUpgrade covers the
+	// former.
+	clusterConfig.SetWitness(evetest.IPAddress(witnessIP))
+	cluster.ApplyConfig(clusterConfig, true, true)
+	evetest.Checkpoint("witness-added")
+	cluster.WaitUntilClusterInfoSatisfies(10*time.Minute, false,
 		fmt.Sprintf("witness to join at %s", witnessIP), witnessJoined(witnessIP))
 	evetest.Checkpoint("witness-is-ready")
 
