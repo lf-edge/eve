@@ -24,6 +24,15 @@ type EdgeCluster struct {
 	devices     []*EdgeDevice
 }
 
+// KubeNodeName returns the name of the Kubernetes node that EVE-k registers
+// for the device named devName: the device name in lower case, with
+// underscores replaced by dashes (kube-init's state.ToK8sName). The nodes
+// hosting an app are reported under it (kubernetes.io/hostname), while the
+// nodes of the cluster report are listed by device name.
+func KubeNodeName(devName string) string {
+	return strings.ReplaceAll(strings.ToLower(devName), "_", "-")
+}
+
 // NewEdgeCluster creates an EdgeCluster handle for the given cluster name.
 // The typical workflow is to create the handle, then call ApplyConfig to
 // push the cluster configuration to all devices, and finally interact with
@@ -277,8 +286,10 @@ func (ec *EdgeCluster) FindDeviceHostingApp(appUUID uuid.UUID,
 	defer cancel()
 
 	excluded := make(map[string]bool, len(excludeDevNames))
+	excludedNodes := make(map[string]bool, len(excludeDevNames))
 	for _, name := range excludeDevNames {
 		excluded[name] = true
+		excludedNodes[KubeNodeName(name)] = true
 	}
 	appDisplayName := ec.appDisplayName(appUUID)
 
@@ -287,7 +298,7 @@ func (ec *EdgeCluster) FindDeviceHostingApp(appUUID uuid.UUID,
 	// app to leave, so reporting it is never the answer.
 	hostingNode := func(info *eveinfo.ZInfoKubeCluster) string {
 		for _, nodeName := range appNodeNames(info, appDisplayName) {
-			if !excluded[nodeName] {
+			if !excludedNodes[nodeName] {
 				return nodeName
 			}
 		}
@@ -352,7 +363,7 @@ func (ec *EdgeCluster) WaitUntilAppIsHostedOn(appUUID uuid.UUID, devName string,
 	defer cancel()
 	onlyOnDev := func(nodes []string) bool {
 		for _, node := range nodes {
-			if node != devName {
+			if node != KubeNodeName(devName) {
 				return false
 			}
 		}
@@ -396,10 +407,11 @@ func (ec *EdgeCluster) appDisplayName(appUUID uuid.UUID) string {
 	return "" // unreachable
 }
 
-// deviceByName returns the cluster device named devName, or nil.
-func (ec *EdgeCluster) deviceByName(devName string) *EdgeDevice {
+// deviceByName returns the cluster device named name, or nil. The name is
+// the device name or the name of the device's Kubernetes node.
+func (ec *EdgeCluster) deviceByName(name string) *EdgeDevice {
 	for _, dev := range ec.devices {
-		if dev.devName == devName {
+		if dev.devName == name || KubeNodeName(dev.devName) == name {
 			return dev
 		}
 	}
