@@ -8,13 +8,38 @@ import (
 
 	"github.com/lf-edge/eve/pkg/pillar/diskmetrics"
 	"github.com/lf-edge/eve/pkg/pillar/types"
+	"github.com/lf-edge/eve/pkg/pillar/vault"
 	"github.com/lf-edge/eve/pkg/pillar/volumehandlers"
+	"github.com/lf-edge/eve/pkg/pillar/zfs"
 )
 
-// getRemainingDiskSpace returns how many bytes remain for volume
-// and content tree usage
-// disk usage (latter used if there isn't enough)
+// diskSpace is what getDiskSpace works out about the space left on the device.
+type diskSpace struct {
+	// admission is how many bytes remain for volume and content tree usage.
+	// It is what new volumes and content trees are admitted against.
+	admission uint64
+	// remaining is like admission but does not count as EVE overhead the blocks
+	// that the vault filesystem has freed and a scheduled vault trim will
+	// release. It is meant for the decision whether the device has run out of
+	// disk space, not for admitting new data.
+	remaining uint64
+	// trimmable and poolAvail are what remaining was derived with, see
+	// trimmableVaultSpace.
+	trimmable, poolAvail uint64
+}
+
+// getRemainingDiskSpace returns how many bytes remain for volume and content
+// tree usage, the amount that new volumes and content trees are admitted
+// against.
 func getRemainingDiskSpace(ctxPtr *volumemgrContext) (uint64, error) {
+	space, err := getDiskSpace(ctxPtr, false)
+	return space.admission, err
+}
+
+// getDiskSpace computes the remaining space. The blocks that a vault trim
+// would release are only looked up, and the second value computed, when
+// creditTrimmable is set.
+func getDiskSpace(ctxPtr *volumemgrContext, creditTrimmable bool) (diskSpace, error) {
 	var reservedAppDiskUsage uint64
 
 	pubContentTree := ctxPtr.pubContentTreeStatus
@@ -45,13 +70,72 @@ func getRemainingDiskSpace(ctxPtr *volumemgrContext) (uint64, error) {
 	if err != nil {
 		err := fmt.Errorf("Failed to get diskUsage for /persist. err: %s", err)
 		log.Error(err)
-		return 0, err
+		return diskSpace{}, err
 	}
-	deviceDiskSize := deviceDiskUsage.Total // This excludes any ZFS reserved space
 	// Subtract the current storage for the volumes and content trees, and
 	// also /persist/newlog. Dom0DiskReservedSize will take into account
 	// the max size for /persist/newlog
 	appDiskUsage := currentAppDiskUsage(ctxPtr)
+	admission, err := computeRemainingSpace(ctxPtr.globalConfig, deviceDiskUsage,
+		appDiskUsage, reservedAppDiskUsage, 0, 0)
+	if err != nil {
+		log.Errorf("***getRemainingDiskSpace: err: %s", err)
+		return diskSpace{}, err
+	}
+	space := diskSpace{admission: admission, remaining: admission}
+	if !creditTrimmable {
+		return space, nil
+	}
+	space.trimmable, space.poolAvail = trimmableVaultSpace()
+	if space.trimmable == 0 {
+		return space, nil
+	}
+	space.remaining, err = computeRemainingSpace(ctxPtr.globalConfig,
+		deviceDiskUsage, appDiskUsage, reservedAppDiskUsage,
+		space.trimmable, space.poolAvail)
+	if err != nil {
+		log.Errorf("***getRemainingDiskSpace: err: %s", err)
+		return diskSpace{}, err
+	}
+	return space, nil
+}
+
+// trimmableVaultSpace returns the blocks the vault filesystem has freed that
+// are still held by the storage below it, and the free space of the ZFS pool.
+// Both are 0 unless the vault is a zvol, and also when they cannot be
+// determined.
+func trimmableVaultSpace() (trimmable, poolAvail uint64) {
+	trimmable, err := vault.GetHandler(log).TrimmableBytes()
+	if err != nil {
+		log.Warnf("trimmableVaultSpace: %v", err)
+		return 0, 0
+	}
+	if trimmable == 0 {
+		return 0, 0
+	}
+	poolAvail, err = zfs.GetDatasetAvailableBytes(types.PersistDataset)
+	if err != nil {
+		log.Warnf("trimmableVaultSpace: %v", err)
+		return 0, 0
+	}
+	return trimmable, poolAvail
+}
+
+// computeRemainingSpace is the arithmetic of getDiskSpace, kept free of pubsub
+// state so that it can be tested on its own.
+//
+// The trimmable bytes are blocks that the vault filesystem has freed and will
+// reuse, but that the ZFS zvol below it still holds until the next vault trim.
+// They are counted in the used space of /persist, hence as EVE overhead. When
+// trimmable is not zero they are taken out of that overhead, but only as far as
+// the free space of the ZFS pool stays above a margin: the zvol is sparse, so
+// the filesystem can still write to blocks that the pool has not allocated yet,
+// and the pool running out of space would fail writes of apps that are already
+// running.
+func computeRemainingSpace(globalConfig *types.ConfigItemValueMap,
+	deviceDiskUsage *types.UsageStat, appDiskUsage, reservedAppDiskUsage,
+	trimmable, poolAvail uint64) (uint64, error) {
+	deviceDiskSize := deviceDiskUsage.Total // This excludes any ZFS reserved space
 	var usedByDom0 uint64
 	if deviceDiskUsage.Used < appDiskUsage {
 		// The appDiskUsage could be several minutes old hence stale
@@ -60,26 +144,41 @@ func getRemainingDiskSpace(ctxPtr *volumemgrContext) (uint64, error) {
 	} else {
 		usedByDom0 = deviceDiskUsage.Used - appDiskUsage
 	}
-	diskReservedForDom0 := diskmetrics.Dom0DiskReservedSize(log, ctxPtr.globalConfig, deviceDiskSize, usedByDom0)
-	var allowedDeviceDiskSize uint64
+	margin := deviceDiskSize / 100 *
+		uint64(globalConfig.GlobalValueInt(types.VaultTrimCreditMarginPercent))
+	credit := trimCredit(trimmable, poolAvail, margin, usedByDom0)
+	if credit > 0 {
+		log.Noticef("computeRemainingSpace: not counting %d trimmable bytes as EVE overhead (trimmable %d, pool available %d)",
+			credit, trimmable, poolAvail)
+		usedByDom0 -= credit
+	}
+	diskReservedForDom0 := diskmetrics.Dom0DiskReservedSize(log, globalConfig, deviceDiskSize, usedByDom0)
 	if deviceDiskSize < diskReservedForDom0 {
-		err = fmt.Errorf("Total Disk Size(%d) <=  diskReservedForDom0(%d)",
+		return 0, fmt.Errorf("Total Disk Size(%d) <=  diskReservedForDom0(%d)",
 			deviceDiskSize, diskReservedForDom0)
-		log.Errorf("***getRemainingDiskSpace: err: %s", err)
-		return uint64(0), err
 	}
-	allowedDeviceDiskSize = deviceDiskSize - diskReservedForDom0
-	log.Noticef("getRemainingDiskSpace device total %d used %d free %d, allowed %d reservedAppDiskUsage %d",
+	allowedDeviceDiskSize := deviceDiskSize - diskReservedForDom0
+	log.Noticef("getRemainingDiskSpace device total %d used %d free %d, allowed %d reservedAppDiskUsage %d trimmableCredit %d",
 		deviceDiskUsage.Total, deviceDiskUsage.Used, deviceDiskUsage.Free,
-		allowedDeviceDiskSize, reservedAppDiskUsage)
+		allowedDeviceDiskSize, reservedAppDiskUsage, credit)
 	if allowedDeviceDiskSize < reservedAppDiskUsage {
-		log.Noticef("getRemainingDiskSpace: ZERO")
+		log.Noticef("getRemainingDiskSpace: ZERO (trimmableCredit %d)", credit)
 		return 0, nil
-	} else {
-		log.Noticef("getRemainingDiskSpace: %d",
-			allowedDeviceDiskSize-reservedAppDiskUsage)
-		return allowedDeviceDiskSize - reservedAppDiskUsage, nil
 	}
+	log.Noticef("getRemainingDiskSpace: %d (trimmableCredit %d)",
+		allowedDeviceDiskSize-reservedAppDiskUsage, credit)
+	return allowedDeviceDiskSize - reservedAppDiskUsage, nil
+}
+
+// trimCredit is how much of the trimmable bytes may be left out of the EVE
+// overhead: no more than the free space of the pool beyond the margin, and no
+// more than the overhead itself.
+func trimCredit(trimmable, poolAvail, margin, usedByDom0 uint64) uint64 {
+	var room uint64
+	if poolAvail > margin {
+		room = poolAvail - margin
+	}
+	return min(trimmable, room, usedByDom0)
 }
 
 // Everything in /persist except these directories/datasets counts
