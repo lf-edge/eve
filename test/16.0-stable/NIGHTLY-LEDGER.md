@@ -2,6 +2,64 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-16 -- 0.0.0-16.0-stable-659fa781 (run #151)](https://github.com/lf-edge/eve/actions/runs/49706225752)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/151/)
+
+### TestAppNICsSuite: failure analysis
+
+#### TestSRIOVInterfaceOrder
+
+##### Failure
+
+```
+Device "edge-dev" failed to confirm the latest config (version 1): timed out waiting for LastProcessedConfig >= 2026-12-16 03:13:06.604081529 +0000 UTC
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The device correctly processed the new config at 03:13:07–08 (zedagent's `parseConfig` walked through all parsers and `last_processed_config` on the live device now shows exactly `1797390786.604081529`, matching the target the test wanted), but the harness never saw it in time. The culprit is the *metrics* report that carries `LastProcessedConfig`: at 03:13:08 zedagent's first post-onboarding metrics publish tried to send via `eth1` (the interface the test's SR-IOV config is about to dedicate as the PF) and hung there for the full 120s client timeout — `"client.Do (timeout 120000000000) fail: ... context deadline exceeded"` / `"All attempts to connect to .../metrics failed: send via eth1"` — before falling back to `eth0` and finally succeeding at **03:15:08.46**, i.e. **1 second after** the test's fixed 2-minute confirm deadline (03:15:07). The broker host itself is healthy (20% CPU, no swap, 74% memory committed), so this isn't host overcommit — it's a genuine timing race inside EVE's metrics-send path.
+
+This is the same failure *signature* (`"failed to confirm the latest config ... LastProcessedConfig"` caused by a stuck `/metrics` POST racing the 2-minute confirm window) previously seen in `live-ledger.md` for `TestStaticIPv4Only` on 2026-12-13 (run #136), where a DHCP→static IP transition caused the metrics client to hang on a stale source IP for 120s and miss the window by seconds. Here the trigger is different (eth1 transitioning into an SR-IOV PF/dedicated role rather than a DHCP→static switch), so it's not literally the same recorded entry for `TestSRIOVInterfaceOrder`, but it is a recurrence of the same underlying class of bug in zedagent's metrics-report path around network-port reconfiguration timing. No other failures in this run's suite share this root cause (`TestNetworkAdapterPassthrough` passed cleanly).
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestLocalNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.001085271s (excluding download) waiting for app "24929cab-c8f6-4512-89d6-88e264f671c7" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+TestFlowLog hit the same RESOLVING_TAG state transiently at 03:48 but recovered and passed (560s — so it stalled but eventually succeeded before its own timeout). The current failure is a harder/longer version of the same stall. I have enough evidence.
+
+**Root cause:** `acl-app-1`/`acl-app-2` are permanently stuck in `RESOLVING_TAG` on device "edge-dev" — `countRunningAppsForUUIDs` confirms this every 5s from 04:03:12 through the 5-minute timeout at 04:08:12, with zero further resolve-related log lines after the `manifestsDescImg(192.168.170.2:5000/lfedge/evetest-ubuntu-ctr:1.0)` call issued at 04:01:11.669/.678. Live `/proc/net/tcp` on the device right now shows two TCP connections to `192.168.170.2:5000` (hex `02AAA8C0:1388`) still `ESTABLISHED` with unacknowledged data stuck in the send queue (`tx_queue=0x166`) and 11 retransmits, while a fresh `curl` to that same registry from the same device succeeds instantly (200, 6.6ms) — i.e. the registry is reachable, but these two specific connections are black-holed. The broker host (`pve-kratos`) is healthy (21% CPU, no swap, 703 GiB free RAM), ruling out host overcommit.
+
+This is the **same known, recurring issue** documented repeatedly in the ledger for this exact test — first seen 2026-11-23, recurring on 2026-11-26, 2026-11-29, 2026-11-30, 2026-12-03, and 2026-12-04 — a TCP connection-tracking/NAT black hole against the test registry combined with pillar's OCI resolve path (`manifestsDescImg`/`remote.Get()`) having no end-to-end timeout, so a single stalled connection hangs the app in `RESOLVING_TAG` forever. It also shares a root cause with this very run's earlier `TestFlowLog`, which hit the identical `RESOLVING_TAG` stall at 03:48:33 but happened to recover (passing at 560s, just under its own timeout) — this run's `TestLocalNetInstanceACLsWithFlowLog` simply didn't get as lucky before the 5-minute deadline. Not a new product or test-logic bug.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestEVEUpgradeKVMtoKVMWithOCIDatastore
+
+##### Failure
+
+```
+Timed out waiting for device "edge-dev" to upgrade to 0.0.0-16.0-stable-659fa781-kvm-amd64
+```
+
+##### Claude's conclusion
+
+Confirmed: it's now 03:43:10 UTC — 19 minutes after `baseosmgr`'s last log line ("Waiting for image to be mounted" at 03:24:24.184) — and no further `baseosmgr` lines have appeared since, while `zedagent`/`zedrouter`/`zedmanager` are still logging normally seconds ago. IMGB stays `partitionState:"unused", status:INITIAL` in live device info, confirming the install never progressed past that point and the device never rebooted.
+
+**Root cause:** `baseosmgr` on device "edge-dev" hung permanently mid-install, stalling right after `WriteToPartition IMGB, /dev/vda3` logged "Waiting for image to be mounted" at 03:24:24 — identical to the prior nights' signature — while other pillar services continue operating normally, confirming a localized goroutine/pubsub stall rather than a general device freeze or host issue.
+
+This is the same root cause as the top-of-ledger entry for last night's run (2026-12-15), and is a **known, recurring issue** going back at least to 2026-12-12 — now at least 5 consecutive nights of `TestEVEUpgradeKVMtoKVMWithOCIDatastore` failing with this exact `baseosmgr` install/activate hang at or near "Waiting for image to be mounted" after `WriteToPartition`, all on commit `659fa781`. No other test failed earlier in tonight's run to share a cause with, and no PR diff was given for this investigation.
+
 ## [2026-12-15 -- 0.0.0-16.0-stable-659fa781 (run #146)](https://github.com/lf-edge/eve/actions/runs/49451389469)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/146/)
