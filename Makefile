@@ -469,7 +469,7 @@ COMPARE_SOURCE=./tools/compare-sbom-sources
 # runs on this host, so no host Go toolchain is needed. Both paths must be
 # under $(CURDIR).
 HOST_TOOL_BUILD=docker run --rm -u $(UID):$(GID) -v $(CURDIR):/eve:z -w /eve/$(patsubst ./%,%,$(1)) \
-	-e GOCACHE=/eve/.go/cache -e GOMODCACHE=/eve/.go/pkg/mod \
+	-e GOCACHE=/eve/.go/cache -e GOMODCACHE=/eve/.go/pkg/mod -e GOFLAGS=-modcacherw \
 	-e CGO_ENABLED=0 -e GOOS=$(HOST_GOOS) -e GOARCH=$(HOSTARCH) \
 	golang:$(GOVER)-alpine go build -trimpath -o /eve/$(patsubst $(CURDIR)/%,%,$(2)) .
 
