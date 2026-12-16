@@ -206,6 +206,11 @@ type Event struct {
 	Reply  chan string // EvSocketStatus response channel
 	Detail string      // optional informational payload (logged via %s)
 
+	// Seq is the startAsync generation that produced a done or EvError
+	// event, so a result queued before its worker was cancelled can be
+	// told from the current worker's.
+	Seq uint64
+
 	// HookResults carries what RunHooks observed, on EvHooksDone and
 	// EvHooksFailed.
 	HookResults []k3s.HookResult
@@ -541,6 +546,8 @@ type daemon struct {
 	// a failed publish there is expected, not worth logging.
 	statusPublishReady bool
 	cancelWork         context.CancelFunc // cancel current async work goroutine
+	asyncWorkDone      chan struct{}      // closed when the latest async work goroutine exits
+	asyncSeq           uint64             // generation of the latest startAsync
 	cancelExit         context.CancelFunc // cancel k3s exit watcher
 
 	// RUNNING-scoped context. Cancelled when leaving RUNNING so
@@ -988,7 +995,8 @@ func (d *daemon) handleEvent(ctx context.Context, ev Event) {
 		// runner needs nothing from k3s — it marks
 		// ConvertToSingleNode and reboots into the /var/lib reset.
 		// CLUSTER_TRANSITION is the exception: its handler queues the
-		// request rather than re-entering itself mid-transition.
+		// request rather than re-entering itself mid-transition, unless
+		// the transition in flight is a join, see below.
 		if d.state == StateQuorumRecovery {
 			// Converting would reboot into a /var/lib reset mid-recovery.
 			// Remembered rather than queued, so a later higher-priority
@@ -1002,6 +1010,23 @@ func (d *daemon) handleEvent(ctx context.Context, ev Event) {
 			d.restartReason = restartClusterToSingle
 			d.backoff = minBackoff
 			d.transition(ctx, StateClusterTransition, "cluster-to-single")
+			return
+		}
+		if d.state == StateClusterTransition && d.restartReason == restartSingleToCluster {
+			// The cluster was withdrawn mid-transition. Queued, the
+			// request would only run once the transition succeeds, which
+			// it never does without the cluster, and a later cluster
+			// would be left by the stale request right after joining
+			// it. Cancel now: the cleanup restores the state from before
+			// the transition, so stopping midway is safe.
+			log.Printf("cluster config withdrawn during single-to-cluster — " +
+				"cancelling it for cluster-to-single")
+			if d.pendingRestart != nil && *d.pendingRestart == restartClusterToSingle {
+				d.pendingRestart = nil
+			}
+			d.restartReason = restartClusterToSingle
+			d.backoff = minBackoff
+			d.transition(ctx, StateClusterTransition, "cluster-to-single/transition-cancelled")
 			return
 		}
 	}
@@ -1701,6 +1726,10 @@ func (d *daemon) handleStoppingK3s(ctx context.Context, ev Event) {
 // StartingK3s with PhaseRecycle. The cluster→single path reboots
 // inside the runner and does not return.
 func (d *daemon) handleClusterTransition(ctx context.Context, ev Event) {
+	if (ev.Type == EvTransitionDone || ev.Type == EvError) && ev.Seq != d.asyncSeq {
+		log.Printf("CLUSTER_TRANSITION: dropped %s from a cancelled worker", ev.Type)
+		return
+	}
 	switch ev.Type {
 	case EvTransitionDone:
 		d.setTransitionStep("")
@@ -2509,11 +2538,16 @@ func (d *daemon) enterClusterTransition(ctx context.Context) {
 	d.setTransitionStep("starting")
 	progress := func(step string) { d.setTransitionStep(step) }
 
+	previousWork := d.asyncWorkDone
 	d.startAsync(ctx, func(workCtx context.Context) error {
 		switch reason {
 		case restartSingleToCluster:
 			return clustermode.NewRunner(d.supervisor, progress).Run(workCtx)
 		case restartClusterToSingle:
+			waitForWorker(workCtx, previousWork, previousWorkTimeout)
+			if err := workCtx.Err(); err != nil {
+				return err
+			}
 			d.setTransitionStep("cluster-to-single-reboot")
 			return clustermode.RunClusterToSingle()
 		default:
@@ -2787,8 +2821,13 @@ func (d *daemon) runHooks(ctx context.Context) {
 func (d *daemon) startAsync(ctx context.Context, fn func(context.Context) error, doneEv EventType) {
 	workCtx, cancel := context.WithCancel(ctx)
 	d.cancelWork = cancel
+	d.asyncSeq++
+	seq := d.asyncSeq
+	done := make(chan struct{})
+	d.asyncWorkDone = done
 
 	go func() {
+		defer close(done)
 		err := fn(workCtx)
 		if workCtx.Err() != nil {
 			if err != nil &&
@@ -2800,11 +2839,36 @@ func (d *daemon) startAsync(ctx context.Context, fn func(context.Context) error,
 			return
 		}
 		if err != nil {
-			d.eventCh <- Event{Type: EvError, Err: err}
+			d.eventCh <- Event{Type: EvError, Err: err, Seq: seq}
 			return
 		}
-		d.eventCh <- Event{Type: doneEv}
+		d.eventCh <- Event{Type: doneEv, Seq: seq}
 	}()
+}
+
+// previousWorkTimeout bounds how long a cleanup waits for the cancelled
+// worker it replaces. The worker only notices cancellation between
+// steps, so a step in flight can outlast it.
+const previousWorkTimeout = 2 * time.Minute
+
+// waitForWorker returns once done is closed, ctx is cancelled or timeout
+// passes. A nil done returns at once.
+func waitForWorker(ctx context.Context, done <-chan struct{}, timeout time.Duration) {
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+		return
+	default:
+	}
+	log.Printf("waiting up to %v for the previous async work to stop", timeout)
+	select {
+	case <-done:
+	case <-ctx.Done():
+	case <-time.After(timeout):
+		log.Printf("WARNING: previous async work still running after %v, continuing", timeout)
+	}
 }
 
 // ===========================================================================

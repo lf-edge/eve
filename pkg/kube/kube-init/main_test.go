@@ -603,12 +603,13 @@ func TestTransitionTable(t *testing.T) {
 			wantState: StateClusterTransition,
 		},
 		{
-			// The one exception: a transition already in flight is
+			// A cluster-to-single transition already in flight is
 			// not re-entered, the request is queued behind it.
-			name:      "ClusterTransition/ClusterToSingle queues, no re-entry",
-			initState: StateClusterTransition,
-			event:     Event{Type: EvClusterToSingle},
-			wantState: StateClusterTransition,
+			name:       "ClusterTransition/ClusterToSingle queues, no re-entry",
+			initState:  StateClusterTransition,
+			initReason: restartClusterToSingle,
+			event:      Event{Type: EvClusterToSingle},
+			wantState:  StateClusterTransition,
 			checkFn: func(t *testing.T, d *daemon) {
 				if d.pendingRestart == nil {
 					t.Fatal("expected pending restart")
@@ -618,6 +619,42 @@ func TestTransitionTable(t *testing.T) {
 						restartReasonString(*d.pendingRestart))
 				}
 			},
+		},
+
+		{
+			// A single-to-cluster transition in flight is cancelled:
+			// nothing it does is worth finishing once the cluster is
+			// gone, and finishing it needs a cluster that may never come
+			// back.
+			name:       "ClusterTransition/ClusterToSingle cancels a single-to-cluster transition",
+			initState:  StateClusterTransition,
+			initReason: restartSingleToCluster,
+			event:      Event{Type: EvClusterToSingle},
+			wantState:  StateClusterTransition,
+			setupFn: func(d *daemon) {
+				r := restartClusterToSingle
+				d.pendingRestart = &r
+			},
+			checkFn: func(t *testing.T, d *daemon) {
+				if d.restartReason != restartClusterToSingle {
+					t.Errorf("restartReason = %s, want cluster-to-single",
+						restartReasonString(d.restartReason))
+				}
+				if d.pendingRestart != nil {
+					t.Errorf("pendingRestart = %s, want none",
+						restartReasonString(*d.pendingRestart))
+				}
+			},
+		},
+
+		{
+			// A result queued before its worker was cancelled must not
+			// end the transition that replaced it.
+			name:      "ClusterTransition/TransitionDone from a cancelled worker is dropped",
+			initState: StateClusterTransition,
+			event:     Event{Type: EvTransitionDone, Seq: 1},
+			wantState: StateClusterTransition,
+			setupFn:   func(d *daemon) { d.asyncSeq = 2 },
 		},
 
 		// === CLUSTER_TRANSITION exit ===
@@ -1727,4 +1764,37 @@ func TestBringUpStatesPrecedeConfiguring(t *testing.T) {
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("states before CONFIGURING = %v, want %v", got, want)
 	}
+}
+
+func TestWaitForWorker(t *testing.T) {
+	t.Run("nil returns at once", func(t *testing.T) {
+		waitForWorker(context.Background(), nil, time.Hour)
+	})
+
+	t.Run("returns when the worker exits", func(t *testing.T) {
+		done := make(chan struct{})
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			close(done)
+		}()
+		start := time.Now()
+		waitForWorker(context.Background(), done, time.Hour)
+		if time.Since(start) > time.Minute {
+			t.Fatal("did not return when the worker exited")
+		}
+	})
+
+	t.Run("gives up after the timeout", func(t *testing.T) {
+		start := time.Now()
+		waitForWorker(context.Background(), make(chan struct{}), 50*time.Millisecond)
+		if time.Since(start) < 50*time.Millisecond {
+			t.Fatal("returned before the timeout")
+		}
+	})
+
+	t.Run("returns when the context is cancelled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		waitForWorker(ctx, make(chan struct{}), time.Hour)
+	})
 }
