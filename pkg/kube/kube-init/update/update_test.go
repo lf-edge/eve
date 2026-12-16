@@ -724,6 +724,66 @@ func TestUpdateK3sClearsInstallMarker(t *testing.T) {
 	}
 }
 
+// TestUpdateK3sKeepsK3sWhenWriteFails: a new binary that cannot be
+// written beside the old one leaves k3s running, still marked as
+// unpacked, on its old binary.
+func TestUpdateK3sKeepsK3sWhenWriteFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the read-only bin dir")
+	}
+	arch, err := k3sArchSuffix()
+	if err != nil {
+		t.Skip(err)
+	}
+	const body = "new-k3s"
+	sum := sha256.Sum256([]byte(body))
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	curl := "case \"$4\" in\n*.txt) echo \"" + hex.EncodeToString(sum[:]) +
+		"  k3s" + k3sBinarySuffix(arch) + "\" > \"$3\" ;;\n*) printf '" + body + "' > \"$3\" ;;\nesac"
+	if err := os.WriteFile(filepath.Join(dir, "curl"),
+		[]byte("#!/bin/sh\n"+curl+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	origBinDir, origMarker := k3sBinDir, k3sInstalledMarker
+	k3sBinDir = filepath.Join(dir, "bin")
+	k3sInstalledMarker = state.Marker(filepath.Join(dir, "k3s_installed_unpacked"))
+	t.Cleanup(func() { k3sBinDir, k3sInstalledMarker = origBinDir, origMarker })
+	if err := state.Mark(k3sInstalledMarker); err != nil {
+		t.Fatal(err)
+	}
+	oldBin := filepath.Join(k3sBinDir, "k3s")
+	if err := os.MkdirAll(k3sBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oldBin, []byte("old-k3s"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(k3sBinDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(k3sBinDir, 0o755) })
+
+	stopped := false
+	err = updateK3s(context.Background(), "v9.9.9+k3s1", func() error {
+		stopped = true
+		return nil
+	})
+	if err == nil {
+		t.Fatal("updateK3s succeeded with a read-only bin dir")
+	}
+	if stopped {
+		t.Error("k3s stopped although the new binary was not written")
+	}
+	if got, _ := os.ReadFile(oldBin); string(got) != "old-k3s" {
+		t.Errorf("old binary = %q, want it unchanged", got)
+	}
+	if marked, _ := state.IsMarked(k3sInstalledMarker); !marked {
+		t.Error("install marker cleared although k3s kept its old binary")
+	}
+}
+
 // TestCompCheckUpgradeReady pins how the probe reads the helper.
 func TestCompCheckUpgradeReady(t *testing.T) {
 	f := newFakeUpdateComponent(t)
@@ -741,8 +801,8 @@ func TestCompCheckUpgradeReady(t *testing.T) {
 }
 
 // TestUpdateK3sStopsOnlyAfterVerify: k3s is stopped after the new
-// binary is downloaded and verified, and keeps running when either
-// fails.
+// binary is downloaded beside the old one, over a stale download, and
+// verified, and keeps running on the old binary when either fails.
 func TestUpdateK3sStopsOnlyAfterVerify(t *testing.T) {
 	arch, err := k3sArchSuffix()
 	if err != nil {
@@ -775,10 +835,27 @@ func TestUpdateK3sStopsOnlyAfterVerify(t *testing.T) {
 			k3sBinDir = filepath.Join(dir, "bin")
 			k3sInstalledMarker = state.Marker(filepath.Join(dir, "k3s_installed_unpacked"))
 			t.Cleanup(func() { k3sBinDir, k3sInstalledMarker = origBinDir, origMarker })
+			bin := filepath.Join(k3sBinDir, "k3s")
+			newBin := filepath.Join(k3sBinDir, k3sNewBin)
+			if err := os.MkdirAll(k3sBinDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(bin, []byte("old-k3s"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(newBin, []byte("stale"), 0o644); err != nil {
+				t.Fatal(err)
+			}
 
 			stopped := false
 			err := updateK3s(context.Background(), "v9.9.9+k3s1", func() error {
 				stopped = true
+				if got, _ := os.ReadFile(bin); string(got) != "old-k3s" {
+					t.Errorf("at stop: k3s = %q, want the old binary", got)
+				}
+				if got, _ := os.ReadFile(newBin); string(got) != body {
+					t.Errorf("at stop: %s = %q, want %q", k3sNewBin, got, body)
+				}
 				return nil
 			})
 			if (err != nil) != tc.wantErr {
@@ -787,9 +864,15 @@ func TestUpdateK3sStopsOnlyAfterVerify(t *testing.T) {
 			if stopped != tc.wantStop {
 				t.Errorf("k3s stopped = %v, want %v", stopped, tc.wantStop)
 			}
-			_, statErr := os.Stat(filepath.Join(k3sBinDir, "k3s"))
-			if (statErr == nil) != tc.wantStop {
-				t.Errorf("binary installed = %v, want %v", statErr == nil, tc.wantStop)
+			want := "old-k3s"
+			if tc.wantStop {
+				want = body
+			}
+			if got, _ := os.ReadFile(bin); string(got) != want {
+				t.Errorf("k3s = %q, want %q", got, want)
+			}
+			if _, err := os.Stat(newBin); !os.IsNotExist(err) {
+				t.Errorf("%s left behind (stat err %v)", k3sNewBin, err)
 			}
 		})
 	}

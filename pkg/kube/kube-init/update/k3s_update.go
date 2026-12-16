@@ -30,6 +30,11 @@ var k3sGitHubReleasesURL = "https://github.com/k3s-io/k3s/releases/download"
 // final binary is dropped here atomically by updateK3s.
 var k3sBinDir = "/var/lib/k3s/bin"
 
+// k3sNewBin is where updateK3s downloads a new k3s binary in k3sBinDir.
+// A fixed name: a download cut short by a reboot is overwritten by the
+// next one.
+const k3sNewBin = ".k3s.new"
+
 // k3sZeroVersion is the sentinel "no binary installed yet" version
 // k3sGetVersion returns when the binary is missing or unreadable.
 // CheckNodeComponents treats this as "nothing to stop" on first
@@ -173,14 +178,18 @@ func CheckNodeComponents(ctx context.Context, sup Stopper) (bool, error) {
 	return true, nil
 }
 
-// updateK3s downloads the k3s binary directly from GitHub releases,
-// verifies its SHA-256 hash, calls stopK3s, and installs it atomically
-// into k3sBinDir. k3s keeps running through a failed download. The
-// caller restarts the supervisor after this returns.
+// updateK3s downloads the k3s binary from GitHub releases into
+// k3sNewBin, beside the old binary, verifies its SHA-256 hash, and
+// only then calls stopK3s and renames it into place. k3s keeps running
+// through a failed download or a bad hash. The caller restarts the
+// supervisor after this returns.
 func updateK3s(ctx context.Context, dstVersion string, stopK3s func() error) error {
 	if err := os.MkdirAll(k3sBinDir, 0755); err != nil {
 		return fmt.Errorf("create k3s bin dir %s: %w", k3sBinDir, err)
 	}
+	newBin := filepath.Join(k3sBinDir, k3sNewBin)
+	// Gone after the rename; otherwise removed here, stale or not.
+	defer func() { _ = os.Remove(newBin) }()
 
 	// Release URLs URL-encode the '+' in versions like v1.34.2+k3s1.
 	versionURLSafe := strings.ReplaceAll(dstVersion, "+", "%2B")
@@ -207,14 +216,12 @@ func updateK3s(ctx context.Context, dstVersion string, stopK3s func() error) err
 	binURL := fmt.Sprintf("%s/%s/k3s%s",
 		k3sGitHubReleasesURL, versionURLSafe, binSuffix)
 	log.Printf("update: downloading k3s binary from %s", binURL)
-	tmpBin := filepath.Join(os.TempDir(), "k3s.download")
-	if err := curlDownload(ctx, binURL, tmpBin); err != nil {
+	if err := curlDownload(ctx, binURL, newBin); err != nil {
 		return fmt.Errorf("download k3s binary: %w", err)
 	}
-	defer func() { _ = os.Remove(tmpBin) }()
 
 	log.Printf("update: verifying binary hash")
-	actualHash, err := sha256File(tmpBin)
+	actualHash, err := sha256File(newBin)
 	if err != nil {
 		return fmt.Errorf("hash downloaded k3s: %w", err)
 	}
@@ -223,20 +230,20 @@ func updateK3s(ctx context.Context, dstVersion string, stopK3s func() error) err
 			expectedHash, actualHash)
 	}
 
-	if err := stopK3s(); err != nil {
-		return err
-	}
-
-	// A new binary unpacks to a new k3s data dir, so the next
-	// k3s.EnsureInstalled must extract it and relink multus there.
-	// Unmarked before the swap: a crash in between costs one extra
-	// extract instead of leaving the new binary marked as unpacked.
-	if err := state.Unmark(k3sInstalledMarker); err != nil {
-		return fmt.Errorf("clear k3s install marker: %w", err)
-	}
-
 	dstPath := filepath.Join(k3sBinDir, "k3s")
-	if err := installBinaryDurable(tmpBin, dstPath, 0755); err != nil {
+	if err := installBinaryDurable(newBin, dstPath, 0755, func() error {
+		if err := stopK3s(); err != nil {
+			return err
+		}
+		// A new binary unpacks to a new k3s data dir, so the next
+		// k3s.EnsureInstalled must extract it and relink multus there.
+		// Unmarked before the rename: a crash in between costs one
+		// extra extract instead of leaving the new binary marked.
+		if err := state.Unmark(k3sInstalledMarker); err != nil {
+			return fmt.Errorf("clear k3s install marker: %w", err)
+		}
+		return nil
+	}); err != nil {
 		return fmt.Errorf("install k3s binary: %w", err)
 	}
 	log.Printf("update: installed k3s %s to %s", dstVersion, dstPath)
@@ -331,53 +338,37 @@ func sha256File(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// installBinaryDurable copies src to dst via a sibling temp file
-// and rename, fsync'ing both the file body and the parent directory
-// so the new binary survives a power loss across the rename
-// boundary. The copy is streamed, so the ~70 MB k3s binary does not
-// have to fit in a single allocation.
-func installBinaryDurable(src, dst string, perm os.FileMode) error {
-	in, err := os.Open(src)
+// installBinaryDurable renames src, a file in dst's directory, onto
+// dst, fsync'ing src first and the directory after, so the new binary
+// survives a power loss across the rename. beforeRename runs once src
+// is durable; an error from it leaves dst untouched.
+func installBinaryDurable(src, dst string, perm os.FileMode, beforeRename func() error) error {
+	f, err := os.Open(src)
 	if err != nil {
-		return fmt.Errorf("open src %s: %w", src, err)
+		return fmt.Errorf("open %s: %w", src, err)
 	}
-	defer func() { _ = in.Close() }()
-
-	dir := filepath.Dir(dst)
-	tmp, err := os.CreateTemp(dir, ".k3s-install-*")
-	if err != nil {
-		return fmt.Errorf("create temp in %s: %w", dir, err)
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("chmod %s: %w", src, err)
 	}
-	tmpName := tmp.Name()
-	cleanupTmp := func() { _ = os.Remove(tmpName) }
-
-	if _, err := io.Copy(tmp, in); err != nil {
-		_ = tmp.Close()
-		cleanupTmp()
-		return fmt.Errorf("copy to %s: %w", tmpName, err)
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("fsync %s: %w", src, err)
 	}
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		cleanupTmp()
-		return fmt.Errorf("chmod %s: %w", tmpName, err)
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close %s: %w", src, err)
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		cleanupTmp()
-		return fmt.Errorf("fsync %s: %w", tmpName, err)
+	if err := beforeRename(); err != nil {
+		return err
 	}
-	if err := tmp.Close(); err != nil {
-		cleanupTmp()
-		return fmt.Errorf("close %s: %w", tmpName, err)
-	}
-	if err := os.Rename(tmpName, dst); err != nil {
-		cleanupTmp()
-		return fmt.Errorf("rename %s -> %s: %w", tmpName, dst, err)
+	if err := os.Rename(src, dst); err != nil {
+		return fmt.Errorf("rename %s -> %s: %w", src, dst, err)
 	}
 
 	// Fsync the directory so the rename itself is durable. Without
 	// this, the file's new name can be lost on power loss even
 	// though its bytes are on disk.
+	dir := filepath.Dir(dst)
 	d, derr := os.Open(dir)
 	if derr != nil {
 		return fmt.Errorf("open %s for sync: %w", dir, derr)
