@@ -46,6 +46,7 @@ jobs:
     steps:
       - name: Clear runner state
         run: |
+          sudo rm -fr "$GITHUB_WORKSPACE" && mkdir "$GITHUB_WORKSPACE"
           rm -rf ~/.linuxkit
           docker rm -f linuxkit-builder || :
           docker volume rm -f linuxkit-builder-state
@@ -169,6 +170,7 @@ jobs:
     steps:
       - name: Clear runner state
         run: |
+          sudo rm -fr "$GITHUB_WORKSPACE" && mkdir "$GITHUB_WORKSPACE"
           rm -rf ~/.linuxkit
           docker rm -f linuxkit-builder || :
           docker volume rm -f linuxkit-builder-state
@@ -351,6 +353,7 @@ jobs:
     steps:
       - name: Clear runner state
         run: |
+          sudo rm -fr "$GITHUB_WORKSPACE" && mkdir "$GITHUB_WORKSPACE"
           rm -rf ~/.linuxkit
           docker rm -f linuxkit-builder || :
           docker volume rm -f linuxkit-builder-state
@@ -536,6 +539,7 @@ jobs:
     steps:
       - name: Clear runner state
         run: |
+          sudo rm -fr "$GITHUB_WORKSPACE" && mkdir "$GITHUB_WORKSPACE"
           rm -rf ~/.linuxkit
           docker rm -f linuxkit-builder || :
           docker volume rm -f linuxkit-builder-state
