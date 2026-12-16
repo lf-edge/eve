@@ -112,8 +112,24 @@ On EVE-k nodes `/persist/vault` is an ext4 filesystem on a ZFS zvol.
 When files are deleted, ext4 marks the blocks as free but does not
 notify ZFS. The zvol retains the blocks as allocated, inflating
 `logicalused` on the persist pool and causing EVE to overestimate its own
-disk usage. In severe cases this can incorrectly trigger maintenance
-mode.
+disk usage.
+
+ext4 reuses those blocks, so volumemgr does not count them as EVE
+overhead when it decides whether the device has run out of disk space and
+must enter maintenance mode. The blocks it leaves out are estimated as
+`logicalused` of `persist/vault` minus the part of the zvol that ext4 uses
+(its own metadata included, which a trim never gives back), and are
+limited to the free space of the ZFS pool beyond a margin, 5% of the disk by
+default (`storage.vault.trim.credit.margin.percent`, where 100 disables the
+credit):
+the zvol is sparse, so ext4 can also write to blocks the pool has not
+allocated yet, and a full pool would fail the writes of applications that are
+already running. If the pool is that close to full the device enters
+maintenance mode until the blocks are trimmed.
+
+New volumes and content trees are admitted against the free space that
+does count those blocks as used, so a deployment that needs them waits for
+the next trim.
 
 EVE runs `fstrim /persist/vault` at boot (to drain any backlog) and
 then on a recurring cron schedule:
