@@ -4,8 +4,6 @@
 package volumemgr
 
 import (
-	"time"
-
 	"github.com/lf-edge/eve/pkg/pillar/flextimer"
 	"github.com/lf-edge/eve/pkg/pillar/pubsub"
 	"github.com/lf-edge/eve/pkg/pillar/types"
@@ -59,21 +57,16 @@ func initStatusPublications(ps *pubsub.PubSub, ctx *volumemgrContext) {
 
 // volumeMgrStatusTask publishes VolumeMgrStatus for the lifetime of volumemgr:
 // once immediately, then on every trigger from the startup path and on a timer
-// at the disk-metric interval so RemainingSpace keeps up with actual usage.
+// at the disk-metric interval so RemainingSpace keeps up with actual usage. The
+// ticker is created by the caller, which keeps its handle to apply a changed
+// interval.
 //
 // It is the sole publisher of the topic and runs separately from
 // diskMetricsTimerTask so that it can start before the EVE-k cluster-storage
 // wait, which the disk-metrics task runs after. No watchdog is registered: a
 // stall here leaves a stale status, which does not warrant rebooting the device.
-func volumeMgrStatusTask(ctx *volumemgrContext) {
+func volumeMgrStatusTask(ctx *volumemgrContext, ticker flextimer.FlexTickerHandle) {
 	log.Functionln("starting volumeMgrStatusTask")
-
-	interval := time.Duration(ctx.globalConfig.GlobalValueInt(
-		types.DiskScanMetricInterval)) * time.Second
-	maxInterval := float64(interval)
-	minInterval := maxInterval * 0.3
-	ticker := flextimer.NewRangeTicker(time.Duration(minInterval),
-		time.Duration(maxInterval))
 
 	for {
 		publishVolumeMgrStatus(ctx)
