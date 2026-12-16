@@ -19,16 +19,28 @@ const testUnmetCondition = "timed out waiting for the condition (last unmet " +
 func TestVolumeMgrStatusReportsUnmetCondition(t *testing.T) {
 	ctx := volumemgrContext{statusTrigger: make(chan struct{}, 1)}
 	ctx.setStorageReadiness(false, testUnmetCondition)
-	status := ctx.volumeMgrStatus(1024)
+	status := ctx.volumeMgrStatus(diskSpace{remaining: 1024})
 	assert.False(t, status.Initialized)
 	assert.Equal(t, testUnmetCondition, status.UnmetCondition)
 	assert.Equal(t, uint64(1024), status.RemainingSpace)
 }
 
+// The values that RemainingSpace was derived from are reported next to it, so
+// that a device in or out of MaintenanceMode can be explained from its status.
+func TestVolumeMgrStatusReportsSpaceInputs(t *testing.T) {
+	ctx := volumemgrContext{statusTrigger: make(chan struct{}, 1)}
+	status := ctx.volumeMgrStatus(diskSpace{
+		admission: 100, remaining: 300, trimmable: 250, poolAvail: 400})
+	assert.Equal(t, uint64(300), status.RemainingSpace)
+	assert.Equal(t, uint64(100), status.AdmissionRemainingSpace)
+	assert.Equal(t, uint64(250), status.TrimmableSpace)
+	assert.Equal(t, uint64(400), status.ZFSPoolAvailable)
+}
+
 func TestVolumeMgrStatusReportsStorageReady(t *testing.T) {
 	ctx := volumemgrContext{statusTrigger: make(chan struct{}, 1)}
 	ctx.setStorageReadiness(true, "")
-	status := ctx.volumeMgrStatus(1024)
+	status := ctx.volumeMgrStatus(diskSpace{remaining: 1024})
 	assert.True(t, status.Initialized)
 	assert.Empty(t, status.UnmetCondition)
 }
@@ -39,7 +51,7 @@ func TestVolumeMgrStatusReportsStorageReady(t *testing.T) {
 func TestVolumeMgrStatusReportsPendingWait(t *testing.T) {
 	ctx := volumemgrContext{statusTrigger: make(chan struct{}, 1)}
 	ctx.setStorageReadiness(false, storageWaitPending)
-	status := ctx.volumeMgrStatus(1024)
+	status := ctx.volumeMgrStatus(diskSpace{remaining: 1024})
 	assert.False(t, status.Initialized)
 	assert.Equal(t, storageWaitPending, status.UnmetCondition)
 }

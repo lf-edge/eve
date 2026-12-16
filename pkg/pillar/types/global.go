@@ -249,6 +249,10 @@ const (
 	// zvol on EVE-k ZFS nodes. Empty string disables the timer.
 	// Standard 5-field cron syntax; cronValidator enforced.
 	VaultTrimCron GlobalSettingKey = "timer.vault.trim.cron"
+	// VaultTrimCreditMarginPercent is the share of the disk size that the
+	// free space of the ZFS pool must keep above the blocks volumemgr stops
+	// counting as EVE overhead because a vault trim would release them.
+	VaultTrimCreditMarginPercent GlobalSettingKey = "storage.vault.trim.credit.margin.percent"
 	// ZFSPoolTrimCron is the cron schedule for periodic zpool trim of the
 	// persist pool on EVE-k ZFS nodes. Empty string disables the timer.
 	ZFSPoolTrimCron GlobalSettingKey = "timer.zfs.pool.trim.cron"
@@ -1247,6 +1251,8 @@ func NewConfigItemSpecMap() ConfigItemSpecMap {
 	configItemSpecMap.AddIntItem(Dom0DiskUsageMaxBytes, 2*1024*1024*1024,
 		100*1024*1024, 0xFFFFFFFF)
 	configItemSpecMap.AddIntItem(StorageZfsReserved, 20, 1, 99)
+	// VaultTrimCreditMarginPercent: default 5%; 100 disables the credit
+	configItemSpecMap.AddIntItem(VaultTrimCreditMarginPercent, 5, 0, 100)
 	// LonghornDiskReservedGB - Default 2 GB. 0 = no reservation. LonghornDiskReservedGBDisabled = disable override.
 	configItemSpecMap.AddIntItem(LonghornDiskReservedGB, 2, 0, LonghornDiskReservedGBDisabled)
 	configItemSpecMap.AddIntItem(ForceFallbackCounter, 0, 0, 0xFFFFFFFF)

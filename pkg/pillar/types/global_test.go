@@ -219,6 +219,7 @@ func TestNewConfigItemSpecMap(t *testing.T) {
 		VaultReadyCutOffTime,
 		VaultTrimMaxSecs,
 		VaultTrimCron,
+		VaultTrimCreditMarginPercent,
 		ZFSPoolTrimCron,
 		ZFSPoolTrimRate,
 		Dom0DiskUsageMaxBytes,
