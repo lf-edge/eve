@@ -217,12 +217,27 @@ func Publish(s KubeInitStatus) error {
 	if p == nil {
 		return errNoPublisher
 	}
-	// Self-cache: pubsub's own delivery loop will also fire the
-	// handlers on us, but seeding the cache here guarantees a
-	// caller that reads Get() right after Publish observes the
-	// new value even before the pubsub round-trip completes.
-	setCached(s)
+	seedCache(s)
 	return p.Publish(s.Key(), s)
+}
+
+// seedCache is the self-cache of Publish: pubsub's own delivery loop
+// will also fire the handlers on us, but seeding the cache here
+// guarantees a caller that reads Get() right after Publish observes the
+// new value even before the pubsub round-trip completes.
+//
+// The witness does not seed it. Its cache holds the kube role's
+// publication (see publisherAgentName), which is the only thing it reads
+// back, while what it publishes itself is never delivered to it. Seeding
+// would replace the kube role's Membership with the witness's own, which
+// is always JoinPending, and since the witness publishes on every
+// CONFIGURING retry, a kube role that became a member before the witness
+// started would never be seen as one.
+func seedCache(s KubeInitStatus) {
+	if role.IsWitness() {
+		return
+	}
+	setCached(s)
 }
 
 // Get returns the cached status.
