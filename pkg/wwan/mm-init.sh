@@ -1,5 +1,5 @@
 #!/bin/sh
-# Copyright (c) 2023 Zededa, Inc.
+# Copyright (c) 2023-2026 Zededa, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
 set -e
@@ -34,12 +34,28 @@ mkdir -p /var/run/dbus
 dbus-daemon --system
 echo "D-Bus daemon started"
 
+# Tag every serial console named on the kernel command line
+# (console=ttyS4,115200n8 -> ttyS4) so that ModemManager never probes it.
+# Probing writes AT commands to the console and reads the user's keystrokes.
+# tty0, tty1, ... are virtual consoles, not serial ports.
+ignore_serial_consoles() {
+  for CONSOLE in $(tr ' ' '\n' < /proc/cmdline | sed -n 's/^console=\([^,]*\).*/\1/p'); do
+    case "$CONSOLE" in
+      tty[0-9]*) continue ;;
+    esac
+    echo "SUBSYSTEM==\"tty\", KERNEL==\"$CONSOLE\", ENV{ID_MM_PORT_IGNORE}=\"1\""
+  done > /run/udev/rules.d/77-mm-eve-ignore-console.rules
+}
+
 # Apply installed ModemManager udev rules.
 echo "Setting up udev rules"
 mkdir -p /run/udev/rules.d/
 cp /lib/udev/rules.d/* /run/udev/rules.d/
+ignore_serial_consoles
 udevadm control --reload
 udevadm trigger
+# ModemManager must not start before udev has applied the rules.
+udevadm settle -t 30 || true
 
 echo "Enabling FCC unlock scripts"
 enable_fcc_unlock
