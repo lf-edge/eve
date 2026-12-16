@@ -237,7 +237,7 @@ func getKubeNodeInfo(node corev1.Node, z *zedkube) *types.KubeNodeInfo {
 	}
 
 	nodeInfo := types.KubeNodeInfo{
-		Name:               node.Name,
+		Name:               reportedNodeName(node),
 		Status:             status,
 		IsMaster:           isMaster,
 		UsesEtcd:           usesEtcd,
@@ -253,6 +253,13 @@ func getKubeNodeInfo(node corev1.Node, z *zedkube) *types.KubeNodeInfo {
 	}
 
 	return &nodeInfo
+}
+
+func reportedNodeName(node corev1.Node) string {
+	if name := node.Annotations[types.NodeDeviceNameAnnotation]; name != "" {
+		return name
+	}
+	return node.Name
 }
 
 // parseNodeRecovery reads back the quorum-recovery status a node stamps

@@ -5,33 +5,49 @@ package monitor
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
+
+	"github.com/lf-edge/eve/pkg/pillar/types"
 )
 
-// TestSameAnnotations guards the check that keeps an unchanged tick from
-// writing. Recovery status changes rarely and the tick runs every 15
-// seconds, so patching regardless would be a steady stream of writes
-// into etcd carrying no new information.
-func TestSameAnnotations(t *testing.T) {
+// TestStatusChanges guards the check that keeps an unchanged tick from
+// writing, and makes a recreated node object get its annotations again.
+// Recovery status changes rarely and the tick runs every 15 seconds, so
+// patching regardless would be a steady stream of writes into etcd
+// carrying no new information.
+func TestStatusChanges(t *testing.T) {
+	const rec, wtn, dev = types.NodeRecoveryAnnotation,
+		types.NodeWitnessAnnotation, types.NodeDeviceNameAnnotation
 	cases := []struct {
-		name string
-		a, b map[string]string
-		want bool
+		name       string
+		wanted     map[string]string
+		current    map[string]string
+		wantSet    map[string]string
+		wantRemove []string
 	}{
-		{"both empty", map[string]string{}, map[string]string{}, true},
-		{"identical", map[string]string{"k": "v"}, map[string]string{"k": "v"}, true},
-		{"value differs", map[string]string{"k": "v"}, map[string]string{"k": "w"}, false},
-		{"key added", map[string]string{"k": "v"},
-			map[string]string{"k": "v", "j": "u"}, false},
-		{"key removed", map[string]string{"k": "v", "j": "u"},
-			map[string]string{"k": "v"}, false},
-		{"against nil", map[string]string{"k": "v"}, nil, false},
+		{"nothing wanted, nothing held", nil, nil, map[string]string{}, nil},
+		{"already in place", map[string]string{dev: "Edge-Dev1"},
+			map[string]string{dev: "Edge-Dev1"}, map[string]string{}, nil},
+		{"node object recreated", map[string]string{dev: "Edge-Dev1"},
+			map[string]string{}, map[string]string{dev: "Edge-Dev1"}, nil},
+		{"value differs", map[string]string{dev: "b"},
+			map[string]string{dev: "a"}, map[string]string{dev: "b"}, nil},
+		{"stale owned annotation removed", map[string]string{dev: "a"},
+			map[string]string{dev: "a", rec: "{}", wtn: "{}"},
+			map[string]string{}, []string{rec, wtn}},
+		{"foreign annotation left alone", map[string]string{dev: "a"},
+			map[string]string{dev: "a", "other": "x"}, map[string]string{}, nil},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := sameAnnotations(c.a, c.b); got != c.want {
-				t.Errorf("sameAnnotations(%v, %v) = %v, want %v", c.a, c.b, got, c.want)
+			set, remove := statusChanges(c.wanted, c.current)
+			if !reflect.DeepEqual(set, c.wantSet) {
+				t.Errorf("set = %v, want %v", set, c.wantSet)
+			}
+			if !reflect.DeepEqual(remove, c.wantRemove) {
+				t.Errorf("remove = %v, want %v", remove, c.wantRemove)
 			}
 		})
 	}
@@ -122,5 +138,21 @@ func TestStatusPatch(t *testing.T) {
 	}
 	if v, ok := ann["gone"]; !ok || v != nil {
 		t.Errorf("removed annotation = %v present %v, want an explicit null", v, ok)
+	}
+}
+
+// TestNodeName checks that the node the status is stamped on is addressed
+// by the name k3s registers it under. A device name such as "Dell-XC630-1"
+// is not a valid node name, and patching it fails with NotFound on every
+// tick, so the status never reaches the controller.
+func TestNodeName(t *testing.T) {
+	for deviceName, want := range map[string]string{
+		"Dell-XC630-1": "dell-xc630-1",
+		"edge_dev_2":   "edge-dev-2",
+		"edge-dev3":    "edge-dev3",
+	} {
+		if got := New(deviceName, "", "", false).nodeName(); got != want {
+			t.Errorf("nodeName() for device %q = %q, want %q", deviceName, got, want)
+		}
 	}
 }
