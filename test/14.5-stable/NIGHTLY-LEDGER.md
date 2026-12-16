@@ -2,6 +2,33 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-16 -- 0.0.0-14.5-stable-39f5d328 (run #152)](https://github.com/lf-edge/eve/actions/runs/49714580617)
+
+[Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/152/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+
+Timed out after 180.001s.
+EVE should get device metrics through to the controller via the app-routed management path (mgmt path migrated to the gateway app)
+Expected
+    <<-chan *metrics.DeviceMetric | len:0, cap:100>: 0x3cbc689c8c40
+to receive something.
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is the same long-standing, recurring `TestMgmtTrafficRoutedViaApp` DPC-reconciler-stall documented in the ledger continuously since **2026-11-20 (run #29)**, recurring on nearly every run since (2026-11-30, 12-01, 12-03, 12-06, 12-07, 12-13, 12-14, and again yesterday 12-15/run #147) — the exact same test, same error signature, same mechanism each time.
+
+Live evidence confirms the identical pattern: at 04:44:47 the device fetched config v3 (the new static DPC migrating `eth1` to `10.60.20.5/24`, gateway `10.60.20.150`, DNS `10.16.16.25` via the gateway app), then the test waited 180s for a fresh metrics push. Live SSH right now shows `/run/nim/DeviceNetworkStatus/global.json` still pinned on `CurrentIndex: 1` — the old DHCP fallback DPC — with `eth0: "link not up"` and `eth1: "no DNS server available"` (eth1 is still on its DHCP-leased address `10.60.20.127`, never switched to the static `10.60.20.5`). Pinging the intended gateway `10.60.20.150` from the device fails (100% loss), confirming the new static DPC (index 0) never got promoted within the test's window — nim is still cycling through connectivity tests on the stale fallback config rather than having converged to the gateway-app-routed path. `evetest broker status` shows the host lightly loaded (10% CPU, ample free memory/swap/storage, 7 sessions), ruling out broker contention. This is the well-known "nim DPC reconciler outruns the test's 180s wait while both management ports are briefly unusable" signature.
+
 ## [2026-12-15 -- 0.0.0-14.5-stable-39f5d328 (run #147)](https://github.com/lf-edge/eve/actions/runs/49459467229)
 
 [Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/147/)
