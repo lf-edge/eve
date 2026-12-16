@@ -354,9 +354,14 @@ func verifyDiskMarker(t *WithT, cluster *evetest.EdgeCluster, appUUID uuid.UUID,
 //     whatever the dead node was running, on the same per-node floor. At
 //     4/8 that was enough to make etcd too slow to serve its own
 //     leader-election lease renewals in time, crashing k3s outright.
-//   - ClusterConfig with two ClusterNode entries: edge-dev1 (seed,
+//   - ClusterConfig with two ClusterNode entries: Edge-Dev1 (seed,
 //     BootstrapNode=true, 10.244.244.2/24) and edge-dev2 (non-seed,
 //     10.244.244.3/24), ClusterInterface="ethernet1".
+//     The seed's name has upper-case letters on purpose: its Kubernetes node
+//     is registered under the lower-cased name, which kube-init must address
+//     for the witness status (checkpoints witness-is-ready and
+//     cluster-reported-healthy) but not report, since the API documents the
+//     name of a reported node as the device name.
 //   - Witness configured via SetWitness(10.244.244.5) - co-locates with
 //     whichever device currently owns JoinServerIp (initially edge-dev1).
 //     Each quorum recovery moves it between 10.244.244.5 and 10.244.244.6
@@ -494,7 +499,7 @@ func verifyDiskMarker(t *WithT, cluster *evetest.EdgeCluster, appUUID uuid.UUID,
 //
 // Suite placement
 // ---------------
-//   - TestNodeClusterSuite. Like the other cluster tests this runs only on eve-k
+//   - TestTwoNodeHAClusterSuite. Like the other cluster tests this runs only on eve-k
 func TestTwoNodeHACluster(test *testing.T) {
 	evetestT := evetest.Init(test)
 	t := NewGomegaWithT(evetestT)
@@ -518,6 +523,10 @@ func TestTwoNodeHACluster(test *testing.T) {
 	var devName [numNodes]string
 	for i := 0; i < numNodes; i++ {
 		devName[i] = fmt.Sprintf("edge-dev%d", i+1)
+		if i == 0 {
+			// Upper-case letters on purpose, see the device list above.
+			devName[i] = "Edge-Dev1"
+		}
 		req := clusterDeviceRequirements(devName[i], withTPM, filesystem, false)
 		// Raised past the 4 vCPU/8 GiB floor: a quorum recovery leaves the
 		// survivor as the cluster's sole etcd voter, running the whole
@@ -730,7 +739,7 @@ func TestTwoNodeHACluster(test *testing.T) {
 			cluster.WaitUntilClusterInfoSatisfies(timeout, false,
 				fmt.Sprintf("app %q to %s %q", app.displayName, what, node),
 				func(info *eveinfo.ZInfoKubeCluster) bool {
-					return appNodeName(info, app.displayName) == node
+					return appNodeName(info, app.displayName) == evetest.KubeNodeName(node)
 				})
 		}
 	}

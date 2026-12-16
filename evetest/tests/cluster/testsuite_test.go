@@ -19,11 +19,8 @@ import (
 // subtests that share device requirements and network model run back to back
 // so that evetest can reuse the provisioned devices; TestClusterVMApp needs
 // its own device requirements (no vCPU caps) and therefore runs after them.
-//
-// TestTwoNodeHACluster runs last. It requests its own two-device,
-// SeparateClusterPort topology, distinct from the three-device one used
-// above, and is placed last simply because it has different requirements
-// from all the other tests.
+// The 2-node HA tests, which request their own two-device topology, run in
+// TestTwoNodeHAClusterSuite.
 //
 // Test parameters
 // ---------------
@@ -73,6 +70,29 @@ func TestNodeClusterSuite(test *testing.T) {
 		evetest.TestCase{
 			Test: TestClusterVMApp,
 		},
+	)
+}
+
+// TestTwoNodeHAClusterSuite is the entry point for the 2-node HA cluster
+// tests: the seed and non-seed devices plus the witness. It requests its own
+// two-device, SeparateClusterPort topology, distinct from the three-device one
+// of TestNodeClusterSuite, and is a suite of its own to keep the suites short
+// enough to run in parallel.
+//
+// Test parameters
+// ---------------
+//   - TPM (bool) via evetest.TPMParameter(). The suite passes the same
+//     TPM choice to all subtests.
+func TestTwoNodeHAClusterSuite(test *testing.T) {
+	evetest.Init(test, evetest.WithTags(evetest.TagHeavyTest))
+	defer evetest.Close()
+
+	// Define configurable parameters available for the test suite.
+	evetest.DefineTestParameters(
+		evetest.TPMParameter(),
+	)
+
+	evetest.RunTestSuite(
 		evetest.TestCase{
 			Test: TestTwoNodeHACluster,
 		},
