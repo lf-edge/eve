@@ -77,7 +77,9 @@ func TestNodeClusterSuite(test *testing.T) {
 // tests: the seed and non-seed devices plus the witness. It requests its own
 // two-device, SeparateClusterPort topology, distinct from the three-device one
 // of TestNodeClusterSuite, and is a suite of its own to keep the suites short
-// enough to run in parallel.
+// enough to run in parallel. TestClusterDeletedWhileJoining is lighter than
+// TestTwoNodeHACluster (no apps, default per-node resources), so its devices
+// are not reused from it.
 //
 // Test parameters
 // ---------------
@@ -95,6 +97,9 @@ func TestTwoNodeHAClusterSuite(test *testing.T) {
 	evetest.RunTestSuite(
 		evetest.TestCase{
 			Test: TestTwoNodeHACluster,
+		},
+		evetest.TestCase{
+			Test: TestClusterDeletedWhileJoining,
 		},
 	)
 }
