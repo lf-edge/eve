@@ -481,7 +481,9 @@ type EdgeNodeClusterStatus struct {
 // node itself knows, for the elected cluster-info reporter to read back
 // and forward to the controller. The same route node-uuid already
 // takes: a node has no other way to tell the reporter something the
-// kube API does not already hold.
+// kube API does not already hold. That includes the device's own name,
+// which the API documents as the name of a reported node and which a
+// lower-cased Kubernetes node name can differ from.
 //
 // Unprefixed, matching the keys EVE already sets on its nodes
 // (node-uuid, tie-breaker-node). Keys carrying another project's state,
@@ -492,6 +494,9 @@ const (
 	// NodeWitnessAnnotation carries a WitnessStatus as JSON, stamped
 	// only by the device hosting the witness.
 	NodeWitnessAnnotation = "witness-status"
+	// NodeDeviceNameAnnotation carries the device name, as the controller
+	// knows it, stamped by the device hosting the node.
+	NodeDeviceNameAnnotation = "device-name"
 )
 
 // KubeQuorumRecoveryStatus is a device's progress against

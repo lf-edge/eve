@@ -17,18 +17,6 @@ import (
 	k8stypes "k8s.io/apimachinery/pkg/types"
 )
 
-// lastStamped is the annotation set last written, so an unchanged tick
-// costs nothing. Recovery status changes rarely and the tick is every
-// 15 seconds; patching regardless would be a steady stream of writes
-// into etcd for no new information.
-var lastStamped map[string]string
-
-// absentAnnotations is the set of annotations known to be off this node's
-// object. An annotation is only in it once a tick has made sure of that,
-// because a previous kube-init, or a previous role of this node, may have
-// left one.
-var absentAnnotations = map[string]bool{}
-
 // stampedAnnotations are the annotations StampNodeStatus owns, each
 // removed when it has nothing to say.
 var stampedAnnotations = []string{
@@ -131,12 +119,19 @@ func readRecoveryState() recoveryState {
 
 // StampNodeStatus publishes what only this node knows onto its own Node
 // object: how far it has converged to the controller's recovery
-// generation, and, on the device hosting it, the witness's status.
+// generation, and, on the device hosting it, the witness's status, along
+// with the device's own name, which the node name can differ from.
 //
 // This is the route node-uuid already takes. The elected cluster-info
 // reporter builds its message from the kube API, so anything it cannot
 // read there has to be put there by the node that knows it, and a
 // witness has no Node object of its own to carry its own.
+//
+// What is written is decided against the annotations the Node object holds
+// now, not against what this process wrote last: the object can be
+// recreated under a running kube-init, when a node joins a cluster after
+// running alone, and would then never get them again. The tick is every
+// 15 seconds, so an unchanged node costs one read and no write into etcd.
 //
 // A node with nothing to report has the annotation removed, not just left
 // unwritten: it may carry one from before it stopped having anything to
@@ -145,6 +140,10 @@ func readRecoveryState() recoveryState {
 // its annotation would shadow the real one on the node now hosting it.
 func (m *Monitor) StampNodeStatus(ctx context.Context) {
 	annotations := map[string]string{}
+
+	if m.deviceName != "" {
+		annotations[types.NodeDeviceNameAnnotation] = m.deviceName
+	}
 
 	if status := readRecoveryState().status(); status != nil {
 		if encoded, err := json.Marshal(status); err != nil {
@@ -164,31 +163,46 @@ func (m *Monitor) StampNodeStatus(ctx context.Context) {
 		}
 	}
 
-	var remove []string
-	for _, key := range stampedAnnotations {
-		if _, stamping := annotations[key]; !stamping && !absentAnnotations[key] {
-			remove = append(remove, key)
-		}
-	}
-	if len(remove) == 0 && (len(annotations) == 0 || sameAnnotations(annotations, lastStamped)) {
+	nodes := kubeclient.Default().Clientset.CoreV1().Nodes()
+	node, err := nodes.Get(ctx, m.nodeName(), metav1.GetOptions{})
+	if err != nil {
+		log.Printf("warning: read node for status stamp: %v", err)
 		return
 	}
-	patch, err := statusPatch(annotations, remove)
+	set, remove := statusChanges(annotations, node.Annotations)
+	if len(set) == 0 && len(remove) == 0 {
+		return
+	}
+	patch, err := statusPatch(set, remove)
 	if err != nil {
 		log.Printf("warning: build node status patch: %v", err)
 		return
 	}
-	nodes := kubeclient.Default().Clientset.CoreV1().Nodes()
-	if _, err := nodes.Patch(ctx, m.deviceName, k8stypes.MergePatchType,
+	if _, err := nodes.Patch(ctx, m.nodeName(), k8stypes.MergePatchType,
 		patch, metav1.PatchOptions{}); err != nil {
 		log.Printf("warning: stamp node status: %v", err)
-		return
 	}
-	lastStamped = annotations
+}
+
+// statusChanges is what has to be written to, and removed from, a node
+// holding the annotations current so that it carries exactly the wanted
+// ones among those StampNodeStatus owns.
+func statusChanges(wanted, current map[string]string) (set map[string]string, remove []string) {
+	set = map[string]string{}
+	for k, v := range wanted {
+		if cur, ok := current[k]; !ok || cur != v {
+			set[k] = v
+		}
+	}
 	for _, key := range stampedAnnotations {
-		_, stamping := annotations[key]
-		absentAnnotations[key] = !stamping
+		if _, stamping := wanted[key]; stamping {
+			continue
+		}
+		if _, present := current[key]; present {
+			remove = append(remove, key)
+		}
 	}
+	return set, remove
 }
 
 // statusPatch is a merge patch setting the given annotations and deleting
@@ -202,16 +216,4 @@ func statusPatch(set map[string]string, remove []string) ([]byte, error) {
 		annotations[k] = nil
 	}
 	return json.Marshal(map[string]any{"metadata": map[string]any{"annotations": annotations}})
-}
-
-func sameAnnotations(a, b map[string]string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, v := range a {
-		if b[k] != v {
-			return false
-		}
-	}
-	return true
 }

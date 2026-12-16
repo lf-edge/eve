@@ -44,3 +44,17 @@ func TestParseWitnessStatusOnlyIdle(t *testing.T) {
 		t.Fatalf("parseWitnessStatus = %+v, want nil", got)
 	}
 }
+
+func TestReportedNodeName(t *testing.T) {
+	withName := corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name:        "edge-dev1",
+		Annotations: map[string]string{types.NodeDeviceNameAnnotation: "Edge_Dev1"},
+	}}
+	if got := reportedNodeName(withName); got != "Edge_Dev1" {
+		t.Errorf("reportedNodeName = %q, want the stamped device name", got)
+	}
+	unstamped := corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "edge-dev1"}}
+	if got := reportedNodeName(unstamped); got != "edge-dev1" {
+		t.Errorf("reportedNodeName = %q, want the Kubernetes name", got)
+	}
+}
