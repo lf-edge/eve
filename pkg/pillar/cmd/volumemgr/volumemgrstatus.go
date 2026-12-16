@@ -88,26 +88,32 @@ func volumeMgrStatusTask(ctx *volumemgrContext) {
 // remaining space cannot be determined publishes nothing rather than a zero,
 // which nodeagent would read as a reason to enter MaintenanceMode.
 func publishVolumeMgrStatus(ctx *volumemgrContext) {
-	remaining, err := getRemainingDiskSpace(ctx)
+	space, err := getDiskSpace(ctx, true)
 	if err != nil {
 		log.Error(err)
 		return
 	}
-	st := ctx.volumeMgrStatus(remaining)
+	st := ctx.volumeMgrStatus(space)
 	ctx.pubVolumeMgrStatus.Publish(st.Key(), st)
 }
 
 // volumeMgrStatus describes volumemgr itself: whether storage is usable, the
 // gate still outstanding when it is not, and the space left for volumes after
-// everything reserved for EVE has been subtracted.
-func (ctx *volumemgrContext) volumeMgrStatus(remaining uint64) types.VolumeMgrStatus {
+// everything reserved for EVE has been subtracted. The space that a vault trim
+// is going to release does not count as reserved, see
+// getRemainingDiskSpaceAfterTrim.
+func (ctx *volumemgrContext) volumeMgrStatus(space diskSpace) types.VolumeMgrStatus {
 	state, unmet := ctx.storageReadiness()
 	return types.VolumeMgrStatus{
 		Name:           agentName,
 		Initialized:    state == types.StorageStateReady,
 		StorageState:   state,
 		UnmetCondition: unmet,
-		RemainingSpace: remaining,
+		RemainingSpace: space.remaining,
+
+		AdmissionRemainingSpace: space.admission,
+		TrimmableSpace:          space.trimmable,
+		ZFSPoolAvailable:        space.poolAvail,
 	}
 }
 
