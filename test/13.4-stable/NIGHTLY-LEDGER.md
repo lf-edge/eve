@@ -2,6 +2,61 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-17 -- 0.0.0-13.4-stable-14189b3d (run #158)](https://github.com/lf-edge/eve/actions/runs/49980049020)
+
+[Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/158/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestIntermittentConnectivity
+
+##### Failure
+
+```
+
+Unexpected error:
+    <*fmt.wrapError | 0x943b1d82b00>: 
+    failed to execute script over SSH for app cf45caf0-8d23-470b-8dcf-a4b3899cb878: SSH command on 172.20.20.123:2222: context deadline exceeded (stderr: )
+    {
+        msg: "failed to execute script over SSH for app cf45caf0-8d23-470b-8dcf-a4b3899cb878: SSH command on 172.20.20.123:2222: context deadline exceeded (stderr: )",
+        err: <*fmt.wrapError | 0x943b1d82ae0>{
+            msg: "SSH command on 172.20.20.123:2222: context deadline exceeded",
+            err: <context.deadlineExceededError>{},
+        },
+    }
+occurred
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+`TestIntermittentConnectivity`'s Phase 2 ran `ping -c 50 -w 75 http-server.test` inside the app over SSH with an outer `80*time.Second` context timeout (`failover_test.go:899-902`), while eth0 still had the test's 20% packet-loss `netem` qdisc applied (confirmed live: `tc qdisc show` on the device shows `netem ... limit 1000 loss 20%` on eth0, matching the test's Phase 2 setup). `gotest.json` shows the SSH connection was established at 05:43:26.518 and the failure fired at 05:44:46.479 — almost exactly 80.0s later — so the outer context deadline, not `ping`'s own `-w 75` budget, is what actually expired.
+
+This is the same underlying timing-margin bug already recorded in the ledger for this test on 2026-11-25 (run #55): too little slack between `ping`'s 75s deadline and the SSH call's 80s outer timeout under lossy conditions (there DNS lookup for `http-server.test` likely ate into the margin too). The proximate error differs only because of `14189b3d1` ("evetest: bound SSH scripts by their timeout", the HEAD commit of this build, 0.0.0-13.4-stable-14189b3d), which changed `runScriptOverSSH` to close the whole TCP connection (via `context.AfterFunc`) and return `fmt.Errorf("SSH command on %s: %w", addr, ctx.Err())` when the context expires mid-`session.Run`, instead of the old code's session-only close that previously surfaced as a SIGPIPE/exit-141 error. So this run's "context deadline exceeded" message is the new, cleaner surfacing of the identical old race, not a new regression — it's a known, recurring test-design weakness (insufficient margin between the ping's internal deadline and the harness's outer SSH timeout under 20% loss), now just reported more accurately by the SSH-timeout-handling change.
+
+No PR diff was supplied for this investigation, so no relatedness judgment is given.
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestLocalNI
+
+##### Failure
+
+```
+timed out after 5m0.001972477s (excluding download) waiting for app "1630edfa-5ebd-4c4c-a7ed-8fa0ea7ffe83" (container-app) on device "edge-dev" to reach RUNNING state (last state: INSTALLED)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live inspection shows `container-app` (`1630edfa-...`) actually finished volume creation and reached `INSTALLED`, but has been stuck there because its network instance `local-ni` (`fbf8fbb4-...`) has been in `ZNETINST_STATE_ERROR` with `no port is matching label 'ethernet0'` continuously since 05:22:57 — over 5 minutes, confirmed by querying `ni-info` live and getting the identical unresolved error state right now.
+
+Device logs explain why this is permanent rather than the usual transient race: at boot, NIM correctly promoted the `zedagent` DPC (which maps logical label `ethernet0`→`eth0`) over the fallback `lastresort` DPC. But at 05:22:52.733 that `zedagent` DPC's own controller-reachability test failed (`DPC_FAIL_WITH_IPANDDNS`, "context deadline exceeded" pinging `adam.evetest`) even though it had valid IP/DNS, so NIM fell back to the `lastresort` DPC (bare `eth0`, no `ethernet0` label). `lastresort` then passed its own connectivity test at 05:23:36 and was promoted as the new, lasting current DPC — and NIM never re-tested the higher-priority `zedagent` DPC again afterward (no further `DPC verify` activity in the logs through now). Since `local-ni`'s port selection requires the label `ethernet0`, which only exists in the abandoned `zedagent` DPC, it has remained stuck in `ZNETINST_STATE_ERROR` for the rest of the test.
+
+This is a variant of the broader "lastresort/zedagent DPC race" class that's well documented in the ledger (recurring since at least 2026-11-20, run #30, hitting `TestAccessVLANs`, `TestApplicationGateway`, `TestMgmtTrafficRoutedViaApp`, `TestVLANSubinterfaces`, etc. with the same `no port is matching label` signature) — but all prior ledger occurrences were the *forward* direction (lastresort→zedagent) self-healing within seconds. Here the direction is reversed: a working `zedagent` DPC was demoted back to `lastresort` after one failed controller ping, and never got retried, so it did not self-heal within the test's 5-minute budget. The ledger does record this DPC-demotion-and-no-automatic-retry mechanism once before (line 651, a different test, `DPC_FAIL_WITH_IPANDDNS` causing a fallback that only recovers after NIM's 60s idle-retry loop runs its course) — so this is a known subclass of the broader known race, not a brand-new mechanism, though its first occurrence specifically for `TestLocalNI`/`local-ni`. `evetest broker status` shows the host (`pve-kratos`) at only ~10% CPU and no swap use, so host oversubscription (the cause of most other recent `TestLocalNI` failures in the ledger) does not apply here — this is a distinct, networking/DPC-race root cause, not the usual CREATING_VOLUME contention issue.
+
 ## [2026-12-15 -- 0.0.0-13.4-stable-89d22b17 (run #148)](https://github.com/lf-edge/eve/actions/runs/49467433323)
 
 [Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/148/)
