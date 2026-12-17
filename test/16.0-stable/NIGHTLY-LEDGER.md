@@ -2,6 +2,28 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-17 -- 0.0.0-16.0-stable-659fa781 (run #156)](https://github.com/lf-edge/eve/actions/runs/49963892832)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/156/)
+
+### TestUpgradeSuite: failure analysis
+
+#### TestEVEUpgradeKVMtoKVMWithOCIDatastore
+
+##### Failure
+
+```
+Timed out waiting for device "edge-dev" to upgrade to 0.0.0-16.0-stable-659fa781-kvm-amd64
+```
+
+##### Claude's conclusion
+
+Broker host is healthy (12% CPU, no swap, 70% memory committed to VMs — not overcommitted), ruling out host-side environment causes.
+
+**Root cause:** `baseosmgr` on device "edge-dev" hung permanently mid-install — identical to the last five nights. Live logs show the base-os content tree reached 100%/`LOADED` and `doBaseOsActivate` → `installWorker` began `WriteToPartition IMGB, /dev/vda3`, logging `Waiting for image to be mounted` at 03:38:44.442, with **zero further `baseosmgr` log lines** in the ~19 minutes since (now 03:57:58), while `zedmanager`/`zedagent` continue logging normally — confirming a localized stall, not a general device freeze. Live device info confirms `IMGB` is still stuck at `partitionState:"unused", status:INITIAL` with the new image sitting at `downloadProgress:100, status:LOADING`, so the device never activated the new partition and never rebooted.
+
+This is a **known, recurring issue** dating back at least to 2026-12-12 — the ledger shows this exact test failing with this exact `baseosmgr` install/activate hang at or near "Waiting for image to be mounted" on 2026-12-12, 12-13, 12-14, 12-15, and 12-16, all on commit `659fa781`. Tonight's failure (2026-12-17) is at least the **sixth consecutive night** of this same underlying EVE bug, not a new or environment-caused failure. No PR diff was provided for this investigation, so I'm omitting the RELATED line.
+
 ## [2026-12-16 -- 0.0.0-16.0-stable-659fa781 (run #151)](https://github.com/lf-edge/eve/actions/runs/49706225752)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/151/)
