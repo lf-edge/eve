@@ -64,11 +64,20 @@ device_nodes() {
 }
 
 # device <name> <node>...
+# A CDI device must carry at least one edit and one invalid device makes the
+# runtime reject the whole spec, so skip it when none of its nodes exist (e.g.
+# only fastrpc-adsp-secure is exposed, not fastrpc-adsp).
 device() {
-    echo "  - name: $1"
-    echo "    containerEdits:"
+    name="$1"
     shift
-    device_nodes "      " "$@"
+    nodes=$(device_nodes "      " "$@")
+    case "$nodes" in
+        *"- path:"*) ;;
+        *) return ;;
+    esac
+    echo "  - name: ${name}"
+    echo "    containerEdits:"
+    echo "$nodes"
 }
 
 mount_entry() {
