@@ -78,6 +78,7 @@ func newRollbackTestContext(t *testing.T) (*zedmanagerContext, types.AppInstance
 	}
 
 	ctx := &zedmanagerContext{
+		globalConfig:              types.DefaultConfigItemValueMap(),
 		snapshotsRestored:         true,
 		pubVolumesSnapConfig:      pubSnapConfig,
 		subVolumesSnapStatus:      newSub("volumemgr", types.VolumesSnapshotStatus{}),
@@ -93,7 +94,10 @@ func newRollbackTestContext(t *testing.T) (*zedmanagerContext, types.AppInstance
 		pubVolumeRefConfig:        newPub(agentName, types.VolumeRefConfig{}),
 		subAppNetworkStatus:       newSub("zedrouter", types.AppNetworkStatus{}),
 		subAppRuntimeStatus:       newSub("zedrouter", types.AppRuntimeStatus{}),
+		assignableAdapters:        &types.AssignableAdapters{Initialized: true},
 	}
+	ctx.globalConfig.SetGlobalValueBool(types.IgnoreMemoryCheckForApps, true)
+	ctx.pubAppInstancePendingConfig = newPub(agentName, types.AppInstancePendingConfig{})
 	mapPublisher, err := objtonum.NewObjNumPublisher(log, ps, agentName, false, &types.UuidToNum{})
 	assert.NoError(t, err)
 	ctx.appToPurgeCounterMap = objtonum.NewPublishedMap(log, mapPublisher, "purgeCmdCounter", objtonum.AllKeys)
@@ -108,6 +112,7 @@ func newRollbackTestContext(t *testing.T) (*zedmanagerContext, types.AppInstance
 			State:    types.CREATED_VOLUME,
 		}},
 	}
+	installVolumes(config, &status)
 	status.SnapStatus.RollbackInProgress = true
 	status.SnapStatus.ActiveSnapshot = rollbackTestSnapshot
 	refreshSnapshots(ctx, &status)

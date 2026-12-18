@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/lf-edge/eve/pkg/pillar/hypervisor"
 	uuid "github.com/satori/go.uuid"
 
 	"github.com/google/go-cmp/cmp"
@@ -150,12 +149,30 @@ func removeAIStatus(ctx *zedmanagerContext, status *types.AppInstanceStatus) {
 	}
 }
 
-// doUpdate will set checkFreedResources in context if some resources
-// might have been freed up.
+// doUpdate takes the app as far as its state allows. It sets
+// ctx.checkFreedResources when memory may have come free.
 func doUpdate(ctx *zedmanagerContext,
 	config types.AppInstanceConfig,
 	status *types.AppInstanceStatus) bool {
 
+	changed := doUpdateSteps(ctx, &config, status)
+	publishPendingConfig(ctx, config)
+	// Until the instance starts, its running config follows the config,
+	// also when doUpdateSteps stops early.
+	if followPendingConfig(ctx, config, status) {
+		changed = true
+	}
+	return changed
+}
+
+// doUpdateSteps takes the app as far as its state allows. A rollback that
+// cannot be started goes back to the config of the controller, which it
+// leaves in configPtr for the rest of doUpdate.
+func doUpdateSteps(ctx *zedmanagerContext,
+	configPtr *types.AppInstanceConfig,
+	status *types.AppInstanceStatus) bool {
+
+	config := *configPtr
 	uuidStr := status.Key()
 	changed := false
 	done := false
@@ -201,6 +218,7 @@ func doUpdate(ctx *zedmanagerContext,
 			publishAppInstanceStatus(ctx, status)
 			if controllerConfig := lookupAppInstanceConfig(ctx, uuidStr, false); controllerConfig != nil {
 				config = *controllerConfig
+				*configPtr = config
 			}
 			changed = true
 		}
@@ -636,8 +654,6 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 	// Are we doing a restart and it came down?
 	switch status.RestartInprogress {
 	case types.BringDown:
-		// If !status.Activated e.g, due to error, then
-		// need to bring down first.
 		ds := lookupDomainStatus(ctx, config.Key())
 		if ds != nil {
 			if status.DomainName != ds.DomainName {
@@ -655,39 +671,36 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 			if c {
 				changed = true
 			}
-			if !ds.Activated && !ds.HasError() {
-				log.Functionf("RestartInprogress(%s) came down - set bring up",
-					status.Key())
-				status.RestartInprogress = types.BringUp
-				changed = true
-			}
+		}
+		// Nothing to bring down: the instance never started, or its
+		// domain came down.
+		if !instanceStarted(ctx, status) || (ds != nil && !ds.Activated && !ds.HasError()) {
+			log.Functionf("RestartInprogress(%s) came down - set bring up",
+				status.Key())
+			status.RestartInprogress = types.BringUp
+			changed = true
 		}
 	}
 
-	// Check that if we have sufficient memory
-	if !status.ActivateInprogress && !status.Activated &&
-		!ctx.globalConfig.GlobalValueBool(types.IgnoreMemoryCheckForApps) {
+	// A restart that has brought the domain down starts the instance anew.
+	started := instanceStarted(ctx, status) && !restartComesUp(ctx, status)
+	if !started && startInstance(ctx, config, status) {
+		changed = true
+	}
 
-		// If we have not yet calculated memory overhead - do it now
-		if status.MemOverhead == 0 {
-			// NOHYPER runs containers directly without a VMM, so there is no hypervisor overhead.
-			if config.FixedResources.VirtualizationMode == types.NOHYPER {
-				log.Functionf("doActivate(%s): skipping VMM overhead for NOHYPER virtualization mode",
-					status.Key())
-			} else {
-				// Get hypervisor
-				hyp, err := hypervisor.GetHypervisor(*ctx.hypervisorPtr)
-				if err != nil {
-					log.Fatalf("Cannot get hypervisor: %s", err)
-				}
+	// Until the instance starts, it has to fit in memory: also once it is on
+	// its way, since what it starts with may still change.
+	if !started && !ctx.globalConfig.GlobalValueBool(types.IgnoreMemoryCheckForApps) {
 
-				status.MemOverhead, err = hyp.CountMemOverhead(status.DomainName, config.UUIDandVersion.UUID,
-					int64(config.FixedResources.Memory), int64(config.FixedResources.VMMMaxMem),
-					int64(config.FixedResources.MaxCpus), int64(config.FixedResources.VCpus), config.IoAdapterList,
-					ctx.assignableAdapters, ctx.globalConfig)
-				// We have to publish the status here, because we need to save the memory overhead value, it's used in getRemainingMemory
-				publishAppInstanceStatus(ctx, status)
-			}
+		// The memory overhead of an adapter is known once domainmgr has
+		// told which adapters the device has.
+		if len(status.RunningConfig.IoAdapterList) > 0 && !ctx.assignableAdapters.Initialized {
+			waitToStart(ctx, status, types.ErrorDescription{
+				Error:               "Waiting for the adapters of the device to be known",
+				ErrorSeverity:       types.ErrorSeverityNotice,
+				ErrorRetryCondition: "Will retry when the adapters of the device are known",
+			})
+			return true
 		}
 
 		remaining, latent, halting, err := getRemainingMemory(ctx)
@@ -696,16 +709,15 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 				err)
 			log.Errorf("doActivate(%s) failed: %s",
 				status.Key(), errStr)
-			description := types.ErrorDescription{
+			ctx.checkFreedResources = true
+			waitToStart(ctx, status, types.ErrorDescription{
 				Error:               errStr,
 				ErrorSeverity:       types.ErrorSeverityNotice,
 				ErrorRetryCondition: "Will retry when information about memory will be available in zedmanager",
-			}
-			setCondition(&status.Conditions.Memory, description)
-			changed = true
-			return changed
+			})
+			return true
 		}
-		need := uint64(config.FixedResources.Memory)<<10 + status.MemOverhead
+		need := memoryOf(status.RunningConfig.FixedResources, status.MemOverhead)
 		if remaining < need {
 			var errStr string
 			var entities []*types.ErrorEntity
@@ -734,23 +746,21 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 			}
 			log.Errorf("doActivate(%s) failed: %s",
 				status.Key(), errStr)
-			description := types.ErrorDescription{
+			waitToStart(ctx, status, types.ErrorDescription{
 				Error:               errStr,
 				ErrorSeverity:       errSeverity,
 				ErrorRetryCondition: retryCondition,
 				ErrorEntities:       entities,
-			}
-			setCondition(&status.Conditions.Memory, description)
-			changed = true
-			return changed
+			})
+			return true
 		}
 		if remaining < latent+need {
 			log.Warnf("Deploying %s memory %d kB remaining %d kB but latent memory use %d kB",
-				config.DisplayName, config.FixedResources.Memory,
+				config.DisplayName, status.RunningConfig.FixedResources.Memory,
 				remaining>>10, latent>>10)
 		} else {
 			log.Functionf("Deploying %s memory %d kB remaining %d kB latent %d kB",
-				config.DisplayName, config.FixedResources.Memory,
+				config.DisplayName, status.RunningConfig.FixedResources.Memory,
 				remaining>>10, latent>>10)
 		}
 	}
@@ -795,14 +805,14 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 		log.Functionf("Waiting for AppNetworkStatus Activated for %s", uuidStr)
 		return changed
 	}
-	// A staged set of network adapters is handed to zedrouter only once the
-	// domain came down (see MaybeAddAppNetworkConfig). Wait for zedrouter to
-	// apply it before re-creating the domain, whose VIFs would otherwise be
-	// built from the adapters that are being replaced.
-	if status.RestartInprogress == types.BringUp &&
-		!appNetAdaptersApplied(config, *ns) {
-		log.Noticef("RestartInprogress(%s) waiting for zedrouter to apply "+
-			"the new network adapters", status.Key())
+	// Before the domain is created, zedrouter has to have applied the
+	// adapters of the running config, which follow the config until the
+	// instance starts and change when a restart has brought it down: the
+	// VIFs are built from them.
+	if (!started || status.RestartInprogress == types.BringUp) &&
+		!appNetAdaptersApplied(ctx, uuidStr, *ns) {
+		log.Noticef("doActivate(%s) waiting for zedrouter to apply "+
+			"the network adapters", status.Key())
 		return changed
 	}
 	log.Tracef("Done with AppNetworkStatus for %s", uuidStr)
@@ -823,9 +833,9 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 	}
 
 	// delay this if referencename is not set
-	if ctx.hvTypeKube && config.FixedResources.VirtualizationMode == types.NOHYPER {
+	if ctx.hvTypeKube && status.RunningConfig.FixedResources.VirtualizationMode == types.NOHYPER {
 		var findcontainer bool
-		for _, vrc := range config.VolumeRefConfigList {
+		for _, vrc := range status.RunningConfig.Volumes {
 			vrs := lookupVolumeRefStatus(ctx, vrc.Key())
 			if vrs == nil || !vrs.IsContainer() {
 				continue
@@ -909,15 +919,6 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 			log.Functionf("RestartInprogress(%s) Clear Activate",
 				status.Key())
 			dc.Activate = false
-		} else if !ds.Activated {
-			log.Functionf("RestartInprogress(%s) Set Activate",
-				status.Key())
-			status.RestartInprogress = types.BringUp
-			changed = true
-			dc.Activate = true
-		} else {
-			log.Functionf("RestartInprogress(%s) waiting for domain down",
-				status.Key())
 		}
 	}
 	publishDomainConfig(ctx, dc)
@@ -1018,6 +1019,7 @@ func purgeCmdDone(ctx *zedmanagerContext, config types.AppInstanceConfig,
 	status *types.AppInstanceStatus) bool {
 
 	log.Functionf("purgeCmdDone(%s) for %s", config.Key(), config.DisplayName)
+	installVolumes(config, status)
 
 	changed := false
 	// Process the StorageStatusList items which are not in StorageConfigList
@@ -1293,6 +1295,14 @@ func doInactivateHalt(ctx *zedmanagerContext,
 	uuidStr := status.Key()
 	log.Functionf("doInactivateHalt for %s", uuidStr)
 	changed := false
+
+	// Nothing runs yet: halting gives back the memory its start committed.
+	if !instanceStarted(ctx, status) {
+		log.Functionf("doInactivateHalt(%s): not started", uuidStr)
+		status.ActivateInprogress = false
+		ctx.checkFreedResources = true
+		return true
+	}
 
 	// Check AppNetworkStatus
 	ns := lookupAppNetworkStatus(ctx, uuidStr)

@@ -61,12 +61,25 @@ func newSnapshotWaitTestContext(t *testing.T, configs []types.VolumesSnapshotCon
 	assert.NoError(t, err)
 	assert.NoError(t, subDomainStatus.Activate())
 
-	return &zedmanagerContext{
+	ctx := &zedmanagerContext{
+		globalConfig:         types.DefaultConfigItemValueMap(),
 		snapshotsRestored:    true,
 		pubVolumesSnapConfig: pubSnapConfig,
 		subVolumesSnapStatus: subSnapStatus,
 		subDomainStatus:      subDomainStatus,
 	}
+	ctx.globalConfig.SetGlobalValueBool(types.IgnoreMemoryCheckForApps, true)
+	ctx.pubAppInstancePendingConfig, err = ps.NewPublication(pubsub.PublicationOptions{
+		AgentName: agentName,
+		TopicType: types.AppInstancePendingConfig{},
+	})
+	assert.NoError(t, err)
+	ctx.pubDomainConfig, err = ps.NewPublication(pubsub.PublicationOptions{
+		AgentName: agentName,
+		TopicType: types.DomainConfig{},
+	})
+	assert.NoError(t, err)
+	return ctx
 }
 
 // kept returns the configs with which zedmanager keeps the given snapshots.

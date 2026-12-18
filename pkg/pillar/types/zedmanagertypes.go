@@ -321,6 +321,30 @@ type SnapshottingStatus struct {
 	RollbackCmdCounter uint32
 }
 
+// AppInstanceRunningConfig is what the running instance was started with:
+// the parts of an app's config that apply only when the instance starts
+// (FixedResources, IoAdapterList, AppNetAdapterList) or when a purge
+// recreates its volumes (Volumes). Until the instance starts it follows the
+// config. zedmanager publishes the DomainConfig and the AppNetworkConfig
+// from it.
+type AppInstanceRunningConfig struct {
+	FixedResources VmConfig
+	IoAdapterList  []IoAdapter
+	// AppNetAdapterList is published with the ACLs of the current config:
+	// zedrouter applies ACL changes at once.
+	AppNetAdapterList []AppNetAdapterConfig
+	// Volumes is what is installed; it changes only with a purge, apart
+	// from where each volume is mounted, which follows the config at each
+	// start.
+	Volumes []VolumeRefConfig
+}
+
+// AppInstancePendingConfig has the same parts taken from the current
+// AppInstanceConfig: what the instance runs with after its next start and,
+// for Volumes, after its next purge. zedmanager publishes it for debugging
+// only; nothing subscribes to it.
+type AppInstancePendingConfig AppInstanceRunningConfig
+
 // AppInstanceConditions holds what each source has to say about an app
 // instance, one condition per source; an empty Error means nothing. Each
 // source sets and clears only its own condition. The field order is the
@@ -387,12 +411,14 @@ func (c AppInstanceConditions) Severity() ErrorSeverity {
 
 // Indexed by UUIDandVersion as above
 type AppInstanceStatus struct {
-	UUIDandVersion      UUIDandVersion
-	DisplayName         string
-	DomainName          string // Once booted
-	Activated           bool
-	ActivateInprogress  bool     // Needed for cleanup after failure
-	FixedResources      VmConfig // CPU etc
+	UUIDandVersion     UUIDandVersion
+	DisplayName        string
+	DomainName         string // Once booted
+	Activated          bool
+	ActivateInprogress bool // Needed for cleanup after failure
+	// RunningConfig is what the running instance was started with; until
+	// the instance starts, it follows the config.
+	RunningConfig       AppInstanceRunningConfig
 	VolumeRefStatusList []VolumeRefStatus
 	AppNetAdapters      []AppNetAdapterStatus
 	BootTime            time.Time
@@ -498,6 +524,10 @@ func (status AppInstanceStatus) LogModify(logBase *base.LogObject, old interface
 			Noticef("App instance status modify")
 	} else {
 		// XXX remove?
+		// The running config follows the config until the start: keep
+		// the VNC password out of the log.
+		oldStatus.RunningConfig.FixedResources.VncPasswd = ""
+		status.RunningConfig.FixedResources.VncPasswd = ""
 		logObject.CloneAndAddField("diff", cmp.Diff(oldStatus, status)).
 			Noticef("App instance status modify other change")
 	}

@@ -52,17 +52,18 @@ func getRemainingMemory(ctxPtr *zedmanagerContext) (uint64, uint64, uint64, erro
 	itemsAppInstanceStatus := pubAppInstanceStatus.GetAll()
 	for _, st := range itemsAppInstanceStatus {
 		status := st.(types.AppInstanceStatus)
-		mem := uint64(status.FixedResources.Memory) << 10
-		mem += status.MemOverhead
+		config := lookupAppInstanceConfig(ctxPtr, status.Key(), true)
 		if status.Activated || status.ActivateInprogress {
+			// What the instance was started with, not what a change
+			// waiting for a restart asks for.
+			mem := uint64(status.RunningConfig.FixedResources.Memory)<<10 + status.MemOverhead
 			usedMemorySize += mem
 			accountedApps = append(accountedApps, status.Key())
-			config := lookupAppInstanceConfig(ctxPtr, status.Key(), true)
 			if config == nil || !config.Activate {
 				haltingMemorySize += mem
 			}
-		} else {
-			latentMemorySize += mem
+		} else if config != nil {
+			latentMemorySize += uint64(config.FixedResources.Memory)<<10 + status.MemOverhead
 		}
 	}
 	memoryReservedForEve, err := getMemoryReservedForEveInBytes(ctxPtr)
@@ -103,4 +104,17 @@ func sysTotalMemory(ctx *zedmanagerContext) (uint64, error) {
 		return uint64(memory.TotalMemoryMB) << 20, nil
 	}
 	return 0, fmt.Errorf("Global host memory is empty")
+}
+
+// waitToStart reports why the instance waits to start, in its Memory
+// condition. An instance on its way to start gives back the memory it
+// committed to, as a halt does, so apps that wait for memory try again.
+func waitToStart(ctx *zedmanagerContext, status *types.AppInstanceStatus,
+	desc types.ErrorDescription) {
+	setCondition(&status.Conditions.Memory, desc)
+	if status.ActivateInprogress {
+		log.Noticef("waitToStart(%s): gives back its memory: %s", status.Key(), desc.Error)
+		status.ActivateInprogress = false
+		ctx.checkFreedResources = true
+	}
 }

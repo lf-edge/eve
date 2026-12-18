@@ -104,6 +104,8 @@ type zedmanagerContext struct {
 	// app's downed designated node. A field so the decision can be stubbed
 	// in a test; production wires kubeapi.IsCurrentlyBackupDNID.
 	isCurrentlyBackupDNIDFunc backupDNIDFunc
+	// pubAppInstancePendingConfig is for debugging only: nothing subscribes.
+	pubAppInstancePendingConfig pubsub.Publication
 }
 
 // AddAgentSpecificCLIFlags adds CLI options
@@ -176,6 +178,15 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 	}
 	ctx.pubAppInstanceSummary = pubAppInstanceSummary
 	pubAppInstanceSummary.ClearRestarted()
+
+	pubAppInstancePendingConfig, err := ps.NewPublication(pubsub.PublicationOptions{
+		AgentName: agentName,
+		TopicType: types.AppInstancePendingConfig{},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	ctx.pubAppInstancePendingConfig = pubAppInstancePendingConfig
 
 	pubVolumeRefConfig, err := ps.NewPublication(pubsub.PublicationOptions{
 		AgentName: agentName,
@@ -623,12 +634,13 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 		case <-freeResourceChecker.C:
 			// Did any update above make more resources available for
 			// other app instances?
+			// Cleared first: what the retries free wakes the apps again.
 			if ctx.checkFreedResources {
+				ctx.checkFreedResources = false
 				start := time.Now()
 				checkRetry(&ctx)
 				ps.CheckMaxTimeTopic(agentName, "checkRetry", start,
 					warningTime, errorTime)
-				ctx.checkFreedResources = false
 			}
 
 		case change := <-subEdgeNodeInfo.MsgChan():
@@ -978,6 +990,9 @@ func unpublishAppInstanceStatus(ctx *zedmanagerContext,
 
 	key := status.Key()
 	log.Tracef("unpublishAppInstanceStatus(%s)", key)
+	if _, err := ctx.pubAppInstancePendingConfig.Get(key); err == nil {
+		ctx.pubAppInstancePendingConfig.Unpublish(key)
+	}
 	pub := ctx.pubAppInstanceStatus
 	st, _ := pub.Get(key)
 	if st == nil {
@@ -1130,12 +1145,12 @@ func handleCreateAppInstanceStatus(ctx *zedmanagerContext, config types.AppInsta
 	status := types.AppInstanceStatus{
 		UUIDandVersion:     config.UUIDandVersion,
 		DisplayName:        config.DisplayName,
-		FixedResources:     config.FixedResources,
 		State:              types.INITIAL,
 		IsDesignatedNodeID: config.IsDesignatedNodeID,
 	}
 
 	status.StartTime = appStartTime(ctx, config)
+	installVolumes(config, &status)
 
 	updateSnapshotsInAIStatus(ctx, &status, config)
 

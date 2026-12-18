@@ -539,7 +539,7 @@ type AppInstanceStatus struct {
     DomainName         string
     Activated          bool
     ActivateInprogress bool
-    FixedResources     VmConfig
+    RunningConfig      AppInstanceRunningConfig // what the running instance was started with
     VolumeRefStatusList []VolumeRefStatus
     AppNetAdapters     []AppNetAdapterStatus
     BootTime           time.Time

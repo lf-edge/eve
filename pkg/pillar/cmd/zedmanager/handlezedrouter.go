@@ -5,140 +5,75 @@ package zedmanager
 
 import (
 	"bytes"
+	"encoding/json"
 	"reflect"
 	"slices"
 
 	"github.com/lf-edge/eve/pkg/pillar/types"
 )
 
-// MaybeAddAppNetworkConfig ensures we have an AppNetworkConfig
-//
-// A change to the application's network adapters (their number, their order,
-// or any field of an existing adapter other than ACLs) reconfigures the
-// network stack (bridge, dnsmasq, VIFs). While the application is running such
-// a change is withheld from
-// zedrouter (stageNetwork below) so the network is not reconfigured underneath
-// the running guest; it is published once the domain of a restarting app came
-// down (or when the app is being started), so zedrouter reconfigures the
-// network as part of the (re)start. ACL and other field changes are applied
-// live.
+// MaybeAddAppNetworkConfig publishes the AppNetworkConfig of the app. Its
+// network adapters are those of the running config, which follow the config
+// until the instance starts; after that a change to them reaches zedrouter
+// only with the next start, after the domain came down: zedrouter does not
+// reconfigure the network underneath the running guest, nor move a VIF that
+// domainmgr is tearing down. Everything else, the adapters' ACLs included,
+// applies at once.
 func MaybeAddAppNetworkConfig(ctx *zedmanagerContext,
 	aiConfig types.AppInstanceConfig, aiStatus *types.AppInstanceStatus) {
 
 	key := aiConfig.Key()
-	displayName := aiConfig.DisplayName
 	log.Functionf("MaybeAddAppNetworkConfig for %s displayName %s", key,
-		displayName)
-
-	effectiveActivate := effectiveActivateCombined(aiConfig, ctx)
-
-	changed := false
-	stageNetwork := false
-	m := lookupAppNetworkConfig(ctx, key)
-	if m != nil {
-		log.Functionf("appNetwork config already exists for %s", key)
-		if !reflect.DeepEqual(m.AppNetAdapterList, aiConfig.AppNetAdapterList) {
-			log.Functionf("MaybeAddAppNetworkConfig: AppNetAdapters changed "+
-				"from %+v to %+v for %s", m.AppNetAdapterList,
-				aiConfig.AppNetAdapterList, aiConfig.UUIDandVersion)
-			changed = true
-			if adapterChangeNeedsRestart(m.AppNetAdapterList,
-				aiConfig.AppNetAdapterList) {
-				stageNetwork = true
-			}
-		}
-		if m.Activate != effectiveActivate {
-			log.Functionf("MaybeAddAppNetworkConfig Activate changed from %v to %v",
-				m.Activate, effectiveActivate)
-			changed = true
-		}
-		if !m.GetStatsIPAddr.Equal(aiConfig.CollectStatsIPAddr) {
-			log.Functionf("MaybeAddAppNetworkConfig: stats ip changed from  %s to %s",
-				m.GetStatsIPAddr.String(), aiConfig.CollectStatsIPAddr.String())
-			changed = true
-		}
-		if m.MetaDataType != aiConfig.MetaDataType {
-			log.Functionf("MaybeAddAppNetworkConfig: MetaDataType changed from  %s to %s",
-				m.MetaDataType.String(), aiConfig.MetaDataType.String())
-			changed = true
-		}
-		if m.CloudInitUserData != aiConfig.CloudInitUserData {
-			log.Functionf("MaybeAddAppNetworkConfig: CloudInitUserData changed")
-			changed = true
-		}
-		if bytes.Compare(m.CipherBlockStatus.CipherData, aiConfig.CipherBlockStatus.CipherData) != 0 {
-			log.Functionf("MaybeAddAppNetworkConfig: CipherBlockStatus.CipherData changed")
-			changed = true
-		}
-	} else {
-		log.Tracef("appNetwork config add for %s", key)
-		changed = true
-	}
-	if !changed {
-		log.Functionf("MaybeAddAppNetworkConfig done (no change) for %s", key)
-		return
-	}
-	// Stage network-reconfiguring changes while the guest owns its VIFs; they
-	// are applied during a restart, but only once the domain came down
-	// (BringUp). Handing them over any earlier (BringDown) makes zedrouter move
-	// a VIF that domainmgr is concurrently tearing down, and the reconciler
-	// then fails with "link not found", which is reported as an app error.
-	// If the app is not currently activated it is being started, so there is no
-	// running guest to protect and the change is applied immediately.
-	if stageNetwork && aiStatus.Activated &&
-		aiStatus.RestartInprogress != types.BringUp {
-		log.Noticef("MaybeAddAppNetworkConfig(%s): network adapter change staged; "+
-			"will be applied when the application is restarted", key)
-		return
-	}
+		aiConfig.DisplayName)
 	nc := types.AppNetworkConfig{
 		UUIDandVersion:    aiConfig.UUIDandVersion,
 		DisplayName:       aiConfig.DisplayName,
-		Activate:          effectiveActivate,
+		Activate:          effectiveActivateCombined(aiConfig, ctx),
 		GetStatsIPAddr:    aiConfig.CollectStatsIPAddr,
 		CloudInitUserData: aiConfig.CloudInitUserData,
 		CipherBlockStatus: aiConfig.CipherBlockStatus,
 		MetaDataType:      aiConfig.MetaDataType,
 		DeploymentType:    aiConfig.DeploymentType, // can not be dynamically changed
+		AppNetAdapterList: runningAdapters(aiStatus.RunningConfig.AppNetAdapterList,
+			aiConfig.AppNetAdapterList),
 	}
-	nc.AppNetAdapterList = slices.Clone(aiConfig.AppNetAdapterList)
+	if m := lookupAppNetworkConfig(ctx, key); m != nil && reflect.DeepEqual(*m, nc) {
+		log.Functionf("MaybeAddAppNetworkConfig done (no change) for %s", key)
+		return
+	}
 	publishAppNetworkConfig(ctx, &nc)
 	log.Functionf("MaybeAddAppNetworkConfig done for %s", key)
 }
 
-// appNetAdaptersApplied reports whether zedrouter has already taken over the
-// application's current set of network adapters. zedrouter copies the
+// appNetAdaptersApplied reports whether zedrouter has taken over the network
+// adapters zedmanager published for the app. zedrouter copies the
 // AppNetAdapterConfig it was given into AppNetworkStatus, so a mismatch means
-// the staged adapters have not been applied yet and the VIFs described by the
-// status still belong to the previous adapter set.
-func appNetAdaptersApplied(aiConfig types.AppInstanceConfig,
+// that the VIFs the status describes still belong to adapters published
+// before.
+func appNetAdaptersApplied(ctx *zedmanagerContext, key string,
 	ns types.AppNetworkStatus) bool {
-	return slices.EqualFunc(aiConfig.AppNetAdapterList, ns.AppNetAdapterList,
+	nc := lookupAppNetworkConfig(ctx, key)
+	if nc == nil {
+		return false
+	}
+	return slices.EqualFunc(nc.AppNetAdapterList, ns.AppNetAdapterList,
 		func(config types.AppNetAdapterConfig,
 			status types.AppNetAdapterStatus) bool {
-			return reflect.DeepEqual(config, status.AppNetAdapterConfig)
+			return sameEncoding(config, status.AppNetAdapterConfig)
 		})
 }
 
-// adapterChangeNeedsRestart reports whether the difference between the old and
-// the new adapter list cannot be applied to a running application. Only ACL
-// changes are applied live by zedrouter; any other difference (the number of
-// adapters, or an adapter's name, network, IP, MAC, interface order, VLAN, ...)
-// reconfigures the network stack and therefore has to wait until the
-// application is restarted. Note that the adapter lists are sorted by
-// IntfOrder (see zedagent's parseAppNetAdapterConfig), so a pure reordering
-// also shows up as a difference here, as it must: it changes the order in
-// which the guest enumerates its NICs.
-func adapterChangeNeedsRestart(oldList, newList []types.AppNetAdapterConfig) bool {
-	withoutACLs := func(adapters []types.AppNetAdapterConfig) []types.AppNetAdapterConfig {
-		stripped := make([]types.AppNetAdapterConfig, len(adapters))
-		copy(stripped, adapters)
-		for i := range stripped {
-			stripped[i].ACLs = nil
-		}
-		return stripped
+// sameEncoding tells whether a and b encode to the same JSON, which is how
+// they travel: a nil and an empty list compare as zedrouter would echo them.
+// Lists that do not encode cannot have travelled either; that is logged.
+func sameEncoding(a, b interface{}) bool {
+	ja, errA := json.Marshal(a)
+	jb, errB := json.Marshal(b)
+	if errA != nil || errB != nil {
+		log.Errorf("sameEncoding: %v; %v", errA, errB)
+		return false
 	}
-	return !reflect.DeepEqual(withoutACLs(oldList), withoutACLs(newList))
+	return bytes.Equal(ja, jb)
 }
 
 func lookupAppNetworkConfig(ctx *zedmanagerContext, key string) *types.AppNetworkConfig {

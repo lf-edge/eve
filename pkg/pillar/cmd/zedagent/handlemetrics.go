@@ -1751,7 +1751,7 @@ func orderedAppNetworkEntries(aiStatus *types.AppInstanceStatus) []appNetworkEnt
 			intfOrder: ia.IntfOrder,
 		})
 	}
-	if aiStatus.FixedResources.EnforceNetworkInterfaceOrder {
+	if aiStatus.RunningConfig.FixedResources.EnforceNetworkInterfaceOrder {
 		sort.SliceStable(entries, func(i, j int) bool {
 			return entries[i].intfOrder < entries[j].intfOrder
 		})
