@@ -254,6 +254,7 @@ func kubeSvcBringUp(t *WithT, withTPM bool, filesystem evetest.Filesystem,
 
 	log.Infof("Waiting for the single-node eve-k cluster to become ready")
 	device.WaitForClusterNodeIsReady(20 * time.Minute)
+	waitForKubeInitDeployed(t, device, 10*time.Minute)
 	evetest.Checkpoint("cluster-is-ready")
 
 	log.Infof("Configuring a Network Instance with flow logging enabled=%t", flowLogging)
@@ -519,6 +520,26 @@ func TestKubeLoadBalancerNetworking(test *testing.T) {
 	log.Infof("Service of the previous interface answers after the move: %t",
 		strings.Contains(httpGet(httpURL, ""), kubeLBHTTPBody))
 	evetest.Checkpoint("load-balancer-interface-change-verified")
+}
+
+// waitForKubeInitDeployed waits for kube-init to finish deploying the cluster
+// components (Longhorn, KubeVirt, CDI, ...). A node is Ready long before that,
+// and the deploy takes several minutes longer on a loaded host. Meanwhile the
+// device is busy enough for SSH sessions and API calls to stall, so a test
+// that starts its own clock after the node is Ready races the deploy.
+//
+// The wait does not cover what kube-init does right after the deploy: the
+// restart of k3s for the transition to the replicated cluster and the apply of
+// kube-vip, which follow about a minute later. The waits of the tests for the
+// virtual IPs, and the retries of applyManifest, take care of that.
+func waitForKubeInitDeployed(t *WithT, device *evetest.EdgeDevice, timeout time.Duration) {
+	evetest.Logger().Infof("Waiting for kube-init to deploy the cluster components")
+	t.Eventually(func() error {
+		_, _, err := device.RunShellScript(
+			"eve exec kube test -f /var/lib/all_components_initialized", 30*time.Second, 0)
+		return err
+	}, timeout, 10*time.Second).Should(Succeed(),
+		"kube-init must finish deploying the cluster components")
 }
 
 // waitForServiceVIP waits for kube-vip to assign a virtual IP to a
