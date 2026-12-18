@@ -2,6 +2,320 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-18 -- 0.0.0-master-a205f65c (run #159)](https://github.com/lf-edge/eve/actions/runs/50167830222)
+
+[Full report](https://lf-edge.github.io/eve/test/master/runs/159/)
+
+### TestAppsSuite: failure analysis
+
+#### TestMemoryPressureEvents
+
+##### Failure
+
+```
+
+Timed out after 300.000s.
+the watcher did not force a GC on pillar's memory pressure
+Expected
+    <int>: 1
+to be >
+    <int>: 1
+```
+
+##### Claude's conclusion
+
+Host is healthy (24% CPU, no swap), ruling out infra overload as a contributing factor.
+
+**Root cause:** Live device logs show the watcher's last successful forced GC fired at 22:38:34 (`"Received memory pressure event, before GC MemStats.Alloc=29115KB... next GC when MemStats.Alloc=72237KB is reached"`), setting the next-forced-GC gate to ~70.5 MB. During this test's squeeze window (checkpoint `pillar-squeezed` at 22:46:56, test waiting until 22:51:56), genuine PSI pressure events for pillar's cgroup fired at 22:46:06, 22:46:36, and 22:47:23 (`memory-monitor| ----- eve/services/pillar pressure event -----`), but no new `"Received memory pressure event"` watcher log appeared afterward — meaning the watcher's own heap sample stayed below the 72237KB gate throughout, so `runtime.GC()` was never called again and the forced-GC counter stayed at 1 instead of advancing past 1, exactly matching the failure. This is the same gate-vs-heap mismatch bug in `watcher.go`'s `handleMemoryPressureEvents` documented repeatedly in the ledger — first seen 2026-12-01 (run #82) and recurring on many nights since (most recently the night before this run, 2026-12-16/17, run #154, on a different build). This is a known, long-recurring issue, not a new regression.
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestPNACWithProxy
+
+##### Failure
+
+```
+
+Timed out after 600.000s.
+Expected to satisfy: Device has enrolled NEW certificate for 802.1x AND deleted the obsolete certificate
+machineArch:"x86_64" cpuArch:"x86_64" platform:"x86_64" ncpu:4 memory:7919 powerCycleCounter:-1 minfo:{manufacturer:"QEMU" productName:"Standard PC (Q35 + ICH9, 2009)" version:"pc-q35-10.1" serialNumber:"6U6JV224" UUID:"Not Settable" biosVendor:"EDK II" biosVersion:"unknown" biosReleaseDate:"02/02/2022"} assignableAdapters:{type:PhyIoNetEth name:"ethernet0" members:"ethernet0" usedByBaseOS:true ioAddressList:{macAddress:"da:39:78:d0:19:f2"} usage:PhyIoUsageMgmtAndApps} dns:{DNSservers:"127.0.0.1:53" DNSsearch:"test."} bootTime:{seconds:1797546602} swList:{activated:true partitionLabel:"IMGA" partitionDevice:"/dev/vda2" partitionState:"active" status:INSTALLED shortVersion:"0.0.0-master-a205f65c-kvm-amd64" downloadProgress:100 userStatus:UPDATED} swList:{partitionLabel:"IMGB" partitionDevice:"/dev/vda3" partitionState:"unused" status:INITIAL} HostName:"084bc112-29b8-4439-b5bb-611a78545cd6" lastRebootReason:"NORMAL: controller reboot at EVE version 0.0.0-master-a205f65c-kvm-amd64 at 2026-12-17T22:29:17.668867201Z\n" lastRebootTime:{seconds:1797546557 nanos:655709582} systemAdapter:{status:{version:1 key:"zedagent" timePriority:{seconds:1797546464 nanos:970197730} lastSucceeded:{seconds:1797546637 nanos:863062156} ports:{ifname:"eth0" name:"ethernet0" isMgmt:true free:true dhcpType:4 subnet:"172.20.20.0/24" domainname:"test." proxy:{} macAddr:"da:39:78:d0:19:f2" IPAddrs:"172.20.20.123" defaultRouters:"172.20.20.1" dns:{DNSservers:"10.16.16.25" DNSdomain:"test."} up:true err:{description:"No certificate enrollment status found for SCEP profile \"scep-test\"" timestamp:{seconds:1797546637 nanos:302553572} severity:SEVERITY_ERROR} usage:PhyIoUsageMgmtAndApps networkUUID:"b484405f-611d-42ad-961b-5a9f51dde1f2" mtu:1500 config_source:{origin:NETWORK_CONFIG_ORIGIN_CONTROLLER submitted_at:{seconds:1797546464 nanos:970197730}} pnac_status:{enabled:true err:{description:"No certificate enrollment status found for SCEP profile \"scep-test\"" timestamp:{seconds:1797546637 nanos:302552747} severity:SEVERITY_ERROR}}}}} restartCounter:1 HSMStatus:NOTFOUND dataSecAtRestInfo:{status:DATASEC_AT_REST_DISABLED info:"TPM is either absent or not in use" vaultList:{name:"Application Data Store" status:DATASEC_AT_REST_DISABLED vaultErr:{description:"TPM is either absent or not in use" timestamp:{seconds:1797546644 nanos:960089942} severity:SEVERITY_ERROR} pcrStatus:PCR_DISABLED unlock_method:VAULT_UNLOCK_METHOD_NO_TPM}} sec_info:{sha_root_ca:"\xfc¸cB\x8b\rh\x07߃\x18>\xa5\xfb\x1d>\xe9\x0b\xd5y\xb9\x9a,\x03\x9a3\xae\xefq\xd8D"} configItemStatus:{configItems:{key:"app.allow.vnc" value:{value:"true"}} configItems:{key:"debug.default.loglevel" value:{value:"debug"}} configItems:{key:"debug.default.remote.loglevel" value:{value:"debug"}} configItems:{key:"debug.enable.console" value:{value:"true"}} configItems:{key:"debug.enable.ssh" value:{value:"ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC+H1RQUqHjFBJgGpslC73XsLz8Fg5WpNPble9naKyWz1Um8D2bOtQK/yguCImPeBYcH7/73z8dtC6d+dT0UF26+o7Vh6RN/U2X/5nkaZr7oM5QwwZTsD7Nd2Szww9wrRhXvpV0aFgUBDM9BIF1qBQxLNd+Jp8uttrgF3zj/cm7+SXllG54sv8WFBMfTX7J8cQ1jxLyp/Sc6PXK0zBaVzZwhmCCmI6CIzJK6ahMRgXm2vSP6doYibkB3ETSskaCXSHxDiZoaQK2ZY+GqNZkUusbau43MXVPTiJknXqUcmXhQmwyMSltQ3G54jcgn4TDObSQnW7vGdLI7zIEAHnk5D1BmKzQUBh5aRLdhBtb6T3uvVtAqGgnXWKD+d2GjMiy4G31zfIlArvC3G8LxwsDoxQL0XKaFjnEmXIptVXC68zq+laIM8YGDDOCEc6RfczP7lA4p6rv0gQUfTNqy0P3a4ulvIDb4hET1Gkh+Azkuw1do9NIhXPxDBmPdkTnKwJv6XelpdCPCw1QT5o7WdOkUgorf/e03jGDnnn1QBWpSPB9gLB/oDmT/Gzm8tCYaq7ggwYUq1fSMBvnbFaclH1KVcC2Gwn8UPLt9HHa/mGywuISZYl3gy7ztlKyAjHEZH053U7I8OaMvv/CFo9aR4Teeb5848REZYAes+yJIz3lJV1K5Q=="}} configItems:{key:"newlog.allow.fastupload" value:{value:"true"}} configItems:{key:"scep.retry.interval" value:{value:"60"}} configItems:{key:"timer.config.interval" value:{value:"5"}} configItems:{key:"timer.deviceinfo.interval" value:{value:"30"}} configItems:{key:"timer.download.retry" value:{value:"60"}} configItems:{key:"timer.location.app.interval" value:{value:"20"}} configItems:{key:"timer.location.cloud.interval" value:{value:"300"}} configItems:{key:"timer.metric.interval" value:{value:"20"}} configItems:{key:"timer.port.testbetterinterval" value:{value:"60"}} configItems:{key:"timer.port.testfailinterval" value:{value:"60"}} configItems:{key:"timer.test.baseimage.update" value:{value:"60"}}} rebootConfigCounter:1 last_boot_reason:BOOT_REASON_REBOOT_CMD hardware_watchdog_present:true state:ZDEVICE_STATE_ONLINE storage_info:{pool_name:"/persist" storage_type:STORAGE_TYPE_INFO_EXT4 storage_state:STORAGE_STATUS_ONLINE disks:{disk_name:{name:"/dev/vda9" serial:"unknown"} status:STORAGE_STATUS_ONLINE smart_status:"failed"}} attestation_info:{state:ATTESTATION_STATE_NONCE_WAIT error:{description:"[ATTEST] Error All attempts to connect to adam.evetest:443/api/v2/edgedevice/id/084bc112-29b8-4439-b5bb-611a78545cd6/attest failed: interface eth0: no suitable IP address available, senderStatus SenderStatusNone" timestamp:{seconds:1797546646 nanos:197138616} severity:SEVERITY_ERROR}} api_capability:API_CAPABILITY_DEFERRED_QUEUE_METRICS optional_capabilities:{hw_inventory_support:true} device_name:"edge-dev" enrolled_certs:{cert_enrollment_profile_name:"scep-test" subject:{common_name:"edge-dev" organization:"lf-edge" country:"US"} issuer:{common_name:"SCEP CA" organization:"Example" organizational_unit:"Lab" country:"US"} san_uri:"urn:Name:edge-dev" issue_timestamp:{seconds:1797545901} expiration_timestamp:{seconds:1829082501} renew_period_percent:50 sha256_fingerprint:"d32008e96e80f903161f569abb76557f13c34ae2a62b66d88ec3075be396ff1b" status:CERT_STATUS_AVAILABLE}
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is the same known, long-recurring `TestPNACWithProxy`/`TestPNACWithoutProxy` bug documented in `live-ledger.md` going back to at least 2026-11-03 (run #6), recurring on dozens of nights since (most recently again on 2026-12-11/run #122, same exact signature). It is not a new regression.
+
+Live evidence confirms the identical mechanism: the test reboots the device mid-test to validate SCEP-profile/cert resync (reboot requested 22:29:17, `lastRebootReason: "NORMAL: controller reboot..."`). The SDN's live `hostapd` log on `br-bridge0` shows the device (`da:39:78:d0:19:f2`) sent an `EAPOL-Logoff` as part of that reboot, got deauthorized, and when hostapd issued a fresh `EAP-Request` (id=22) to re-authenticate it, the device never answered — ending in `"Scheduled disconnection of da:39:78:d0:19:f2 after EAP-Failure"` and deauthentication. Device-side logs corroborate this: `nim` restarted after the reboot, finished its iptables/ACL setup at 22:30:35.582, and then produced **no further log output at all** — no `wpa_supplicant` restart, no EAP activity — for 10+ minutes, matching the client's silence seen in the hostapd log. The device is currently unreachable (`evetest eve ssh` fails with "failed to detect any IP address for EVE device"), and `evetest status` shows it marked `EVE_DEVICE_STATE_SUSPECT`, consistent with it having hung mid-reboot on the pre-auth VLAN rather than completing re-authentication.
+
+The broker host (`pve-kratos`) is at 29% CPU with no swap — not overcommitted — so this looks like the deterministic reboot/EAP-Failure timing bug rather than infra contention. No PR diff was supplied for this investigation, so no RELATED line.
+
+### TestNativeKubeSuite: failure analysis
+
+#### TestKubeServiceNetworkingWithFlowLogging
+
+##### Failure
+
+```
+
+Told to stop trying after 16.940s.
+kubectl apply manifest:
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: svc-test
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: np-server
+  namespace: svc-test
+  labels:
+    app: np-server
+spec:
+  containers:
+  - name: np-server
+    image: lfedge/evetest-ubuntu-ctr:1.2
+    command: ["perl", "-e", "use IO::Socket::INET;\n$s = IO::Socket::INET->new(Listen=>20, LocalPort=>$ARGV[0], ReuseAddr=>1) or die $!;\nwhile ($c = $s->accept) {\n  while (defined($l = <$c>) && $l =~ /\\S/) {}\n  print $c \"HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n$ARGV[1]\\n\";\n  close $c;\n}", "8080", "nodeport-ok"]
+    ports:
+    - containerPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: np-server
+  namespace: svc-test
+spec:
+  type: NodePort
+  selector:
+    app: np-server
+  ports:
+  - port: 8080
+    targetPort: 8080
+    nodePort: 30080
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ing-server
+  namespace: svc-test
+  labels:
+    app: ing-server
+spec:
+  containers:
+  - name: ing-server
+    image: lfedge/evetest-ubuntu-ctr:1.2
+    command: ["perl", "-e", "use IO::Socket::INET;\n$s = IO::Socket::INET->new(Listen=>20, LocalPort=>$ARGV[0], ReuseAddr=>1) or die $!;\nwhile ($c = $s->accept) {\n  while (defined($l = <$c>) && $l =~ /\\S/) {}\n  print $c \"HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n$ARGV[1]\\n\";\n  close $c;\n}", "80", "ingress-ok"]
+    ports:
+    - containerPort: 80
+      hostPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ing-server
+  namespace: svc-test
+spec:
+  type: ClusterIP
+  selector:
+    app: ing-server
+  ports:
+  - port: 80
+    targetPort: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ing-server
+  namespace: svc-test
+spec:
+  rules:
+  - host: ingress.test
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: ing-server
+            port:
+              number: 80
+
+kubectl apply failed: failed to execute script over SSH for EVE device edge-dev: Process exited with status 1 (stderr: Error from server (Forbidden): error when creating "STDIN": pods "np-server" is forbidden: error looking up service account svc-test/default: serviceaccount "default" not found
+Error from server (Forbidden): error when creating "STDIN": pods "ing-server" is forbidden: error looking up service account svc-test/default: serviceaccount "default" not found
+)
+At one point, however, the function did return successfully.
+Yet, Eventually failed because the matcher was not satisfied:
+Expected success, but got an error:
+    <*fmt.wrapError | 0xcaf559bc20>: 
+    failed to execute script over SSH for EVE device edge-dev: Process exited with status 1 (stderr: error: error validating "STDIN": error validating data: failed to download openapi: the server is currently unable to handle the request; if you choose to ignore these errors, turn validation off with --validate=false
+    )
+    {
+        msg: "failed to execute script over SSH for EVE device edge-dev: Process exited with status 1 (stderr: error: error validating \"STDIN\": error validating data: failed to download openapi: the server is currently unable to handle the request; if you choose to ignore these errors, turn validation off with --validate=false\n)",
+        err: <*ssh.ExitError | 0xcaf564a280>{
+            Waitmsg: {status: 1, signal: "", msg: "", lang: ""},
+        },
+    }
+```
+
+##### Claude's conclusion
+
+**Root cause:** Live evidence on `edge-dev` confirms the known cluster-bring-up race: `kubectl get nodes` shows the single k3s node is only 6 minutes old, and `kube-system` events from the same window show core components (coredns, metrics-server, local-path-provisioner) being killed/recreated, their new pods failing CNI setup with `multus ... no routing classification marker yet`, and readiness probes failing on 10250/8181 — i.e. the apiserver/CNI stack was still converging when the test's `kubectl apply` ran. That lines up exactly with the reported error: the `svc-test` namespace got created before its `default` ServiceAccount existed (now present, age 56s vs namespace age 71s), producing "serviceaccount default not found", followed by "failed to download openapi: the server is currently unable to handle the request" on retry. The broker host (`pve-kratos`) is healthy (24% CPU, no swap, 79% memory assigned to VMs but not overcommitted), ruling out infra overload.
+
+This is a known/recurring issue: this exact test/signature is already documented in the ledger for tonight's earlier run (#154, CI run `49915472827`, same root cause — apiserver/CNI readiness checkpoint only checking node-Ready, not full component convergence, first seen 2026-11-01 run #4 on the related `TestNativeKubeAppNetworking`). The current failure is on a **different** CI run (`50167830222`, per `evetest broker status`), so this is a fresh recurrence of the same already-known defect later the same night, not a duplicate report of the same instance. No PR diff was supplied, so no RELATED line.
+#### TestNativeKubeAppNetworking
+
+##### Failure
+
+```
+timed out after 10m0.000519205s (excluding download) waiting for app "ad36923e-3925-41e4-8329-b8377959e792" (eve-app) on device "edge-dev" to reach RUNNING state (last state: HALTING)
+```
+
+##### Claude's conclusion
+
+This is a new failure signature, not previously recorded.
+
+**Root cause:** The test's app container pod (`eve-kube-app/eve-app-ad369-0-mfwsq`) has been stuck in `ErrImageNeverPull` on `edge-dev` since 22:50:35 and is still failing identically right now (22:57), per `/persist/kubelog/k3s.log`: kubelet repeatedly reports image `docker.io/a468ff1e-...-lfedge/evetest-ubuntu-ctr@sha256:4922...` "is not present with pull policy of Never." However, live inspection of the actual containerd instance kubelet talks to (`/run/containerd-user/containerd.sock`, namespace `k8s.io` — confirmed via the running k3s-embedded containerd process) shows that exact image reference present and `complete (6/6)` in the content store, labeled `io.cri-containerd.image=managed`. There's no corresponding `Pulling`/`Pulled` event for this pod in k3s's log (unlike the sibling `cdi-upload` pod, which did pull normally), meaning EVE's own image-provisioning pipeline loaded the image directly into containerd rather than via a CRI pull — and kubelet/CRI's image-presence check never picks it up, leaving the pod permanently unable to start even though the bits are there. This caused the app to flip to `HALTING` (`checkForReplicaPod: timed out ... pod not ready`) and never recover, which is what the harness's 10-minute `RUNNING`-state wait eventually timed out on.
+
+This is a different mechanism from the earlier `TestKubeServiceNetworkingWithFlowLogging` failure investigated in this same run (that was an apiserver/CNI convergence race causing "serviceaccount not found" — a known, long-recurring issue). Here, the pod did transiently hit the same known multus "no routing classification marker yet" race during sandbox creation, but that resolved on its own; the actual, persistent blocker is the `ErrImageNeverPull` image-visibility gap, which does not appear anywhere in `live-ledger.md` (including prior `TestNativeKubeAppNetworking` entries, which were caused by broker overload, SSH rate-limiting, or k3s-restart races) — so this looks like a new, previously unrecorded defect, likely specific to the "native kube app" (raw-pod, non-VMI) container image path rather than infrastructure.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.000s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+Broker host is healthy (35% CPU, no swap used, 77% memory assigned to VMs but not overcommitted). Infra isn't a contributing factor here.
+
+**Likely root cause:** This is the known `TestVMAppPurgeDuringFailover` designated-node/backup-DNID activation-gate deadlock, first introduced by commit `98acf1411` on 2026-10-29 and recurring in nearly every nightly run since — including already being logged in this very run's ledger entry (same test, same build family, failed earlier tonight on build `21423334`). Live evidence confirms the identical mechanism on this run's build (`a205f65c3`, current master tip): the test deliberately powers off DNID node `edge-dev1` at 23:43:29 to force failover, then issues the purge at 23:52:55, after which `edge-dev2`/`edge-dev3`'s `zedmanager` logs show `getKubeAppActivateStatus` permanently reporting `not designated, ... onTheDevice false, statusRunning false` and `zedkube` reporting `AppKubeStatus:NotInCluster` continuously every ~10s all the way to the 900s timeout (and still, live, right now) — `kubectl get vmirs,vmi,vm -A` returns zero objects cluster-wide, confirming no new VMIRS is ever created once the old one is purged and no peer takes over as backup-DNID (the test pins that threshold high). I diffed the commits between tonight's two builds (`21423334` → `a205f65c3`, which only touch `kube-init`'s k3s-binary-swap logic) and confirmed none touch `zedmanager`/`zedkube`, so this is the same unfixed deadlock recurring, not a new regression from recent commits. No PR diff was supplied for this investigation, so no RELATED verdict is given.
+#### TestClusterPVCRedownload
+
+##### Failure
+
+```
+
+vm1's content tree is in state LOADED, not REMOTELOADED -- it was re-downloaded despite the PVC already being complete
+Expected
+    <types.SwState>: 108
+to equal
+    <types.SwState>: 125
+```
+
+##### Claude's conclusion
+
+Broker host is healthy (8% CPU, no swap, moderate memory commitment), ruling out infra contention as a factor here.
+
+**Root cause:** Live `volumemgr` logs on `edge-dev1` show `contentTreeSatisfiedByPVCs(e1a1d581-...)` for `vm1-image` logging "no local volumes reference this content tree" at 00:53:28.120 and again at 00:53:36.724 (the matching `vm1-root` PVC hadn't been republished to volumemgr yet), so `doUpdateContentTree` falls through the ordinary non-PVC path, finds the blob already verified in CAS, and self-completes `VERIFIED → LOADING → LOADED` by 00:53:37.950 ("image ...-pvc-redownload-alpine.qcow2 exists in CAS, Content Tree load is completely LOADED") instead of taking the `REMOTELOADED` (125) path. The live on-disk `ContentTreeStatus` confirms `State:108` for `vm1-image`, exactly matching the failing assertion. This does not share a root cause with this run's earlier `TestVMAppPurgeDuringFailover` failure (a `zedkube`/`zedmanager` designated-node deadlock) — unrelated subsystems. Per `live-ledger.md`, this is the extremely well-known, long-recurring `contentTreeSatisfiedByPVCs`/`doUpdateContentTree` PVC-adoption-timing race specific to `TestClusterPVCRedownload`, first seen 2026-10-30 (run #2) and reproducing in dozens of nightly runs since (most recently through run #133 on 2026-12-12) — this is simply the next instance of that unbroken, still-unfixed streak, not a new regression.
+
+### TestNodeClusterSuite: failure analysis
+
+#### TestMgmtProxy
+
+##### Failure
+
+```
+timed out after 4m45.491597905s (excluding download) waiting for app "e20f445f-f999-4f47-9fdc-d907d83d3344" (mgmtproxy-test-app) on device "edge-dev1" to reach RUNNING state (last state: HALTING)
+```
+
+##### Claude's conclusion
+
+**Root cause:** Live evidence on `edge-dev1` shows the failure is not an image-download or scheduling problem — `volumemgr` finished downloading, verifying and loading `mgmtproxy-test-app`'s container image into CAS at 23:05:31 (`"successfully loaded all blobs into CAS"`, `"exists in CAS, Content Tree load is completely LOADED"`), fully 2m46s *before* `domainmgr`/`zedkube` created the app's pod/ReplicaSet at 23:08:17. Yet the resulting pod (`mgmtproxy-test-app-e20f4-0-znfzk`, `imagePullPolicy: Never`, per `CreateReplicaPodConfig` in `pkg/pillar/hypervisor/kubevirt.go`) has sat in `ErrImageNeverPull` continuously ever since (confirmed live right now, 9+ minutes later, still reproducing) — even though `ctr -n k8s.io images ls` against the very same `/run/containerd-user/containerd.sock` socket that k3s/kubelet uses shows the exact image reference (`docker.io/db7944c2-...-lfedge/evetest-ubuntu-ctr@sha256:4922...`) genuinely present with correct labels and GC refs. So the image is real and already there, but kubelet's CRI `ImageStatus` check never recognizes it — pointing to a CRI/kubelet-side image-list desync on EVE‑k's shared containerd (images are written directly into containerd's content/image store by pillar's CAS, bypassing the normal CRI `PullImage` path), not a download, scheduling, or routing issue. This left the app stuck `BOOTING`→`HALTING` (`checkForReplicaPod: timed out ... pod not ready`) until the harness's 4m45s wait expired.
+
+This does not match either of the two previously-known `TestMgmtProxy` ledger issues (the mgmtproxy-routing-bypass `ImagePullBackOff` from 2026-10-29, or the CDI-uploadproxy-503 `CREATING_VOLUME` hang first seen 2026-11-07) — those have different states/errors. I found no ledger entry for this `HALTING`/`ErrImageNeverPull`/image-already-in-CAS signature, so this looks like a new, previously unrecorded failure mode rather than a recurrence. The broker host (`pve-kratos`, 21% CPU, no swap) is healthy, ruling out infra contention, and no other suite failure in this run shares this mechanism.
+#### TestTieBreakerCluster
+
+##### Failure
+
+```
+
+Timed out after 120.001s.
+longhorn csi-attacher is scaled to the worker count
+Expected
+    <string>: 3
+to equal
+    <string>: 2
+```
+
+##### Claude's conclusion
+
+Broker load is moderate (32% CPU, 73% VM memory assigned, no swap), not a severe contention scenario — consistent with this being a genuine code race rather than infra overload.
+
+Root cause: this is the known, recurring `csi-attacher` replica-scaling race already recorded in the ledger (first seen 2026-12-14, run #139, and again earlier tonight in this same run). Live `kubectl` on edge-dev1 confirms the exact same signature: the `csi-attacher` Deployment is at `3/3` with a fresh pod on `edge-dev2` (~2m48s old, matching its join time), while `edge-dev3` is correctly cordoned/labeled as the tie-breaker node and all three nodes show `tie-breaker-config-applied=1` — i.e. `tiebreaker.ConfigApply`'s one-time `longhornRescale(ctx, 2, nil)` ran correctly, but Longhorn's own node-count-driven reconciliation reset the CSI sidecar back to 3 replicas as the second worker (`edge-dev2`) finished joining, since the corrective `LonghornConfigReapply` path is wired only into the periodic component-update pass, not into initial cluster formation. Broker load is moderate and not swapping, ruling out host contention as a contributing factor. This failure shares the same root cause as the earlier `TestTieBreakerCluster` failure already investigated in this run, and per the ledger this exact bug has been known and unfixed since at least 2026-12-14.
+#### TestTwoNodeHACluster
+
+##### Failure
+
+```
+
+Timed out after 180.000s.
+app "shim-vm-app" to run on "edge-dev2" while the cluster link is cut
+Expected success, but got an error:
+    <*fmt.wrapError | 0x21d94f362880>: 
+    unable to reach app "62e12113-4c21-4ef7-8a61-f7acde79a19c" SSH on device "edge-dev2": no reachable endpoint among [172.20.20.166:2222]
+    {
+        msg: "unable to reach app \"62e12113-4c21-4ef7-8a61-f7acde79a19c\" SSH on device \"edge-dev2\": no reachable endpoint among [172.20.20.166:2222]",
+        err: <*errors.errorString | 0x21d94ff8f8e0>{
+            s: "no reachable endpoint among [172.20.20.166:2222]",
+        },
+    }
+```
+
+##### Claude's conclusion
+
+Broker load is light (8% CPU, no swap), ruling out host contention. The live evidence points to a clear, specific mechanism rather than infra flake.
+
+**Root cause:** On `edge-dev2` (the isolated non-seed), `shim-vm-app`'s VM is confirmed running (qemu process alive since 00:34) but its libvirt domain is `paused (I/O error)` with `domblkerror` reporting `vda: unspecified error`, and `dmesg` shows continuous SCSI medium errors on `/dev/sda` — the exact host block device bind-mounted into the pod as the VM's root disk. That disk is backed by Longhorn engine `pvc-79d71607-...`, whose controller was started with only one replica endpoint, `tcp://10.42.0.16:10112` — a pod IP on **edge-dev1**, reached only via the `flannel.1` VXLAN device, which is bound (`ip -d link show flannel.1`) to `local 10.244.244.3 dev eth1`. That `eth1` is precisely the "cluster link" the test cuts (`setClusterLinkUp` toggles the `<dev>-eth1` SDN port), confirmed unreachable live (`ping`/`nc` to `10.42.0.16` both 100% loss). So cutting the cluster link doesn't just break k3s/etcd quorum as the test intends — it also kills all cross-node pod traffic (Longhorn replica I/O included), and because this volume's engine on the isolated node was wired to a remote-only replica, the VM's disk immediately started erroring and the guest never progressed far enough to even emit a DHCP request (confirmed zero packets in an 8s tcpdump on its tap), which is why SSH never became reachable.
+
+This is a different, new mechanism from the `TestTwoNodeHACluster` failure already investigated earlier in this same run (that one was a reporting-latency near-miss in `zedagent`'s cluster-info publishing, unrelated to storage/networking). It also doesn't match any prior ledger entry for this test's "cluster link cut" scenario — related flannel/CNI-subnet-mismatch Longhorn-degradation bugs exist in the ledger for other tests (e.g. `edge-dev2` pods bound to the wrong flannel subnet after identity changes), but none cover this specific "cluster-link-cut severs flannel too, stranding a VM's only replica" scenario, so this looks like a newly-surfaced, previously unrecorded issue rather than a known recurring one.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestThreeNodesUpgrade
+
+##### Failure
+
+```
+Timed out waiting for app "a057a1c7-60c3-431a-bf06-b818cf898333" to be scheduled in cluster "test-cluster"
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence on `edge-dev1` (the designated node for app `a057a1c7` / "upgrade-app") shows the three-node cluster and Longhorn/CDI pipeline actually worked fine: cluster formed at 23:16:34, the app's PVC was provisioned and its CDI image upload succeeded by ~23:19:53, and `zedmanager` published the app's `DomainConfig` to `domainmgr` at that same moment (23:19:52, log line `"domain config create"`, source zedmanager). But `domainmgr`'s own subscriber-side pickup of that exact object (`"domain config create"`, source domainmgr) didn't fire until **23:30:09** — nearly 10 minutes later — even though `domainmgr`'s main loop was demonstrably alive and cycling the whole time (its periodic host-memory/domain-metric ticker kept firing every 2–5s throughout the gap). Once picked up, `domainmgr` created and booted the domain within milliseconds (`BootTime` 23:30:56), and the VMI reached `RunningState` shortly after — well past the test's 10-minute budget (started waiting 23:16:44, timed out 23:26:44). The broker host (`pve-kratos`) was healthy at the time (21% CPU, load 19/96, no swap, 73% RAM committed), ruling out host/Proxmox overload as the trigger, so this looks like a real stall in pubsub delivery between `zedmanager` and `domainmgr` rather than resource contention.
+
+This does **not** match the ledger's previously-documented `TestThreeNodesUpgrade`/"scheduled in cluster" mechanisms (Longhorn node-deletion race from run #15 2026-11-12, or the cold-start Longhorn-attach timing race from run #128 2026-12-12) — those were both volume/storage-layer delays, whereas tonight the volume and CDI upload finished promptly and the delay was purely in getting the already-ready `DomainConfig` from `zedmanager` to `domainmgr`. It does share the same general *class* of failure as several other entries in the ledger (e.g. `TestEVEUpgradeKubevirtToKubevirt`'s "domain creation races the test's fixed timeout by seconds, app is actually fine moments later") — a recurring overall theme for these upgrade tests — but the specific bottleneck stage here (a ~10-minute zedmanager→domainmgr pubsub delivery gap) does not appear anywhere else in the ledger, so this specific mechanism looks new tonight rather than a known/recurring issue.
+#### TestTwoNodeHAUpgrade
+
+##### Failure
+
+```
+Timed out waiting for app "ef4bc4bf-585f-46c6-ac93-5b34c8f269fd" to be scheduled in cluster "test-two-node-ha-cluster"
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The app `upgrade-ha-app` (`ef4bc4bf-585f-...`) is stuck on `edge-dev2` in `CREATING_VOLUME` (per `app-info`, which shows no state progression past `CREATING_VOLUME`). Live SSH confirms `copy-image-to-qcow.sh` (PID 12741) has been running for over 10 minutes (605s elapsed) converting the container rootfs volume `97ba61af-0c50-4de7-b20c-b49225b6b587` to qcow2, and the output image is still actively growing (114,782,208 → 115,240,960 bytes over 8 seconds) — i.e. it's progressing, not hung, just slow. The guest load average is 8.36 on 8 vCPUs, consistent with an I/O-bound conversion that simply outran the test's fixed scheduling timeout.
+
+This is the identical mechanism already investigated and recorded in this run's `live-investigation.md` for `TestThreeNodesUpgrade`... actually no — checking again, it does **not** match that earlier entry (which was a zedmanager→domainmgr pubsub delivery stall with volume/CDI work already complete); this one is a storage-conversion stall instead, so the two failures in this run have different root causes.
+
+Per the ledger, this is a well-known, long-recurring issue: the "slow-but-alive `copy-image-to-qcow.sh`/rsync stalls `CREATING_VOLUME` past the fixed scheduling timeout" mechanism, first seen 2026-10-29 (mostly against `TestTwoNodeHACluster`), and specifically hitting `TestTwoNodeHAUpgrade` since 2026-12-12 (run #133), recurring at least 3 times in that run alone. Tonight's occurrence is another recurrence of that same known, unfixed infra/IO-contention issue, not a new regression — the broker host is only moderately loaded (36% CPU, 76% memory assigned across 69 running VMs, no swap), so this is contention internal to the device VM's nested storage stack rather than acute host overcommit.
+
 ## [2026-12-17 -- 0.0.0-master-21423334 (run #154)](https://github.com/lf-edge/eve/actions/runs/49915472827)
 
 [Full report](https://lf-edge.github.io/eve/test/master/runs/154/)
