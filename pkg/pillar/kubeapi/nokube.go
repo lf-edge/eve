@@ -141,3 +141,8 @@ func IsCurrentlyBackupDNID(*base.LogObject, NodeHealthLookup, string, bool,
 	types.Affinity, time.Duration) bool {
 	return false
 }
+
+// PrepareKubeForReboot does nothing without kube.
+func PrepareKubeForReboot(context.Context) (string, error) {
+	return "", nil
+}
