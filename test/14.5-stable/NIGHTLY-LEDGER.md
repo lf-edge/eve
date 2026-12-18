@@ -2,6 +2,58 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-18 -- 0.0.0-14.5-stable-d5577c4f (run #162)](https://github.com/lf-edge/eve/actions/runs/50221301077)
+
+[Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/162/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestDNSFunctionality
+
+##### Failure
+
+```
+
+Timed out after 420.001s.
+When passed a matcher, ReceiveMatcher's channel *must* receive something.
+```
+
+##### Claude's conclusion
+
+This matches exactly what I found live. I have enough to write the conclusion.
+
+###### Root cause
+
+This is the same known, recurring "check-then-watch gap" first documented in the ledger on 2026-12-06 (run #110), and seen again multiple times since. The live device state is actually fully correct and has been since early in the test: pillar logs show eth0/eth1/eth2's transient `"no suitable IP address available"` errors clearing by 04:27:46, just ~9s after the config-applied checkpoint at 04:27:37, while eth3 retains its expected (deliberately injected) `"...no DNS server available"` error, and the live `ZInfoDevice` snapshot (fetched just now via `evetest eve info -t`) shows exactly the expected DNS-server sets on all four ports with the DPC healthy — precisely the condition Phase 1's `Eventually` is waiting for.
+
+The problem is on the publish side, not the device state: the Adam controller log (`adam-stdout`) shows the device's `/info` (ZInfoDevice) POSTs arrived in a burst ending at 04:27:48 — right as config settled — and then only **once** more inside the entire 7-minute wait window (04:27:52–04:34:52): a single POST at 04:31:28. No further `/info` push arrived until 04:37:28, three minutes after the test had already timed out and paused. zedagent evidently didn't re-publish `ZInfoDevice`/`DeviceNetworkStatus` once it judged the state "unchanged," so `WatchDeviceInfo`'s channel had no further satisfying message to deliver within the budget, even though polling the live device would have shown success the whole time.
+
+This does not appear related to the SDN tunnel teardown noise from the previous test at the very start of the log (expected, harmless) and there's no PR diff provided for this run, so no relatedness judgment is needed. This is a known, recurring issue (ledger entries from 2026-12-06, and several similar "stale watch" or DNS-convergence races since), not a new regression.
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+
+Timed out after 180.001s.
+EVE should get device metrics through to the controller via the app-routed management path (mgmt path migrated to the gateway app)
+Expected
+    <<-chan *metrics.DeviceMetric | len:0, cap:100>: 0x394d977fcfc0
+to receive something.
+```
+
+##### Claude's conclusion
+
+Host is lightly loaded (9% CPU, no swap, 72% memory committed but plenty free), ruling out broker contention.
+
+###### Root cause
+
+**Known, recurring issue — not related to the earlier `TestDNSFunctionality`-type failures in this run.** This is the same long-standing `TestMgmtTrafficRoutedViaApp` DPC-reconciler-stall documented in the ledger continuously since **2026-11-20 (run #29)**, recurring on nearly every subsequent run (11-30, 12-01, 12-03, 12-06, 12-07, 12-13, 12-14, 12-15, and most recently just 2 days ago, 2026-12-16/run #152).
+
+Live evidence matches the pattern exactly: `gotest.json` shows config v3 (migrating `eth1` to the static `10.60.20.5/24`, gateway `10.60.20.150`, DNS `10.16.16.25` for the gateway-app mgmt path) was fetched at 05:09:28, and the test then waited 180s for a fresh metrics push until timing out at 05:12:28. A live SSH check right now (after the pause) shows `/persist/status/nim/DevicePortConfigList/global.json` still pinned on `CurrentIndex: 1` (the old DHCP-fallback DPC), with the new static DPC (index 0) failing `"All attempts to connect to adam.evetest:443/... send via eth1 with src IP 10.60.20.5: context deadline exceeded"` while the fallback DPC fails because `eth0` reports `"link not up"` — both management ports down simultaneously. Live `ip addr`/`ip route` confirm `eth1` is still on its old DHCP-leased address `10.60.20.127/24`, never switched to the static `10.60.20.5`, and pinging the intended gateway `10.60.20.150` gets 100% packet loss — i.e. nim's reconciler hasn't promoted the new DPC within the test's 180s budget, the identical mechanism seen in every prior occurrence.
+
+This does not share a root cause with the `TestDNSFunctionality` watch-gap issue noted in `live-investigation.md` for an earlier failure in this same run (that one involves zedagent failing to re-publish `ZInfoDevice` despite correct device state; this one is a genuine DPC-reconciler convergence delay). No PR diff was supplied for this investigation.
+
 ## [2026-12-16 -- 0.0.0-14.5-stable-39f5d328 (run #152)](https://github.com/lf-edge/eve/actions/runs/49714580617)
 
 [Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/152/)
