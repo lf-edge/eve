@@ -4,12 +4,14 @@
 package nodeagent
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"syscall"
 	"time"
 
 	"github.com/lf-edge/eve/pkg/pillar/agentlog"
+	"github.com/lf-edge/eve/pkg/pillar/kubeapi"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 )
 
@@ -360,6 +362,20 @@ func handleNodeOperation(ctxPtr *nodeagentContext, op types.DeviceOperation) {
 	waitForAllDomainsHalted(ctxPtr)
 	ctxPtr.allDomainsHalted = true
 	publishNodeAgentStatus(ctxPtr)
+
+	if op == types.DeviceOperationReboot || op == types.DeviceOperationPoweroff {
+		// kube-init stops k3s and copies the system images; a failure
+		// or the time limit must not stop the reboot.
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		reply, err := kubeapi.PrepareKubeForReboot(ctx)
+		cancel()
+		if err != nil {
+			log.Warnf("handleNodeOperation: kube-init could not prepare for %v: %v",
+				op, err)
+		} else if reply != "" {
+			log.Noticef("handleNodeOperation: kube-init: %s", reply)
+		}
+	}
 
 	// do a sync
 	log.Functionf("Doing a sync..")
