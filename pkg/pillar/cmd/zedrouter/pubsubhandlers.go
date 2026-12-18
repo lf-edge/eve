@@ -55,14 +55,10 @@ func (z *zedrouter) handleGlobalConfigImpl(ctxArg interface{}, key string,
 		enableArpSnooping := gcp.GlobalValueBool(types.EnableARPSnoop)
 		if z.enableArpSnooping != enableArpSnooping {
 			z.enableArpSnooping = enableArpSnooping
-			// Start/Stop ARP snooping in every activated Switch NI.
+			// Start/Stop ARP snooping in every activated NI.
 			for _, item := range z.pubNetworkInstanceStatus.GetAll() {
 				niStatus := item.(types.NetworkInstanceStatus)
 				if !niStatus.Activated {
-					continue
-				}
-				if niStatus.Type != types.NetworkInstanceTypeSwitch {
-					// ARP snooping is only used in Switch NIs.
 					continue
 				}
 				_, vifs, err := z.getArgsForNIStateCollecting(niStatus.UUID)

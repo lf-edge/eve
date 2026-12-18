@@ -291,6 +291,17 @@ IP address is actually in use. Instead, it monitors the set of IP leases granted
 DHCP server and updates the set of application IP addresses in the published info messages
 accordingly.
 
+A VM application with a manually selected IP address may configure it statically inside the
+guest instead of running a DHCP client, or even use a different address. To learn the address
+the application actually uses, EVE also captures ARP packets sent by the application
+(see [ARP snooping](#switch-network-instance), which works the same way, including the
+expiration of learned addresses). ARP is captured only on Local network instances
+that have at least one application with a manually selected IP address.
+The published info message reports the addresses observed, from DHCP leases or ARP.
+If an address other than the selected one is observed, and the selected one is not,
+the info message also flags the mismatch between the configured and the used address.
+While no address has been observed, none is reported.
+
 ### Switch Network Instance
 
 Switch Network Instance is a simple L2-only bridge between connected applications and
@@ -346,7 +357,7 @@ the controller. EVE also captures ARP packets for IP addresses configured via DH
 are ignored as the information from the previously captured DHCPACK takes precedence.
 Note that ARP-based IP detection is enabled by default but can be disabled by setting
 the configuration item `network.switch.enable.arpsnoop` to `false`. Change in this config
-options will apply to already deployed switch network instances.
+options will apply to already deployed network instances.
 
 For an external DHCPv6 server, EVE captures DHCPv6 REPLY messages. It learns the target MAC
 address from the DUID option (Client Identifier, option code 1), while the IPv6 address

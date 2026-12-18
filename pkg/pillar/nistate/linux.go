@@ -56,15 +56,50 @@ type LinuxCollector struct {
 }
 
 type niInfo struct {
-	config          types.NetworkInstanceConfig
-	bridge          NIBridge
-	vifs            []*vifInfo
-	ipLeases        dnsmasqIPLeases
-	cancelPCAP      context.CancelFunc
-	pcapWG          sync.WaitGroup
-	ipv4DNSReqs     []dnsReq
-	ipv6DNSReqs     []dnsReq
-	arpSnoopEnabled bool
+	config      types.NetworkInstanceConfig
+	bridge      NIBridge
+	vifs        []*vifInfo
+	ipLeases    dnsmasqIPLeases
+	cancelPCAP  context.CancelFunc
+	pcapWG      sync.WaitGroup
+	ipv4DNSReqs []dnsReq
+	ipv6DNSReqs []dnsReq
+	// What the current (or last started) PCAP captures.
+	pcap pcapScope
+}
+
+// pcapScope describes which packets are captured from the bridge of a network instance.
+type pcapScope struct {
+	// DNS packets (all NIs), also DHCP and ICMPv6 neighbor solicitations in Switch NIs.
+	dns bool
+	// ARP packets.
+	arp bool
+}
+
+func (s pcapScope) required() bool {
+	return s.dns || s.arp
+}
+
+// pcapScopeFor returns what has to be captured from the bridge of the given NI.
+// In Switch NIs, ARP, DHCP and ICMPv6 packets are used to learn application IP
+// assignments. In Local NIs, the internal DHCP server reports the leases, but a guest
+// with a static IP may set the address itself without DHCP, so ARP is captured to learn
+// it. For both NI types DNS packets are captured if flow logging is enabled.
+func pcapScopeFor(niConfig types.NetworkInstanceConfig, vifs []AppVIF,
+	enableARPSnoop bool) pcapScope {
+	if niConfig.Type == types.NetworkInstanceTypeSwitch {
+		return pcapScope{dns: true, arp: enableARPSnoop}
+	}
+	scope := pcapScope{dns: niConfig.EnableFlowlog}
+	if enableARPSnoop {
+		for _, vif := range vifs {
+			if vif.StaticIPConfigured {
+				scope.arp = true
+				break
+			}
+		}
+	}
+	return scope
 }
 
 // lookupVIFByGuestMAC : Lookup VIF by the MAC address of the guest interface.
@@ -317,31 +352,23 @@ func (lc *LinuxCollector) StartCollectingForNI(
 			LogAndErrPrefix, niConfig.UUID)
 	}
 	ni := &niInfo{
-		config:          niConfig,
-		bridge:          br,
-		arpSnoopEnabled: enableARPSnoop,
+		config: niConfig,
+		bridge: br,
+		pcap:   pcapScopeFor(niConfig, vifs, enableARPSnoop),
 	}
 	for _, vif := range vifs {
 		ni.vifs = append(ni.vifs, &vifInfo{AppVIF: vif})
 	}
 	lc.nis[niConfig.UUID] = ni
-	if lc.isPcapRequired(niConfig) {
+	if ni.pcap.required() {
 		pcapCtx, cancelPCAP := context.WithCancel(context.Background())
 		ni.cancelPCAP = cancelPCAP
 		ni.pcapWG.Add(1)
-		go lc.sniffDNSandDHCP(pcapCtx, &ni.pcapWG, br, niConfig.Type, enableARPSnoop)
+		go lc.sniffDNSandDHCP(pcapCtx, &ni.pcapWG, br, niConfig.Type, ni.pcap)
 	}
 	lc.log.Noticef("%s: Started collecting state data for NI %v "+
 		"(br: %+v, vifs: %+v)", LogAndErrPrefix, niConfig.UUID, br, vifs)
 	return nil
-}
-
-func (lc *LinuxCollector) isPcapRequired(niConfig types.NetworkInstanceConfig) bool {
-	// For Switch NIs we need to capture ARP, DHCP and ICMP packets to learn application
-	// IP assignments.
-	// For both Switch and Local NIs we need to capture DNS packets if flow logging
-	// is enabled.
-	return niConfig.Type == types.NetworkInstanceTypeSwitch || niConfig.EnableFlowlog
 }
 
 // UpdateCollectingForNI : update state data collecting process to reflect a change
@@ -387,11 +414,12 @@ func (lc *LinuxCollector) UpdateCollectingForNI(
 		newVifs = append(newVifs, newVif)
 	}
 	ni.vifs = newVifs
+	scope := pcapScopeFor(niConfig, vifs, enableARPSnoop)
 	var stopPCAP context.CancelFunc
 	if ni.cancelPCAP != nil {
-		// Stop current PCAP also if arpSnoopEnabled changed and we need to start
+		// Stop current PCAP also if what it captures changed and we need to start
 		// a new PCAP with an updated BPF filter.
-		if !lc.isPcapRequired(niConfig) || ni.arpSnoopEnabled != enableARPSnoop {
+		if scope != ni.pcap {
 			stopPCAP = ni.cancelPCAP
 			ni.cancelPCAP = nil
 		}
@@ -410,12 +438,12 @@ func (lc *LinuxCollector) UpdateCollectingForNI(
 	if lc.nis[niConfig.UUID] != ni {
 		return ErrUnknownNI{NI: niConfig.UUID}
 	}
-	ni.arpSnoopEnabled = enableARPSnoop
-	if lc.isPcapRequired(niConfig) && ni.cancelPCAP == nil {
+	ni.pcap = scope
+	if scope.required() && ni.cancelPCAP == nil {
 		pcapCtx, cancelPCAP := context.WithCancel(context.Background())
 		ni.cancelPCAP = cancelPCAP
 		ni.pcapWG.Add(1)
-		go lc.sniffDNSandDHCP(pcapCtx, &ni.pcapWG, ni.bridge, niConfig.Type, enableARPSnoop)
+		go lc.sniffDNSandDHCP(pcapCtx, &ni.pcapWG, ni.bridge, niConfig.Type, scope)
 	}
 	lc.log.Noticef("%s: Updated state collecting for NI %v "+
 		"(br: %+v, vifs: %+v)", LogAndErrPrefix, niConfig.UUID, ni.bridge, ni.vifs)
