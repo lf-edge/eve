@@ -222,7 +222,8 @@ ENTRYPOINT []
 CMD []
 
 # ---------------------------------------------------------------------------
-# PLATFORM=ai-generic: NVIDIA userland for x86 discrete GPUs, compute only.
+# PLATFORM=ai-generic: NVIDIA userland for x86 discrete GPUs: compute, utility
+# and video (NVDEC/NVENC), headless.
 # Shares nothing with the Jetson stages above except the output layout under
 # /opt/vendor/nvidia; buildkit builds only the stages the selected platform
 # reaches, so neither pipeline runs for the other.
@@ -257,6 +258,8 @@ ADD --checksum=sha256:e685fce27209c2f746105f98c052b134097ff259578cbf7497813f3371
 ADD --checksum=sha256:ce1150fd18ecc16e2ceb4df6a1acdf31068dad2e86c71b5bcbd9a8430433ddf1 https://launchpad.net/ubuntu/+archive/primary/+files/libnvidia-common-${NVIDIA_DRIVER_BRANCH}_${NVIDIA_DRIVER_VERSION}_all.deb /debs/
 ADD --checksum=sha256:35f21f801a14ea75d65504a6fe9e83b95ed7dce1b638e157604c00a697fdbcff https://launchpad.net/ubuntu/+archive/primary/+files/nvidia-kernel-common-${NVIDIA_DRIVER_BRANCH}_${NVIDIA_DRIVER_VERSION}_amd64.deb /debs/
 ADD --checksum=sha256:73e4590815acc5d97b69ddbc72d6a30c6682825328a27b73f909c9d813aff37c https://launchpad.net/ubuntu/+archive/primary/+files/libnvidia-extra-${NVIDIA_DRIVER_BRANCH}_${NVIDIA_DRIVER_VERSION}_amd64.deb /debs/
+ADD --checksum=sha256:a31ff39cbbb1f78ca7140e6e25e0e9da350fb33b0e0f3cf9128450045211f523 https://launchpad.net/ubuntu/+archive/primary/+files/libnvidia-decode-${NVIDIA_DRIVER_BRANCH}_${NVIDIA_DRIVER_VERSION}_amd64.deb /debs/
+ADD --checksum=sha256:844521f88f097bc60f8b76708c6840598016597e3d19d174564a34b9a8782d2f https://launchpad.net/ubuntu/+archive/primary/+files/libnvidia-encode-${NVIDIA_DRIVER_BRANCH}_${NVIDIA_DRIVER_VERSION}_amd64.deb /debs/
 ADD --checksum=sha256:b9a2d3768a672fc4b6cd93c201f0ea95f11f8b5567f5587d98ef8a7d89e77996 https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/nvidia-container-toolkit-base_${NVCT_VERSION}_amd64.deb /debs/
 ADD --checksum=sha256:0eccf4563b0f3aa4f181df00047869213b1890160bf1a85905219607c406529e https://launchpad.net/ubuntu/+archive/primary/+files/libnvidia-gl-${NVIDIA_DRIVER_BRANCH}_${NVIDIA_DRIVER_VERSION}_amd64.deb /gl/
 ADD --checksum=sha256:066398a06ef1a218d4109461d4c636eafe83322ad19b179de9ef7af42b3fec58 https://launchpad.net/ubuntu/+archive/primary/+files/libc-bin_${LIBC_BIN_VERSION}_amd64.deb /libc-bin/
@@ -268,6 +271,12 @@ ENV DIST=/staging/opt/vendor/nvidia/dist
 RUN mkdir -p "$DIST" && \
     for deb in /debs/*.deb; do dpkg-deb -x "$deb" "$DIST"; done && \
     test -s "$DIST/usr/share/doc/libnvidia-compute-${NVIDIA_DRIVER_BRANCH}/copyright"
+
+# NVDEC (libnvcuvid) and NVENC (libnvidia-encode) link only against libc. The
+# VDPAU driver in the same deb needs libX11/libXext, which this image lacks.
+RUN rm -rf "$DIST/usr/lib/x86_64-linux-gnu/vdpau" && \
+    test -f "$DIST/usr/lib/x86_64-linux-gnu/libnvcuvid.so.${NVIDIA_DRIVER_VERSION%%-*}" && \
+    test -f "$DIST/usr/lib/x86_64-linux-gnu/libnvidia-encode.so.${NVIDIA_DRIVER_VERSION%%-*}"
 
 # libnvidia-gpucomp is dlopen'd by libcuda, so nothing notices it missing before
 # a workload does. Ubuntu ships it only inside libnvidia-gl; take that one file.
