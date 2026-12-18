@@ -54,7 +54,8 @@ const placementSettleKey = types.GlobalSettingKey("kubernetes.vmi.deschedule.per
 // Test parameters
 // ---------------
 //   - INITIAL_EVE_VERSION: EVE-k version the cluster forms on (default
-//     initialEVEVersionForTwoNodeHA, the first master build with the witness).
+//     initialEVEVersionForTwoNodeHA, the first master build with the witness
+//     and the container root volume fix).
 //   - INITIAL_EVE_REPO: repository INITIAL_EVE_VERSION is pulled from
 //     (default lfedge/eve).
 //   - EVE_VERSION: version to upgrade to, via evetest.EVEVersionParameter(), as

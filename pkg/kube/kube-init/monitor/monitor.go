@@ -106,6 +106,13 @@ type Monitor struct {
 	vncMgr *vnc.Manager
 }
 
+// nodeName is the name k3s registers this device's Node under. It is not
+// the device name, which an operator chooses freely and which may have
+// upper-case letters or underscores that a node name cannot have.
+func (m *Monitor) nodeName() string {
+	return state.ToK8sName(m.deviceName)
+}
+
 // New returns a Monitor configured for this device. The
 // installKubevirt flag is set at deploy time and never flips
 // without an FSM restart — passing it here avoids re-deriving it
@@ -272,7 +279,7 @@ func (m *Monitor) RunHealthChecks(ctx context.Context) {
 
 	// Unlike the labels below, this is not one-shot: it carries state
 	// that changes over the node's life, so it is re-stamped whenever
-	// it differs from what was written last.
+	// it differs from what the node holds.
 	m.StampNodeStatus(ctx)
 
 	labelsMarked, err := state.IsMarked(state.NodeLabelsInitialized)
@@ -864,7 +871,7 @@ func (m *Monitor) reapplyNodeLabels(ctx context.Context) {
 		log.Printf("warning: build reapply node labels patch: %v", err)
 		return
 	}
-	nodeName := state.ToK8sName(m.deviceName)
+	nodeName := m.nodeName()
 	nodes := kubeclient.Default().Clientset.CoreV1().Nodes()
 	if _, err := nodes.Patch(ctx, nodeName,
 		types.MergePatchType, labelPatch, metav1.PatchOptions{}); err != nil {
