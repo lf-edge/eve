@@ -28,7 +28,7 @@ import (
 func handleSyncOp(ctx *downloaderContext, key string,
 	config types.DownloaderConfig, status *types.DownloaderStatus,
 	dst *types.DatastoreConfig, dsCtx *types.DatastoreContext,
-	receiveChan chan<- CancelChannel) (bool, string) {
+	cancels *cancelRegistry) (bool, string) {
 	var (
 		err                     error
 		errStr                  string
@@ -272,7 +272,7 @@ func handleSyncOp(ctx *downloaderContext, key string,
 		contentType, cancelled, tracedReq, err = download(ctx, trType, st, syncOp,
 			serverURL, types.NetTraceFolder, auth, dsPath, dsCtx.Region,
 			config.Size, ifname, ipSrc, remoteName, locFilename, dst.DsCertPEM,
-			withNetTracing, traceOpts, receiveChan)
+			withNetTracing, traceOpts, cancels)
 		if withNetTracing {
 			tracedReq.RequestName = fmt.Sprintf("download-addr%d", addrIndex)
 			tracedReqs = append(tracedReqs, tracedReq)

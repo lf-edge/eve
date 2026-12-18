@@ -4,6 +4,9 @@
 package downloader
 
 import (
+	"context"
+	"sync"
+
 	"github.com/lf-edge/eve/pkg/pillar/agentlog"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 )
@@ -11,8 +14,60 @@ import (
 // Notify simple struct to pass notification messages
 type Notify struct{}
 
-// CancelChannel is the type we send over a channel for the per-download cancels
-type CancelChannel chan Notify
+// cancelRegistry holds the cancel function of the operation (download or tag
+// resolution) a handler is running, so that the handler can be cancelled from
+// the goroutine that processes config changes. The operation registers
+// itself when it starts and unregisters when it returns.
+type cancelRegistry struct {
+	mu     sync.Mutex
+	cancel context.CancelFunc
+	closed bool
+}
+
+// register records cancel as the cancel function of the running operation.
+// It returns false if the handler has already been shut down; the operation
+// must then stop without being retried.
+func (r *cancelRegistry) register(cancel context.CancelFunc) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return false
+	}
+	r.cancel = cancel
+	return true
+}
+
+// unregister forgets the cancel function of the operation that is returning.
+func (r *cancelRegistry) unregister() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cancel = nil
+}
+
+// cancelCurrent cancels the running operation, if any, and reports whether
+// there was one.
+func (r *cancelRegistry) cancelCurrent() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cancel == nil {
+		return false
+	}
+	r.cancel()
+	r.cancel = nil
+	return true
+}
+
+// shutdown cancels the running operation, if any, and makes every later
+// register fail.
+func (r *cancelRegistry) shutdown() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closed = true
+	if r.cancel != nil {
+		r.cancel()
+		r.cancel = nil
+	}
+}
 
 type downloadHandler struct {
 	// We have one goroutine per provisioned domU object.
@@ -23,15 +78,13 @@ type downloadHandler struct {
 }
 
 // updateChan is used to send notifications about config (add and updates)
-// receiveChan is passed to the networking code so that it can feed
-// back a per-operation cancel channel, which we use if we need to cancel.
-// cancelChan is used when refcount goes from N->0 to cancel
-// pending downloads
-// Both update and receive channels are closed when the object is deleted
+// and is closed when the object is deleted.
+// cancels is passed to the networking code, which registers the cancel
+// function of each operation there. It is used when refcount goes from
+// N->0 to cancel pending downloads, and when the object is deleted.
 type handlerChannels struct {
-	updateChan        chan<- Notify
-	receiveChan       chan CancelChannel
-	currentCancelChan chan<- Notify
+	updateChan chan<- Notify
+	cancels    *cancelRegistry
 }
 
 func makeDownloadHandler() *downloadHandler {
@@ -59,21 +112,8 @@ func (d *downloadHandler) modify(ctxArg interface{},
 		log.Warnf("downloadHandler.modify(%s) NOT sent update. Slow handler?", key)
 	}
 	// Cancel a download if client/user set RefCount = 0
-	if h.currentCancelChan != nil && config.RefCount == 0 {
-		select {
-		case h.currentCancelChan <- Notify{}:
-			log.Noticef("downloadHandler.modify(%s) sent cancel to %v",
-				key, h.currentCancelChan)
-		default:
-			// handler is slow
-			log.Warnf("downloadHandler.modify(%s) NOT sent cancel",
-				key)
-		}
-		// We only cancel one operation once
-		log.Noticef("downloadHandler.modify(%s) closing cancel channel %v",
-			key, h.currentCancelChan)
-		close(h.currentCancelChan)
-		h.currentCancelChan = nil
+	if config.RefCount == 0 && h.cancels.cancelCurrent() {
+		log.Noticef("downloadHandler.modify(%s) cancelled download", key)
 	}
 }
 
@@ -88,35 +128,14 @@ func (d *downloadHandler) create(ctxArg interface{},
 		log.Fatalf("downloadHandler.create called on config that already exists")
 	}
 	updateChan := make(chan Notify, 1)
-	receiveChan := make(chan CancelChannel, 1)
 	h := handlerChannels{
-		updateChan:  updateChan,
-		receiveChan: receiveChan,
+		updateChan: updateChan,
+		cancels:    &cancelRegistry{},
 	}
 	d.handlers[config.Key()] = &h
 
-	// Pick up the current cancel channel from the receiveChan and save
-	// it so it can be used if there is a cancel
-	go func() {
-		for ch := range receiveChan {
-			if h.currentCancelChan != nil && ch != nil {
-				log.Noticef("downloadHandler(%s) received updated cancelChan %v old %v",
-					key, ch, h.currentCancelChan)
-			}
-			if ch != h.currentCancelChan {
-				if h.currentCancelChan != nil {
-					close(h.currentCancelChan)
-				}
-				h.currentCancelChan = ch
-			}
-		}
-		if h.currentCancelChan != nil {
-			log.Noticef("downloadHandler(%s) receiveChan func done", key)
-		}
-	}()
-
 	log.Functionf("Creating %s at %s", "runHandler", agentlog.GetMyStack())
-	go runHandler(ctx, key, updateChan, receiveChan)
+	go runHandler(ctx, key, updateChan, h.cancels)
 	select {
 	case h.updateChan <- Notify{}:
 		log.Functionf("downloadHandler.create(%s) sent notify", key)
@@ -136,26 +155,10 @@ func (d *downloadHandler) delete(ctxArg interface{}, key string,
 		log.Functionf("downloadHandler.delete: unknown %s", key)
 		return
 	}
-	if h.currentCancelChan != nil {
-		select {
-		case h.currentCancelChan <- Notify{}:
-			log.Noticef("downloadHandler.delete(%s) sent cancel to %v",
-				key, h.currentCancelChan)
-		default:
-			// handler is slow
-			log.Warnf("downloadHandler.delete(%s) NOT sent cancel. Slow handler?", key)
-		}
-		// We only cancel one operation once
-		close(h.currentCancelChan)
-		h.currentCancelChan = nil
-	}
+	h.cancels.shutdown()
 	log.Functionf("Closing update channel")
 	close(h.updateChan)
 	h.updateChan = nil
-
-	log.Functionf("Closing receive channel")
-	close(h.receiveChan)
-	h.receiveChan = nil
 
 	delete(d.handlers, key)
 	log.Functionf("downloadHandler.delete(%s) done", key)

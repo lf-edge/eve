@@ -63,8 +63,9 @@ func (r *progressRecorder) Progress(p uint, currentSize, totalSize int64) bool {
 
 // runDownload downloads the blob from srv through the downloader's own
 // download function, over a fresh transport, and returns the local file and
-// what the function returned.
-func runDownload(t *testing.T, srv *httptest.Server) (string, error) {
+// what the function returned. The download registers its cancel function in
+// cancels.
+func runDownload(t *testing.T, srv *httptest.Server, cancels *cancelRegistry) (string, bool, error) {
 	t.Helper()
 	transport, err := zedUpload.NewDronaCtx("test", 1)
 	if err != nil {
@@ -75,12 +76,10 @@ func runDownload(t *testing.T, srv *httptest.Server) (string, error) {
 		globalConfig: *pillartypes.DefaultConfigItemValueMap(),
 	}
 	localFile := filepath.Join(t.TempDir(), "blob")
-	// download reports its cancel channel here and takes it back when done.
-	receiveChan := make(chan CancelChannel, 2)
-	_, _, _, err = download(ctx, zedUpload.SyncHttpTr, &progressRecorder{},
+	_, cancel, _, err := download(ctx, zedUpload.SyncHttpTr, &progressRecorder{},
 		zedUpload.SyncOpDownload, srv.URL, "", nil, "", "", 0, "", nil, "blob",
-		localFile, nil, false, nil, receiveChan)
-	return localFile, err
+		localFile, nil, false, nil, cancels)
+	return localFile, cancel, err
 }
 
 // requireDownloaded fails unless the whole blob has arrived in localFile.
@@ -128,7 +127,7 @@ func requireNoTransportSenders(t *testing.T) {
 // channel, although the transport may post once or twice after the final
 // response.
 func TestTransportSendersFinishAfterDownload(t *testing.T) {
-	localFile, err := runDownload(t, blobServer(t, false))
+	localFile, _, err := runDownload(t, blobServer(t, false), &cancelRegistry{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,9 +142,97 @@ func TestTransportSendersFinishAfterDownload(t *testing.T) {
 func TestTransportSendersFinishAfterGivingUp(t *testing.T) {
 	defer func(d time.Duration) { maxStalledTime = d }(maxStalledTime)
 	maxStalledTime = 1500 * time.Millisecond
-	_, err := runDownload(t, blobServer(t, true))
+	_, _, err := runDownload(t, blobServer(t, true), &cancelRegistry{})
 	if err == nil || !strings.Contains(err.Error(), "no progress") {
 		t.Fatalf("expected the download to be given up for making no progress, got: %v", err)
 	}
 	requireNoTransportSenders(t)
+}
+
+// newTestHandler registers a handler for key in d without starting its
+// goroutines, and returns the registry its downloads use.
+func newTestHandler(d *downloadHandler, key string) *cancelRegistry {
+	h := &handlerChannels{
+		updateChan: make(chan Notify, 1),
+		cancels:    &cancelRegistry{},
+	}
+	d.handlers[key] = h
+	return h.cancels
+}
+
+// A download that starts after its DownloaderConfig was deleted, e.g. the
+// next address or datastore of a handler that is still looping, stops at
+// once and tells its caller not to try further.
+func TestDownloadAfterDelete(t *testing.T) {
+	d := makeDownloadHandler()
+	cancels := newTestHandler(d, "blob")
+	d.delete(nil, "blob", nil)
+
+	_, cancel, err := runDownload(t, blobServer(t, false), cancels)
+	if err == nil || !cancel {
+		t.Fatalf("expected the download to be cancelled, got cancel %v, err %v", cancel, err)
+	}
+}
+
+// Deleting the DownloaderConfig cancels the download in progress, which then
+// tells its caller not to try further.
+func TestDeleteCancelsDownload(t *testing.T) {
+	defer func(d time.Duration) { maxStalledTime = d }(maxStalledTime)
+	maxStalledTime = 5 * time.Second
+	d := makeDownloadHandler()
+	cancels := newTestHandler(d, "blob")
+	// Delete the config once the download has registered its cancel function.
+	go func() {
+		for deadline := time.Now().Add(maxStalledTime); time.Now().Before(deadline); {
+			cancels.mu.Lock()
+			registered := cancels.cancel != nil
+			cancels.mu.Unlock()
+			if registered {
+				d.delete(nil, "blob", nil)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+
+	_, cancel, err := runDownload(t, blobServer(t, true), cancels)
+	if err == nil || !cancel {
+		t.Fatalf("expected the download to be cancelled, got cancel %v, err %v", cancel, err)
+	}
+	requireNoTransportSenders(t)
+}
+
+// cancelRegistry cancels a registered operation at most once, and refuses
+// to register any operation after shutdown.
+func TestCancelRegistry(t *testing.T) {
+	var r cancelRegistry
+	if r.cancelCurrent() {
+		t.Fatal("cancelCurrent reported an operation while none was registered")
+	}
+	calls := 0
+	if !r.register(func() { calls++ }) {
+		t.Fatal("register failed before shutdown")
+	}
+	if !r.cancelCurrent() || calls != 1 {
+		t.Fatalf("cancelCurrent did not cancel the operation, %d calls", calls)
+	}
+	if r.cancelCurrent() || calls != 1 {
+		t.Fatalf("an operation was cancelled twice, %d calls", calls)
+	}
+	r.unregister()
+	if !r.register(func() { calls++ }) {
+		t.Fatal("register failed after a cancel")
+	}
+	r.shutdown()
+	if calls != 2 {
+		t.Fatalf("shutdown did not cancel the operation, %d calls", calls)
+	}
+	r.unregister()
+	if r.register(func() { calls++ }) {
+		t.Fatal("register succeeded after shutdown")
+	}
+	r.shutdown()
+	if calls != 2 {
+		t.Fatalf("an operation registered after shutdown was cancelled, %d calls", calls)
+	}
 }

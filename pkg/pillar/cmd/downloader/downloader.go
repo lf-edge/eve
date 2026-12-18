@@ -257,7 +257,7 @@ func lookupDownloaderConfig(ctx *downloaderContext, key string) *types.Downloade
 
 // runHandler is the server for each DownloaderConfig object aka key
 func runHandler(ctx *downloaderContext, key string, updateChan <-chan Notify,
-	receiveChan chan<- CancelChannel) {
+	cancels *cancelRegistry) {
 
 	log.Functionf("runHandler starting")
 
@@ -280,10 +280,10 @@ func runHandler(ctx *downloaderContext, key string, updateChan <-chan Notify,
 				status := lookupDownloaderStatus(ctx, key)
 				if status == nil {
 					handleCreate(ctx, config, status, key,
-						receiveChan)
+						cancels)
 				} else {
 					handleModify(ctx, key, config, status,
-						receiveChan)
+						cancels)
 				}
 			} else {
 				// Closed
@@ -297,7 +297,7 @@ func runHandler(ctx *downloaderContext, key string, updateChan <-chan Notify,
 			log.Tracef("runHandler(%s) timer", key)
 			status := lookupDownloaderStatus(ctx, key)
 			if status != nil {
-				maybeRetryDownload(ctx, status, receiveChan)
+				maybeRetryDownload(ctx, status, cancels)
 			}
 		}
 	}
@@ -305,7 +305,7 @@ func runHandler(ctx *downloaderContext, key string, updateChan <-chan Notify,
 }
 
 func maybeRetryDownload(ctx *downloaderContext,
-	status *types.DownloaderStatus, receiveChan chan<- CancelChannel) {
+	status *types.DownloaderStatus, cancels *cancelRegistry) {
 
 	// object is either in download progress or,
 	// successfully downloaded, nothing to do
@@ -350,12 +350,12 @@ func maybeRetryDownload(ctx *downloaderContext,
 	status.SetErrorDescription(errDescription)
 	publishDownloaderStatus(ctx, status)
 
-	doDownload(ctx, *config, status, receiveChan)
+	doDownload(ctx, *config, status, cancels)
 }
 
 func handleCreate(ctx *downloaderContext, config types.DownloaderConfig,
 	status *types.DownloaderStatus, key string,
-	receiveChan chan<- CancelChannel) {
+	cancels *cancelRegistry) {
 
 	log.Functionf("handleCreate(%s) for %s", config.ImageSha256, config.Name)
 
@@ -384,14 +384,14 @@ func handleCreate(ctx *downloaderContext, config types.DownloaderConfig,
 	}
 	publishDownloaderStatus(ctx, status)
 
-	doDownload(ctx, config, status, receiveChan)
+	doDownload(ctx, config, status, cancels)
 }
 
 // RefCount 0->1 means download.
 // RefCount -> 0 means set Expired to delete
 func handleModify(ctx *downloaderContext, key string,
 	config types.DownloaderConfig, status *types.DownloaderStatus,
-	receiveChan chan<- CancelChannel) {
+	cancels *cancelRegistry) {
 
 	log.Functionf("handleModify(%s) RefCount %d to %d, Expired %v for %s",
 		status.ImageSha256, status.RefCount, config.RefCount,
@@ -411,7 +411,7 @@ func handleModify(ctx *downloaderContext, key string,
 			status.LastRetry = config.LastRetry
 			publishDownloaderStatus(ctx, status)
 		}
-		handleCreate(ctx, config, status, key, receiveChan)
+		handleCreate(ctx, config, status, key, cancels)
 		// Retrying the download due to image verification failure
 		// This happens when: RefCount and retryCount is non-zero,
 		// and DownloaderStatus state is "downloaded"
@@ -479,7 +479,7 @@ func prepareDatastoresList(ctx *downloaderContext, dlconf types.DownloaderConfig
 
 // perform download of the object, by reserving storage
 func doDownload(ctx *downloaderContext, config types.DownloaderConfig, status *types.DownloaderStatus,
-	receiveChan chan<- CancelChannel) {
+	cancels *cancelRegistry) {
 
 	// If RefCount == 0 then we don't yet need to download.
 	if config.RefCount == 0 {
@@ -517,7 +517,7 @@ func doDownload(ctx *downloaderContext, config types.DownloaderConfig, status *t
 	accCancelled := false
 	for i, ds := range dslist {
 		cancelled, errStr := handleSyncOp(ctx, status.Key(), config, status,
-			ds.conf, ds.ctx, receiveChan)
+			ds.conf, ds.ctx, cancels)
 
 		if errStr != "" {
 			log.Errorf("doDownload(%s): download from datastore(%s) failed with %s",
