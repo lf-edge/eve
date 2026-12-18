@@ -67,6 +67,8 @@ type LinuxNIReconciler struct {
 	exportIntendedState      bool
 	withKubernetesNetworking bool
 	enableTCPMssClamping     bool
+	// allowAnySrcAddr disables per-VIF source address and ARP filtering.
+	allowAnySrcAddr bool
 
 	reconcileMu   sync.Mutex
 	currentState  dg.Graph
@@ -828,15 +830,32 @@ func (r *LinuxNIReconciler) ApplyUpdatedGCP(ctx context.Context,
 	newGCP types.ConfigItemValueMap) {
 	contWatcher := r.pauseWatcher()
 	defer contWatcher()
+	var changes []string
+	var srcFilterChanged bool
 	enableTCPMssClamping := newGCP.GlobalValueBool(types.EnableTCPMSSClamping)
-	if r.enableTCPMssClamping == enableTCPMssClamping {
+	if r.enableTCPMssClamping != enableTCPMssClamping {
+		r.enableTCPMssClamping = enableTCPMssClamping
+		changes = append(changes, fmt.Sprintf("%s changed to %t",
+			types.EnableTCPMSSClamping, enableTCPMssClamping))
+	}
+	allowAnySrcAddr := newGCP.GlobalValueBool(types.AppAllowAnySourceAddr)
+	if r.allowAnySrcAddr != allowAnySrcAddr {
+		r.allowAnySrcAddr = allowAnySrcAddr
+		srcFilterChanged = true
+		changes = append(changes, fmt.Sprintf("%s changed to %t",
+			types.AppAllowAnySourceAddr, allowAnySrcAddr))
+	}
+	if len(changes) == 0 {
 		// Nothing to change in the network config.
 		return
 	}
-	r.enableTCPMssClamping = enableTCPMssClamping
-	reconcileReason := fmt.Sprintf("global config property %s changed to %t",
-		types.EnableTCPMSSClamping, r.enableTCPMssClamping)
+	reconcileReason := "global config properties changed: " + strings.Join(changes, ", ")
 	r.scheduleGlobalCfgRebuild(reconcileReason)
+	if srcFilterChanged {
+		for niID := range r.nis {
+			r.scheduleNICfgRebuild(niID, reconcileReason)
+		}
+	}
 	updates := r.reconcile(ctx)
 	r.publishReconcilerUpdates(updates...)
 }
@@ -1214,6 +1233,9 @@ func (r *LinuxNIReconciler) getSubgraphState(intSG, currSG dg.GraphR, forApp boo
 			if tcMirror.FromNetIf.ItemRef.ItemType == linux.VIFTypename {
 				return true
 			}
+		}
+		if item.Type() == linux.ARPGuardTypename {
+			return true
 		}
 		return false
 	}
