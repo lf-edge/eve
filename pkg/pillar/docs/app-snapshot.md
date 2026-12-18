@@ -526,12 +526,8 @@ data integrity and operational consistency.
    start of the rollback request handling will be false due to the fixups, and
    the process continues.
 7. **Marking the Application for Purge**: Later in the same `handleModify`
-   function, EVE checks the `needPurge` flag and the `HasRollbackRequest` flag.
-   The `needPurge` flag is returned as true after the `quantifyChanges` function
-   due to the fact that the list of volumes has been previously changed (either
-   by an explicit purge command or by replacing a volume with a new version as a
-   result of an app upgrade). And the `hasRollbackRequst` is set to true on step
-   one. So, both flags are true, and EVE marks the application for purge. This is
+   function, EVE checks the `HasRollbackRequest` flag, set on step one, and
+   marks the application for purge. This is
    necessary because the application needs to be inactive in order to replace
    the volumes, and such volume replacement is technically equivalent to an
    application purge.

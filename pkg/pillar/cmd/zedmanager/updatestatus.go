@@ -5,6 +5,7 @@ package zedmanager
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	uuid "github.com/satori/go.uuid"
@@ -149,17 +150,21 @@ func removeAIStatus(ctx *zedmanagerContext, status *types.AppInstanceStatus) {
 	}
 }
 
-// doUpdate takes the app as far as its state allows. It sets
-// ctx.checkFreedResources when memory may have come free.
+// doUpdate takes the app as far as its state allows, then works out what
+// waits for a restart or a purge. It sets ctx.checkFreedResources when memory
+// may have come free.
 func doUpdate(ctx *zedmanagerContext,
 	config types.AppInstanceConfig,
 	status *types.AppInstanceStatus) bool {
 
 	changed := doUpdateSteps(ctx, &config, status)
 	publishPendingConfig(ctx, config)
-	// Until the instance starts, its running config follows the config,
-	// also when doUpdateSteps stops early.
+	// Also when doUpdateSteps stops early, so that a pending purge lists only
+	// what the purge applies.
 	if followPendingConfig(ctx, config, status) {
+		changed = true
+	}
+	if updatePendingCondition(ctx, config, status) {
 		changed = true
 	}
 	return changed
@@ -392,16 +397,10 @@ func doInstall(ctx *zedmanagerContext,
 	var retryCondition string //propagate only one
 	changed := false
 
-	if len(config.VolumeRefConfigList) != len(status.VolumeRefStatusList) {
-		errString := fmt.Sprintf("Mismatch in volumeRefConfig vs. Status length: %d vs %d",
-			len(config.VolumeRefConfigList),
-			len(status.VolumeRefStatusList))
-		if status.PurgeInprogress == types.NotInprogress {
-			log.Errorln(errString)
-			setCondition(&status.Conditions.Volumes, types.ErrorDescription{Error: errString})
-			return true, false
-		}
-		log.Warnln(errString)
+	// Volumes change only with a purge: outside one, the installed volumes
+	// stay, and a change to them waits as a pending change.
+	if status.PurgeInprogress == types.NotInprogress {
+		config.VolumeRefConfigList = slices.Clone(status.RunningConfig.Volumes)
 	}
 
 	// Removing VolumeRefConfig which are removed from the AppInstanceConfig
@@ -465,16 +464,6 @@ func doInstall(ctx *zedmanagerContext,
 		vrs := getVolumeRefStatusFromAIStatus(status, vrc)
 		if vrs != nil {
 			continue
-		}
-		if status.PurgeInprogress == types.NotInprogress {
-			errString := fmt.Sprintf(
-				"New volumeRefConfig (VolumeID: %s, GenerationCounter: %d, "+
-					"LocalGenerationCounter: %d) found. "+
-					"New Storage configs are not allowed unless purged",
-				vrc.VolumeID, vrc.GenerationCounter, vrc.LocalGenerationCounter)
-			log.Error(errString)
-			setCondition(&status.Conditions.Volumes, types.ErrorDescription{Error: errString})
-			return true, false
 		}
 		newVrs := types.VolumeRefStatus{
 			VolumeID:               vrc.VolumeID,

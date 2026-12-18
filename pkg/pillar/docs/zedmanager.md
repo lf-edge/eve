@@ -40,15 +40,26 @@ The key one is to be able to update the ACLs for the network part while the appl
 
 zedmanager can also handle two commands; a restart and a purge command.
 
-The restart means restarting/rebooting the application instance without any changes. This is fed down to domainmgr as a Activate=false followed by Activate=true sequence of operation.
+The restart means restarting/rebooting the application instance; it applies the changes waiting for a restart (see below). This is fed down to domainmgr as a Activate=false followed by Activate=true sequence of operation.
 
-The purge means replacing the first volume (the "boot disk") with a copy recreated from the immutable content. As part of that it is also possible to add and drop virtual disks. Network adapters and I/O adapters can also be changed as part of a purge, but no longer require one (see below).
+The purge means replacing the first volume (the "boot disk") with a copy recreated from the immutable content. As part of that it is also possible to add and drop virtual disks. Network adapters and I/O adapters can also be changed as part of a purge, but need only a restart (see below).
 
 The purge orchestration takes pains to minimize the downtime for the application by creating the new volume or volumes (which might involve downloading and verifying new versions or new content) while the application is running using the old volumes. After that the application instance is halted, and the I/O and network adapters are released. Then the instance is recreated and booted using the new volumes and I/O plus networking adapters.
 
-### Changing network and I/O adapters without a purge
+### The running config and changes waiting for a restart or a purge
 
-A change to the set of virtual network adapters or to the set of directly assigned (passthrough) I/O adapters of an application instance touches no volume, so it does not need a purge. zedmanager stages such a change instead: while the application instance is running it keeps publishing the old adapter set to zedrouter and domainmgr, and the new set takes effect on the next restart of the application instance, when domainmgr re-creates the domain and re-runs I/O adapter reservation and assignment.
+Some settings apply only when the application instance starts: the VM settings (FixedResources), the directly assigned (passthrough) I/O adapters and the virtual network adapters. The volumes change only with a purge. zedmanager keeps what the running instance was started with in `AppInstanceStatus.RunningConfig`. Until the instance starts, it follows the config: zedmanager takes the config as the running config on every update until then, and at the start, which includes the start after a restart has brought the domain down. The volumes change only when the application instance is created and when a purge recreates them; of the volumes, only where each is mounted follows the config at each start. The DomainConfig and the AppNetworkConfig are published from it, so a change to any of these settings waits for the next start or purge, and neither domainmgr nor zedrouter reconfigures anything underneath the running guest. Everything else applies at once, the ACLs of the network adapters included.
+
+While such a change waits, the application instance carries one warning, worked out from the current state on every update:
+
+```text
+Restart required to apply the changed settings: VCpus 1 -> 2; network adapter 2 added
+Purge required to apply the changed settings: volume 1 replaced; VCpus 1 -> 2
+```
+
+The list names the settings; it shows old and new values only for numbers, booleans and enums, so that no string such as a VNC password, no MAC and no IP address reaches the controller. A change that needs a restart is reported while the instance runs and is meant to keep running, and no restart or purge is under way; otherwise the next start applies it. A change that needs a purge is reported until a purge is under way, also when the application instance is halted.
+
+For debugging, zedmanager publishes the pending config, what the instance runs with after its next start or purge, as `AppInstancePendingConfig` next to the status: a diff of `/run/zedmanager/AppInstanceStatus/<uuid>.json` (its `RunningConfig`) and `/run/zedmanager/AppInstancePendingConfig/<uuid>.json` shows what waits. Nothing subscribes to it.
 
 ## Communication
 

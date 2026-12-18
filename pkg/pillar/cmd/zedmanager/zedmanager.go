@@ -16,8 +16,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
-	zcommon "github.com/lf-edge/eve-api/go/evecommon"
 	"github.com/lf-edge/eve/pkg/pillar/activeapp"
 	"github.com/lf-edge/eve/pkg/pillar/agentbase"
 	"github.com/lf-edge/eve/pkg/pillar/agentlog"
@@ -1261,27 +1259,11 @@ func handleModify(ctxArg interface{}, key string,
 
 	publishAppInstanceStatus(ctx, status)
 
-	// We handle at least ACL and activate changes. XXX What else?
-	// Not checking the version here; assume the microservices can handle
-	// some updates.
-
-	// We detect significant changes which require a reboot and/or
-	// purge of disk changes, so we can generate errors if it is
-	// not a PurgeCmd and RestartCmd, respectively
-	// If we are purging then restart is redundant.
-	needPurge, needRestart, purgeReason, restartReason := quantifyChanges(config, oldConfig, *status)
-	if needPurge {
-		needRestart = false
-	}
-
-	// Check if ONLY BootOrder changed (special case)
-	usbBootOnlyChange := false
-	if needRestart && isOnlyBootOrderChanged(config, oldConfig) {
-		usbBootOnlyChange = true
-		log.Functionf("handleModify(%v) for %s: Only BootOrder changed from %s to %s",
-			config.UUIDandVersion, config.DisplayName,
-			oldConfig.FixedResources.BootOrder, config.FixedResources.BootOrder)
-	}
+	// What this modify changes that applies only with a restart or a purge.
+	// A change waiting for either is reported by updatePendingCondition.
+	changes, needPurge := pendingChanges(types.AppInstanceRunningConfig(pendingConfig(oldConfig)),
+		pendingConfig(config))
+	needRestart := len(changes) > 0 && !needPurge
 
 	// A snapshot is deemed necessary whenever the application requires a restart, as this typically
 	// indicates a significant change in the application, such as an upgrade.
@@ -1300,14 +1282,10 @@ func handleModify(ctxArg interface{}, key string,
 	}
 
 	if status.SnapStatus.SnapshotTakenType == types.SnapshotImmediate {
-		// this is okay as a clash with updated volumes is prevented later by
-		// "Need purge due to %s but not a purgeCmd", so if the user
-		// updates the volumes but does not set the purgeCmd but does
-		// an immediate snapshot, the immediate snapshot will not trigger
-		// an update of the volumes as the purgeCmd is missing
+		// The snapshot is taken while the app is down for a purge, which
+		// also installs any volume change waiting for a purge.
 		status.PurgeInprogress = types.DownloadAndVerify
 		status.PurgeStartedAt = time.Now()
-		restartReason = "Restart to create immediate snapshot"
 	}
 
 	// Check if we need to roll back to a snapshot, and if so, mark the application
@@ -1315,12 +1293,8 @@ func handleModify(ctxArg interface{}, key string,
 	if status.SnapStatus.HasRollbackRequest {
 		status.PurgeInprogress = types.DownloadAndVerify
 		status.PurgeStartedAt = time.Now()
-		restartReason = "Restart to rollback snapshot"
 	}
 
-	// A change this modify cannot apply is reported below; a restart or a
-	// purge command applies whatever was reported before.
-	clearCondition(&status.Conditions.Pending)
 	if config.RestartCmd.Counter != oldConfig.RestartCmd.Counter ||
 		config.LocalRestartCmd.Counter != oldConfig.LocalRestartCmd.Counter {
 
@@ -1342,30 +1316,6 @@ func handleModify(ctxArg interface{}, key string,
 			oldConfig.RestartCmd.Counter = config.RestartCmd.Counter
 			oldConfig.LocalRestartCmd.Counter = config.LocalRestartCmd.Counter
 		}
-	} else if needRestart {
-		// Different handling for BootOrder only changes vs other FixedResources changes
-		if usbBootOnlyChange {
-			// Boot order changed - use Warning severity and more specific message
-			errStr := fmt.Sprintf("BootOrder changed from %s to %s - restart required to apply",
-				oldConfig.FixedResources.BootOrder, config.FixedResources.BootOrder)
-			log.Noticef("handleModify(%s): %s", status.Key(), errStr)
-			description := types.ErrorDescription{
-				Error:               errStr,
-				ErrorSeverity:       types.ErrorSeverityWarning,
-				ErrorRetryCondition: "Boot order setting will be applied when application is restarted",
-			}
-			setCondition(&status.Conditions.Pending, description)
-			publishAppInstanceStatus(ctx, status)
-			// Don't return - let the config be stored for next restart
-		} else {
-			// Other FixedResources changes - require explicit restart command
-			errStr := fmt.Sprintf("Need restart due to %s but not a restartCmd",
-				restartReason)
-			log.Errorf("handleModify(%s) failed: %s", status.Key(), errStr)
-			setCondition(&status.Conditions.Pending, types.ErrorDescription{Error: errStr})
-			publishAppInstanceStatus(ctx, status)
-			return
-		}
 	}
 
 	if config.PurgeCmd.Counter != oldConfig.PurgeCmd.Counter ||
@@ -1380,13 +1330,6 @@ func handleModify(ctxArg interface{}, key string,
 		status.PurgeInprogress = types.DownloadAndVerify
 		status.PurgeStartedAt = time.Now()
 		// We persist the PurgeCmd Counter when PurgeInprogress is done
-	} else if needPurge {
-		errStr := fmt.Sprintf("Need purge due to %s but not a purgeCmd",
-			purgeReason)
-		log.Errorf("handleModify(%s) failed: %s", status.Key(), errStr)
-		setCondition(&status.Conditions.Pending, types.ErrorDescription{Error: errStr})
-		publishAppInstanceStatus(ctx, status)
-		return
 	}
 
 	status.UUIDandVersion = config.UUIDandVersion
@@ -1504,127 +1447,6 @@ func handleDelete(ctx *zedmanagerContext, key string,
 			status.DisplayName, status.UUIDandVersion.UUID, err)
 	}
 	log.Functionf("handleDelete done for %s", status.DisplayName)
-}
-
-// Returns needPurge, needRestart, plus a reason string for each.
-// needPurge (recreates volumes) is returned for a change to the volumes or the
-// IoAdapterList.
-// needRestart (recreates the domain only) is returned for a change to CPU/memory
-// and other FixedResources.
-// A change to the network adapters - their number, or an existing adapter's
-// network/IP/MAC - returns neither: the new adapter set is staged but only
-// applied when the user restarts the application (we do not auto-restart or
-// hotplug the guest).
-// Changes to ACLs don't result in either being returned (applied live).
-func quantifyChanges(config types.AppInstanceConfig, oldConfig types.AppInstanceConfig,
-	status types.AppInstanceStatus) (bool, bool, string, string) {
-
-	needPurge := false
-	needRestart := false
-	var purgeReason, restartReason string
-	log.Functionf("quantifyChanges for %s %s",
-		config.Key(), config.DisplayName)
-	if len(oldConfig.VolumeRefConfigList) != len(config.VolumeRefConfigList) {
-		str := fmt.Sprintf("number of volume ref changed from %d to %d",
-			len(oldConfig.VolumeRefConfigList),
-			len(config.VolumeRefConfigList))
-		log.Function(str)
-		needPurge = true
-		purgeReason += str + "\n"
-	} else {
-		for _, vrc := range config.VolumeRefConfigList {
-			vrs := getVolumeRefStatusFromAIStatus(&status, vrc)
-			if vrs == nil {
-				str := fmt.Sprintf("Missing VolumeRefStatus for "+
-					"(VolumeID: %s, GenerationCounter: %d, LocalGenerationCounter: %d)",
-					vrc.VolumeID, vrc.GenerationCounter, vrc.LocalGenerationCounter)
-				// It can be a part of rollback
-				log.Warn(str)
-				needPurge = true
-				purgeReason += str + "\n"
-				continue
-			}
-		}
-	}
-	if len(oldConfig.AppNetAdapterList) != len(config.AppNetAdapterList) {
-		str := fmt.Sprintf("number of AppNetAdapter changed from %d to %d",
-			len(oldConfig.AppNetAdapterList),
-			len(config.AppNetAdapterList))
-		// Changing the number of network adapters does not recreate volumes
-		// (so it is not a purge) and is deliberately NOT auto-applied: we set
-		// neither needPurge nor needRestart. The new AppNetworkConfig is not
-		// handed to zedrouter either while the guest runs (see
-		// MaybeAddAppNetworkConfig), so the network is not reconfigured
-		// underneath it; the config is published on the next restart, when the
-		// domain is re-created with the new set of VIFs.
-		log.Functionf("%s - will be applied on next application restart", str)
-	} else {
-		// A change to an existing adapter's network/IP/MAC is staged like a
-		// change to the number of adapters above: it does not recreate volumes
-		// (not a purge), is not auto-applied, and is withheld from zedrouter
-		// until the application is restarted. ACL changes are applied live by
-		// zedrouter and need neither purge nor restart.
-		for i, uc := range config.AppNetAdapterList {
-			old := oldConfig.AppNetAdapterList[i]
-			if old.AppMacAddr.String() != uc.AppMacAddr.String() {
-				log.Functionf("AppMacAddr changed from %v to %v - "+
-					"will be applied on next application restart",
-					old.AppMacAddr, uc.AppMacAddr)
-			}
-			if !old.AppIPAddr.Equal(uc.AppIPAddr) {
-				log.Functionf("AppIPAddr changed from %v to %v - "+
-					"will be applied on next application restart",
-					old.AppIPAddr, uc.AppIPAddr)
-			}
-			if old.Network != uc.Network {
-				log.Functionf("Network changed from %v to %v - "+
-					"will be applied on next application restart",
-					old.Network, uc.Network)
-			}
-			if !cmp.Equal(old.ACLs, uc.ACLs) {
-				log.Functionf("FYI ACLs changed: %v",
-					cmp.Diff(old.ACLs, uc.ACLs))
-			}
-		}
-	}
-	if !cmp.Equal(config.IoAdapterList, oldConfig.IoAdapterList) {
-		str := fmt.Sprintf("IoAdapterList changed: %v",
-			cmp.Diff(oldConfig.IoAdapterList, config.IoAdapterList))
-		log.Functionf("%s - will be applied on next application restart", str)
-	}
-
-	// Check if FixedResources changed
-	if !cmp.Equal(config.FixedResources, oldConfig.FixedResources) {
-		str := fmt.Sprintf("FixedResources changed: %v",
-			cmp.Diff(oldConfig.FixedResources, config.FixedResources))
-		log.Function(str)
-		needRestart = true
-		restartReason += str + "\n"
-	}
-	log.Functionf("quantifyChanges for %s %s returns %v, %v",
-		config.Key(), config.DisplayName, needPurge, needRestart)
-	return needPurge, needRestart, purgeReason, restartReason
-}
-
-// isOnlyBootOrderChanged checks if ONLY BootOrder changed in FixedResources.
-// Returns true if BootOrder changed but everything else in FixedResources stayed the same.
-func isOnlyBootOrderChanged(config types.AppInstanceConfig, oldConfig types.AppInstanceConfig) bool {
-	// First check: Did BootOrder actually change?
-	if config.FixedResources.BootOrder == oldConfig.FixedResources.BootOrder {
-		return false // No change to boot order
-	}
-
-	// Second check: Did anything else change?
-	// Create temporary copies with BootOrder set to the same value
-	newFixed := config.FixedResources
-	oldFixed := oldConfig.FixedResources
-
-	// Normalize BootOrder to the same value so we can compare everything else
-	newFixed.BootOrder = zcommon.BootOrder_BOOT_ORDER_UNSPECIFIED
-	oldFixed.BootOrder = zcommon.BootOrder_BOOT_ORDER_UNSPECIFIED
-
-	// If everything else is equal, then ONLY BootOrder changed
-	return cmp.Equal(newFixed, oldFixed)
 }
 
 func configureGOGC(gcp *types.ConfigItemValueMap) {
