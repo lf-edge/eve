@@ -226,3 +226,18 @@ func TestRetryBootAfterAdaptersReleased(t *testing.T) {
 			"does not hold; KVM and kubevirt Fatal here: %v", task.notOurs)
 	}
 }
+
+// A config domainmgr cannot turn into a domain yet, such as an adapter or a
+// disk format it does not know, is retried on the domain's timer, so it is a
+// Warning, not an Error that ends holding.
+func TestAConfigThatFailsIsRetriedAsAWarning(t *testing.T) {
+	status := &types.DomainStatus{PendingModify: true}
+	configToStatusFailed(status, errors.New("unknown adapter eth9"))
+	if !status.ConfigFailed || status.PendingModify {
+		t.Fatalf("ConfigFailed %v PendingModify %v", status.ConfigFailed, status.PendingModify)
+	}
+	if status.ErrorSeverity != types.ErrorSeverityWarning || status.Error != "unknown adapter eth9" ||
+		status.ErrorRetryCondition == "" {
+		t.Fatalf("error %+v", status.ErrorDescription)
+	}
+}

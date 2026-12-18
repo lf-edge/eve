@@ -12,6 +12,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"reflect"
+	"slices"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -659,24 +661,16 @@ func checkRetry(ctxPtr *zedmanagerContext) {
 	items := ctxPtr.pubAppInstanceStatus.GetAll()
 	for _, st := range items {
 		status := st.(types.AppInstanceStatus)
-		if !status.MissingMemory {
+		if status.Conditions.Memory.Error == "" {
 			continue
 		}
 		config := lookupAppInstanceConfig(ctxPtr, status.Key(), true)
 		if config == nil {
-			log.Noticef("checkRetry: %s waiting for memory but no config",
+			log.Noticef("checkRetry: %s waits to start but has no config",
 				status.Key())
 			continue
 		}
-		if !status.IsErrorSource(types.AppInstanceConfig{}) {
-			log.Noticef("checkRetry: %s waiting for memory but no error",
-				status.Key())
-			continue
-		}
-		status.ClearErrorWithSource()
-		status.MissingMemory = false
-
-		log.Noticef("checkRetry: %s waiting for memory", status.Key())
+		log.Noticef("checkRetry: %s waits to start", status.Key())
 		handleModify(ctxPtr, status.Key(), *config, *config)
 	}
 }
@@ -866,6 +860,7 @@ func publishAppInstanceSummary(ctxPtr *zedmanagerContext) {
 		TotalRunning:  0,
 		TotalStopping: 0,
 		TotalError:    0,
+		TotalWarning:  0,
 	}
 	items := ctxPtr.pubAppInstanceStatus.GetAll()
 	for _, st := range items {
@@ -877,9 +872,16 @@ func publishAppInstanceSummary(ctxPtr *zedmanagerContext) {
 		}
 		// Only condition we did not count is EffectiveActive = true and Activated = false.
 		// That means customer either halted his app or did not activate it yet.
-		if len(status.Error) > 0 {
+		// An app that waits or retries by itself has a warning, not an error,
+		// and is counted by its state as well.
+		switch status.Conditions.Severity() {
+		case types.ErrorSeverityError:
 			summary.TotalError++
-		} else if effectiveActivate && status.Activated {
+			continue
+		case types.ErrorSeverityWarning:
+			summary.TotalWarning++
+		}
+		if effectiveActivate && status.Activated {
 			summary.TotalRunning++
 		} else if status.Activated {
 			summary.TotalStopping++
@@ -889,8 +891,9 @@ func publishAppInstanceSummary(ctxPtr *zedmanagerContext) {
 
 	}
 
-	log.Functionf("publishAppInstanceSummary TotalStarting: %d TotalRunning: %d TotalStopping: %d TotalError: %d",
-		summary.TotalStarting, summary.TotalRunning, summary.TotalStopping, summary.TotalError)
+	log.Functionf("publishAppInstanceSummary TotalStarting: %d TotalRunning: %d TotalStopping: %d TotalError: %d TotalWarning: %d",
+		summary.TotalStarting, summary.TotalRunning, summary.TotalStopping, summary.TotalError,
+		summary.TotalWarning)
 
 	pub := ctxPtr.pubAppInstanceSummary
 
@@ -902,6 +905,7 @@ func publishAppInstanceStatus(ctx *zedmanagerContext,
 
 	key := status.Key()
 	log.Tracef("publishAppInstanceStatus(%s)", key)
+	showTopCondition(status)
 	pub := ctx.pubAppInstanceStatus
 	if ctx.hvTypeKube {
 		sub := ctx.subENClusterAppStatus
@@ -946,15 +950,19 @@ func publishAppInstanceStatus(ctx *zedmanagerContext,
 				key)
 		}
 	}
+	published := *status
 	if status.HasError() || status.RuntimeErr.Error != "" {
-		if err := pub.CheckMaxSize(key, *status); err != nil {
+		if err := pub.CheckMaxSize(key, published); err != nil {
 			log.Errorf("publishAppInstanceStatus(%s): status does not fit a pubsub "+
 				"message (%v): cutting its errors to %d bytes",
 				key, err, types.OversizedStatusErrorLen)
-			status.TruncateErrors(types.OversizedStatusErrorLen)
+			// Only the published copy is cut; setCondition takes a cut
+			// text read back from it for the same text.
+			published.VolumeRefStatusList = slices.Clone(status.VolumeRefStatusList)
+			published.TruncateErrors(types.OversizedStatusErrorLen)
 		}
 	}
-	pub.Publish(key, *status)
+	pub.Publish(key, published)
 }
 
 func clusterStatusAllowsDNIDUpload(clusterStatus types.ENClusterAppStatus) bool {
@@ -1178,35 +1186,12 @@ func handleCreateAppInstanceStatus(ctx *zedmanagerContext, config types.AppInsta
 		vrs.VerifyOnly = true
 	}
 
-	allErrors := ""
-	if len(config.Errors) > 0 {
-		// Combine all errors from Config parsing state and send them in Status
-		for i, errStr := range config.Errors {
-			allErrors += errStr + "\n"
-			log.Errorf("App Instance %s-%s: Error(%d): %s",
-				config.DisplayName, config.UUIDandVersion.UUID, i, errStr)
-		}
-		log.Errorf("App Instance %s-%s: Errors in App Instance Create.",
-			config.DisplayName, config.UUIDandVersion.UUID)
-	}
-
-	// Do some basic sanity checks.
-	if config.FixedResources.Memory == 0 {
-		errStr := "Invalid Memory Size - 0\n"
-		allErrors += errStr
-	}
-	if config.FixedResources.VCpus == 0 {
-		errStr := "Invalid Cpu count - 0\n"
-		allErrors += errStr
-	}
-
 	// if some error, return
-	if allErrors != "" {
+	updateConfigCondition(&status, config)
+	if status.Conditions.Config.ErrorSeverity == types.ErrorSeverityError {
 		log.Errorf("AppInstance(Name:%s, UUID:%s): Errors in App Instance "+
 			"Create. Error: %s",
-			config.DisplayName, config.UUIDandVersion.UUID, allErrors)
-		status.SetErrorWithSource(allErrors, types.AppInstanceStatus{},
-			time.Now())
+			config.DisplayName, config.UUIDandVersion.UUID, status.Conditions.Config.Error)
 		publishAppInstanceStatus(ctx, &status)
 		return
 	}
@@ -1239,6 +1224,13 @@ func handleModify(ctxArg interface{}, key string,
 	// activated at all -- all of which move the demand set.
 	publishCPUDemandSet(ctx)
 
+	// A rollback that could not be started is reported until the config
+	// changes, which answers it, or the next rollback reports its own.
+	// checkRetry calls this with the config unchanged.
+	if !reflect.DeepEqual(configArg, oldConfigArg) {
+		clearCondition(&status.Conditions.Rollback)
+	}
+
 	// Check if we need to roll back to a snapshot
 	if config.Snapshot.RollbackCmd.Counter > oldConfig.Snapshot.RollbackCmd.Counter {
 		startRollback(ctx, config, status)
@@ -1248,6 +1240,7 @@ func handleModify(ctxArg interface{}, key string,
 	status.StartTime = appStartTime(ctx, config)
 
 	updateSnapshotsInAIStatus(ctx, status, config)
+	updateConfigCondition(status, config)
 
 	effectiveActivate := effectiveActivateCombined(config, ctx)
 
@@ -1310,6 +1303,9 @@ func handleModify(ctxArg interface{}, key string,
 		restartReason = "Restart to rollback snapshot"
 	}
 
+	// A change this modify cannot apply is reported below; a restart or a
+	// purge command applies whatever was reported before.
+	clearCondition(&status.Conditions.Pending)
 	if config.RestartCmd.Counter != oldConfig.RestartCmd.Counter ||
 		config.LocalRestartCmd.Counter != oldConfig.LocalRestartCmd.Counter {
 
@@ -1343,7 +1339,7 @@ func handleModify(ctxArg interface{}, key string,
 				ErrorSeverity:       types.ErrorSeverityWarning,
 				ErrorRetryCondition: "Boot order setting will be applied when application is restarted",
 			}
-			status.SetErrorWithSourceAndDescription(description, types.AppInstanceStatus{})
+			setCondition(&status.Conditions.Pending, description)
 			publishAppInstanceStatus(ctx, status)
 			// Don't return - let the config be stored for next restart
 		} else {
@@ -1351,7 +1347,7 @@ func handleModify(ctxArg interface{}, key string,
 			errStr := fmt.Sprintf("Need restart due to %s but not a restartCmd",
 				restartReason)
 			log.Errorf("handleModify(%s) failed: %s", status.Key(), errStr)
-			status.SetError(errStr, time.Now())
+			setCondition(&status.Conditions.Pending, types.ErrorDescription{Error: errStr})
 			publishAppInstanceStatus(ctx, status)
 			return
 		}
@@ -1366,10 +1362,6 @@ func handleModify(ctxArg interface{}, key string,
 			oldConfig.PurgeCmd.Counter, oldConfig.LocalPurgeCmd.Counter,
 			config.PurgeCmd.Counter, config.LocalPurgeCmd.Counter,
 			needPurge)
-		if status.IsErrorSource(types.AppInstanceStatus{}) {
-			log.Functionf("Removing error %s", status.Error)
-			status.ClearErrorWithSource()
-		}
 		status.PurgeInprogress = types.DownloadAndVerify
 		status.PurgeStartedAt = time.Now()
 		// We persist the PurgeCmd Counter when PurgeInprogress is done
@@ -1377,7 +1369,7 @@ func handleModify(ctxArg interface{}, key string,
 		errStr := fmt.Sprintf("Need purge due to %s but not a purgeCmd",
 			purgeReason)
 		log.Errorf("handleModify(%s) failed: %s", status.Key(), errStr)
-		status.SetError(errStr, time.Now())
+		setCondition(&status.Conditions.Pending, types.ErrorDescription{Error: errStr})
 		publishAppInstanceStatus(ctx, status)
 		return
 	}
@@ -1460,7 +1452,7 @@ func startRollback(ctx *zedmanagerContext, config types.AppInstanceConfig, statu
 		errStr := fmt.Sprintf("Cannot roll back to snapshot %s: it is in the state %s",
 			config.Snapshot.ActiveSnapshot, st.State)
 		log.Errorf("startRollback(%s) failed: %s", status.Key(), errStr)
-		status.SetError(errStr, time.Now())
+		setCondition(&status.Conditions.Rollback, types.ErrorDescription{Error: errStr})
 		publishAppInstanceStatus(ctx, status)
 		return
 	}
@@ -1468,7 +1460,7 @@ func startRollback(ctx *zedmanagerContext, config types.AppInstanceConfig, statu
 	if err != nil {
 		errStr := fmt.Sprintf("Error restoring config from snapshot %s: %s", config.Snapshot.ActiveSnapshot, err)
 		log.Errorf("startRollback(%s) failed: %s", status.Key(), errStr)
-		status.SetError(errStr, time.Now())
+		setCondition(&status.Conditions.Rollback, types.ErrorDescription{Error: errStr})
 		publishAppInstanceStatus(ctx, status)
 		return
 	}

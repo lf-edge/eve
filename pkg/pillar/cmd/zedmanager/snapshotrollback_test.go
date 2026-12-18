@@ -228,7 +228,7 @@ func TestRollbackEndsWithTheAnswerToItsRequest(t *testing.T) {
 			request[0].RollbackCount = 1
 			report := func(st types.VolumesSnapshotStatus) {
 				useSnapshotState(t, ctx, request, []types.VolumesSnapshotStatus{st})
-				handleVolumesSnapshotStatusImpl(ctx, st, st.HasError())
+				handleVolumesSnapshotStatusImpl(ctx, st)
 			}
 
 			// volumemgr says something of the snapshot before it took up

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -320,6 +321,70 @@ type SnapshottingStatus struct {
 	RollbackCmdCounter uint32
 }
 
+// AppInstanceConditions holds what each source has to say about an app
+// instance, one condition per source; an empty Error means nothing. Each
+// source sets and clears only its own condition. The field order is the
+// precedence among conditions of the same severity.
+type AppInstanceConditions struct {
+	Config   ErrorDescription // the config cannot be used as it is
+	Rollback ErrorDescription // a rollback to a snapshot could not be started
+	Snapshot ErrorDescription // a snapshot of the app, or a rollback to one, failed
+	Domain   ErrorDescription // domainmgr's error
+	Network  ErrorDescription // zedrouter's error
+	Volumes  ErrorDescription // volumemgr's errors
+	Memory   ErrorDescription // the app waits to start: for memory, or for the whole config
+	Pending  ErrorDescription // a config change waits for a restart or a purge
+}
+
+// AppInstanceCondition is an active condition and the name of its source.
+type AppInstanceCondition struct {
+	Source string
+	ErrorDescription
+}
+
+// each calls f on every condition, in the order of precedence. It has to
+// name every field (TestEachNamesEveryCondition).
+func (c *AppInstanceConditions) each(f func(source string, cond *ErrorDescription)) {
+	f("Config", &c.Config)
+	f("Rollback", &c.Rollback)
+	f("Snapshot", &c.Snapshot)
+	f("Domain", &c.Domain)
+	f("Network", &c.Network)
+	f("Volumes", &c.Volumes)
+	f("Memory", &c.Memory)
+	f("Pending", &c.Pending)
+}
+
+// Active lists the active conditions, the highest severity first; among
+// conditions of the same severity the field order decides. A condition
+// without a severity is an Error.
+func (c AppInstanceConditions) Active() []AppInstanceCondition {
+	var active []AppInstanceCondition
+	c.each(func(source string, cond *ErrorDescription) {
+		if cond.Error != "" {
+			desc := *cond
+			if desc.ErrorSeverity == ErrorSeverityUnspecified {
+				desc.ErrorSeverity = ErrorSeverityError
+			}
+			active = append(active, AppInstanceCondition{Source: source, ErrorDescription: desc})
+		}
+	})
+	sort.SliceStable(active, func(i, j int) bool {
+		return active[i].ErrorSeverity > active[j].ErrorSeverity
+	})
+	return active
+}
+
+// Severity is the severity of the top condition, ErrorSeverityUnspecified
+// when none is active. An Error means the app cannot go on until someone
+// acts, unlike a Warning, which waits or retries by itself.
+func (c AppInstanceConditions) Severity() ErrorSeverity {
+	if active := c.Active(); len(active) > 0 {
+		return active[0].ErrorSeverity
+	}
+	return ErrorSeverityUnspecified
+}
+
 // Indexed by UUIDandVersion as above
 type AppInstanceStatus struct {
 	UUIDandVersion      UUIDandVersion
@@ -341,12 +406,13 @@ type AppInstanceStatus struct {
 	// Error* set implies error.
 	State          SwState
 	MissingNetwork bool // If some Network UUID not found
-	MissingMemory  bool // Waiting for memory
 	// NoBootPriority indicates whether the application instance has no boot priority set.
 	// If true, the application instance will not be prioritized during the boot process.
 	NoBootPriority bool
-	// All error strings across all steps and all StorageStatus
-	// ErrorAndTimeWithSource provides SetError, SetErrrorWithSource, etc
+	// Conditions holds what each source has to say about the app instance.
+	Conditions AppInstanceConditions
+	// ErrorAndTimeWithSource is the top condition, written by zedmanager
+	// each time it publishes the status; ErrorSourceType names its source.
 	ErrorAndTimeWithSource
 	// RuntimeErr is the error reported by the app's runtime (see AppRuntimeStatus),
 	// kept apart from the lifecycle error above.
@@ -367,11 +433,14 @@ type AppInstanceStatus struct {
 	Placement CPUPlacementState
 }
 
-// TruncateErrors cuts the status's own error, its runtime error and the error
-// of every volume reference down to maxLen bytes each, for a status that would
-// otherwise not fit a pubsub message.
+// TruncateErrors cuts the status's own error, each condition, its runtime
+// error and the error of every volume reference down to maxLen bytes each, for
+// a status that would otherwise not fit a pubsub message.
 func (status *AppInstanceStatus) TruncateErrors(maxLen int) {
 	status.Error = TruncateError(status.Error, maxLen)
+	status.Conditions.each(func(_ string, cond *ErrorDescription) {
+		cond.Error = TruncateError(cond.Error, maxLen)
+	})
 	status.RuntimeErr.Error = TruncateError(status.RuntimeErr.Error, maxLen)
 	for i := range status.VolumeRefStatusList {
 		status.VolumeRefStatusList[i].Error =
@@ -389,6 +458,9 @@ type AppInstanceSummary struct {
 	TotalRunning   AppCount // Total number of apps in running state
 	TotalStopping  AppCount // Total number of apps in halting state
 	TotalError     AppCount // Total number of apps in error state
+	// TotalWarning counts the apps whose top condition is a warning; they
+	// are also counted as starting, running or stopping.
+	TotalWarning AppCount
 }
 
 // LogCreate :

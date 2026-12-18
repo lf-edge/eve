@@ -599,9 +599,10 @@ A config with a higher count for a snapshot in the state `Creating` or
    the status of the snapshot, which is done in the next step.
 3. **Handling Errors**: If the `volumesSnapshotStatus` object has an error (as
    indicated by the `HasError` function), the function logs the error.
-   `refreshSnapshots` puts it on the snapshot in the `Snapshots` list. The
-   application itself gets no error. A successful rollback leaves a status
-   without an error, so the error of the snapshot is gone as well.
+   `refreshSnapshots` puts it on the snapshot in the `Snapshots` list, and the
+   newest error among the snapshots shows on the application's `Snapshot`
+   condition. A successful rollback leaves a status without an error, so the
+   error of the snapshot is gone as well.
 4. **Rollback Completion**: Whether the rollback worked or failed, the function
    sets the `RollbackInProgress` field of the `SnapStatus` field of
    the `AppInstanceStatus` object to false and unpublishes the local app

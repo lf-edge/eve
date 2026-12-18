@@ -25,7 +25,9 @@ This means receiving configuration from the controller via zedagent, and reporti
 
 Throughout this processes there are state updates and progress indication, including transient and permanent errors, flowing in the reverse direction from the various above Status publications, which zedmanager collects and feeds back to zedagent using the AppInstanceStatus publication.
 
-Errors reported by the app's own runtime (for example, a failure applying cloud-init config) arrive separately, in the AppRuntimeStatus publication from zedrouter. zedmanager copies them into AppInstanceStatus.RuntimeErr, which is kept apart from the lifecycle error so that neither replaces the other, and clears RuntimeErr when zedrouter unpublishes the AppRuntimeStatus. zedagent reports both errors to the controller as separate AppErr entries.
+Each source of trouble keeps its own condition in `AppInstanceStatus.Conditions`: the config, a snapshot rollback, the snapshots, the domain, the network, the volumes, memory, and a config change waiting for a restart or a purge. A source sets and clears only its own condition, so one source never wipes another's message. The status (`ErrorAndTimeWithSource`) shows the most severe active condition, ties going by that order, and each keeps the time it first appeared. An Error means the application instance cannot go on until someone acts; a Warning, that it waits or retries by itself; a Notice, that it is on its way. zedagent sends the controller every active condition, the top one first.
+
+Errors reported by the app's own runtime (for example, a failure applying cloud-init config) arrive separately, in the AppRuntimeStatus publication from zedrouter. zedmanager copies them into AppInstanceStatus.RuntimeErr, which is kept apart from the lifecycle error so that neither replaces the other, and clears RuntimeErr when zedrouter unpublishes the AppRuntimeStatus. zedagent sends it to the controller after the conditions, as a separate AppErr entry.
 
 ## Overall flow for deletion
 

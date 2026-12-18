@@ -281,25 +281,21 @@ func handleVolumesSnapshotStatusCreate(ctxArg interface{}, key string, statusArg
 	ctx := ctxArg.(*zedmanagerContext)
 	status := statusArg.(types.VolumesSnapshotStatus)
 	log.Noticef("handleVolumesSnapshotStatusCreate(%s)", key)
-	// What volumemgr restores at boot is from before the reboot. Its error
-	// stays with the snapshot.
-	handleVolumesSnapshotStatusImpl(ctx, status, ctx.snapshotsRestored && status.HasError())
+	handleVolumesSnapshotStatusImpl(ctx, status)
 }
 
 func handleVolumesSnapshotStatusModify(ctxArg interface{}, key string, statusArg interface{}, oldStatusArg interface{}) {
 	ctx := ctxArg.(*zedmanagerContext)
 	status := statusArg.(types.VolumesSnapshotStatus)
-	oldStatus := oldStatusArg.(types.VolumesSnapshotStatus)
 	log.Noticef("handleVolumesSnapshotStatusModify(%s)", key)
-	newError := status.HasError() && !status.ErrorTime.Equal(oldStatus.ErrorTime)
-	handleVolumesSnapshotStatusImpl(ctx, status, newError)
+	handleVolumesSnapshotStatusImpl(ctx, status)
 }
 
 // handleVolumesSnapshotStatusImpl takes in what volumemgr says about a
 // snapshot. When volumemgr is through with it, the app may be able to go on.
-// newError tells that an action on the snapshot has just failed.
-func handleVolumesSnapshotStatusImpl(ctx *zedmanagerContext, volumesSnapshotStatus types.VolumesSnapshotStatus,
-	newError bool) {
+// A failed action shows in the snapshot's own error and, through
+// refreshSnapshots, in the app's Snapshot condition.
+func handleVolumesSnapshotStatusImpl(ctx *zedmanagerContext, volumesSnapshotStatus types.VolumesSnapshotStatus) {
 	log.Noticef("handleVolumesSnapshotStatusImpl(%s) state %s error %q", volumesSnapshotStatus.SnapshotID,
 		volumesSnapshotStatus.State, volumesSnapshotStatus.Error)
 	appInstanceStatus := lookupAppInstanceStatus(ctx, volumesSnapshotStatus.AppUUID.String())
@@ -320,10 +316,6 @@ func handleVolumesSnapshotStatusImpl(ctx *zedmanagerContext, volumesSnapshotStat
 		rollbackAnswered(ctx, volumesSnapshotStatus) {
 		reactToSnapshotRollback(ctx, volumesSnapshotStatus)
 		return
-	}
-	if newError {
-		appInstanceStatus.Error = volumesSnapshotStatus.Error
-		appInstanceStatus.ErrorTime = volumesSnapshotStatus.ErrorTime
 	}
 	refreshSnapshots(ctx, appInstanceStatus)
 	publishAppInstanceStatus(ctx, appInstanceStatus)

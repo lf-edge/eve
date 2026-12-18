@@ -931,6 +931,10 @@ func printOutput(ctx *diagContext, caller string) {
 
 	// Determine what we print for app summary
 	summary := ctx.appInstanceSummary
+	if summary.TotalWarning > 0 {
+		ctx.ph.Print("WARNING: applications: %d with a warning\n",
+			summary.TotalWarning)
+	}
 	if ctx.appInstanceSummary.TotalError > 0 {
 		ctx.ph.Print("ERROR: applications: %d with error, %d starting, %d running, %d stopping\n",
 			summary.TotalError, summary.TotalStarting,
@@ -1166,22 +1170,16 @@ func printOutput(ctx *diagContext, caller string) {
 	for _, item := range items {
 		ais := item.(types.AppInstanceStatus)
 		if ais.HasError() {
-			ctx.ph.Print("ERROR: App %s uuid %s state %s error: %s\n",
-				ais.DisplayName, ais.UUIDandVersion.UUID, ais.State.String(),
-				ais.Error)
+			ctx.ph.Print("%s: App %s uuid %s state %s error: %s\n",
+				severityLabel(ais.ErrorSeverity, "ERROR"), ais.DisplayName,
+				ais.UUIDandVersion.UUID, ais.State.String(), ais.Error)
 		} else {
 			ctx.ph.Print("INFO: App %s uuid %s state %s\n",
 				ais.DisplayName, ais.UUIDandVersion.UUID, ais.State.String())
 		}
 		if ais.RuntimeErr.Error != "" {
-			label := "WARNING"
-			switch ais.RuntimeErr.ErrorSeverity {
-			case types.ErrorSeverityError:
-				label = "ERROR"
-			case types.ErrorSeverityNotice:
-				label = "INFO"
-			}
-			ctx.ph.Print("%s: App %s uuid %s runtime error: %s\n", label,
+			ctx.ph.Print("%s: App %s uuid %s runtime error: %s\n",
+				severityLabel(ais.RuntimeErr.ErrorSeverity, "WARNING"),
 				ais.DisplayName, ais.UUIDandVersion.UUID, ais.RuntimeErr.Error)
 		}
 	}
@@ -1648,4 +1646,18 @@ func handleGlobalConfigDelete(ctxArg interface{}, key string,
 		ctx.CLIParams().DebugOverride, logger)
 	*ctx.globalConfig = *types.DefaultConfigItemValueMap()
 	log.Functionf("handleGlobalConfigDelete done for %s", key)
+}
+
+// severityLabel is how a line of diag's output names an error's severity;
+// fallback names an unset one.
+func severityLabel(severity types.ErrorSeverity, fallback string) string {
+	switch severity {
+	case types.ErrorSeverityError:
+		return "ERROR"
+	case types.ErrorSeverityWarning:
+		return "WARNING"
+	case types.ErrorSeverityNotice:
+		return "INFO"
+	}
+	return fallback
 }

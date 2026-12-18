@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/lf-edge/eve-api/go/info"
@@ -178,4 +179,35 @@ func TestAppAndImageToHashLogCreateModifyDelete(t *testing.T) {
 	assert.NotEmpty(t, buf.String())
 	aih.LogModify(log, aih)
 	aih.LogDelete(log)
+}
+
+// A condition each does not visit would never show, nor be truncated.
+func TestEachNamesEveryCondition(t *testing.T) {
+	var c AppInstanceConditions
+	fields := reflect.ValueOf(&c).Elem()
+	for i := 0; i < fields.NumField(); i++ {
+		fields.Field(i).FieldByName("Error").SetString(fields.Type().Field(i).Name)
+	}
+	seen := map[string]bool{}
+	c.each(func(source string, cond *ErrorDescription) {
+		seen[source] = true
+		assert.Equal(t, source, cond.Error, "each names %s after another field", source)
+	})
+	assert.Equal(t, fields.NumField(), len(seen))
+	for i := 0; i < fields.NumField(); i++ {
+		assert.True(t, seen[fields.Type().Field(i).Name], "each misses %s", fields.Type().Field(i).Name)
+	}
+}
+
+// A condition set without a severity is an Error, as SetErrorDescription
+// makes it.
+func TestAConditionWithoutSeverityIsAnError(t *testing.T) {
+	var c AppInstanceConditions
+	c.Pending = ErrorDescription{Error: "restart", ErrorSeverity: ErrorSeverityWarning}
+	c.Network = ErrorDescription{Error: "no IP"}
+	active := c.Active()
+	assert.Equal(t, "Network", active[0].Source)
+	assert.Equal(t, ErrorSeverityError, active[0].ErrorSeverity)
+	assert.Equal(t, ErrorSeverityError, c.Severity())
+	assert.Equal(t, ErrorSeverityUnspecified, AppInstanceConditions{}.Severity())
 }

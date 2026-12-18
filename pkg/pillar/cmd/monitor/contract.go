@@ -56,10 +56,20 @@ func appsListToContract(apps []types.AppInstanceStatus) monitorapi.AppsList {
 			Name:    a.DisplayName,
 			Version: a.UUIDandVersion.Version,
 			State:   swStateToContract(a.State),
-			Error:   a.ErrorAndTimeWithSource.Error,
+			Error:   appErrorToContract(a),
 		})
 	}
 	return out
+}
+
+// appErrorToContract is the app's error, empty when nothing is wrong or the
+// top condition is only a warning or a notice: the monitor shows any error it
+// gets as the app's failure, while those wait or retry by themselves.
+func appErrorToContract(a types.AppInstanceStatus) string {
+	if a.Conditions.Severity() != types.ErrorSeverityError {
+		return ""
+	}
+	return a.Error
 }
 
 func swStateToContract(s types.SwState) monitorapi.SwState {

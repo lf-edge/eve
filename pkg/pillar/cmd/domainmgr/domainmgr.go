@@ -1481,10 +1481,7 @@ func maybeRetryConfig(ctx *domainContext, status *types.DomainStatus) {
 	if err := configToStatus(ctx, *config, status); err != nil {
 		log.Errorf("Failed to update DomainStatus from %v: %s",
 			config, err)
-		// will retry again later
-		status.ConfigFailed = true
-		status.PendingModify = false
-		status.SetErrorDescription(types.ErrorDescription{Error: err.Error()})
+		configToStatusFailed(status, err)
 		publishDomainStatus(ctx, status)
 		return
 	}
@@ -1501,6 +1498,19 @@ func maybeRetryConfig(ctx *domainContext, status *types.DomainStatus) {
 	}
 	status.PendingModify = false
 	publishDomainStatus(ctx, status)
+}
+
+// configToStatusFailed records that the domain's status could not be built
+// from its config, such as its disks or its cloud-init data: maybeRetryConfig
+// tries again on the domain's timer, so it is a Warning.
+func configToStatusFailed(status *types.DomainStatus, err error) {
+	status.ConfigFailed = true
+	status.PendingModify = false
+	status.SetErrorDescription(types.ErrorDescription{
+		Error:               err.Error(),
+		ErrorSeverity:       types.ErrorSeverityWarning,
+		ErrorRetryCondition: "Will retry on the domain's timer",
+	})
 }
 
 // Retry a boot after a failure.
@@ -1794,9 +1804,7 @@ func handleCreate(ctx *domainContext, key string, config *types.DomainConfig) {
 		log.Errorf("Failed to create DomainStatus from %+v: %s",
 			config, err)
 		status.PendingAdd = false
-		// will retry in maybeRetryConfig
-		status.ConfigFailed = true
-		status.SetErrorNow(err.Error())
+		configToStatusFailed(&status, err)
 		publishDomainStatus(ctx, &status)
 		return
 	}
@@ -2054,7 +2062,11 @@ func doActivate(ctx *domainContext, config types.DomainConfig,
 		// after the format is right.
 		status.Placement.Wait = types.CPUWait{}
 		status.ConfigFailed = true
-		status.SetErrorNow(err.Error())
+		status.SetErrorDescription(types.ErrorDescription{
+			Error:               err.Error(),
+			ErrorSeverity:       types.ErrorSeverityWarning,
+			ErrorRetryCondition: "Will retry when the format of the disks is known",
+		})
 		return
 	}
 
@@ -2904,8 +2916,12 @@ func checkAdapters(ctx *domainContext, config types.DomainConfig) *types.ErrorDe
 		// Lookup to make sure adapter exists on this device
 		list := ctx.assignableAdapters.LookupIoBundleAny(adapter.Name)
 		if len(list) == 0 {
+			// An adapter can show up late at boot, such as a USB device;
+			// maybeRetryAdapters tries again on the domain's timer.
 			description.Error = fmt.Sprintf("unknown adapter %d %s",
 				adapter.Type, adapter.Name)
+			description.ErrorSeverity = types.ErrorSeverityWarning
+			description.ErrorRetryCondition = "Will retry when the adapter is found"
 			return &description
 		}
 
@@ -3049,10 +3065,7 @@ func handleModify(ctx *domainContext, key string,
 		if err := configToStatus(ctx, *config, status); err != nil {
 			log.Errorf("Failed to update DomainStatus from %v: %s",
 				config, err)
-			// will retry in maybeRetryConfig
-			status.ConfigFailed = true
-			status.PendingModify = false
-			status.SetErrorNow(err.Error())
+			configToStatusFailed(status, err)
 			publishDomainStatus(ctx, status)
 			return
 		}
@@ -3136,10 +3149,7 @@ func handleModify(ctx *domainContext, key string,
 		if err := configToStatus(ctx, *config, status); err != nil {
 			log.Errorf("Failed to update DomainStatus from %v: %s",
 				config, err)
-			// will retry in maybeRetryConfig
-			status.ConfigFailed = true
-			status.PendingModify = false
-			status.SetErrorNow(err.Error())
+			configToStatusFailed(status, err)
 			publishDomainStatus(ctx, status)
 			return
 		}

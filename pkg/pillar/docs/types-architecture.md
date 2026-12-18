@@ -223,6 +223,11 @@ func (etsPtr *ErrorAndTimeWithSource) HasError() bool
 not be a pointer, int, bool, or map. Passing a pointer panics via
 `logrus.Fatalf`. The stored `ErrorSourceType` is `reflect.TypeOf(source).String()`.
 
+`AppInstanceStatus` is the exception: zedmanager derives its error from
+`AppInstanceConditions` each time it publishes it, and `ErrorSourceType`
+holds the name of the winning condition ("Domain", "Network", ...), for
+debugging only.
+
 ### Error types in `errors.go`
 
 Two sentinel error types (implement `error` interface):
@@ -545,9 +550,9 @@ type AppInstanceStatus struct {
     PurgeStartedAt     time.Time
     State              SwState
     MissingNetwork     bool
-    MissingMemory      bool
     NoBootPriority     bool
-    ErrorAndTimeWithSource
+    Conditions         AppInstanceConditions // one condition per source (zedmanager.md)
+    ErrorAndTimeWithSource             // the top condition, derived from Conditions
     RuntimeErr         ErrorDescription  // from AppRuntimeStatus, kept apart from the lifecycle error
     StartTime          time.Time
     SnapStatus         SnapshottingStatus
@@ -586,6 +591,7 @@ type AppInstanceSummary struct {
     TotalRunning   uint8
     TotalStopping  uint8
     TotalError     uint8
+    TotalWarning   uint8
 }
 func (summary AppInstanceSummary) Key() string  // "global"
 ```

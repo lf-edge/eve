@@ -257,7 +257,7 @@ func TestSnapshotAnswerResumesTheApp(t *testing.T) {
 			if tt.removed {
 				handleVolumesSnapshotStatusDelete(ctx, tt.answer.Key(), tt.answer)
 			} else {
-				handleVolumesSnapshotStatusImpl(ctx, tt.answer, tt.answer.HasError())
+				handleVolumesSnapshotStatusImpl(ctx, tt.answer)
 			}
 			assert.Equal(t, types.BringUp, lookupAppInstanceStatus(ctx, appConfig.Key()).PurgeInprogress)
 		})
