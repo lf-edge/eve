@@ -2366,3 +2366,116 @@ func certFingerprint(cert *x509.Certificate) string {
 	sum := sha256.Sum256(cert.Raw)
 	return hex.EncodeToString(sum[:])
 }
+
+// PCRValue is one PCR in a PCRTemplate: the PCR index and its expected value,
+// hex-encoded, or "*" to accept any value.
+type PCRValue struct {
+	Index uint32 `json:"index"`
+	Value string `json:"value"`
+}
+
+// PCRTemplate is the set of PCR values Adam accepts in an attestation quote
+// from a device running the given EVE (and optionally firmware) version.
+// It mirrors the JSON of Adam's common.PCRTemplate.
+type PCRTemplate struct {
+	EveVersion      string      `json:"eveVersion"`
+	FirmwareVersion string      `json:"firmwareVersion"`
+	PCRValues       []*PCRValue `json:"PCRValues"`
+}
+
+// AttestationOptions configures how Adam judges attestation quotes. With
+// EnforceTemplateAttestation set, a quote is accepted only if a template
+// matching the device's EVE version is present and every non-wildcard PCR in it
+// matches the quote; otherwise Adam answers QUOTE_FAILED and returns no
+// storage keys. It mirrors the JSON of Adam's common.GlobalOptions.
+type AttestationOptions struct {
+	EnforceTemplateAttestation bool           `json:"enforceTemplateAttestation"`
+	PCRTemplates               []*PCRTemplate `json:"PCRTemplates"`
+}
+
+// deviceOptions is the part of Adam's common.DeviceOptions read by evetest.
+type deviceOptions struct {
+	ReceivedPCRTemplate *PCRTemplate `json:"receivedPCRTemplate"`
+}
+
+// SetAttestationOptions replaces Adam's global attestation options. They apply
+// to every device Adam serves and persist until replaced.
+func (ac *AdamClient) SetAttestationOptions(ctx context.Context,
+	opts AttestationOptions) error {
+	if err := ac.checkAdamRunning(); err != nil {
+		return err
+	}
+
+	body, err := json.Marshal(opts)
+	if err != nil {
+		return fmt.Errorf("failed to marshal attestation options: %w", err)
+	}
+
+	url := ac.adminURL("options")
+	req, err := http.NewRequestWithContext(
+		ctx, http.MethodPut, url, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("failed to create PUT %s request: %w", url, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := ac.httpClient().Do(req)
+	if err != nil {
+		return fmt.Errorf("PUT %s failed: %w", url, err)
+	}
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status from PUT %s: %d", url, resp.StatusCode)
+	}
+	return nil
+}
+
+// GetReceivedPCRTemplate returns the EVE version, firmware version and PCR
+// values from the most recent attestation quote Adam received from the device,
+// whether or not Adam accepted it. It returns (nil, nil) if the device has not
+// sent a quote yet.
+func (ac *AdamClient) GetReceivedPCRTemplate(ctx context.Context,
+	devUUID uuid.UUID) (*PCRTemplate, error) {
+	if err := ac.checkAdamRunning(); err != nil {
+		return nil, err
+	}
+
+	ac.mutex.Lock()
+	_, known := ac.knownDevices[devUUID]
+	ac.mutex.Unlock()
+	if !known {
+		return nil, fmt.Errorf("unknown device UUID %q", devUUID)
+	}
+
+	url := ac.adminURL("device/" + devUUID.String() + "/options")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create GET %s request: %w", url, err)
+	}
+
+	resp, err := ac.httpClient().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("GET %s failed: %w", url, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	// Adam stores device options on the first attestation request, and
+	// answers 404 for a device that has not made one.
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected status from GET %s: %d", url, resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read GET %s response: %w", url, err)
+	}
+	var opts deviceOptions
+	if err := json.Unmarshal(body, &opts); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal device options: %w", err)
+	}
+	return opts.ReceivedPCRTemplate, nil
+}

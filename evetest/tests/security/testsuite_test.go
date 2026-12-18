@@ -32,6 +32,9 @@ import (
 //     signing API responses; device must recover config processing on its own.
 //   - TestControllerEncryptCertChange -- rotation of the controller ECDH
 //     certificate; object-encrypted configuration must be migrated and survive.
+//   - TestVaultUnlockNeedsAttestation -- a kernel command line change locks the
+//     vault until the controller accepts the new PCRs in attestation; the
+//     controller-key unlock then re-seals to them.
 //   - TestVaultKeyModeRecovery -- the vault still opens when the file recording
 //     which key derivation it was created with names the wrong one; run once per
 //     /persist filesystem, since ext4 and ZFS are separate vault handlers.
@@ -40,6 +43,20 @@ import (
 //     lost the key must not cost the device its data (the vault stays locked
 //     until the key is back), while a device that never escrowed recreates its
 //     empty vault; run once per /persist filesystem.
+//
+// Helper layout
+// -------------
+// helpers_test.go holds the constants and helpers shared by the whole package.
+// The other helper files are named for the state they observe:
+//
+//	vault_helpers_test.go        the state the vault key depends on: whether
+//	                             the vault is open, how it was unlocked, what
+//	                             vaultmgr logged, the CONFIG partition and the
+//	                             key escrow
+//	attestation_helpers_test.go  the PCRs the device quotes, the controller's
+//	                             verdict on them, and the UEFI variable that
+//	                             changes the kernel command line
+//	vtpm_helpers_test.go         per-app vTPM state
 func TestSecuritySuite(test *testing.T) {
 	evetest.Init(test)
 	defer evetest.Close()
@@ -73,6 +90,9 @@ func TestSecuritySuite(test *testing.T) {
 		},
 		evetest.TestCase{
 			Test: TestControllerEncryptCertChange,
+		},
+		evetest.TestCase{
+			Test: TestVaultUnlockNeedsAttestation,
 		},
 		// Last: the filesystem is part of the device requirements, so neither
 		// variant can share the device the tests above reuse, and their
