@@ -551,6 +551,7 @@ type AppInstanceStatus struct {
     State              SwState
     MissingNetwork     bool
     NoBootPriority     bool
+    Holder             bool              // holds its resources across a reboot (zedmanager.md)
     Conditions         AppInstanceConditions // one condition per source (zedmanager.md)
     ErrorAndTimeWithSource             // the top condition, derived from Conditions
     RuntimeErr         ErrorDescription  // from AppRuntimeStatus, kept apart from the lifecycle error

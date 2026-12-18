@@ -131,7 +131,6 @@ func newRetryBootContext(t *testing.T, aa *types.AssignableAdapters,
 		subGlobalConfig: &mapSubscription{items: map[string]interface{}{
 			"global": *types.DefaultConfigItemValueMap(),
 		}},
-		subNodeAgentStatus:  &mapSubscription{},
 		createSema:          createSema,
 		domainBootRetryTime: 600,
 	})

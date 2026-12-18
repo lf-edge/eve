@@ -79,6 +79,7 @@ func newSnapshotWaitTestContext(t *testing.T, configs []types.VolumesSnapshotCon
 		TopicType: types.DomainConfig{},
 	})
 	assert.NoError(t, err)
+	ctx.holderDir = t.TempDir()
 	return ctx
 }
 

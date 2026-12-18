@@ -98,6 +98,7 @@ func newRollbackTestContext(t *testing.T) (*zedmanagerContext, types.AppInstance
 	}
 	ctx.globalConfig.SetGlobalValueBool(types.IgnoreMemoryCheckForApps, true)
 	ctx.pubAppInstancePendingConfig = newPub(agentName, types.AppInstancePendingConfig{})
+	ctx.holderDir = t.TempDir()
 	mapPublisher, err := objtonum.NewObjNumPublisher(log, ps, agentName, false, &types.UuidToNum{})
 	assert.NoError(t, err)
 	ctx.appToPurgeCounterMap = objtonum.NewPublishedMap(log, mapPublisher, "purgeCmdCounter", objtonum.AllKeys)
@@ -130,24 +131,34 @@ func existingSnapshot(snapshotID string, app uuid.UUID) types.VolumesSnapshotSta
 	}
 }
 
-// useAppConfig makes zedagent publish the given config, and nothing else.
-func useAppConfig(t *testing.T, ctx *zedmanagerContext, config types.AppInstanceConfig) {
+// configSub is a subscription to the AppInstanceConfig topic of agent that
+// holds the given configs, and nothing else.
+func configSub(t *testing.T, agent string, configs ...types.AppInstanceConfig) pubsub.Subscription {
 	t.Helper()
 	ps := pubsub.New(pubsub.NewMemoryDriver(), logrus.StandardLogger(), log)
 	pub, err := ps.NewPublication(pubsub.PublicationOptions{
-		AgentName: "zedagent",
+		AgentName: agent,
 		TopicType: types.AppInstanceConfig{},
 	})
 	assert.NoError(t, err)
-	assert.NoError(t, pub.Publish(config.Key(), config))
-	ctx.subAppInstanceConfig, err = ps.NewSubscription(pubsub.SubscriptionOptions{
-		AgentName:   "zedagent",
+	for _, config := range configs {
+		assert.NoError(t, pub.Publish(config.Key(), config))
+	}
+	sub, err := ps.NewSubscription(pubsub.SubscriptionOptions{
+		AgentName:   agent,
 		MyAgentName: agentName,
 		TopicImpl:   types.AppInstanceConfig{},
 		Persistent:  true,
 	})
 	assert.NoError(t, err)
-	assert.NoError(t, ctx.subAppInstanceConfig.Activate())
+	assert.NoError(t, sub.Activate())
+	return sub
+}
+
+// useAppConfig makes zedagent publish the given configs, and nothing else.
+func useAppConfig(t *testing.T, ctx *zedmanagerContext, configs ...types.AppInstanceConfig) {
+	t.Helper()
+	ctx.subAppInstanceConfig = configSub(t, "zedagent", configs...)
 }
 
 // rollbackAnswer is what volumemgr reports when it is through with a rollback
@@ -292,20 +303,8 @@ func TestRollbackResultForDeletedApp(t *testing.T) {
 func TestAppDeletedDuringPurgeIsRemoved(t *testing.T) {
 	ctx, config := newRollbackTestContext(t)
 	// Persistent subscriptions were filled at Activate; drop the configs there.
-	ps := pubsub.New(pubsub.NewMemoryDriver(), logrus.StandardLogger(), log)
-	noConfig := func(agent string) pubsub.Subscription {
-		sub, err := ps.NewSubscription(pubsub.SubscriptionOptions{
-			AgentName:   agent,
-			MyAgentName: agentName,
-			TopicImpl:   types.AppInstanceConfig{},
-			Persistent:  true,
-		})
-		assert.NoError(t, err)
-		assert.NoError(t, sub.Activate())
-		return sub
-	}
-	ctx.subAppInstanceConfig = noConfig("zedagent")
-	ctx.subLocalAppInstanceConfig = noConfig(agentName)
+	ctx.subAppInstanceConfig = configSub(t, "zedagent")
+	ctx.subLocalAppInstanceConfig = configSub(t, agentName)
 	status := lookupAppInstanceStatus(ctx, config.Key())
 	status.SnapStatus.RollbackInProgress = false
 	status.PurgeInprogress = types.BringDown

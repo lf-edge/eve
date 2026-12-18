@@ -173,19 +173,8 @@ func TestPurgeReportsHaltedOnceDown(t *testing.T) {
 	// The app has no config, so it is removed once it is down.
 	recorder := &statusRecorder{Publication: ctx.pubAppInstanceStatus}
 	ctx.pubAppInstanceStatus = recorder
-	newConfigSub := func(agent string) pubsub.Subscription {
-		sub, err := ps.NewSubscription(pubsub.SubscriptionOptions{
-			AgentName:   agent,
-			MyAgentName: agentName,
-			TopicImpl:   types.AppInstanceConfig{},
-			Persistent:  true,
-		})
-		assert.NoError(t, err)
-		assert.NoError(t, sub.Activate())
-		return sub
-	}
-	ctx.subAppInstanceConfig = newConfigSub("zedagent")
-	ctx.subLocalAppInstanceConfig = newConfigSub(agentName)
+	ctx.subAppInstanceConfig = configSub(t, "zedagent")
+	ctx.subLocalAppInstanceConfig = configSub(t, agentName)
 	snap := newSnapshotWaitTestContext(t, nil, nil)
 	ctx.pubVolumesSnapConfig = snap.pubVolumesSnapConfig
 	ctx.subVolumesSnapStatus = snap.subVolumesSnapStatus

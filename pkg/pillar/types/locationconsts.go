@@ -159,7 +159,8 @@ const (
 	// (from controller, LPS, etc.).
 	CheckpointDirname = PersistDir + "/checkpoint"
 
-	// LocalActiveAppConfigDir - directory to put JSON of the apps that are running.
+	// LocalActiveAppConfigDir - one empty <uuid>.json per app that holds its
+	// resources, also across a reboot (package activeapp).
 	LocalActiveAppConfigDir = "/persist/vault/active-app-instance-config/"
 
 	// K3sInitialVersionPath - file to store the first k3s version a node initializes to

@@ -21,6 +21,8 @@ func newActivatableTestContext(t *testing.T) (*zedmanagerContext, types.AppInsta
 	config.Activate = true
 	ctx.globalConfig = types.DefaultConfigItemValueMap()
 	ctx.globalConfig.SetGlobalValueBool(types.IgnoreMemoryCheckForApps, true)
+	// The rollback is over: zedmanager no longer replaces the app's config.
+	ctx.subLocalAppInstanceConfig = configSub(t, agentName)
 	status := lookupAppInstanceStatus(ctx, config.Key())
 	status.SnapStatus.RollbackInProgress = false
 	status.PurgeInprogress = types.NotInprogress

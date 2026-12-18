@@ -30,7 +30,6 @@ import (
 	"github.com/google/go-cmp/cmp"
 	envp "github.com/hashicorp/go-envparse"
 	zconfig "github.com/lf-edge/eve-api/go/config"
-	"github.com/lf-edge/eve/pkg/pillar/activeapp"
 	"github.com/lf-edge/eve/pkg/pillar/agentbase"
 	"github.com/lf-edge/eve/pkg/pillar/agentlog"
 	"github.com/lf-edge/eve/pkg/pillar/base"
@@ -132,7 +131,6 @@ type domainContext struct {
 	pubProcessMetric       pubsub.Publication
 	pubCipherBlockStatus   pubsub.Publication
 	pubCapabilities        pubsub.Publication
-	subNodeAgentStatus     pubsub.Subscription
 	cipherMetrics          *cipher.AgentMetrics
 	createSema             *sema.Semaphore
 	GCComplete             bool
@@ -372,23 +370,6 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 		log.Fatal(err)
 	}
 	domainCtx.pubCPUPoolStatus = cpuPoolStatusPub
-
-	// Look for nodeagent status
-	subNodeAgentStatus, err := ps.NewSubscription(pubsub.SubscriptionOptions{
-		AgentName:   "nodeagent",
-		MyAgentName: agentName,
-		TopicImpl:   types.NodeAgentStatus{},
-		Activate:    false,
-		Persistent:  false,
-		Ctx:         &domainCtx,
-		WarningTime: warningTime,
-		ErrorTime:   errorTime,
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	domainCtx.subNodeAgentStatus = subNodeAgentStatus
-	subNodeAgentStatus.Activate()
 
 	// Look for controller certs which will be used for decryption
 	subControllerCert, err := ps.NewSubscription(pubsub.SubscriptionOptions{
@@ -858,9 +839,6 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 
 	for {
 		select {
-		case change := <-subNodeAgentStatus.MsgChan():
-			subNodeAgentStatus.ProcessChange(change)
-
 		case change := <-subControllerCert.MsgChan():
 			subControllerCert.ProcessChange(change)
 
@@ -2432,8 +2410,6 @@ func doActivateTail(ctx *domainContext, status *types.DomainStatus,
 
 	status.Activated = true
 	status.KubeTrustLoggedState = 0
-	// create a new json file in the filesystem for the specific VM.
-	activeapp.CreateLocalAppActiveFile(log, status.UUIDandVersion.UUID.String())
 
 	log.Functionf("doActivateTail(%v) done for %s",
 		status.UUIDandVersion, status.DisplayName)
@@ -2631,16 +2607,6 @@ func doCleanup(ctx *domainContext, status *types.DomainStatus) {
 	// console back instead of waiting for the app config to be deleted.
 	if vgaSwitch && ctx.vgaAccess {
 		updateVgaAccess(ctx)
-	}
-
-	// Remove the boot file for the app instance unless the device is currently rebooting/shutting down.
-	items := ctx.subNodeAgentStatus.GetAll()
-	for _, st := range items {
-		if agentStatus, ok := st.(types.NodeAgentStatus); ok {
-			if !agentStatus.DeviceReboot && !agentStatus.DevicePoweroff && !agentStatus.DeviceShutdown {
-				activeapp.DelLocalAppActiveFile(log, status.UUIDandVersion.UUID.String())
-			}
-		}
 	}
 
 	log.Functionf("doCleanup(%v) done for %s",

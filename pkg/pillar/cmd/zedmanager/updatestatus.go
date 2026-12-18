@@ -692,7 +692,19 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 			return true
 		}
 
-		remaining, latent, halting, err := getRemainingMemory(ctx)
+		// Until the whole config has arrived, a holder may still be
+		// unknown, so only holders start, once the holders ahead of them
+		// in the memory check are known.
+		if !ctx.subAppInstanceConfig.Restarted() &&
+			(!status.Holder || holderAheadUnknown(ctx, status)) {
+			waitToStart(ctx, status, types.ErrorDescription{
+				Error:               "Waiting for the configuration of all applications",
+				ErrorSeverity:       types.ErrorSeverityNotice,
+				ErrorRetryCondition: "Will retry when the configuration of all applications has arrived",
+			})
+			return true
+		}
+		remaining, latent, halting, err := getRemainingMemory(ctx, status)
 		if err != nil {
 			errStr := fmt.Sprintf("getRemainingMemory failed: %s\n",
 				err)
@@ -720,15 +732,18 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 				errSeverity = types.ErrorSeverityNotice
 			}
 			for _, st := range ctx.pubAppInstanceStatus.GetAll() {
-				status := st.(types.AppInstanceStatus)
-				if status.Activated || status.ActivateInprogress {
-					entities = append(entities, &types.ErrorEntity{EntityID: status.UUIDandVersion.UUID.String(), EntityType: types.ErrorEntityAppInstance})
+				other := st.(types.AppInstanceStatus)
+				if other.Key() == status.Key() {
+					continue
+				}
+				if other.Activated || other.ActivateInprogress || other.Holder {
+					entities = append(entities, &types.ErrorEntity{EntityID: other.UUIDandVersion.UUID.String(), EntityType: types.ErrorEntityAppInstance})
 				}
 			}
 			retryCondition := ""
 			if len(entities) > 0 {
 				if errSeverity == types.ErrorSeverityError {
-					//reduce error severity due to domains with status.Activated || status.ActivateInprogress
+					// Other apps run or hold their memory: this app waits for them.
 					errSeverity = types.ErrorSeverityWarning
 				}
 				retryCondition = "Retry will be triggered when one or more apps will shutdown"
@@ -939,7 +954,11 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 	// XXX compare with equal before setting changed?
 	status.IoAdapterList = ds.IoAdapterList
 	changed = true
-	if ds.State < types.BOOTING {
+	// Until domainmgr boots the domain for a new start, it reports the state
+	// the last stop left, HALTING or HALTED, also while it waits for or
+	// refuses the app's CPUs or adapters.
+	stopLeft := ds.State == types.HALTING || ds.State == types.HALTED
+	if ds.State < types.BOOTING || (!status.Activated && stopLeft) {
 		log.Functionf("Waiting for DomainStatus to BOOTING for %s",
 			uuidStr)
 		return changed

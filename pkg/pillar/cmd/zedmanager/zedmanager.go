@@ -74,9 +74,14 @@ type zedmanagerContext struct {
 	globalConfig          *types.ConfigItemValueMap
 	appToPurgeCounterMap  objtonum.Map
 	GCInitialized         bool
-	checkFreedResources   bool // Set when app instance has !Activated
-	currentProfile        string
-	currentTotalMemoryMB  uint64
+	// checkFreedResources: apps waiting to start try again (checkRetry);
+	// set whenever memory may have come free or what an app needs changed.
+	checkFreedResources bool
+	// holdersOutOfStep: a holder record could not be written or read; the
+	// holders are worked out again on the next freeResourceChecker tick.
+	holdersOutOfStep     bool
+	currentProfile       string
+	currentTotalMemoryMB uint64
 	// The time from which the configured applications delays should be counted
 	delayBaseTime time.Time
 	// priorityStartTimer fires once, waitForAppsToStartTimeout after
@@ -104,6 +109,9 @@ type zedmanagerContext struct {
 	isCurrentlyBackupDNIDFunc backupDNIDFunc
 	// pubAppInstancePendingConfig is for debugging only: nothing subscribes.
 	pubAppInstancePendingConfig pubsub.Publication
+	// holderDir keeps the record of the apps that hold their resources
+	// across a reboot (holders.go).
+	holderDir string
 }
 
 // AddAgentSpecificCLIFlags adds CLI options
@@ -127,6 +135,7 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 		// Outside EVE-k this resolves to kubeapi's stub, which always
 		// answers false: no node ever stands in for another.
 		isCurrentlyBackupDNIDFunc: kubeapi.IsCurrentlyBackupDNID,
+		holderDir:                 types.LocalActiveAppConfigDir,
 	}
 	agentbase.Init(&ctx, logger, log, agentName,
 		agentbase.WithPidFile(),
@@ -640,6 +649,9 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 				ps.CheckMaxTimeTopic(agentName, "checkRetry", start,
 					warningTime, errorTime)
 			}
+			if ctx.holdersOutOfStep {
+				syncHolders(&ctx)
+			}
 
 		case change := <-subEdgeNodeInfo.MsgChan():
 			subEdgeNodeInfo.ProcessChange(change)
@@ -734,7 +746,7 @@ func hasPendingLowPriorityApps(ctx *zedmanagerContext) bool {
 // loadActiveAppInstanceMap returns the set of app instance UUIDs that were
 // active before the last reboot. A load failure is treated as an empty set.
 func loadActiveAppInstanceMap() map[string]struct{} {
-	activeAppsUUIDs, err := activeapp.LoadActiveAppInstanceUUIDs(log)
+	activeAppsUUIDs, err := activeapp.LoadActiveAppInstanceUUIDs(log, types.LocalActiveAppConfigDir)
 	if err != nil {
 		log.Warningf("loadActiveAppInstanceMap: failed to load active app instance UUIDs: %v", err)
 	}
@@ -781,6 +793,9 @@ func handleAA(ctx *zedmanagerContext, status types.AssignableAdapters, key strin
 	}
 	log.Functionf("handleAA() %+v", status)
 	*ctx.assignableAdapters = status
+	// The memory overhead of an app depends on its adapters, so an app that
+	// could not work it out tries again.
+	ctx.checkFreedResources = true
 	log.Functionf("handleAA() done")
 }
 
@@ -817,8 +832,10 @@ func handleConfigRestart(ctxArg interface{}, restartCounter int) {
 	ctx := ctxArg.(*zedmanagerContext)
 	log.Functionf("handleConfigRestart(%d)", restartCounter)
 	// The initial config has been delivered, so the demand set is complete,
-	// possibly empty.
+	// possibly empty, and the apps that waited for it to start try again.
 	publishCPUDemandSet(ctx)
+	forgetUnconfiguredHolders(ctx)
+	ctx.checkFreedResources = true
 	if restartCounter != 0 {
 		ctx.pubAppNetworkConfig.SignalRestarted()
 	}
@@ -915,6 +932,7 @@ func publishAppInstanceStatus(ctx *zedmanagerContext,
 
 	key := status.Key()
 	log.Tracef("publishAppInstanceStatus(%s)", key)
+	updateHolder(ctx, lookupAppInstanceConfig(ctx, key, true), status)
 	showTopCondition(status)
 	pub := ctx.pubAppInstanceStatus
 	if ctx.hvTypeKube {
@@ -988,6 +1006,7 @@ func unpublishAppInstanceStatus(ctx *zedmanagerContext,
 
 	key := status.Key()
 	log.Tracef("unpublishAppInstanceStatus(%s)", key)
+	dropHolder(ctx, status)
 	if _, err := ctx.pubAppInstancePendingConfig.Get(key); err == nil {
 		ctx.pubAppInstancePendingConfig.Unpublish(key)
 	}
@@ -1145,6 +1164,7 @@ func handleCreateAppInstanceStatus(ctx *zedmanagerContext, config types.AppInsta
 		DisplayName:        config.DisplayName,
 		State:              types.INITIAL,
 		IsDesignatedNodeID: config.IsDesignatedNodeID,
+		Holder:             isHolderOnDisk(ctx, config.UUIDandVersion.UUID.String()),
 	}
 
 	status.StartTime = appStartTime(ctx, config)
@@ -1242,6 +1262,11 @@ func handleModify(ctxArg interface{}, key string,
 	// checkRetry calls this with the config unchanged.
 	if !reflect.DeepEqual(configArg, oldConfigArg) {
 		clearCondition(&status.Conditions.Rollback)
+		// The memory a holder that has not started keeps for itself
+		// follows its config, so the apps waiting for it try again.
+		if status.Holder && !status.Activated {
+			ctx.checkFreedResources = true
+		}
 	}
 
 	// Check if we need to roll back to a snapshot

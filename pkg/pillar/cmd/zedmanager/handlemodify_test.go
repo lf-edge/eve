@@ -7,6 +7,7 @@ import (
 	"net"
 	"testing"
 
+	"github.com/lf-edge/eve/pkg/pillar/pubsub"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	"github.com/stretchr/testify/assert"
 )
@@ -73,4 +74,43 @@ func TestAdapterChangesWaitForTheRestart(t *testing.T) {
 	}
 	assert.Contains(t, status.Conditions.Pending.Error, "USB2")
 	assert.Contains(t, status.Conditions.Pending.Error, "network adapter 1")
+}
+
+// The apps that waited for the whole config to start try again once it has
+// arrived.
+func TestAppsWaitingForTheConfigStartOnceItArrived(t *testing.T) {
+	ctx, config := newActivatableTestContext(t)
+	status := lookupAppInstanceStatus(ctx, config.Key())
+	status.VolumeRefStatusList[0].ActiveFileLocation = "/persist/vault/volumes/test"
+	useVolumeRefStatus(t, ctx, status.VolumeRefStatusList[0])
+	overheadPerKiB(t, 0)
+	ctx.globalConfig.SetGlobalValueBool(types.IgnoreMemoryCheckForApps, false)
+	ctx.globalConfig.SetGlobalValueInt(types.EveMemoryLimitInBytes, 1<<30)
+	useHostMemory(t, ctx, 4096)
+	useAppConfig(t, ctx, config)
+	doUpdate(ctx, config, status)
+	publishAppInstanceStatus(ctx, status)
+	assert.False(t, status.ActivateInprogress, "waits for the whole config")
+	assert.NotEmpty(t, status.Conditions.Memory.Error)
+
+	ctx.subAppInstanceConfig.ProcessChange(pubsub.Change{Operation: pubsub.Restart, Key: "1"})
+	handleConfigRestart(ctx, 0)
+	assert.True(t, ctx.checkFreedResources)
+	checkRetry(ctx)
+	status = lookupAppInstanceStatus(ctx, config.Key())
+	assert.True(t, status.ActivateInprogress)
+	assert.Empty(t, status.Conditions.Memory.Error)
+}
+
+// The memory a holder that has not started keeps for itself follows its
+// config, so a change of it lets the apps waiting for memory try again.
+func TestAChangeOfAHolderThatWaitsWakesTheOthers(t *testing.T) {
+	ctx, config, status := startableTestApp(t)
+	status.Holder = true
+	publishAppInstanceStatus(ctx, status)
+	changed := config
+	changed.FixedResources.Memory /= 2
+	ctx.checkFreedResources = false
+	modify(t, ctx, status, config, changed)
+	assert.True(t, ctx.checkFreedResources)
 }

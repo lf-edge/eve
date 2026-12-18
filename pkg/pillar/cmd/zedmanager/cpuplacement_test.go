@@ -65,6 +65,7 @@ func newCPUPlacementTestContext(t *testing.T, ds *types.DomainStatus,
 		subAppNetworkStatus: newSub("zedrouter", types.AppNetworkStatus{}),
 	}
 	ctx.pubAppInstancePendingConfig = newPub(agentName, types.AppInstancePendingConfig{})
+	ctx.holderDir = t.TempDir()
 	return ctx
 }
 

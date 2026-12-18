@@ -23,7 +23,6 @@ import (
 	zconfig "github.com/lf-edge/eve-api/go/config"
 	zevecommon "github.com/lf-edge/eve-api/go/evecommon"
 	"github.com/lf-edge/eve-api/go/profile"
-	"github.com/lf-edge/eve/pkg/pillar/activeapp"
 	"github.com/lf-edge/eve/pkg/pillar/objtonum"
 	"github.com/lf-edge/eve/pkg/pillar/pubsub"
 	"github.com/lf-edge/eve/pkg/pillar/sriov"
@@ -698,7 +697,6 @@ func parseAppInstanceConfig(getconfigCtx *getconfigContext,
 			log.Functionf("Remove app config %s", uuidStr)
 			getconfigCtx.pubAppInstanceConfig.Unpublish(uuidStr)
 			getconfigCtx.localCmdAgent.DelLocalAppCmds(uuidStr)
-			activeapp.DelLocalAppActiveFile(log, uuidStr)
 		}
 	}
 

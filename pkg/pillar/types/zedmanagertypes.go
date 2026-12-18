@@ -441,6 +441,11 @@ type AppInstanceStatus struct {
 	// NoBootPriority indicates whether the application instance has no boot priority set.
 	// If true, the application instance will not be prioritized during the boot process.
 	NoBootPriority bool
+	// Holder is set while the app holds the memory, adapters and CPUs it
+	// runs with, so that it gets them again ahead of other apps after a
+	// reboot. zedmanager keeps it, with a file per holder in
+	// LocalActiveAppConfigDir that carries it across the reboot.
+	Holder bool
 	// Conditions holds what each source has to say about the app instance.
 	Conditions AppInstanceConditions
 	// ErrorAndTimeWithSource is the top condition, written by zedmanager
