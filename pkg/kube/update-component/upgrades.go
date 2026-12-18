@@ -30,6 +30,7 @@ import (
 
 	"gopkg.in/natefinch/lumberjack.v2"
 	"gopkg.in/yaml.v2"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -84,7 +85,15 @@ var componentNewVersionsTable = map[string]string{
 
 // KubeComponent implements upgrade processing for various kubernetes apps/components
 type KubeComponent interface {
-	GetVersion() (string, error)
+	// ConfiguredVersion is the version the component was last told to
+	// run: the one in the manifest applied last. It moves as soon as an
+	// upgrade is applied.
+	ConfiguredVersion() (string, error)
+
+	// DeployedVersion is the version the component has finished rolling
+	// out, or "" while it has none: before its first deployment
+	// completes, or for some components while a rollout is under way.
+	DeployedVersion() (string, error)
 
 	UpgradeSupported(sourceVer string, destVer string) error
 
@@ -106,30 +115,36 @@ type finalizer interface {
 	Finalize(version string) error
 }
 
-// resumer is implemented by components that can tell whether an earlier,
-// interrupted --upgrade already applied version.
-type resumer interface {
-	Applied(version string) (bool, error)
-}
-
 // errNotStarted marks an error from before an upgrade changed anything,
 // for a reason that can clear up on its own.
 var errNotStarted = errors.New("not started")
 
-// upgradeReady reports whether comp can be upgraded from current to
-// target: it is ready at current, or an interrupted run already applied
-// target, in which case resume is true and target is applied again.
+// upgradeReady reports whether comp can be upgraded from its deployed
+// version current to target: it is ready at current, or target is
+// already configured, as an interrupted run left it, in which case resume
+// is true and target is applied again.
 func upgradeReady(comp KubeComponent, current, target string) (resume bool, err error) {
 	err = comp.Ready(current)
 	if err == nil {
 		return false, nil
 	}
-	if r, ok := comp.(resumer); ok {
-		if applied, aerr := r.Applied(target); aerr == nil && applied {
-			return true, nil
-		}
+	if configured, cerr := comp.ConfiguredVersion(); cerr == nil && configured == target {
+		return true, nil
 	}
 	return false, err
+}
+
+// containerEnv returns the value of the env name in the first of
+// containers that sets it, "" when none does.
+func containerEnv(containers []corev1.Container, name string) string {
+	for _, c := range containers {
+		for _, e := range c.Env {
+			if e.Name == name {
+				return e.Value
+			}
+		}
+	}
+	return ""
 }
 
 type commonComponent struct {
@@ -419,7 +434,7 @@ func getComponentHandler(cs *kubernetes.Clientset, comp string) KubeComponent {
 func main() {
 	// Actions
 	beginUpgradesPtr := flag.Bool("upgrade", false, "Begin upgrades")
-	onlyCompareVersionPtr := flag.Bool("compare", false, "Just compare current version, return 0 for matching, 1 for not matching")
+	onlyCompareVersionPtr := flag.Bool("compare", false, "Just compare the deployed version, return 0 for matching, 1 for not matching")
 	checkCompReadyFlag := flag.Bool("check-comp-ready", false, "Check if component is ready at its expected version (rc 0 for success)")
 	checkUpgradeReadyFlag := flag.Bool("check-upgrade-ready", false, "Check if --upgrade would start now (rc 0 yes, 2 no)")
 	finalizeFlag := flag.Bool("finalize", false, "Run the component's post-upgrade step, if it has one (rc 0 for success)")
@@ -522,7 +537,7 @@ func main() {
 		compNameCdi:      "",
 	}
 	compHandler := getComponentHandler(clientset, component)
-	currentVersion, err := compHandler.GetVersion()
+	currentVersion, err := compHandler.DeployedVersion()
 	if err != nil {
 		startFail("Error retrieving version for component: %s, error: %v", component, err)
 	}
@@ -544,8 +559,13 @@ func main() {
 	// Determine if upgrade necessary
 	//
 	if *onlyCompareVersionPtr {
-		log.Printf("Component:%s ready:%v running:%s expected_version:%s uptime_seconds:%f",
-			component, ready, componentCurrentVersions[component], componentNewVersionsTable[component], uptimeSeconds)
+		configuredVersion, err := compHandler.ConfiguredVersion()
+		if err != nil {
+			configuredVersion = "unknown"
+		}
+		log.Printf("Component:%s ready:%v running:%s configured:%s expected_version:%s uptime_seconds:%f",
+			component, ready, componentCurrentVersions[component], configuredVersion,
+			componentNewVersionsTable[component], uptimeSeconds)
 		if componentCurrentVersions[component] == componentNewVersionsTable[component] {
 			os.Exit(0)
 		}
@@ -652,7 +672,7 @@ func main() {
 		deadline = time.Now().Add(upgradeVersionTimeout)
 		for {
 			time.Sleep(upgradePollWaitSeconds * time.Second)
-			foundVersion, err := compHandler.GetVersion()
+			foundVersion, err := compHandler.DeployedVersion()
 			if err != nil {
 				log.Printf("post-upgrade component:%s get version err:%v", component, err)
 			} else {
