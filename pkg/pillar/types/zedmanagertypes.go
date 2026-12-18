@@ -151,6 +151,12 @@ type AppInstanceConfig struct {
 
 	Delay time.Duration
 
+	// StopForDeviceOperation is set by zedagent, together with Activate
+	// false, when it stops the app for a device reboot, shutdown or poweroff.
+	// Unlike a stop by the user, such a stop keeps the app's claim on the
+	// resources it runs with, so that it gets them again after the reboot.
+	StopForDeviceOperation bool
+
 	// Service flag indicates that we want to start app instance
 	// with options defined in org.mobyproject.config label of image provided by linuxkit
 	Service bool
