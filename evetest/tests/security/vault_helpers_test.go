@@ -1,23 +1,196 @@
 // Copyright (c) 2026 Zededa, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Helpers observing and changing the state the vault key depends on.
+// Helpers observing and changing the state the vault key depends on: whether
+// the vault is open, how it was unlocked, and what vaultmgr logged about it.
 
 package security
 
 import (
+	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	// revive:disable:dot-imports
 	. "github.com/onsi/gomega"
 
+	"github.com/lf-edge/eve-api/go/evecommon"
 	eveinfo "github.com/lf-edge/eve-api/go/info"
 	"github.com/lf-edge/eve/evetest"
 	"github.com/lf-edge/eve/evetest/matchers"
 	pillartypes "github.com/lf-edge/eve/pkg/pillar/types"
 )
+
+const (
+	vaultStatusFile = "/run/vaultmgr/VaultStatus/" + pillartypes.DefaultVaultName + ".json"
+
+	// types.VaultUnlockMethod values, restated because evetest pins a pillar
+	// release older than the field.
+	unlockTPMLocalSealed = 1
+	unlockControllerKey  = 2
+
+	vaultOpenTimeout = 5 * time.Minute
+
+	// newlogd appends records to /persist/newlog/collect as they are logged, so
+	// a message is readable on the device seconds after the fact.
+	vaultLogTimeout = 2 * time.Minute
+
+	// Upper bound on the settle reboots of settleVaultSeal.
+	maxSettleReboots = 3
+
+	shellCmdTimeout = 90 * time.Second
+
+	// Only reached when the HYPERVISOR parameter selects EVE-k.
+	clusterNodeReadyTimeout = 20 * time.Minute
+)
+
+// vaultStatus mirrors the fields of types.VaultStatus that these tests read.
+// The publication is decoded here rather than into the pillar type because
+// evetest pins a pillar release predating UnlockMethod.
+type vaultStatus struct {
+	Status             int
+	ConversionComplete bool
+	UnlockMethod       int
+	MismatchingPCRs    []int
+	Error              string
+}
+
+// settleVaultSeal reboots until the vault is opened by the local TPM seal.
+//
+// A device seals its vault key on its first boot, before onboarding writes the
+// per-device /config files (device.cert.pem, tpm_credential, soft_serial).
+// measure-config records those by existence into PCR14, so the next boot's PCR14
+// no longer satisfies the sealing policy: the local unseal fails, the
+// controller-provided key unlocks the vault, and that re-seals against the
+// settled /config. Only from the boot after that does the local seal hold.
+// Injecting the fault before this settles measures the PCR14 re-seal instead --
+// the recovery would then arrive over the controller-key path and the local-seal
+// assertion could not be made.
+func settleVaultSeal(t *WithT, device *evetest.EdgeDevice,
+	filesystem evetest.Filesystem) {
+	for i := 0; i < maxSettleReboots; i++ {
+		device.RequestReboot(false, true)
+		waitForVaultOpen(t, device, filesystem, "after a settle reboot")
+		if readVaultStatus(t, device).UnlockMethod == unlockTPMLocalSealed {
+			return
+		}
+	}
+	st := readVaultStatus(t, device)
+	t.Expect(st.UnlockMethod).To(Equal(unlockTPMLocalSealed),
+		"the vault seal did not settle to the local TPM key within %d reboots "+
+			"(unlockMethod=%d mismatchingPCRs=%v); until it does, a recovery over "+
+			"the controller key cannot be told apart from a PCR re-seal",
+		maxSettleReboots, st.UnlockMethod, st.MismatchingPCRs)
+}
+
+// waitForVaultOpen blocks until vaultmgr reports the default vault as unlocked
+// with no error, and on ZFS until the vault's ext4-on-zvol is actually mounted
+// -- vaultmgr's status follows the dataset key, which is loaded before the mount
+// happens.
+func waitForVaultOpen(t *WithT, device *evetest.EdgeDevice,
+	filesystem evetest.Filesystem, when string) {
+	t.Eventually(func(g Gomega) {
+		data, err := device.ReadFile(vaultStatusFile)
+		g.Expect(err).ToNot(HaveOccurred())
+		var st vaultStatus
+		g.Expect(json.Unmarshal(data, &st)).To(Succeed())
+		g.Expect(st.Status).To(
+			Equal(int(eveinfo.DataSecAtRestStatus_DATASEC_AT_REST_ENABLED)),
+			"vault status is %d", st.Status)
+		g.Expect(st.Error).To(BeEmpty())
+	}, vaultOpenTimeout, pollingInterval).Should(Succeed(),
+		"the vault must be unlocked "+when)
+
+	if filesystem != evetest.FilesystemZFS {
+		return
+	}
+	t.Eventually(func() error {
+		_, _, err := device.RunShellScript(
+			"eve exec pillar mountpoint -q "+pillartypes.SealedDirName,
+			shellCmdTimeout, 0)
+		return err
+	}, vaultOpenTimeout, pollingInterval).Should(Succeed(),
+		pillartypes.SealedDirName+" must be mounted "+when)
+}
+
+// readVaultStatus returns the current VaultStatus publication for the default
+// vault.
+func readVaultStatus(t Gomega, device *evetest.EdgeDevice) vaultStatus {
+	data, err := device.ReadFile(vaultStatusFile)
+	t.Expect(err).ToNot(HaveOccurred(), "failed to read %s", vaultStatusFile)
+	var st vaultStatus
+	t.Expect(json.Unmarshal(data, &st)).To(Succeed(),
+		"failed to decode %s", vaultStatusFile)
+	return st
+}
+
+// newlogCount returns how many records in the device's on-disk logs contain
+// pattern.
+//
+// newlogd writes every device log record twice, to a keep and an upload
+// stream, and loguploader deletes the upload copy once it is sent, so only the
+// keep stream is counted: its plaintext chunks in collect/ and the gzipped
+// ones in keepSentQueue/. Counting both streams made the count drop whenever an
+// upload went out between two counts. collect/ holds only the last few minutes
+// because newlogd rotates on size or a timer, so anything older -- including
+// most of the current boot -- is already in keepSentQueue/. While a chunk is
+// being compressed it is in both places, so duplicate records are dropped; each
+// record carries a nanosecond timestamp, so two distinct ones never match. One
+// zcat or cat per file keeps the argument list bounded. The plaintext chunks
+// need cat: pillar's zcat is BusyBox's, whose -f does not pass plaintext
+// through.
+func newlogCount(t *WithT, device *evetest.EdgeDevice, pattern string) int {
+	out := runInPillar(t, device,
+		"sh -c '{ find /persist/newlog/keepSentQueue -name \"dev.log.*\" -exec zcat {} \\; ; "+
+			"find /persist/newlog/collect -name \"dev.log.keep.*\" -exec cat {} \\; ; } "+
+			"| grep -a -F -- \""+pattern+"\" | sort -u | wc -l'")
+	count, err := strconv.Atoi(strings.TrimSpace(out))
+	t.Expect(err).ToNot(HaveOccurred(),
+		"unexpected record count %q for pattern %q", out, pattern)
+	return count
+}
+
+// expectNewlogGrew waits until the device has logged pattern more times than
+// base, i.e. since base was counted.
+func expectNewlogGrew(t *WithT, device *evetest.EdgeDevice, pattern string,
+	base int, description string) {
+	t.Eventually(func() int {
+		return newlogCount(t, device, pattern)
+	}, vaultLogTimeout, pollingInterval).Should(BeNumerically(">", base),
+		"%s (no new log record containing %q; still %d)", description, pattern, base)
+}
+
+// runInPillar runs a command in the pillar container and returns its stdout.
+// The vault and the logs are reachable from there in both layouts: on ZFS
+// /persist/vault is an ext4-on-zvol mounted in pillar's mount namespace, not in
+// the one the device's management SSH lands in.
+func runInPillar(t *WithT, device *evetest.EdgeDevice, cmd string) string {
+	stdout, stderr, err := device.RunShellScript(
+		"eve exec pillar "+cmd, shellCmdTimeout, 0)
+	t.Expect(err).ToNot(HaveOccurred(),
+		"%q failed on the device (stderr: %s)", cmd, stderr)
+	return stdout
+}
+
+// vaultMgmtPortConfig is the smallest configuration this test can run under: a
+// single DHCP management port, no network instances and no applications, so the
+// next subtest's config reset has nothing to wait for.
+func vaultMgmtPortConfig() *evetest.EdgeDeviceConfig {
+	devConfig := evetest.NewEdgeDeviceConfig(devName)
+	dhcpNet := devConfig.AddNetwork(evetest.DHCPNetworkConfig{
+		NetworkType: evecommon.NetworkType_V4Only,
+	})
+	devConfig.AddNetworkAdapter(evetest.NetworkAdapterConfig{
+		LogicalLabel:  "ethernet0",
+		PhysicalLabel: "eth0",
+		InterfaceName: "eth0",
+		NetworkUUID:   dhcpNet,
+		Usage:         evecommon.PhyIoMemberUsage_PhyIoUsageMgmtAndApps,
+	})
+	return devConfig
+}
 
 // configPartitionScript returns a shell script that writes content into name
 // on the CONFIG partition, or removes name when content is empty.
