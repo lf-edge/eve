@@ -383,10 +383,10 @@ func captureOnConsoleAlarm(device *evetest.EdgeDevice) {
 	})
 }
 
-// logConversionStates logs each change of the device's reported state and
-// sub-state as `[CONVERT-STATE] <state>/<substate>` until the returned stop is
-// called, so a hung or slow conversion shows which stage it reached. The
-// sub-states are whatever EVE publishes; pillar defines only 0-3.
+// logConversionStates logs each change of the device's reported state and of
+// the sub-status of its base-OS images as
+// `[CONVERT-STATE] <state> <partition>=<substatus>...` until the returned stop
+// is called, so a hung or slow conversion shows which stage it reached.
 func logConversionStates(device *evetest.EdgeDevice) (stop func()) {
 	updates, unsubscribe := device.WatchDeviceInfo()
 	done := make(chan struct{})
@@ -394,7 +394,12 @@ func logConversionStates(device *evetest.EdgeDevice) (stop func()) {
 		defer close(done)
 		var last string
 		for info := range updates {
-			cur := fmt.Sprintf("%s/%s", info.GetState(), info.GetSubState())
+			cur := info.GetState().String()
+			for _, sw := range info.GetSwList() {
+				if sw.GetSubStatus() != 0 {
+					cur += fmt.Sprintf(" %s=%s", sw.GetPartitionLabel(), sw.GetSubStatus())
+				}
+			}
 			if cur != last {
 				evetest.Logger().Infof("[CONVERT-STATE] %s", cur)
 				last = cur

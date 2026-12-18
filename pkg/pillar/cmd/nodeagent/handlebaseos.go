@@ -7,6 +7,7 @@ package nodeagent
 
 import (
 	"fmt"
+	"github.com/lf-edge/eve-api/go/info"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 )
 
@@ -59,7 +60,7 @@ func handleBaseOsStatusImpl(ctxArg interface{}, key string,
 	ctxPtr := ctxArg.(*nodeagentContext)
 	status := statusArg.(types.BaseOsStatus)
 	if !status.Converting ||
-		status.ConvertSubState != types.DEVICE_SUBSTATE_CONVERT_REBOOTING_TO_RESIZE {
+		status.ConvertSubState != info.BaseOsSubStatus_UPDATE_CONVERT_REBOOTING_TO_RESIZE {
 		return
 	}
 	if ctxPtr.deviceReboot || ctxPtr.devicePoweroff {

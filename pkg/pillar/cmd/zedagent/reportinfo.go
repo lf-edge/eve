@@ -311,7 +311,6 @@ func PublishDeviceInfoToZedCloud(ctx *zedagentContext, dest destinationBitset) {
 	}
 	getSwInfo := func(partLabel string) *info.ZInfoDevSW {
 		swInfo := new(info.ZInfoDevSW)
-		tooEarly := false
 		if bos := getBaseOsStatus(partLabel); bos != nil {
 			// Get current state/version which is different than
 			// what is on disk
@@ -339,7 +338,7 @@ func PublishDeviceInfoToZedCloud(ctx *zedagentContext, dest destinationBitset) {
 				swInfo.Status = info.ZSwState_INITIAL
 				swInfo.DownloadProgress = 0
 			}
-			tooEarly = bos.TooEarly
+			addUserSwInfo(ctx, swInfo, bos.TooEarly, convertPhase(bos))
 		} else {
 			partStatus := getZbootPartitionStatus(ctx, partLabel)
 			swInfo.PartitionLabel = partLabel
@@ -357,8 +356,8 @@ func PublishDeviceInfoToZedCloud(ctx *zedagentContext, dest destinationBitset) {
 				swInfo.Status = info.ZSwState_INITIAL
 				swInfo.DownloadProgress = 0
 			}
+			addUserSwInfo(ctx, swInfo, false, info.BaseOsSubStatus_NONE_SUBSTATUS)
 		}
-		addUserSwInfo(ctx, swInfo, tooEarly)
 		return swInfo
 	}
 
@@ -394,7 +393,7 @@ func PublishDeviceInfoToZedCloud(ctx *zedagentContext, dest destinationBitset) {
 				bos.ErrorTime, bos.Error, bos.BaseOsVersion)
 			swInfo.SwErr = bos.ErrorAndTime.ErrorDescription.ToProto()
 		}
-		addUserSwInfo(ctx, swInfo, bos.TooEarly)
+		addUserSwInfo(ctx, swInfo, bos.TooEarly, convertPhase(&bos))
 		ReportDeviceInfo.SwList = append(ReportDeviceInfo.SwList,
 			swInfo)
 	}
@@ -654,11 +653,6 @@ func PublishDeviceInfoToZedCloud(ctx *zedagentContext, dest destinationBitset) {
 		publishZedAgentStatus(ctx.getconfigCtx)
 	}
 	ReportDeviceInfo.State = info.ZDeviceState(devState)
-	if devState == types.DEVICE_STATE_CONVERTING {
-		if _, sub := isConverting(ctx); sub != types.DEVICE_SUBSTATE_UNSPECIFIED {
-			ReportDeviceInfo.SubState = info.ZDeviceSubState(sub)
-		}
-	}
 
 	// TODO: Enhance capability reporting with a bitmap-like approach for increased granularity.
 	// We report the snapshot capability despite the fact that we support snapshots only
@@ -778,8 +772,28 @@ func PublishAppInstMetaDataToZedCloud(ctx *zedagentContext,
 		info.ZInfoTypes_ZiAppInstMetaData)
 }
 
+// convertSubStatusStr is the user-visible text for each flavor-conversion
+// BaseOsSubStatus.
+var convertSubStatusStr = map[info.BaseOsSubStatus]string{
+	info.BaseOsSubStatus_UPDATE_CONVERT_REBOOTING_TO_RESIZE: "Rebooting to repartition the boot disk",
+	info.BaseOsSubStatus_UPDATE_CONVERT_INSTALLING:          "Installing the new base image",
+	info.BaseOsSubStatus_UPDATE_CONVERT_REBOOTING_TO_TARGET: "Rebooting into the converted EVE flavor",
+}
+
+// convertPhase returns the flavor-conversion phase of bos, or
+// NONE_SUBSTATUS when bos is not being converted.
+func convertPhase(bos *types.BaseOsStatus) info.BaseOsSubStatus {
+	if !bos.Converting {
+		return info.BaseOsSubStatus_NONE_SUBSTATUS
+	}
+	return bos.ConvertSubState
+}
+
 // Convert the implementation details to the user-friendly userStatus and subStatus*
-func addUserSwInfo(ctx *zedagentContext, swInfo *info.ZInfoDevSW, tooEarly bool) {
+// A conversion phase other than NONE_SUBSTATUS takes precedence
+// over the status derived from the image state.
+func addUserSwInfo(ctx *zedagentContext, swInfo *info.ZInfoDevSW, tooEarly bool,
+	convertPhase info.BaseOsSubStatus) {
 	log.Functionf("Device swInfo: %s", swInfo.String())
 	switch swInfo.Status {
 	case info.ZSwState_INITIAL:
@@ -852,6 +866,12 @@ func addUserSwInfo(ctx *zedagentContext, swInfo *info.ZInfoDevSW, tooEarly bool)
 	default:
 		// The other states are use for app instances not for baseos
 		swInfo.UserStatus = info.BaseOsStatus_NONE
+	}
+	if str, ok := convertSubStatusStr[convertPhase]; ok {
+		swInfo.UserStatus = info.BaseOsStatus_UPDATING
+		swInfo.SubStatus = convertPhase
+		swInfo.SubStatusProgress = 0
+		swInfo.SubStatusStr = str
 	}
 	if swInfo.SwErr != nil && swInfo.SwErr.Description != "" {
 		swInfo.UserStatus = info.BaseOsStatus_FAILED
@@ -1410,19 +1430,17 @@ func getBaseosUpdateCounter(ctx *zedagentContext) uint32 {
 }
 
 // isConverting reports whether a boot-disk flavor conversion (EVE-kvm -> EVE-k)
-// is in progress, and the furthest-reached sub-state, as signalled by baseosmgr
-// on BaseOsStatus.
-func isConverting(ctx *zedagentContext) (bool, types.DeviceSubState) {
+// is in progress, as signalled by baseosmgr on BaseOsStatus.
+func isConverting(ctx *zedagentContext) bool {
 	if ctx.subBaseOsStatus == nil {
-		return false, types.DEVICE_SUBSTATE_UNSPECIFIED
+		return false
 	}
 	for _, st := range ctx.subBaseOsStatus.GetAll() {
-		bos := st.(types.BaseOsStatus)
-		if bos.Converting {
-			return true, bos.ConvertSubState
+		if st.(types.BaseOsStatus).Converting {
+			return true
 		}
 	}
-	return false, types.DEVICE_SUBSTATE_UNSPECIFIED
+	return false
 }
 
 func getDeviceState(ctx *zedagentContext) types.DeviceState {
@@ -1431,7 +1449,7 @@ func getDeviceState(ctx *zedagentContext) types.DeviceState {
 	}
 	// A flavor conversion is a special base-OS update; report it distinctly and
 	// before the generic BASEOS_UPDATING below.
-	if converting, _ := isConverting(ctx); converting {
+	if isConverting(ctx) {
 		return types.DEVICE_STATE_CONVERTING
 	}
 	if isUpdating(ctx) || isKubeClusterUpdating(ctx) {

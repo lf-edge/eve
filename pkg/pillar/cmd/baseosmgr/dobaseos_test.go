@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lf-edge/eve-api/go/info"
 	"github.com/lf-edge/eve/pkg/pillar/diskconvert"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 )
@@ -601,7 +602,7 @@ func TestDoBaseOsStatusUpdate_CrossFlavorNotActivatedSkipsConversion(t *testing.
 		t.Fatalf("unexpected error on a download-only cross-flavor config: %q",
 			st.Error)
 	}
-	if st.Converting || st.ConvertSubState != types.DEVICE_SUBSTATE_UNSPECIFIED {
+	if st.Converting || st.ConvertSubState != info.BaseOsSubStatus_NONE_SUBSTATUS {
 		t.Fatalf("conversion armed without Activate: converting=%v substate=%v",
 			st.Converting, st.ConvertSubState)
 	}
