@@ -38,6 +38,7 @@ import (
 	"github.com/lf-edge/eve/pkg/kube/kube-init/state"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/tiebreaker"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/vnc"
+	"github.com/lf-edge/eve/pkg/kube/kube-init/zbootstatus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -399,9 +400,12 @@ func clusterWithdrawn(configPresent bool, sinceStart, grace time.Duration) (with
 //     AllComponentsInitialized goes true. No polling.
 //
 //   - Steady state: wakes only on EdgeNodeClusterStatus pubsub
-//     edges. Progressing an in-flight join is not this loop's job —
-//     StartJoinWatchdog owns that, because it has to keep running in
-//     states this monitor never reaches.
+//     edges, and on ZbootStatus ones: until the running partition is
+//     committed it defers every transition (nextClusterChange), and
+//     the commit is what lets a deferred one through. Progressing an
+//     in-flight join is not this loop's job — StartJoinWatchdog owns
+//     that, because it has to keep running in states this monitor
+//     never reaches.
 //
 // EdgeNodeClusterMode is read once from the on-disk marker at
 // startup; from then on the loop tracks its own in-memory copy
@@ -416,6 +420,8 @@ func ClusterConfig(ctx context.Context, restartCh chan<- RestartReason) error {
 
 	encCh, cancelEnc := encstatus.Subscribe()
 	defer cancelEnc()
+	commitCh, cancelCommit := zbootstatus.Subscribe()
+	defer cancelCommit()
 
 	inClusterMode, err := state.IsMarked(state.EdgeNodeClusterMode)
 	if err != nil {
@@ -423,82 +429,182 @@ func ClusterConfig(ctx context.Context, restartCh chan<- RestartReason) error {
 		// it would otherwise mis-fire either transition direction.
 		return fmt.Errorf("check cluster-mode marker: %w", err)
 	}
-
-	recheckCh := make(chan struct{}, 1)
-
-	evaluate := func() {
-		// ClusterStatusPresent folds file-missing and zero-UUID
-		// delete into a single "no live cluster" answer. See its
-		// doc for why os.Stat alone is wrong here.
-		encExists, encErr := k3s.ClusterStatusPresent()
-		if encErr != nil {
-			log.Printf("warning: check EdgeNodeClusterStatus: %v", encErr)
-			return
-		}
-		switch {
-		case !encExists && inClusterMode:
-			// zedagent publishes EdgeNodeClusterConfig and zedkube
-			// derives EdgeNodeClusterStatus from it; on a reboot the
-			// two can be seconds apart. Config still present means
-			// the controller wants this node clustered and the status
-			// is merely late — converting here would throw away a
-			// live cluster membership and restore the pre-cluster
-			// /var/lib. Only a config that is gone (or zeroed) is a
-			// real withdrawal.
-			withdrawn, recheckAfter := clusterWithdrawn(encconfig.Present(),
-				time.Since(startedAt), withdrawalGrace)
-			if !withdrawn {
-				log.Printf("EdgeNodeClusterStatus missing but the cluster " +
-					"config is present or not yet republished — waiting for zedagent/zedkube")
-				if recheckAfter > 0 {
-					time.AfterFunc(recheckAfter, func() {
-						select {
-						case recheckCh <- struct{}{}:
-						default:
-						}
-					})
-				}
-				return
+	w := &clusterWatch{
+		inClusterMode: inClusterMode,
+		startedAt:     startedAt,
+		recheckCh:     make(chan struct{}, 1),
+		setMode: func(on bool) error {
+			if on {
+				return state.Mark(state.EdgeNodeClusterMode)
 			}
-			log.Printf("EdgeNodeClusterStatus missing while in cluster mode — " +
-				"signalling cluster→single transition")
-			if err := state.Unmark(state.EdgeNodeClusterMode); err != nil {
-				log.Printf("warning: unmark cluster mode: %v", err)
-			}
-			inClusterMode = false
-			trySend(restartCh, RestartClusterToSingle, "cluster→single")
-		case encExists && !inClusterMode:
-			log.Printf("EdgeNodeClusterStatus found, node not in cluster mode — " +
-				"signalling single→cluster transition")
-			if err := state.Mark(state.EdgeNodeClusterMode); err != nil {
-				log.Printf("warning: mark cluster mode: %v", err)
-			}
-			inClusterMode = true
-			trySend(restartCh, RestartSingleToCluster, "single→cluster")
-		case encExists && inClusterMode:
-			// Steady state, so the only thing left to notice is the
-			// controller declaring a quorum recovery. Evaluate records
-			// a baseline when nothing is owed, which is what lets a
-			// node that was powered off across a change still see it.
-			if _, needed, err := quorum.Evaluate(); err != nil {
-				log.Printf("warning: evaluate quorum recovery: %v", err)
-			} else if needed {
-				trySend(restartCh, RestartQuorumRecovery, "quorum-recovery")
-			}
-		}
+			return state.Unmark(state.EdgeNodeClusterMode)
+		},
+		signal: func(reason RestartReason, label string) {
+			trySend(restartCh, reason, label)
+		},
 	}
+	return w.run(ctx, encCh, commitCh)
+}
 
-	evaluate()
+// clusterWatch is ClusterConfig's loop: it looks at the cluster status on
+// every change of it and of ZbootStatus, persists the cluster-mode marker
+// through setMode and signals the transition. It is the marker's sole
+// writer, so it tracks the marker in inClusterMode.
+type clusterWatch struct {
+	inClusterMode bool
+	// deferLogged keeps a pending deferred change to one log line.
+	deferLogged bool
+	// startedAt and recheckCh time the withdrawal grace: a missing
+	// config is not taken for a withdrawal before withdrawalGrace has
+	// passed, and recheckCh wakes the loop to look again then.
+	startedAt time.Time
+	recheckCh chan struct{}
+	setMode   func(on bool) error
+	signal    func(reason RestartReason, label string)
+}
+
+func (w *clusterWatch) run(ctx context.Context, encCh, commitCh <-chan struct{}) error {
+	w.evaluate()
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-encCh:
-			evaluate()
-		case <-recheckCh:
-			evaluate()
+			w.evaluate()
+		case <-commitCh:
+			w.evaluate()
+		case <-w.recheckCh:
+			w.evaluate()
 		}
 	}
+}
+
+func (w *clusterWatch) evaluate() {
+	// ClusterStatusPresent folds file-missing and zero-UUID
+	// delete into a single "no live cluster" answer. See its
+	// doc for why os.Stat alone is wrong here.
+	encExists, encErr := k3s.ClusterStatusPresent()
+	if encErr != nil {
+		log.Printf("warning: check EdgeNodeClusterStatus: %v", encErr)
+		return
+	}
+	// zedagent publishes EdgeNodeClusterConfig and zedkube derives
+	// EdgeNodeClusterStatus from it; right after boot neither has been
+	// republished, so an absent config is taken for a withdrawal only
+	// once withdrawalGrace has passed.
+	withdrawn, recheckAfter := clusterWithdrawn(encconfig.Present(),
+		time.Since(w.startedAt), withdrawalGrace)
+	change := nextClusterChange(encExists, !withdrawn, w.inClusterMode,
+		zbootstatus.CurrentPartitionCommitted())
+	if change != clusterChangeDeferred {
+		w.deferLogged = false
+	}
+	switch change {
+	case clusterChangeDeferred:
+		if !w.deferLogged {
+			log.Printf("cluster config changed while the running partition is " +
+				"not committed (or its state is not known yet) — acting on it once it is")
+			w.deferLogged = true
+		}
+	case clusterWaitForZedkube:
+		log.Printf("EdgeNodeClusterStatus missing but the cluster " +
+			"config is present or not yet republished — waiting for zedagent/zedkube")
+		if recheckAfter > 0 {
+			time.AfterFunc(recheckAfter, func() {
+				select {
+				case w.recheckCh <- struct{}{}:
+				default:
+				}
+			})
+		}
+	case clusterCheckQuorum:
+		// Steady state, so the only thing left to notice is the
+		// controller declaring a quorum recovery. Evaluate records
+		// a baseline when nothing is owed, which is what lets a
+		// node that was powered off across a change still see it.
+		if _, needed, err := quorum.Evaluate(); err != nil {
+			log.Printf("warning: evaluate quorum recovery: %v", err)
+		} else if needed {
+			w.signal(RestartQuorumRecovery, "quorum-recovery")
+		}
+	case clusterToSingle:
+		log.Printf("EdgeNodeClusterStatus missing while in cluster mode — " +
+			"signalling cluster→single transition")
+		if err := w.setMode(false); err != nil {
+			log.Printf("warning: unmark cluster mode: %v", err)
+		}
+		w.inClusterMode = false
+		w.signal(RestartClusterToSingle, "cluster→single")
+	case clusterToCluster:
+		log.Printf("EdgeNodeClusterStatus found, node not in cluster mode — " +
+			"signalling single→cluster transition")
+		if err := w.setMode(true); err != nil {
+			log.Printf("warning: mark cluster mode: %v", err)
+		}
+		w.inClusterMode = true
+		w.signal(RestartSingleToCluster, "single→cluster")
+	}
+}
+
+// clusterChange is what ClusterConfig makes of one look at the cluster
+// status.
+type clusterChange int
+
+const (
+	clusterNoChange clusterChange = iota
+	// clusterChangeDeferred is a transition put off until the running
+	// partition is committed.
+	clusterChangeDeferred
+	clusterWaitForZedkube
+	clusterToSingle
+	clusterToCluster
+	// clusterCheckQuorum is the steady state of a clustered node: look
+	// for a quorum recovery the controller declared.
+	clusterCheckQuorum
+)
+
+// nextClusterChange decides what ClusterConfig does, from whether a live
+// EdgeNodeClusterStatus exists, whether EdgeNodeClusterConfig is still
+// present, whether the node is in cluster mode, and whether the running
+// partition is committed.
+//
+// zedagent publishes EdgeNodeClusterConfig and zedkube derives
+// EdgeNodeClusterStatus from it; on a reboot the two can be seconds
+// apart. Config still present means the controller wants this node
+// clustered and the status is merely late — converting then would throw
+// away a live cluster membership and restore the pre-cluster /var/lib.
+// Only a config that is gone (or zeroed) is a real withdrawal.
+//
+// Both transitions persist the cluster-mode marker, and until the running
+// partition is committed EVE can fall back to the release the update
+// replaced, which finds it: with the marker set and no transition run, a
+// 17.x release crash-loops. So until the commit, from boot on and in every
+// update test window, a transition waits; ClusterConfig looks again on
+// the ZbootStatus change that reports the commit. No ZbootStatus yet
+// counts as not committed.
+func nextClusterChange(encExists, configPresent, inClusterMode, committed bool) clusterChange {
+	var change clusterChange
+	switch {
+	case !encExists && inClusterMode && configPresent:
+		return clusterWaitForZedkube
+	case !encExists && inClusterMode:
+		change = clusterToSingle
+	case encExists && !inClusterMode:
+		change = clusterToCluster
+	case encExists && inClusterMode:
+		// A quorum recovery resets the cluster: it waits for the
+		// commit like a transition, but quietly, being no change yet.
+		if !committed {
+			return clusterNoChange
+		}
+		return clusterCheckQuorum
+	default:
+		return clusterNoChange
+	}
+	if !committed {
+		return clusterChangeDeferred
+	}
+	return change
 }
 
 // waitForInitialized blocks until kubeinitstatus reports
@@ -919,13 +1025,17 @@ func (m *Monitor) reimportImages(ctx context.Context) {
 // getContainerd returns the Monitor's shared containerd client,
 // dialling it on first use. Callers must NOT Close it — Monitor.Stop
 // owns the lifecycle.
+//
+// The dial is bounded: it runs in the health worker's tick, whose ctx
+// has no deadline, so a containerd that died before the first dial
+// would otherwise block every later tick.
 func (m *Monitor) getContainerd(ctx context.Context) (*kubectlx.ContainerdClient, error) {
 	m.containerdMu.Lock()
 	defer m.containerdMu.Unlock()
 	if m.containerd != nil {
 		return m.containerd, nil
 	}
-	cc, err := kubectlx.NewContainerd(ctx, state.ContainerdSocket)
+	cc, err := images.DialContainerd(ctx, state.ContainerdSocket)
 	if err != nil {
 		return nil, err
 	}

@@ -4,14 +4,19 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,9 +24,11 @@ import (
 
 	"github.com/lf-edge/eve/pkg/kube/kube-init/deploy"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/encstatus"
+	"github.com/lf-edge/eve/pkg/kube/kube-init/images"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/monitor"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/role"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/witness"
+	"github.com/lf-edge/eve/pkg/kube/kube-init/zbootstatus"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 )
 
@@ -37,6 +44,14 @@ func newTestDaemon() *daemon {
 	}
 	d.enterStateFn = func(context.Context) {}
 	d.startContainerdWatchdog = func(context.Context) {}
+	d.containerdRunning = func() bool { return true }
+	d.overlayfsLeft = func(context.Context) (bool, error) { return false, nil }
+	d.containerdExited = func() bool { return false }
+	d.prepareImages = func(context.Context, bool) error { return nil }
+	d.appliedVsBuild = func() int { return -1 }
+	d.k3sBase = func() bool { return false }
+	d.startServices = func(context.Context) {}
+	d.workExitBound = workExitTimeout
 	return d
 }
 
@@ -51,8 +66,8 @@ func TestContainerdReadyStartsWatchdog(t *testing.T) {
 	if started != 1 {
 		t.Errorf("watchdog started %d times, want 1", started)
 	}
-	if d.state != StateConfiguring {
-		t.Errorf("state = %v, want %v", d.state, StateConfiguring)
+	if d.state != StateWaitingCommit {
+		t.Errorf("state = %v, want %v", d.state, StateWaitingCommit)
 	}
 }
 
@@ -121,10 +136,10 @@ func TestTransitionTable(t *testing.T) {
 
 		// === STARTING_CTRD ===
 		{
-			name:      "StartingCtrd/ContainerdReady->Configuring",
+			name:      "StartingCtrd/ContainerdReady->WaitingCommit",
 			initState: StateStartingCtrd,
 			event:     Event{Type: EvContainerdReady},
-			wantState: StateConfiguring,
+			wantState: StateWaitingCommit,
 		},
 		{
 			name:      "StartingCtrd/Error retries",
@@ -133,41 +148,112 @@ func TestTransitionTable(t *testing.T) {
 			wantState: StateStartingCtrd,
 		},
 
+		// === WAITING_COMMIT ===
+		{
+			name:      "WaitingCommit/CommitWaitDone->Configuring",
+			initState: StateWaitingCommit,
+			event:     Event{Type: EvCommitWaitDone},
+			wantState: StateConfiguring,
+		},
+		{
+			name:      "WaitingCommit/Error retries",
+			initState: StateWaitingCommit,
+			event:     Event{Type: EvError, Err: errors.New("fail")},
+			wantState: StateWaitingCommit,
+			checkFn: func(t *testing.T, d *daemon) {
+				if d.lastError == nil {
+					t.Error("expected lastError to be set")
+				}
+			},
+		},
+		{
+			// The wait can last the whole update test window, so a
+			// cluster change that lands in it is kept, as in IMPORTING.
+			name:      "WaitingCommit/SingleToCluster queues",
+			initState: StateWaitingCommit,
+			event:     Event{Type: EvSingleToCluster},
+			wantState: StateWaitingCommit,
+			checkFn: func(t *testing.T, d *daemon) {
+				if d.pendingRestart == nil ||
+					*d.pendingRestart != restartSingleToCluster {
+					t.Errorf("pendingRestart = %v", d.pendingRestart)
+				}
+			},
+		},
+		{
+			name:      "WaitingCommit/SocketRestart queues",
+			initState: StateWaitingCommit,
+			event:     Event{Type: EvSocketRestart},
+			wantState: StateWaitingCommit,
+			checkFn: func(t *testing.T, d *daemon) {
+				if d.pendingRestart == nil {
+					t.Error("expected pending restart")
+				}
+			},
+		},
+		{
+			name:      "WaitingCommit/SIGHUP queues",
+			initState: StateWaitingCommit,
+			event:     Event{Type: EvSIGHUP},
+			wantState: StateWaitingCommit,
+			checkFn: func(t *testing.T, d *daemon) {
+				if d.pendingRestart == nil || *d.pendingRestart != restartSIGHUP {
+					t.Errorf("pendingRestart = %v, want restartSIGHUP", d.pendingRestart)
+				}
+			},
+		},
+		{
+			name:      "WaitingCommit/ConfigChange queues",
+			initState: StateWaitingCommit,
+			event:     Event{Type: EvConfigChange},
+			wantState: StateWaitingCommit,
+			checkFn: func(t *testing.T, d *daemon) {
+				if d.pendingRestart == nil || *d.pendingRestart != restartConfigChange {
+					t.Errorf("pendingRestart = %v, want restartConfigChange", d.pendingRestart)
+				}
+			},
+		},
+		{
+			name:      "WaitingCommit/ClusterRecycle queues",
+			initState: StateWaitingCommit,
+			event:     Event{Type: EvClusterRecycle},
+			wantState: StateWaitingCommit,
+			checkFn: func(t *testing.T, d *daemon) {
+				if d.pendingRestart == nil || *d.pendingRestart != restartFullRecycle {
+					t.Errorf("pendingRestart = %v, want restartFullRecycle", d.pendingRestart)
+				}
+			},
+		},
+
 		// === CONFIGURING ===
 		{
-			name:      "Configuring/ConfigureDone->StartingK3s",
+			name:      "Configuring/ConfigureDone->Importing",
 			initState: StateConfiguring,
 			event:     Event{Type: EvConfigureDone},
-			wantState: StateStartingK3s,
+			wantState: StateImporting,
 		},
 
 		// === STARTING_K3S ===
 		{
-			name:      "StartingK3s/K3sStarted+FirstBoot->Importing",
+			name:      "StartingK3s/K3sStarted+FirstBoot->WaitK3sReady",
 			initState: StateStartingK3s,
 			initPhase: PhaseFirstBoot,
 			event:     Event{Type: EvK3sStarted},
-			wantState: StateImporting,
+			wantState: StateWaitK3sReady,
 		},
 		{
-			// PhaseSteady is also the phase on the first boot of a
-			// new EVE release, so it must reach Importing for the
-			// external-boot-image build; WaitK3sReady still follows
-			// via EvImagesDone, keeping the health-worker goroutines
-			// in enterRunning off a not-yet-reachable API server.
-			// See the comment in handleStartingK3s.
-			name:      "StartingK3s/K3sStarted+Restart->Importing",
+			name:      "StartingK3s/K3sStarted+Steady->WaitK3sReady",
 			initState: StateStartingK3s,
 			initPhase: PhaseSteady,
 			event:     Event{Type: EvK3sStarted},
-			wantState: StateImporting,
+			wantState: StateWaitK3sReady,
 		},
 		{
-			name:      "StartingK3s/K3sStarted+Recycle->Importing",
+			name:      "StartingK3s/K3sStarted+Recycle->WaitK3sReady",
 			initState: StateStartingK3s,
 			initPhase: PhaseRecycle,
 			event:     Event{Type: EvK3sStarted},
-			wantState: StateImporting,
+			wantState: StateWaitK3sReady,
 		},
 		{
 			// A swapped binary was unpacked; STARTING_K3S runs again
@@ -203,16 +289,18 @@ func TestTransitionTable(t *testing.T) {
 
 		// === IMPORTING ===
 		{
-			name:      "Importing/ImagesDone->WaitK3sReady",
+			name:      "Importing/ImagesDone+FirstBoot->StartingK3s",
 			initState: StateImporting,
+			initPhase: PhaseFirstBoot,
 			event:     Event{Type: EvImagesDone},
-			wantState: StateWaitK3sReady,
+			wantState: StateStartingK3s,
 		},
 		{
-			name:      "Importing/K3sExited->Backoff",
+			name:      "Importing/ImagesDone+Steady->StartingK3s",
 			initState: StateImporting,
-			event:     Event{Type: EvK3sExited, Err: errors.New("died")},
-			wantState: StateBackoff,
+			initPhase: PhaseSteady,
+			event:     Event{Type: EvImagesDone},
+			wantState: StateStartingK3s,
 		},
 
 		// === WAIT_K3S_READY ===
@@ -688,6 +776,14 @@ func TestTransitionTable(t *testing.T) {
 			wantState: StateConfiguring,
 		},
 		{
+			// IMPORTING follows CONFIGURING for the kube role only.
+			name:      "witness Configuring/ConfigureDone->StartingK3s",
+			initState: StateConfiguring,
+			event:     Event{Type: EvConfigureDone},
+			asWitness: true,
+			wantState: StateStartingK3s,
+		},
+		{
 			// Still via WAIT_K3S_READY: k3s staying up does not mean
 			// the witness joined, and a failed join leaves it running.
 			name:      "witness StartingK3s/K3sStarted->WaitK3sReady",
@@ -776,10 +872,9 @@ func TestTransitionTable(t *testing.T) {
 			wantState: StateStartingCtrd,
 		},
 		{
-			name:      "kube StartingK3s/K3sStarted->Importing",
-			initState: StateStartingK3s,
-			initPhase: PhaseSteady,
-			event:     Event{Type: EvK3sStarted},
+			name:      "kube Configuring/ConfigureDone->Importing",
+			initState: StateConfiguring,
+			event:     Event{Type: EvConfigureDone},
 			wantState: StateImporting,
 		},
 		{
@@ -894,6 +989,47 @@ func TestTransitionTable(t *testing.T) {
 			event:      Event{Type: EvHooksDone},
 			wantState:  StateConfiguring,
 		},
+
+		// === PREPARING_REBOOT ===
+		// TestPreparingRebootStartsNothing covers the other events.
+		{
+			// The monitor has unmarked cluster mode already, so a
+			// dropped withdrawal would be lost: it is applied once the
+			// preparation has answered.
+			name:      "PreparingReboot/ClusterToSingle deferred",
+			initState: StatePreparingReboot,
+			event:     Event{Type: EvClusterToSingle},
+			wantState: StatePreparingReboot,
+			checkFn: func(t *testing.T, d *daemon) {
+				if !d.deferredClusterToSingle {
+					t.Error("withdrawal not deferred during the preparation")
+				}
+			},
+		},
+		{
+			name:      "PreparingReboot/PrepareDone stays",
+			initState: StatePreparingReboot,
+			event:     Event{Type: EvPrepareDone, Detail: "OK: copied 1 blobs, 1 layers, 1 bytes"},
+			wantState: StatePreparingReboot,
+			checkFn: func(t *testing.T, d *daemon) {
+				if d.prepareResult != "OK: copied 1 blobs, 1 layers, 1 bytes" {
+					t.Errorf("prepareResult = %q", d.prepareResult)
+				}
+			},
+		},
+		{
+			name:      "PreparingReboot/PrepareDone honours a deferred withdrawal",
+			initState: StatePreparingReboot,
+			event:     Event{Type: EvPrepareDone, Detail: "OK: copied 1 blobs, 1 layers, 1 bytes"},
+			wantState: StateClusterTransition,
+			setupFn:   func(d *daemon) { d.deferredClusterToSingle = true },
+			checkFn: func(t *testing.T, d *daemon) {
+				if d.deferredClusterToSingle || d.restartReason != restartClusterToSingle {
+					t.Errorf("deferred = %v, reason = %v; want consumed, cluster-to-single",
+						d.deferredClusterToSingle, d.restartReason)
+				}
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -921,18 +1057,452 @@ func TestTransitionTable(t *testing.T) {
 	}
 }
 
+// TestImportingErrorRestartsDeadContainerd: IMPORTING talks to the user
+// containerd, which nothing supervises before RUNNING. If it died, every
+// retry fails with "containerd not reachable" and the node never gets
+// past IMPORTING, so an error with containerd gone goes back to
+// STARTING_CTRD, which starts it again. Any other error is retried in
+// place.
+func TestImportingErrorRestartsDeadContainerd(t *testing.T) {
+	for _, tt := range []struct {
+		running bool
+		want    State
+	}{
+		{running: true, want: StateImporting},
+		{running: false, want: StateStartingCtrd},
+	} {
+		d := newTestDaemon()
+		d.state = StateImporting
+		d.containerdRunning = func() bool { return tt.running }
+
+		d.handleEvent(context.Background(), Event{Type: EvError, Err: errors.New("containerd not reachable")})
+
+		if d.state != tt.want {
+			t.Errorf("containerd running=%v: state = %v, want %v", tt.running, d.state, tt.want)
+		}
+		if d.lastError == nil {
+			t.Errorf("containerd running=%v: lastError not recorded", tt.running)
+		}
+	}
+}
+
+// running returns the ZbootStatus of the running partition in state.
+func running(state string) types.ZbootStatus {
+	return types.ZbootStatus{PartitionLabel: "IMGB", PartitionState: state, CurrentPartition: true}
+}
+
+// syncBuffer is a log destination tests can read while other goroutines
+// still log.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// captureLog sends the log to a buffer for the rest of the test.
+func captureLog(t *testing.T) *syncBuffer {
+	t.Helper()
+	b := &syncBuffer{}
+	prev := log.Writer()
+	log.SetOutput(b)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return b
+}
+
+// commitWait is a daemon in STARTING_CTRD whose only live entry action is
+// WAITING_COMMIT's, whose overlayfs check answers left and err and counts
+// its calls, and whose running partition is in partState ("" for no
+// delivery). states records every state entered.
+type commitWait struct {
+	t      *testing.T
+	d      *daemon
+	ctx    context.Context
+	cancel context.CancelFunc
+	reads  atomic.Int32
+	states []State
+}
+
+func newCommitWait(t *testing.T, partState string, left bool, err error) *commitWait {
+	t.Helper()
+	zbootstatus.ResetForTest()
+	t.Cleanup(zbootstatus.ResetForTest)
+	if partState != "" {
+		zbootstatus.SetForTest(running(partState))
+	}
+	prevCheck := holdContainerdCheck
+	holdContainerdCheck = 20 * time.Millisecond
+	t.Cleanup(func() { holdContainerdCheck = prevCheck })
+	ctx, cancel := context.WithCancel(context.Background())
+	w := &commitWait{t: t, d: newTestDaemon(), ctx: ctx, cancel: cancel}
+	w.d.state = StateStartingCtrd
+	w.d.overlayfsLeft = func(context.Context) (bool, error) {
+		w.reads.Add(1)
+		return left, err
+	}
+	w.d.enterStateFn = func(ctx context.Context) {
+		w.states = append(w.states, w.d.state)
+		if w.d.state == StateWaitingCommit {
+			w.d.enterState(ctx)
+		}
+	}
+	// Cancelling ends a worker still holding, which ends its hold; no
+	// test may leave one behind for the next.
+	t.Cleanup(func() {
+		cancel()
+		w.released(2 * time.Second)
+	})
+	return w
+}
+
+// start delivers containerd's readiness and expects WAITING_COMMIT.
+func (w *commitWait) start() {
+	w.t.Helper()
+	w.d.handleEvent(w.ctx, Event{Type: EvContainerdReady})
+	if w.d.state != StateWaitingCommit {
+		w.t.Fatalf("state = %v after EvContainerdReady, want %v", w.d.state, StateWaitingCommit)
+	}
+}
+
+// next handles the next event the worker posts, failing after d.
+func (w *commitWait) next(d time.Duration) {
+	w.t.Helper()
+	select {
+	case ev := <-w.d.eventCh:
+		w.d.handleEvent(w.ctx, ev)
+	case <-time.After(d):
+		w.t.Fatalf("no event after %v in %v", d, w.d.state)
+	}
+}
+
+// holds fails unless the worker posts nothing for d.
+func (w *commitWait) holds(d time.Duration) {
+	w.t.Helper()
+	select {
+	case ev := <-w.d.eventCh:
+		w.t.Fatalf("%v posted %v (err %v) while it should hold", w.d.state, ev.Type, ev.Err)
+	case <-time.After(d):
+	}
+}
+
+// held waits up to d for the worker's hold to begin.
+func (w *commitWait) held(d time.Duration) {
+	w.t.Helper()
+	for end := time.Now().Add(d); !monitor.CommitHeld(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			w.t.Fatalf("no hold for the update commit after %v", d)
+		}
+	}
+}
+
+// released waits up to d for every hold to end.
+func (w *commitWait) released(d time.Duration) {
+	w.t.Helper()
+	for end := time.Now().Add(d); monitor.CommitHeld(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			w.t.Fatalf("a hold for the update commit still in effect after %v", d)
+		}
+	}
+}
+
+// entered reports whether any of states was entered.
+func (w *commitWait) entered(states ...State) bool {
+	return slices.ContainsFunc(w.states, func(s State) bool { return slices.Contains(states, s) })
+}
+
+// TestWaitingCommitPassesThrough: EROFS-to-EROFS upgrades, fresh installs
+// and ordinary reboots never wait. Either no overlayfs snapshot is left,
+// or the partition is committed, in which case nothing is even read.
+func TestWaitingCommitPassesThrough(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		partState string
+		left      bool
+		wantReads int32
+	}{
+		{"no overlayfs snapshot, partition under test", "inprogress", false, 1},
+		{"no overlayfs snapshot, nothing delivered yet", "", false, 1},
+		{"overlayfs snapshots, partition committed", "active", true, 0},
+		{"no overlayfs snapshot, partition committed", "active", false, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newCommitWait(t, tt.partState, tt.left, nil)
+			w.start()
+			w.next(5 * time.Second)
+			if w.d.state != StateConfiguring {
+				t.Errorf("state = %v, want %v", w.d.state, StateConfiguring)
+			}
+			if got := w.reads.Load(); got != tt.wantReads {
+				t.Errorf("overlayfs read %d times, want %d", got, tt.wantReads)
+			}
+		})
+	}
+}
+
+// TestWaitingCommitHoldsUntilTheCommit: with overlayfs snapshots of the
+// previous release left and the partition under test, nothing may change
+// before EVE commits the update, since a fallback must find the old
+// release as it left it. The hold ends on the ZbootStatus change that
+// reports the commit, and holds the join watchdog and the cluster-config
+// monitor meanwhile: a reboot during the test window is a fallback.
+func TestWaitingCommitHoldsUntilTheCommit(t *testing.T) {
+	for _, partState := range []string{"inprogress", "updating", ""} {
+		t.Run("partition "+partState, func(t *testing.T) {
+			logs := captureLog(t)
+			w := newCommitWait(t, partState, true, nil)
+			w.start()
+			w.holds(300 * time.Millisecond)
+			if w.d.state != StateWaitingCommit {
+				t.Fatalf("state = %v while holding, want %v", w.d.state, StateWaitingCommit)
+			}
+			w.held(time.Second)
+			if !strings.Contains(logs.String(), "overlayfs snapshots of the previous release are left") {
+				t.Errorf("no hold line in the log:\n%s", logs.String())
+			}
+
+			// A change that is not the commit keeps the hold.
+			zbootstatus.SetForTest(running("inprogress"))
+			w.holds(200 * time.Millisecond)
+
+			zbootstatus.SetForTest(running("active"))
+			w.next(5 * time.Second)
+			if w.d.state != StateConfiguring {
+				t.Errorf("state = %v after the commit, want %v", w.d.state, StateConfiguring)
+			}
+			if monitor.CommitHeld() {
+				t.Error("the hold for the update commit is still in effect after the commit")
+			}
+		})
+	}
+}
+
+// TestWaitingCommitReleasesTheHoldWhenLeft: leaving WAITING_COMMIT any
+// other way than by the commit, here by SIGTERM, must end the hold too,
+// or the join watchdog would never reboot a stalled join again and the
+// cluster-config monitor never act.
+func TestWaitingCommitReleasesTheHoldWhenLeft(t *testing.T) {
+	w := newCommitWait(t, "inprogress", true, nil)
+	w.start()
+	w.held(time.Second)
+	w.d.handleEvent(w.ctx, Event{Type: EvSIGTERM})
+	if w.d.state != StateShuttingDown {
+		t.Fatalf("state = %v after EvSIGTERM, want %v", w.d.state, StateShuttingDown)
+	}
+	w.released(2 * time.Second)
+}
+
+// TestWaitingCommitSeesACommitDuringTheRead: the overlayfs read can take
+// servingTimeout, and a commit that lands meanwhile must not start a hold.
+func TestWaitingCommitSeesACommitDuringTheRead(t *testing.T) {
+	logs := captureLog(t)
+	w := newCommitWait(t, "inprogress", true, nil)
+	reading, answer := make(chan struct{}), make(chan struct{})
+	w.d.overlayfsLeft = func(context.Context) (bool, error) {
+		close(reading)
+		<-answer
+		return true, nil
+	}
+	w.start()
+	<-reading
+	zbootstatus.SetForTest(running("active"))
+	close(answer)
+	w.next(5 * time.Second)
+	if w.d.state != StateConfiguring {
+		t.Errorf("state = %v, want %v", w.d.state, StateConfiguring)
+	}
+	if strings.Contains(logs.String(), "holding until") {
+		t.Errorf("a hold was logged for a committed partition:\n%s", logs.String())
+	}
+}
+
+// TestWaitingCommitTreatsAnUnreadableAnswerAsLeft: an answer that cannot be
+// read must not let the bring-up through before the commit. With
+// containerd alive the worker holds as if snapshots were left, and says it
+// does not know; with containerd gone it takes IMPORTING's way out, back
+// to STARTING_CTRD, the only state that starts it, which leads back here.
+func TestWaitingCommitTreatsAnUnreadableAnswerAsLeft(t *testing.T) {
+	readErr := errors.New("containerd not reachable")
+
+	t.Run("containerd running", func(t *testing.T) {
+		logs := captureLog(t)
+		w := newCommitWait(t, "inprogress", false, readErr)
+		w.start()
+		w.holds(300 * time.Millisecond)
+		if !strings.Contains(logs.String(), "unknown whether overlayfs snapshots are left") ||
+			strings.Contains(logs.String(), "snapshots of the previous release are left") {
+			t.Errorf("the hold line does not say the answer is unknown:\n%s", logs.String())
+		}
+		zbootstatus.SetForTest(running("active"))
+		w.next(5 * time.Second)
+		if w.d.state != StateConfiguring {
+			t.Errorf("state = %v after the commit, want %v", w.d.state, StateConfiguring)
+		}
+	})
+
+	t.Run("containerd gone", func(t *testing.T) {
+		w := newCommitWait(t, "inprogress", false, readErr)
+		w.d.containerdRunning = func() bool { return false }
+		w.start()
+		w.next(5 * time.Second)
+		if w.d.state != StateStartingCtrd {
+			t.Errorf("state = %v, want %v", w.d.state, StateStartingCtrd)
+		}
+		if w.d.lastError == nil {
+			t.Error("lastError not recorded")
+		}
+	})
+}
+
+// TestWaitingCommitRestartsAnExitedContainerd: pillar's baseosmgr waits for
+// the user containerd's socket before it handles the commit, so a
+// containerd that exits during the hold would block the commit, and the
+// hold, until a reboot, which is a fallback. The hold ends with an error
+// instead; WAITING_COMMIT goes through STARTING_CTRD, which starts
+// containerd, and back into the hold, never on to the migration.
+func TestWaitingCommitRestartsAnExitedContainerd(t *testing.T) {
+	w := newCommitWait(t, "inprogress", true, nil)
+	var exited atomic.Bool
+	w.d.containerdExited = exited.Load
+	w.d.containerdRunning = func() bool { return !exited.Load() }
+	w.start()
+	w.held(time.Second)
+
+	exited.Store(true)
+	w.next(5 * time.Second)
+	if w.d.state != StateStartingCtrd {
+		t.Fatalf("state = %v after containerd exited, want %v", w.d.state, StateStartingCtrd)
+	}
+
+	// STARTING_CTRD starts it again.
+	exited.Store(false)
+	w.start()
+	w.held(time.Second)
+	w.holds(200 * time.Millisecond)
+	if w.entered(StateConfiguring, StateImporting) {
+		t.Errorf("states %v: the bring-up went on before the commit", w.states)
+	}
+}
+
+// TestImportingHoldsAgain: IMPORTING checks the hold again before it
+// changes anything, and an uncommitted partition with overlayfs snapshots
+// left goes back to WAITING_COMMIT, not on to the migration.
+func TestImportingHoldsAgain(t *testing.T) {
+	readErr := errors.New("walk overlayfs snapshots: deadline exceeded")
+	for _, tt := range []struct {
+		name      string
+		partState string
+		left      bool
+		err       error
+		running   bool
+		want      State
+	}{
+		{"snapshots left, under test", "inprogress", true, nil, true, StateWaitingCommit},
+		{"unknown, containerd running", "inprogress", false, readErr, true, StateWaitingCommit},
+		{"unknown, containerd gone", "inprogress", false, readErr, false, StateStartingCtrd},
+		{"snapshots left, committed", "active", true, nil, true, StateImporting},
+		{"no snapshot, under test", "inprogress", false, nil, true, StateImporting},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newCommitWait(t, tt.partState, tt.left, tt.err)
+			w.d.containerdRunning = func() bool { return tt.running }
+			w.d.state = StateImporting
+			err := w.d.importHold(context.Background())
+			if tt.want == StateImporting {
+				if err != nil {
+					t.Fatalf("importHold = %v, want nil: the migration goes ahead", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("importHold = nil, want an error")
+			}
+			w.d.handleEvent(w.ctx, Event{Type: EvError, Err: err})
+			if w.d.state != tt.want {
+				t.Errorf("state = %v, want %v", w.d.state, tt.want)
+			}
+			if tt.want == StateWaitingCommit && w.d.lastError != nil {
+				t.Errorf("lastError = %v: holding is not an error", w.d.lastError)
+			}
+		})
+	}
+}
+
+// TestImportingMigratesOnlyWhenCommitted: IMPORTING tells images.Prepare
+// whether the running partition is committed, from the same ZbootStatus
+// answer the hold reads, and goes on to STARTING_K3S either way. On an
+// uncommitted boot with no overlayfs snapshot (leftovers only, or a node
+// converted from EVE-kvm) the bring-up is not held, and Prepare skips the
+// migration but still registers the payload.
+func TestImportingMigratesOnlyWhenCommitted(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		partState string
+		left      bool
+		committed bool
+	}{
+		{"under test, no overlayfs snapshot", "inprogress", false, false},
+		{"nothing delivered, no overlayfs snapshot", "", false, false},
+		{"committed", "active", true, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newCommitWait(t, tt.partState, tt.left, nil)
+			var calls []bool
+			w.d.prepareImages = func(_ context.Context, committed bool) error {
+				calls = append(calls, committed)
+				return nil
+			}
+			w.d.state = StateImporting
+			w.d.enterState(w.ctx)
+			w.next(5 * time.Second)
+			if w.d.state != StateStartingK3s {
+				t.Errorf("state = %v, want %v", w.d.state, StateStartingK3s)
+			}
+			if !slices.Equal(calls, []bool{tt.committed}) {
+				t.Errorf("Prepare called with committed %v, want [%v]", calls, tt.committed)
+			}
+		})
+	}
+}
+
+// TestWitnessNeverWaitsForTheCommit: the witness runs k3s without an
+// agent, so it has no containerd, no images and nothing of an overlayfs
+// release to keep. It goes from INSTALLING straight to CONFIGURING and
+// never reaches the wait, whatever the snapshots and the partition say.
+func TestWitnessNeverWaitsForTheCommit(t *testing.T) {
+	defer role.Override(role.Witness)()
+	w := newCommitWait(t, "inprogress", true, nil)
+	w.d.state = StateInstalling
+	w.d.handleEvent(w.ctx, Event{Type: EvInstallDone})
+	if w.d.state != StateConfiguring {
+		t.Errorf("witness state = %v after EvInstallDone, want %v", w.d.state, StateConfiguring)
+	}
+	if got := w.reads.Load(); got != 0 {
+		t.Errorf("witness read the overlayfs snapshots %d times", got)
+	}
+}
+
 // TestGlobalSIGTERM checks that EvSIGTERM moves us to ShuttingDown
 // from every state. This is the contract that the kube container's
 // SIGTERM on stop reliably terminates the daemon regardless of what
 // it was doing.
 func TestGlobalSIGTERM(t *testing.T) {
 	allStates := []State{
-		StateInit, StateInstalling, StateStartingCtrd, StateConfiguring,
-		StateStartingK3s, StateImporting, StateWaitK3sReady, StateDeploying,
-		StateWaitUpgrade,
+		StateInit, StateInstalling, StateStartingCtrd, StateWaitingCommit,
+		StateConfiguring, StateStartingK3s, StateImporting, StateWaitK3sReady,
+		StateDeploying, StateWaitUpgrade,
 		StateSnapshot, StateRunning, StateBackoff, StateStoppingK3s,
 		StateRunningHooks, StateClusterTransition, StateWitnessIdle,
-		StateQuorumRecovery,
+		StateQuorumRecovery, StatePreparingReboot,
 	}
 	ctx := context.Background()
 	for _, s := range allStates {
@@ -951,12 +1521,12 @@ func TestGlobalSIGTERM(t *testing.T) {
 // control socket's "stop" command.
 func TestGlobalSocketStop(t *testing.T) {
 	allStates := []State{
-		StateInit, StateInstalling, StateStartingCtrd, StateConfiguring,
-		StateStartingK3s, StateImporting, StateWaitK3sReady, StateDeploying,
-		StateWaitUpgrade,
+		StateInit, StateInstalling, StateStartingCtrd, StateWaitingCommit,
+		StateConfiguring, StateStartingK3s, StateImporting, StateWaitK3sReady,
+		StateDeploying, StateWaitUpgrade,
 		StateSnapshot, StateRunning, StateBackoff, StateStoppingK3s,
 		StateRunningHooks, StateClusterTransition, StateWitnessIdle,
-		StateQuorumRecovery,
+		StateQuorumRecovery, StatePreparingReboot,
 	}
 	ctx := context.Background()
 	for _, s := range allStates {
@@ -1414,7 +1984,7 @@ func TestGraphReportEmptyAndNilBus(t *testing.T) {
 // for. Equally, a slow join that keeps advancing must keep kicking it.
 func TestJoinStageRankOnlyCountsForwardProgress(t *testing.T) {
 	forward := []State{
-		StateStartingK3s, StateImporting, StateWaitK3sReady,
+		StateImporting, StateStartingK3s, StateWaitK3sReady,
 		StateDeploying, StateSnapshot, StateRunning,
 	}
 	last := 0
@@ -1430,7 +2000,8 @@ func TestJoinStageRankOnlyCountsForwardProgress(t *testing.T) {
 	for _, s := range []State{
 		StateBackoff, StateStoppingK3s, StateRunningHooks,
 		StateClusterTransition, StateInit, StateInstalling,
-		StateStartingCtrd, StateConfiguring, StateShuttingDown,
+		StateStartingCtrd, StateWaitingCommit, StateConfiguring,
+		StateShuttingDown,
 	} {
 		if r := joinStageRank(s); r != 0 {
 			t.Errorf("joinStageRank(%v) = %d, want 0 — revisiting this is not progress", s, r)
@@ -1494,7 +2065,7 @@ func TestJoinStageResetsWhenATransitionCompletes(t *testing.T) {
 	d.handleEvent(ctx, Event{Type: EvTransitionDone})
 
 	// The handler clears the mark and then transitions to
-	// STARTING_K3S, which immediately re-records rank 1. What matters
+	// STARTING_K3S, which immediately re-records rank 2. What matters
 	// is that the mark came DOWN from SNAPSHOT: without the reset it
 	// would still read 5 and nothing in the join could ever exceed it.
 	if got, want := d.joinStageReached, joinStageRank(StateStartingK3s); got != want {
@@ -1723,8 +2294,639 @@ func TestBringUpStatesPrecedeConfiguring(t *testing.T) {
 	for st := StateInit; st < StateConfiguring; st++ {
 		got = append(got, st.String())
 	}
-	want := []string{"INIT", "INSTALLING", "STARTING_CTRD"}
+	want := []string{"INIT", "INSTALLING", "STARTING_CTRD", "WAITING_COMMIT"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("states before CONFIGURING = %v, want %v", got, want)
+	}
+}
+
+// prepareFakes stands in for k3s, the removal of the superseded images,
+// the copy and the applied component version, and records what ran in
+// order.
+type prepareFakes struct {
+	mu        sync.Mutex
+	calls     []string
+	vsBuild   int // appliedVsBuild's answer
+	removeErr error
+	// inUse names the superseded images the removal keeps.
+	inUse   []string
+	copyErr error
+	// copyGate and stopGate, when set, hold the copy and the stop until
+	// they are closed.
+	copyGate, stopGate chan struct{}
+}
+
+func (f *prepareFakes) record(call string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, call)
+}
+
+func (f *prepareFakes) ran() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.calls)
+}
+
+// newPrepareDaemon is a test daemon in st whose PREPARING_REBOOT and
+// SHUTTING_DOWN run their real entry actions against f.
+func newPrepareDaemon(st State, f *prepareFakes) *daemon {
+	d := newTestDaemon()
+	d.state = st
+	d.enterStateFn = func(ctx context.Context) {
+		if d.state == StatePreparingReboot || d.state == StateShuttingDown {
+			d.enterState(ctx)
+		}
+	}
+	d.appliedVsBuild = func() int { return f.vsBuild }
+	d.stopK3s = func() error {
+		f.record("stop")
+		if f.stopGate != nil {
+			<-f.stopGate
+		}
+		return nil
+	}
+	d.removeSuperseded = func(context.Context) (images.SupersedeResult, error) {
+		f.record("remove")
+		return images.SupersedeResult{Removed: 2, InUse: f.inUse}, f.removeErr
+	}
+	d.copyPayload = func() (images.CopyResult, error) {
+		if f.copyGate != nil {
+			<-f.copyGate
+		}
+		f.record("copy")
+		if f.copyErr != nil {
+			return images.CopyResult{}, f.copyErr
+		}
+		return images.CopyResult{Blobs: 3, Layers: 2, Bytes: 4096}, nil
+	}
+	return d
+}
+
+// requestPrepare hands the daemon a prepare-reboot request, as the
+// control socket does, and returns the channel its reply comes on.
+func requestPrepare(d *daemon) chan string {
+	reply := make(chan string, 1)
+	d.handleEvent(context.Background(), Event{Type: EvPrepareReboot, Reply: reply})
+	return reply
+}
+
+// awaitReply runs the event loop until reply is answered.
+func awaitReply(t *testing.T, d *daemon, reply chan string) string {
+	t.Helper()
+	timeout := time.After(10 * time.Second)
+	for {
+		select {
+		case r := <-reply:
+			return r
+		case ev := <-d.eventCh:
+			d.handleEvent(context.Background(), ev)
+		case <-timeout:
+			t.Fatalf("no reply (state %v)", d.state)
+			return ""
+		}
+	}
+}
+
+const copiedReply = "OK: copied 3 blobs, 2 layers, 4096 bytes"
+
+// Once the pass has applied this build's components, the superseded
+// copies go first, while containerd still serves, then k3s stops and
+// the links become copies.
+func TestPrepareRebootStopsK3sAndCopies(t *testing.T) {
+	f := &prepareFakes{}
+	d := newPrepareDaemon(StateRunning, f)
+
+	if got := awaitReply(t, d, requestPrepare(d)); got != copiedReply {
+		t.Errorf("reply = %q, want %q", got, copiedReply)
+	}
+	if d.state != StatePreparingReboot {
+		t.Errorf("state = %v, want %v", d.state, StatePreparingReboot)
+	}
+	if got, want := f.ran(), []string{"remove", "stop", "copy"}; !slices.Equal(got, want) {
+		t.Errorf("ran %v, want %v", got, want)
+	}
+	if !d.supersededRemoved {
+		t.Error("supersededRemoved not set")
+	}
+}
+
+// Superseded copies deleted earlier in RUNNING are not looked for again.
+func TestPrepareRebootAfterTheSupersededCopiesAreGone(t *testing.T) {
+	f := &prepareFakes{}
+	d := newPrepareDaemon(StateRunning, f)
+	d.supersededRemoved = true
+
+	if got := awaitReply(t, d, requestPrepare(d)); got != copiedReply {
+		t.Errorf("reply = %q, want %q", got, copiedReply)
+	}
+	if got, want := f.ran(), []string{"stop", "copy"}; !slices.Equal(got, want) {
+		t.Errorf("ran %v, want %v", got, want)
+	}
+}
+
+// Until the pass has applied this build's components, the cluster may
+// still run the copies' versions: copying the new ones too would put two
+// versions on /persist.
+func TestPrepareRebootSkipsTheCopyWhileThePassIsPending(t *testing.T) {
+	f := &prepareFakes{vsBuild: -1}
+	d := newPrepareDaemon(StateRunning, f)
+
+	want := "OK: copy skipped: component pass pending"
+	if got := awaitReply(t, d, requestPrepare(d)); got != want {
+		t.Errorf("reply = %q, want %q", got, want)
+	}
+	if got, want := f.ran(), []string{"stop"}; !slices.Equal(got, want) {
+		t.Errorf("ran %v, want %v", got, want)
+	}
+}
+
+// After a forced fallback the cluster runs a newer release's components:
+// their images are neither superseded nor this payload's to copy.
+func TestPrepareRebootSkipsTheCopyWhenComponentsAreNewer(t *testing.T) {
+	f := &prepareFakes{vsBuild: 1}
+	d := newPrepareDaemon(StateRunning, f)
+
+	want := "OK: copy skipped: components newer than this build"
+	if got := awaitReply(t, d, requestPrepare(d)); got != want {
+		t.Errorf("reply = %q, want %q", got, want)
+	}
+	if got, want := f.ran(), []string{"stop"}; !slices.Equal(got, want) {
+		t.Errorf("ran %v, want %v", got, want)
+	}
+}
+
+// Work the preparation cancelled, such as a registration still writing
+// links, has returned before anything is removed, stopped or copied.
+func TestPrepareRebootWaitsForCancelledWork(t *testing.T) {
+	f := &prepareFakes{}
+	d := newPrepareDaemon(StateImporting, f)
+	release := make(chan struct{})
+	d.startAsync(context.Background(), func(context.Context) error {
+		<-release
+		f.record("registered")
+		return nil
+	}, EvImagesDone)
+
+	reply := requestPrepare(d)
+	idle := time.After(200 * time.Millisecond)
+	for waiting := true; waiting; {
+		select {
+		case ev := <-d.eventCh:
+			d.handleEvent(context.Background(), ev)
+		case r := <-reply:
+			t.Fatalf("replied %q before the registration returned", r)
+		case <-idle:
+			waiting = false
+		}
+	}
+	if calls := f.ran(); len(calls) != 0 {
+		t.Errorf("ran %v before the registration returned", calls)
+	}
+
+	close(release)
+	if got := awaitReply(t, d, reply); got != copiedReply {
+		t.Errorf("reply = %q, want %q", got, copiedReply)
+	}
+	if got, want := f.ran(), []string{"registered", "remove", "stop", "copy"}; !slices.Equal(got, want) {
+		t.Errorf("ran %v, want %v", got, want)
+	}
+}
+
+// Work that does not return in time leaves everything as it is: the
+// links stay links, k3s is not stopped under it.
+func TestPrepareRebootGivesUpOnStuckWork(t *testing.T) {
+	f := &prepareFakes{}
+	d := newPrepareDaemon(StateImporting, f)
+	d.workExitBound = 50 * time.Millisecond
+	stuck := make(chan struct{})
+	t.Cleanup(func() { close(stuck) })
+	d.startAsync(context.Background(), func(context.Context) error {
+		<-stuck
+		return nil
+	}, EvImagesDone)
+
+	want := "ERR: work still running after 50ms: IMPORTING"
+	if got := awaitReply(t, d, requestPrepare(d)); got != want {
+		t.Errorf("reply = %q, want %q", got, want)
+	}
+	if got := awaitReply(t, d, requestPrepare(d)); got != want {
+		t.Errorf("second reply = %q, want %q", got, want)
+	}
+	if calls := f.ran(); len(calls) != 0 {
+		t.Errorf("ran %v, want nothing", calls)
+	}
+}
+
+// The superseded copies must be gone before the new version is copied.
+func TestPrepareRebootReportsARemovalError(t *testing.T) {
+	f := &prepareFakes{removeErr: errors.New("containerd not reachable")}
+	d := newPrepareDaemon(StateRunning, f)
+
+	got := awaitReply(t, d, requestPrepare(d))
+	if !strings.HasPrefix(got, "ERR: ") || !strings.Contains(got, "containerd not reachable") {
+		t.Errorf("reply = %q, want ERR: with the removal's error", got)
+	}
+	if got, want := f.ran(), []string{"remove", "stop"}; !slices.Equal(got, want) {
+		t.Errorf("ran %v, want %v", got, want)
+	}
+	if d.supersededRemoved {
+		t.Error("supersededRemoved set after a failed removal")
+	}
+}
+
+func TestPrepareRebootReportsCopyError(t *testing.T) {
+	f := &prepareFakes{copyErr: fmt.Errorf("%w: need 9 bytes", images.ErrNotEnoughSpace)}
+	d := newPrepareDaemon(StateRunning, f)
+
+	got := awaitReply(t, d, requestPrepare(d))
+	if !strings.HasPrefix(got, "ERR: ") || !strings.Contains(got, images.ErrNotEnoughSpace.Error()) {
+		t.Errorf("reply = %q, want ERR: %v", got, images.ErrNotEnoughSpace)
+	}
+	if d.state != StatePreparingReboot {
+		t.Errorf("state = %v, want %v", d.state, StatePreparingReboot)
+	}
+	select {
+	case ev := <-d.eventCh:
+		t.Errorf("unexpected %v after the reply", ev.Type)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// Whatever the daemon was doing is cancelled: the node reboots next.
+func TestPrepareRebootFromAnyState(t *testing.T) {
+	for _, st := range []State{
+		StateInit, StateInstalling, StateStartingCtrd, StateWaitingCommit,
+		StateConfiguring, StateStartingK3s, StateImporting, StateWaitK3sReady,
+		StateDeploying, StateWaitUpgrade, StateSnapshot, StateRunning,
+		StateBackoff, StateStoppingK3s, StateRunningHooks,
+		StateClusterTransition, StateWitnessIdle, StateQuorumRecovery,
+	} {
+		t.Run(st.String(), func(t *testing.T) {
+			f := &prepareFakes{}
+			d := newPrepareDaemon(st, f)
+			cancelled := false
+			d.cancelWork = func() { cancelled = true }
+
+			if got := awaitReply(t, d, requestPrepare(d)); got != copiedReply {
+				t.Errorf("reply = %q, want %q", got, copiedReply)
+			}
+			if !cancelled {
+				t.Error("the state's work was not cancelled")
+			}
+			if d.state != StatePreparingReboot {
+				t.Errorf("state = %v, want %v", d.state, StatePreparingReboot)
+			}
+			if got, want := f.ran(), []string{"remove", "stop", "copy"}; !slices.Equal(got, want) {
+				t.Errorf("ran %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// A request while the copy runs gets its result, and one after it the
+// stored result: the copy runs once.
+func TestPrepareRebootTwiceCopiesOnce(t *testing.T) {
+	f := &prepareFakes{copyGate: make(chan struct{})}
+	d := newPrepareDaemon(StateRunning, f)
+
+	first := requestPrepare(d)
+	second := requestPrepare(d)
+	close(f.copyGate)
+	if got := awaitReply(t, d, first); got != copiedReply {
+		t.Errorf("first reply = %q, want %q", got, copiedReply)
+	}
+	if got := awaitReply(t, d, second); got != copiedReply {
+		t.Errorf("second reply = %q, want %q", got, copiedReply)
+	}
+	if got := awaitReply(t, d, requestPrepare(d)); got != copiedReply {
+		t.Errorf("third reply = %q, want %q", got, copiedReply)
+	}
+	if got, want := f.ran(), []string{"remove", "stop", "copy"}; !slices.Equal(got, want) {
+		t.Errorf("ran %v, want %v", got, want)
+	}
+}
+
+// A shutdown still ends the daemon, and a request left waiting is told.
+func TestSigtermWhilePreparingShutsDown(t *testing.T) {
+	for _, ev := range []EventType{EvSIGTERM, EvSocketStop} {
+		t.Run(ev.String(), func(t *testing.T) {
+			f := &prepareFakes{copyGate: make(chan struct{})}
+			t.Cleanup(func() { close(f.copyGate) })
+			d := newPrepareDaemon(StateRunning, f)
+
+			reply := requestPrepare(d)
+			d.handleEvent(context.Background(), Event{Type: ev})
+			if d.state != StateShuttingDown {
+				t.Errorf("state = %v, want %v", d.state, StateShuttingDown)
+			}
+			select {
+			case got := <-reply:
+				if got != "ERR: shutting down" {
+					t.Errorf("reply = %q, want ERR: shutting down", got)
+				}
+			default:
+				t.Error("the waiting request got no reply")
+			}
+		})
+	}
+}
+
+func TestPrepareRebootWhileShuttingDown(t *testing.T) {
+	f := &prepareFakes{}
+	d := newPrepareDaemon(StateShuttingDown, f)
+
+	select {
+	case got := <-requestPrepare(d):
+		if got != "ERR: shutting down" {
+			t.Errorf("reply = %q, want ERR: shutting down", got)
+		}
+	default:
+		t.Error("no reply")
+	}
+	if calls := f.ran(); len(calls) != 0 {
+		t.Errorf("ran %v, want nothing", calls)
+	}
+}
+
+// The witness has no images: it only stops k3s.
+func TestPrepareRebootWitnessOnlyStopsK3s(t *testing.T) {
+	defer role.Override(role.Witness)()
+	f := &prepareFakes{}
+	d := newPrepareDaemon(StateRunning, f)
+
+	want := "OK: copy skipped: witness"
+	if got := awaitReply(t, d, requestPrepare(d)); got != want {
+		t.Errorf("reply = %q, want %q", got, want)
+	}
+	if got, want := f.ran(), []string{"stop"}; !slices.Equal(got, want) {
+		t.Errorf("ran %v, want %v", got, want)
+	}
+}
+
+// A K3S_BASE cluster runs no component pass: its nodes keep links, and
+// only stop k3s, whatever version the node recorded.
+func TestPrepareRebootSkipsTheCopyOnK3sBase(t *testing.T) {
+	f := &prepareFakes{}
+	d := newPrepareDaemon(StateRunning, f)
+	d.k3sBase = func() bool { return true }
+
+	want := "OK: copy skipped: K3S_BASE cluster"
+	if got := awaitReply(t, d, requestPrepare(d)); got != want {
+		t.Errorf("reply = %q, want %q", got, want)
+	}
+	if got, want := f.ran(), []string{"stop"}; !slices.Equal(got, want) {
+		t.Errorf("ran %v, want %v", got, want)
+	}
+}
+
+// Superseded images a container still uses are kept, and the copy goes
+// ahead all the same: the apps are halted by now, and the copy is what
+// keeps this version across the reboot.
+func TestPrepareRebootCopiesWhenImagesAreInUse(t *testing.T) {
+	f := &prepareFakes{inUse: []string{"quay.io/kubevirt/virt-launcher:v1.7.3"}}
+	d := newPrepareDaemon(StateRunning, f)
+
+	if got := awaitReply(t, d, requestPrepare(d)); got != copiedReply {
+		t.Errorf("reply = %q, want %q", got, copiedReply)
+	}
+	if got, want := f.ran(), []string{"remove", "stop", "copy"}; !slices.Equal(got, want) {
+		t.Errorf("ran %v, want %v", got, want)
+	}
+	if d.supersededRemoved {
+		t.Error("supersededRemoved set while images were kept")
+	}
+}
+
+// A SIGTERM while k3s stops cancels the preparation: no copy starts.
+func TestSigtermDuringPrepareStopStartsNoCopy(t *testing.T) {
+	f := &prepareFakes{stopGate: make(chan struct{})}
+	d := newPrepareDaemon(StateRunning, f)
+	ctx := context.Background()
+
+	reply := requestPrepare(d)
+	deadline := time.After(10 * time.Second)
+	for !slices.Contains(f.ran(), "stop") {
+		select {
+		case ev := <-d.eventCh:
+			d.handleEvent(ctx, ev)
+		case <-deadline:
+			t.Fatal("k3s never stopped")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	work := d.runningWork()
+	d.handleEvent(ctx, Event{Type: EvSIGTERM})
+	close(f.stopGate)
+	for _, w := range work {
+		select {
+		case <-w.done:
+		case <-deadline:
+			t.Fatalf("%s never returned", w.what)
+		}
+	}
+	if got := <-reply; got != "ERR: shutting down" {
+		t.Errorf("reply = %q, want ERR: shutting down", got)
+	}
+	if got, want := f.ran(), []string{"remove", "stop"}; !slices.Equal(got, want) {
+		t.Errorf("ran %v, want %v", got, want)
+	}
+}
+
+// The node is about to reboot: no event starts k3s again or queues a
+// restart.
+func TestPreparingRebootStartsNothing(t *testing.T) {
+	for _, ev := range []EventType{
+		EvSocketRestart, EvSIGHUP, EvConfigChange, EvClusterRecycle,
+		EvSingleToCluster, EvK3sExited, EvError, EvRetry, EvHealthTick,
+		// Evaluated again after the reboot.
+		EvQuorumRecovery,
+	} {
+		t.Run(ev.String(), func(t *testing.T) {
+			d := newTestDaemon()
+			d.state = StatePreparingReboot
+			entered := false
+			d.enterStateFn = func(context.Context) { entered = true }
+
+			d.handleEvent(context.Background(), Event{Type: ev, Err: errors.New("x")})
+			if d.state != StatePreparingReboot || entered {
+				t.Errorf("state = %v, entered again = %v", d.state, entered)
+			}
+			if d.pendingRestart != nil {
+				t.Errorf("queued %s", restartReasonString(*d.pendingRestart))
+			}
+		})
+	}
+}
+
+// The superseded copies go only once the pass has applied this build's
+// components, not while it is pending nor after a forced fallback, and
+// only once per process.
+func TestRemoveSupersededWaitsForThePass(t *testing.T) {
+	f := &prepareFakes{vsBuild: -1}
+	d := newPrepareDaemon(StateRunning, f)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	d.runningCtx = ctx
+	tick := func() {
+		t.Helper()
+		d.handleEvent(ctx, Event{Type: EvHealthTick})
+		if d.removingSuperseded {
+			select {
+			case ev := <-d.eventCh:
+				d.handleEvent(ctx, ev)
+			case <-time.After(10 * time.Second):
+				t.Fatal("removal never reported")
+			}
+		}
+	}
+
+	for _, vs := range []int{-1, 1} {
+		f.vsBuild = vs
+		tick()
+		tick()
+		if calls := f.ran(); len(calls) != 0 {
+			t.Errorf("ran %v with the applied version at %d", calls, vs)
+		}
+	}
+
+	f.vsBuild = 0
+	tick()
+	tick()
+	if got, want := f.ran(), []string{"remove"}; !slices.Equal(got, want) {
+		t.Errorf("ran %v, want %v", got, want)
+	}
+	if !d.supersededRemoved {
+		t.Error("supersededRemoved not set")
+	}
+}
+
+// A failed removal is tried again on the next tick.
+func TestRemoveSupersededRetriesAfterAnError(t *testing.T) {
+	f := &prepareFakes{removeErr: errors.New("containerd not reachable")}
+	d := newPrepareDaemon(StateRunning, f)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	d.runningCtx = ctx
+
+	for range 2 {
+		d.handleEvent(ctx, Event{Type: EvHealthTick})
+		select {
+		case ev := <-d.eventCh:
+			d.handleEvent(ctx, ev)
+		case <-time.After(10 * time.Second):
+			t.Fatal("removal never reported")
+		}
+	}
+	if got, want := f.ran(), []string{"remove", "remove"}; !slices.Equal(got, want) {
+		t.Errorf("ran %v, want %v", got, want)
+	}
+	if d.supersededRemoved {
+		t.Error("supersededRemoved set after a failed removal")
+	}
+}
+
+// Entering RUNNING with this build's components applied starts the
+// removal at once, not at the first health tick.
+func TestRemoveSupersededOnEnteringRunning(t *testing.T) {
+	f := &prepareFakes{}
+	d := newPrepareDaemon(StateWaitUpgrade, f)
+	d.enterStateFn = d.enterState
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel() // ends the health tick forwarder, which reads the ticker
+
+	d.handleEvent(ctx, Event{Type: EvUpgradeDone})
+	if d.state != StateRunning {
+		t.Fatalf("state = %v, want %v", d.state, StateRunning)
+	}
+	select {
+	case ev := <-d.eventCh:
+		if ev.Type != EvSupersedeDone {
+			t.Fatalf("event %v, want EvSupersedeDone", ev.Type)
+		}
+		d.handleEvent(ctx, ev)
+	case <-time.After(10 * time.Second):
+		t.Fatal("removal never reported")
+	}
+	if got, want := f.ran(), []string{"remove"}; !slices.Equal(got, want) {
+		t.Errorf("ran %v, want %v", got, want)
+	}
+	if !d.supersededRemoved {
+		t.Error("supersededRemoved not set")
+	}
+}
+
+// While containers use superseded images, RUNNING tries again only every
+// passRetryInterval, not at every health tick, and is done only once it
+// keeps none.
+func TestRemoveSupersededRetriesInUseImagesAfterTheInterval(t *testing.T) {
+	f := &prepareFakes{vsBuild: 0, inUse: []string{"quay.io/kubevirt/virt-launcher:v1.7.3"}}
+	d := newPrepareDaemon(StateRunning, f)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	d.runningCtx = ctx
+	tick := func() {
+		t.Helper()
+		d.handleEvent(ctx, Event{Type: EvHealthTick})
+		if d.removingSuperseded {
+			select {
+			case ev := <-d.eventCh:
+				d.handleEvent(ctx, ev)
+			case <-time.After(10 * time.Second):
+				t.Fatal("removal never reported")
+			}
+		}
+	}
+
+	tick()
+	tick()
+	if got, want := f.ran(), []string{"remove"}; !slices.Equal(got, want) {
+		t.Errorf("ran %v within the interval, want %v", got, want)
+	}
+	if d.supersededRemoved {
+		t.Error("supersededRemoved set while images were kept")
+	}
+	if wait := time.Until(d.supersedeRetryAt); wait < passRetryInterval-time.Minute || wait > passRetryInterval {
+		t.Errorf("next try in %s, want %s", wait, passRetryInterval)
+	}
+
+	f.inUse = nil
+	d.supersedeRetryAt = time.Now()
+	tick()
+	tick()
+	if got, want := f.ran(), []string{"remove", "remove"}; !slices.Equal(got, want) {
+		t.Errorf("ran %v, want %v", got, want)
+	}
+	if !d.supersededRemoved {
+		t.Error("supersededRemoved not set once nothing was kept")
+	}
+}
+
+// The control socket passes the verb to the event loop and writes back
+// its reply.
+func TestSocketPrepareReboot(t *testing.T) {
+	d := newTestDaemon()
+	server, client := net.Pipe()
+	defer func() { _ = client.Close() }()
+	go d.handleSocketConn(server)
+
+	if _, err := client.Write([]byte("prepare-reboot\n")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-d.eventCh:
+		if ev.Type != EvPrepareReboot || ev.Reply == nil {
+			t.Fatalf("event %v with reply %v, want EvPrepareReboot with one", ev.Type, ev.Reply)
+		}
+		ev.Reply <- copiedReply
+	case <-time.After(10 * time.Second):
+		t.Fatal("no event")
+	}
+	if err := client.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(client).ReadString('\n')
+	if err != nil || line != copiedReply+"\n" {
+		t.Errorf("read %q, err %v; want %q", line, err, copiedReply+"\n")
 	}
 }

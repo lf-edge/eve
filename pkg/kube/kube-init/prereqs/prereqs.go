@@ -329,6 +329,18 @@ func containerdUserRunning() bool {
 	return false
 }
 
+// ContainerdRunning reports whether the user containerd runs.
+func ContainerdRunning() bool {
+	return containerdUserRunning()
+}
+
+// ContainerdExited reports whether the user containerd is gone: nothing
+// answers on its socket and no user containerd process runs. One that is
+// running but not answering yet is not gone.
+func ContainerdExited() bool {
+	return !containerdAnswers() && !containerdUserRunning()
+}
+
 // containerdAnswers reports whether something accepts connections on the
 // user-containerd socket. A containerd that was killed leaves its socket
 // file behind, so the file existing proves nothing.
