@@ -266,6 +266,10 @@ const (
 	// ports for image downloads.
 	DownloadMaxPortCost GlobalSettingKey = "network.download.max.cost"
 
+	// NetworkMgmtDSCP global setting key: DSCP value (0-63) that EVE sets on
+	// the connections it opens to the controller. Zero (default) disables the marking.
+	NetworkMgmtDSCP GlobalSettingKey = "network.mgmt.dscp"
+
 	// BlobDownloadMaxRetries global setting key
 	// how many times EVE will retry to download a blob if its checksum is not verified
 	BlobDownloadMaxRetries GlobalSettingKey = "blob.download.max.retries"
@@ -1278,6 +1282,7 @@ func NewConfigItemSpecMap() ConfigItemSpecMap {
 	// LogRemainToSendMBytes - Default is 2 Gbytes, minimum is 10 Mbytes
 	configItemSpecMap.AddIntItem(LogRemainToSendMBytes, 2048, 10, 0xFFFFFFFF)
 	configItemSpecMap.AddIntItem(DownloadMaxPortCost, 0, 0, 255)
+	configItemSpecMap.AddIntItem(NetworkMgmtDSCP, 0, 0, 63)
 	configItemSpecMap.AddIntItem(BlobDownloadMaxRetries, 5, 1, 10)
 	configItemSpecMap.AddIntItem(VolumemgrWorkerPoolSize, DefaultVolumemgrWorkerPoolSize, 1, 200)
 	configItemSpecMap.AddIntItem(DownloaderTransportHandlers, DefaultDownloaderTransportHandlers, 1, 1024)

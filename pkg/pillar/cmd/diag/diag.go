@@ -1486,6 +1486,7 @@ func myGet(ctx *diagContext, reqURL string, ifname string,
 			NetTraceFolder: types.NetTraceFolder,
 			// Suppress logs to prevent periodic diag actions from cluttering the logs.
 			SuppressLogs: true,
+			DSCP:         uint8(ctx.globalConfig.GlobalValueInt(types.NetworkMgmtDSCP)),
 		})
 	if err != nil {
 		switch rv.Status {
@@ -1558,6 +1559,7 @@ func myPost(ctx *diagContext, reqURL string, ifname string,
 			NetTraceFolder: types.NetTraceFolder,
 			// Suppress logs to prevent periodic diag actions from cluttering the logs.
 			SuppressLogs: true,
+			DSCP:         uint8(ctx.globalConfig.GlobalValueInt(types.NetworkMgmtDSCP)),
 		})
 	if err != nil {
 		switch rv.Status {
