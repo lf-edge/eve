@@ -18,6 +18,7 @@ import (
 	ctrdimages "github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/errdefs"
+	digest "github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"github.com/lf-edge/eve/pkg/kube/kube-init/kubectlx"
@@ -68,8 +69,9 @@ func withPin() containerd.ImportOpt {
 // staged into the store and the sharing policy is "shared"; a correct
 // copy otherwise) plus image records named with the real registry refs.
 // It also places each image's layers as erofs snapshots. Best-effort per
-// image: one image's failure leaves the rest registered.
-func registerLayout(ctx context.Context, socket, layoutDir, listPath string) error {
+// image: one image's failure leaves the rest registered. keepCopies keeps
+// a previous release's copied images (see ImportAll).
+func registerLayout(ctx context.Context, socket, layoutDir, listPath string, keepCopies bool) error {
 	imgs, err := parseLayout(layoutDir)
 	if err != nil {
 		return fmt.Errorf("parse layout: %w", err)
@@ -189,7 +191,9 @@ func registerLayout(ctx context.Context, socket, layoutDir, listPath string) err
 	for name := range claimed {
 		keep[name] = struct{}{}
 	}
-	removed, err := removeStalePayloadRecords(ctx, is, keep)
+	removed, err := removeStalePayloadRecords(ctx, is, keep, func(d digest.Digest) bool {
+		return keepCopies && blobKind(contentStoreBlobs, d.Encoded()) == "regular"
+	})
 	if removed > 0 {
 		log.Printf("kube-images: removed %d stale payload image record(s)", removed)
 	}
@@ -240,7 +244,11 @@ func registerOne(ctx context.Context, cs content.Store, is ctrdimages.Store,
 	for _, b := range img.Blobs {
 		src := blobPath(layoutDir, b)
 		dst := filepath.Join(contentStoreBlobs, b.Digest.Encoded())
-		if _, lerr := linkBlob(src, dst); lerr != nil {
+		if b.Digest == img.Manifest.Digest {
+			if err := stageManifest(src, dst); err != nil {
+				return err
+			}
+		} else if _, lerr := linkBlob(src, dst); lerr != nil {
 			log.Printf("WARNING: stage %s %s: %v; this blob will be copied to "+
 				"/persist instead of staged", name, b.Digest, lerr)
 		}
@@ -292,6 +300,21 @@ func registerOne(ctx context.Context, cs content.Store, is ctrdimages.Store,
 	return nil
 }
 
+// stageManifest links a manifest blob into the content store and never
+// lets WriteBlob copy it: a copied manifest tells a later release that the
+// whole image is on /persist (copyLinks writes it last), so a manifest
+// that cannot be linked fails the image instead. A regular file already at
+// dst is such a copy.
+func stageManifest(src, dst string) error {
+	if _, err := linkBlob(src, dst); err != nil {
+		return fmt.Errorf("stage manifest: %w", err)
+	}
+	if _, err := os.Stat(dst); err != nil {
+		return fmt.Errorf("stage manifest: %s does not resolve: %w", dst, err)
+	}
+	return nil
+}
+
 // putImage creates the image record for name, or repoints an existing
 // record at target. The update path is what makes re-tagging safe: the
 // content store lives on /persist and survives upgrades and rollbacks, so
@@ -337,8 +360,14 @@ func putImage(ctx context.Context, is ctrdimages.Store, name string, target ocis
 // whose names are not in keep, and returns how many it deleted and every
 // delete that failed. Without it an upgrade, rollback, upgrade sequence
 // leaves the other release's tags behind, and kubelet sees images whose
-// snapshots may be gone.
-func removeStalePayloadRecords(ctx context.Context, is ctrdimages.Store, keep map[string]struct{}) (int, error) {
+// snapshots may be gone. A record whose manifest is copied (copied is
+// true for its digest) stays: it is a previous release's image on
+// /persist, whole since the copy writes a manifest last (copyLinks) and
+// registration never copies one (stageManifest),
+// which the cluster runs until the component pass replaces it, and
+// RemoveSupersededImages deletes it after that.
+func removeStalePayloadRecords(ctx context.Context, is ctrdimages.Store, keep map[string]struct{},
+	copied func(digest.Digest) bool) (int, error) {
 	imgs, err := is.List(ctx, fmt.Sprintf("labels.%q==%s", payloadLabel, payloadLabelValue))
 	if err != nil {
 		return 0, fmt.Errorf("list payload images: %w", err)
@@ -348,7 +377,7 @@ func removeStalePayloadRecords(ctx context.Context, is ctrdimages.Store, keep ma
 		if img.Labels[payloadLabel] != payloadLabelValue {
 			continue
 		}
-		if _, ok := keep[img.Name]; ok {
+		if _, ok := keep[img.Name]; ok || copied(img.Target.Digest) {
 			continue
 		}
 		stale[img.Name] = struct{}{}

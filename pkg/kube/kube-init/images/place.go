@@ -225,8 +225,11 @@ func mountsToLayer(mounts []mount.Mount) (string, error) {
 // IMMUTABLE_FL; the open fails, and the GC pass stops there, so no unused
 // erofs snapshot after it is ever removed. A snapshot whose blob is gone
 // cannot be mounted either way, and only the payload's image records use
-// placed snapshots, so the empty file loses nothing and lets the GC remove
-// the snapshot once registration has deleted the stale records.
+// placed snapshots. A record whose snapshot still links is one of an image
+// the copy before the reboot did not finish, whose manifest is therefore
+// still a link too (copyLinks, stageManifest): registration deletes it. So the empty file
+// loses nothing and lets the GC remove the snapshot once registration has
+// deleted the stale records.
 func replaceDanglingPlacedLinks(snapshotsDir, layoutDir string) (int, error) {
 	entries, err := os.ReadDir(snapshotsDir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -297,6 +300,19 @@ func replaceAtomically(path string, write func(tmp string) error) error {
 // ".<name>-<unique>" beside it.
 func tempPath(path, unique string) string {
 	return filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+"-"+unique)
+}
+
+// tempFor returns the name of the file a temporary file of tempPath's,
+// named name, stands in for.
+func tempFor(name string) (string, bool) {
+	n := len(name) - base64.RawURLEncoding.EncodedLen(uniqueBytes) - 1
+	if n < 2 || name[0] != '.' || name[n] != '-' {
+		return "", false
+	}
+	if _, err := base64.RawURLEncoding.DecodeString(name[n+1:]); err != nil {
+		return "", false
+	}
+	return name[1:n], true
 }
 
 func syncDir(dir string) error {

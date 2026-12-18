@@ -71,8 +71,9 @@ var ErrAlreadyRunning = errors.New("supervisor already running")
 // hooks when invoked.
 //
 // Concurrency: the read-only accessors (IsRunning, K3sPID, Done,
-// LastExit) may be called from any goroutine. Start, Stop, and
-// RunHooks MUST be serialized by the caller — they are not safe to
+// LastExit) may be called from any goroutine, and Stop concurrently
+// with itself: calls run one after another. Start, RunHooks and Stop
+// MUST otherwise be serialized by the caller — they are not safe to
 // invoke concurrently with each other.
 type Supervisor struct {
 	k3sBinary string
@@ -80,6 +81,10 @@ type Supervisor struct {
 	logFile   string
 	hooksDir  string
 	pidFile   string
+
+	// stopMu serializes Stop: kube-init's shutdown may stop k3s while a
+	// reboot preparation does.
+	stopMu sync.Mutex
 
 	mu       sync.Mutex
 	k3sCmd   *exec.Cmd     // nil iff no live k3s process
@@ -167,6 +172,8 @@ func (s *Supervisor) Start() error {
 // after the port-poll budget elapses — a follow-up Start would fail
 // with "address in use".
 func (s *Supervisor) Stop() error {
+	s.stopMu.Lock()
+	defer s.stopMu.Unlock()
 	return s.stopK3s()
 }
 

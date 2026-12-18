@@ -11,6 +11,9 @@
 //	k3s-sctl status    — one-line status report
 //	k3s-sctl stop      — stop the kube-init daemon
 //	k3s-sctl graph     — print the resolved deploy-graph edges
+//	k3s-sctl prepare-reboot — prepare a reboot: stop k3s and, once the
+//	                     cluster runs this build's components, copy the
+//	                     system images to /persist (nodeagent sends it)
 //	k3s-sctl break …   — set/clear/list operator breakpoints (local,
 //	                     works with the daemon down)
 //
@@ -38,7 +41,7 @@ var defaultSocket = role.Pick(
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintf(os.Stderr, "Usage: %s <restart|status|stop|graph|break>\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "Usage: %s <restart|status|stop|graph|prepare-reboot|break>\n", os.Args[0])
 		os.Exit(1)
 	}
 

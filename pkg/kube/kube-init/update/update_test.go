@@ -877,3 +877,32 @@ func TestUpdateK3sStopsOnlyAfterVerify(t *testing.T) {
 		})
 	}
 }
+
+// A pass is pending below this build's version; above it, after a forced
+// fallback, the components are a newer release's. An unreadable version
+// counts as none, as for the pass.
+func TestAppliedVersionCmp(t *testing.T) {
+	old := AppliedKubeVersion
+	AppliedKubeVersion = filepath.Join(t.TempDir(), "applied-kube-version")
+	t.Cleanup(func() { AppliedKubeVersion = old })
+
+	if got := AppliedVersionCmp(); got != -1 {
+		t.Errorf("no applied version: %d, want -1", got)
+	}
+	for _, tt := range []struct {
+		applied string
+		want    int
+	}{
+		{strconv.Itoa(KubeVersion - 1), -1},
+		{strconv.Itoa(KubeVersion) + "\n", 0},
+		{strconv.Itoa(KubeVersion + 1), 1},
+		{"garbage", -1},
+	} {
+		if err := os.WriteFile(AppliedKubeVersion, []byte(tt.applied), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := AppliedVersionCmp(); got != tt.want {
+			t.Errorf("applied %q: %d, want %d", tt.applied, got, tt.want)
+		}
+	}
+}

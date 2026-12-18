@@ -116,7 +116,22 @@ var passFailed atomic.Bool
 // component update pass to run on this node: its KubeVersion is
 // above the one the node last applied.
 func ComponentPassPending() bool {
-	return !appliedVersionGEQ(VersionGet(), KubeVersion)
+	return AppliedVersionCmp() < 0
+}
+
+// AppliedVersionCmp compares the version of the components this node last
+// applied with this build's KubeVersion: -1 while this build's pass is
+// pending, 0 once it has applied them, 1 when a newer release applied
+// its own, which a forced fallback leaves behind.
+func AppliedVersionCmp() int {
+	applied := VersionGet()
+	switch {
+	case !appliedVersionGEQ(applied, KubeVersion):
+		return -1
+	case appliedVersionGEQ(applied, KubeVersion+1):
+		return 1
+	}
+	return 0
 }
 
 // CheckClusterComponents iterates the managed cluster components,
