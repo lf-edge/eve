@@ -2,6 +2,185 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-18 -- 17.0.2-rc2 (run #160)](https://github.com/lf-edge/eve/actions/runs/50197327423)
+
+[Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/160/)
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.001s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+Broker is healthy (17% CPU, no swap, 69% of host memory assigned) — ruling out infra/resource contention.
+
+###### Root cause
+
+**Known, recurring `zedkube`/`zedmanager` failover-designation deadlock** — this is the same bug the ledger has documented repeatedly for `TestVMAppPurgeDuringFailover` (first identified 2026-11-15/2026-11-19, recurring on nearly every nightly run since, most recently the previous night, 2026-12-17/run #155). Tonight's run is a byte-for-byte match of the same failure signature, not a new issue.
+
+Live timeline reconstructed from `gotest.json` + live `zedbox` logs on `edge-dev2`:
+- App `failover-purge-app` (`409c2ce2-...`) deployed and ran on `edge-dev1` at 02:27:03; `edge-dev1` was then powered off at 02:27:05 to force the failover (as the test intends).
+- A replacement VMI (`...-07x2m5`) was correctly scheduled and became `RUNNING`/ready on `edge-dev2` at 02:34:41 — the failover itself worked.
+- The test's purge was issued at 02:34:59, and the `Eventually` wait (`purge_during_failover_test.go:169`) then polled for 900s for exactly one VMIRS to reappear, finding none (`found []`), matching the reported failure.
+- Live right now (02:50–02:51, well past the timeout), `zedkube`'s `checkAppsStatus` on `edge-dev2` is still looping every few seconds reporting `AppUUID:409c2ce2-... IsDNidNode:false ScheduledOnThisNode:false AppKubeStatus:NotInCluster`, with `zedmanager.getKubeAppActivateStatus` continuously logging "not designated" and `publishAppInstanceStatus ... suppressed` — the app is permanently stuck `HALTED` and never gets a domain config handed to `domainmgr`, so no new VMIRS is ever created. This is exactly the deadlock mechanism documented in the ledger.
+- This failure doesn't share its root cause with anything else currently paused in this run (this is an independent `TestNodeClusterResilienceSuite` test failure, unrelated to the other suites' separate investigations in the ledger from prior nights).
+
+No PR diff was supplied for this investigation, so no relatedness verdict is given.
+
+### TestNodeClusterSuite: failure analysis
+
+#### TestSingleNodeCluster
+
+##### Failure
+
+```
+app "bcbef89f-260e-47a9-a5e2-87785ee94785" (container-app) on device "edge-dev" download stalled at 47% for more than 5m0s
+```
+
+##### Claude's conclusion
+
+No prior "download stalled" entries exist in the ledger — this failure signature is new. I have enough evidence to write the root cause.
+
+###### Root cause
+
+`edge-dev` suffered an unplanned device reboot mid-test at `01:19:14` ("Reboot reason: UNKNOWN: reboot reason - power failure or crash"), with the console confirming the familiar early-boot mdev/udev-coldplug OOM-killer storm (uptime ~12-34s, repeatedly killing `udevd`/`udevadm`/`rc.init` for memory) — this is the exact known/recurring kernel boot-race issue first flagged in `live-ledger.md` on 2026-12-03 (run #93) and seen since, just manifesting here against a download instead of a cluster-join. Before the reboot, the container image pull for `container-app`'s large (29MB) layer blob `e51aee9c82e...` had already stalled at a fixed byte offset (`5262798/29763253`, unchanging from `01:17:03`–`01:17:15`) following a transient registry `500 Internal Server Error` on the manifest fetch at `01:16:16` — so the pull was already wedged before the crash. After the reboot, `volumemgr`/`downloader` dutifully recreated the `DownloaderConfig` and transitioned the blob to `DOWNLOADING` at `01:20:37`, but the actual fetch path (`oci syncOp`/`PullBlob`, which logged for every other blob in the original attempt) was never invoked again for this blob — no further "oci syncOp" or "PullBlob" log line appears for it afterward, leaving it permanently stuck at 0 bytes/no progress, which is what evetest's 5-minute stall detector caught. This does not match any prior ledger entry (no previous "download stalled" signature for `TestSingleNodeCluster` or elsewhere), so the specific "downloader never resumes the in-flight blob fetch after an agent/device restart" mechanism appears to be new, though it rides on top of the long-known OOM-killer boot-crash pattern. `evetest broker status` shows the host moderately loaded (34% CPU, load 29/96 cores, no swap, 80% VM memory assigned) — not obviously overloaded, so infra contention doesn't look like the primary driver, though it can't be ruled out as a contributor to the original pre-reboot stall.
+#### TestMgmtProxy
+
+##### Failure
+
+```
+
+wait for the raw container pod to become Ready
+Unexpected error:
+    <*fmt.wrapError | 0x2682bc764ca0>: 
+    failed to execute script over SSH for EVE device edge-dev1: SSH command on 172.20.20.226:22: context deadline exceeded (stderr: time="2026-12-18T02:36:28Z" level=warning msg="DEPRECATION: The support for cgroup v1 is deprecated since containerd v2.2 and will be removed by no later than May 2029. Upgrade the host to use cgroup v2."
+    )
+    {
+        msg: "failed to execute script over SSH for EVE device edge-dev1: SSH command on 172.20.20.226:22: context deadline exceeded (stderr: time=\"2026-12-18T02:36:28Z\" level=warning msg=\"DEPRECATION: The support for cgroup v1 is deprecated since containerd v2.2 and will be removed by no later than May 2029. Upgrade the host to use cgroup v2.\"\n)",
+        err: <*fmt.wrapError | 0x2682bc764c80>{
+            msg: "SSH command on 172.20.20.226:22: context deadline exceeded",
+            err: <context.deadlineExceededError>{},
+        },
+    }
+occurred
+```
+
+##### Claude's conclusion
+
+This matches the exact known recurring signature confirmed live. This is the same mechanism already recorded multiple times in the ledger (including earlier tonight at line 164 for this very run). No need to check broker status further since the root cause is clearly confirmed and matches the known pattern exactly.
+
+###### Root cause
+
+`TestMgmtProxy` failed because its test pod's image `milan4zededa/evetest-ubuntu-ctr:1.2` cannot be pulled from Docker Hub — live `kubectl describe pod mgmtproxy-test-container -n default` on `edge-dev1` shows it stuck in `ImagePullBackOff`/`ErrImagePull` with `pull access denied ... insufficient_scope: authorization failed` (5 failed pull attempts over 3m20s), confirmed just now. This never lets the pod become Ready, driving the test's readiness-wait timeout; the SSH command polling for pod readiness then hit its own context deadline, producing the outward "SSH ... context deadline exceeded" error, which is just a secondary symptom of the real Docker Hub auth/registry failure.
+
+This is a known, recurring issue per `live-ledger.md` — the identical `TestMgmtProxy` failure with the same image and `insufficient_scope: authorization failed` message appeared earlier in this very run (line 164), and before that on 2026-12-16 (run #150) and 2026-12-15 (run #145). It is also the same root cause as the earlier `TestMgmtProxy` failure already recorded in this run's `live-investigation.md`. This is an ongoing Docker Hub auth/registry problem with the `milan4zededa/evetest-ubuntu-ctr` image spanning at least several consecutive nights, not a new EVE regression.
+
+### TestStorageSuite: failure analysis
+
+#### TestVaultZvolTrimReclaimsBlocks
+
+##### Failure
+
+```
+
+sync after write failed
+Expected
+    <*fmt.wrapError | 0x249ad7d88ae0>: 
+    failed to execute script over SSH for EVE device edge-dev: SSH command on 172.20.20.123:22: context deadline exceeded (stderr: )
+    {
+        msg: "failed to execute script over SSH for EVE device edge-dev: SSH command on 172.20.20.123:22: context deadline exceeded (stderr: )",
+        err: <*fmt.wrapError | 0x249ad7d88ac0>{
+            msg: "SSH command on 172.20.20.123:22: context deadline exceeded",
+            err: <context.deadlineExceededError>{},
+        },
+    }
+to be nil
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence shows the exact same resource-starvation pattern this test is known for under `HV=k`: `edge-dev`'s own load average is 14–17 on a 4-vCPU VM (`uptime`: `load average: 14.56, 15.85, 8.68`, only 12 minutes after boot), and `kubectl get pods -A` shows the longhorn CSI stack (csi-attacher/provisioner/resizer/snapshotter) each already restarted 2–3 times and `virt-handler` still `0/1 Running`, all from the simultaneous first-boot bring-up of kubevirt+CDI+longhorn competing with the test's own heavy `dd`/`fstrim` zvol I/O on a single 4vCPU/8GB VM. This also explains why `WaitForClusterNodeIsReady` itself took ~9 minutes (01:42:46→01:51:45) before the test could even start writing data — the test then hit CPU/I/O-starved scheduling so severe that a simple `eve exec pillar sync` over SSH couldn't complete within its 30s context deadline (no `hung_task`/disk-stall kernel warnings were found, consistent with this being CPU-scheduling starvation rather than an actual I/O hang).
+
+This is a known, recurring issue for this exact test: the ledger documents the identical "zvol-trim I/O + k3s/kine/etcd writes + simultaneous kubevirt/CDI/longhorn first-boot on a 4vCPU/8GB VM" mechanism for `TestVaultZvolTrimReclaimsBlocks`, first recorded 2026-11-18 (run #24) and recurring on 2026-11-19, 2026-11-22, and again as recently as the previous night (2026-12-17, run #155). Tonight's specific failure point (an SSH-level `sync` timeout mid-write rather than the earlier `WaitForClusterNodeIsReady`/fstrim-underreclaim manifestations) is a new symptom of the same underlying, unfixed resource-contention problem, not a distinct bug. The broker host itself (`pve-kratos`) is only moderately loaded overall (21% CPU, no swap), so this is contention local to the test's own 4vCPU/8GB device VM, not broker-wide infra pressure.
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000394483s (excluding download) waiting for app "d6c09f41-2f17-4cfa-8b74-84e11c6c0c15" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Evidence matches the pattern exactly: `manifestsDescImg` fired at 01:35:33 for both `acl-app-1-root` and `acl-app-2-root` content trees and never logged a completion, leaving both `VolumeStatus` entries wedged at `State:101` (RESOLVING_TAG) since `01:35:33/34` — still stuck as of device time 01:41:08. `zedbox` (pid 2949) is alive, not watchdog-tripped, confirming a wedged goroutine rather than a crash. Broker host is healthy (24% CPU, no swap, 76% VM memory), ruling out infra contention.
+
+This is the same known, long-recurring `downloader`/`ociutil.manifestsDescImg` tag-resolve hang (missing HTTP context/timeout on the registry resolve call) documented repeatedly in `live-ledger.md` for this exact test — first seen 2026-11-15, recurring 2026-12-01, 2026-12-11, and as recently as last night (2026-12-17). It does not share a root cause with any other failure in this run (no other suite failures were reported). This is a continuation of the same unfixed bug, not a new regression.
+#### TestSwitchNIPortConfigRace
+
+##### Failure
+
+```
+Device "edge-dev" failed to confirm the latest config (version 1): timed out waiting for LastProcessedConfig >= 2026-12-18 02:01:00.749095322 +0000 UTC
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The device genuinely stalled reporting config-version-1 confirmation back to Adam, and the live evidence shows why: at 02:01:03 zedagent received and applied the new DPC containing the test's `multiswitch-ports`-labeled `eth1`/`eth2` at **lower cost (0)** than mgmt port `eth0` (cost 5), triggering `nim`'s "DPC verify: Restarting verification, reason: new DPC" at 02:01:04 and a `dhcpcd --release eth2` as part of that churn. Zedagent then attempted its periodic metrics POST (which carries `LastProcessedConfig`) via `eth2` with source IP `10.53.20.62` (the `multiswitch-ports`/multiport-network subnet, not mgmt), and that attempt hung for the full configured 120s client timeout before failing at 02:03:03 with `context deadline exceeded` — well past the test's wait window (which gave up and paused at 02:03:03). Device logs also show `eth0` itself briefly reporting "no DNS server available" from 02:01:11–02:01:15 during the same DPC churn, and `zedbox` (pid 2949) stayed alive throughout (no crash/reboot), consistent with a transient connectivity stall rather than an agent failure.
+
+This is the same known, recurring failure class already logged multiple times in `live-ledger.md` — zedagent's single-threaded deferred-send/metrics path picking a stale or just-reconfigured interface during DPC/port churn and burning the full 120s HTTP timeout before falling back, landing on top of the test's fixed wait window (seen for `TestActiveBackupBond` on 2026-12-15, `TestApplicationNTPConfig` on 2026-12-14, and the generic pattern traced back to `TestLACPBond`). There is no prior ledger entry for this exact test (`TestSwitchNIPortConfigRace`) with this specific "config confirm timeout" signature, so this is a new occurrence of that known bug class in a test whose entire purpose (racing port-cost/label changes) makes it especially prone to triggering it. It does **not** share a root cause with the earlier `TestSwitchNetInstanceACLsWithFlowLog` failure in this same run (that was an unrelated `downloader`/`ociutil.manifestsDescImg` tag-resolve hang during image pulls).
+#### TestSwitchNIDeletedWithAppsAttached
+
+##### Failure
+
+```
+timed out after 5m0.000385771s (excluding download) waiting for app "641be025-7e17-4a50-bb19-f04ee813130b" (app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Broker host looks reasonably healthy (32% CPU, no swap, 74% VM memory assigned) — nothing pointing to infra contention.
+
+Root cause: both `app-1-image` and `app-2-image` content trees (tag ref `lfedge/evetest-ubuntu-ctr:1.2`, which contains a `/`) are permanently stuck at `State:101` (RESOLVING_TAG) with empty `ContentSha256`. Device logs show `volumemgr`'s `MaybeAddResolveConfig` firing and logging "Done" at 02:16:27 for both, but `/run/volumemgr/ResolveConfig/` is completely empty and `/run/downloader/ResolveStatus/` holds only a stale `restarted` marker — the resolve request never reaches the downloader. `zedbox` (pid 2906) is alive and not watchdog-tripped, confirming a wedged goroutine rather than a crash. The broker host (32% CPU, no swap, 74% VM memory) shows no sign of infra contention.
+
+This is the identical bug investigated earlier in this same suite run (`live-investigation.md`'s `TestSwitchNetInstanceACLsWithFlowLog` entry) and is a long-standing, recurring issue per `live-ledger.md`: the downloader's OCI tag-resolve path (`resolveconfig.go`/`resolveimg.go`/`syncop.go`) still has no `context` import or deadline on the registry resolve call, so a silently-dropped or wedged resolve leaves the content tree stuck in `RESOLVING_TAG` forever. This exact signature was first attributed to this bug on 2026-11-15, and has recurred repeatedly since (2026-11-17, 2026-11-23, 2026-11-26/27, 2026-11-28, 2026-12-01), specifically for this same test `TestSwitchNIDeletedWithAppsAttached` at least twice before (2026-11-17, 2026-11-23). Tonight's failure is simply another occurrence of this same known, unfixed bug, not a new regression.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestEVEUpgradeKubevirtToKubevirt
+
+##### Failure
+
+```
+timed out after 10m0.055147503s (excluding download) waiting for app "4a4809ef-325f-4c0d-b811-002df174194f" (upgrade-test-app) on device "edge-dev" to reach RUNNING state (last state: CREATING_VOLUME)
+```
+
+##### Claude's conclusion
+
+I have enough evidence to conclude. This is a currently-running, paused test (no PR diff was supplied for this investigation), so I'll give the root-cause summary without a RELATED line.
+
+**Root cause:** `upgrade-test-app`'s volume (`dc8c6f61-...`) is permanently deadlocked in `CREATING_VOLUME`/`SubState:Initial` (confirmed live via the raw `VolumeStatus` JSON), not just slow. After the post-baseos-upgrade reboot, volumemgr's content tree for the app image was accepted via the new cluster-PVC fast path and set to `REMOTELOADED` at 01:54:32, then `tryAdoptExistingClusterPVC` adopted the pre-existing Longhorn PVC and moved `VolumeStatus.State` to `CREATING_VOLUME` at 01:54:34, kicking off an async `PrepareVolume`/`WaitForLonghornReady` worker job — which live logs confirm actually **succeeded** at 01:55:09 ("Longhorn is ready on node edge-dev"). But `doUpdateVol` (`pkg/pillar/cmd/volumemgr/updatestatus.go:783-797`) has an unconditional `return changed, false` whenever the content tree's state is `REMOTELOADED`, regardless of whether the volume itself has already advanced to `CREATING_VOLUME` — so every subsequent call short-circuits before ever reaching the sub-state-advancing code at line 887+ that would pop the prepare-worker's result and progress `SubState` from `Initial` → `Preparing` → `PrepareDone` → `Created`. The prepared-worker's result is simply never consumed, so the volume (and therefore the app and its kubevirt VMI, which `kubectl get vmi,vm` confirms were never created) is permanently stuck, not just slow to converge — this will reproduce deterministically on every post-reboot PVC adoption of this kind, not only occasionally.
+
+This is a genuine code bug in the recently-added cluster-PVC-adoption fast path (commit `5513e0ff9`, "volumemgr: accept a cluster PVC instead of re-downloading its source", merged 2026-11-24, with later related commits through `a3b12c5de`), not the previously-documented "slow kubevirt/CDI/longhorn convergence" issue that this test has shown since 2026-11-19 — I searched the ledger for this mechanism (`PrepareVolume: waiting for Longhorn`, `tryAdoptExistingClusterPVC`, `adopting instead of waiting on ContentTree`) and found no prior match, so this is a new, not-previously-recorded failure mode for this test, introduced by that recent PVC-adoption feature rather than resource/timing contention (broker host is healthy: 28% CPU, no swap, 77% VM memory assigned).
+
 ## [2026-12-17 -- 17.0.2-rc2 (run #155)](https://github.com/lf-edge/eve/actions/runs/49946571466)
 
 [Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/155/)
