@@ -34,13 +34,17 @@ stage of this package's `Dockerfile` **must match** the
 `NVIDIA_DRIVER_VERSION` / `NVIDIA_DRIVER_BRANCH` used in `eve-kernel`'s
 `Makefile.eve`. When bumping one, bump the other in the same change.
 
-## Compute-only, headless
+## Compute, utility and video, headless
+
+Workloads can request the `compute`, `utility` and `video` driver capabilities.
+`video` is served by `libnvcuvid` (NVDEC) and `libnvidia-encode` (NVENC), from
+`libnvidia-decode` and `libnvidia-encode`. The VDPAU driver in the decode deb is
+dropped: it is the only file that needs libX11/libXext.
 
 This build deliberately excludes the display/OpenGL stack:
 
-* No `libnvidia-gl-*` (the ~519MB OpenGL/display library set).
-* No `libnvidia-decode-*` (NVDEC video decode; pulls X11 libs we don't want
-  in an otherwise headless image).
+* No `libnvidia-gl-*` (the ~519MB OpenGL/display library set), apart from the
+  one `libnvidia-gpucomp` file libcuda dlopens.
 * No `xserver-xorg-video-nvidia-*`, `nvidia-settings`, or `nvidia-xconfig`.
 
 Only `nvidia` and `nvidia_uvm` kernel modules are loaded by
