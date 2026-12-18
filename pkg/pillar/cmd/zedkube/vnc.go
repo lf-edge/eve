@@ -39,7 +39,8 @@ func (z *zedkube) runAppVNC(config *types.AppInstanceConfig) {
 		}
 		break
 	}
-	if vmiName == "" {
+	// Turning the console off doesn't need the VMI: it may already be gone.
+	if vmiName == "" && config.RemoteConsole {
 		log.Errorf("runAppVNC: can not find vmiName for app %s", config.DisplayName)
 		return
 	}
@@ -91,16 +92,28 @@ func (z *zedkube) runAppVNC(config *types.AppInstanceConfig) {
 			}
 		}
 	} else {
-		if _, err := os.Stat(types.VmiVNCFileName); err == nil {
-			log.Noticef("runAppVNC: RemoteConsole disabled, removing VNC file %s", types.VmiVNCFileName)
-			err = os.Remove(types.VmiVNCFileName)
-			if err != nil {
-				log.Errorf("runAppVNC: Error remove file %v", err)
-				return
-			}
-		}
+		releaseAppVNC(appUUID)
 	}
 	log.Noticef("runAppVNC: %s done", vmiName)
+}
+
+// releaseAppVNC ends the remote console of appUUID by removing the VNC file,
+// if the file holds that console. Another app's remote console or an
+// edgeview session stays.
+func releaseAppVNC(appUUID string) {
+	data, err := os.ReadFile(types.VmiVNCFileName)
+	if err != nil {
+		return
+	}
+	var existing types.VmiVNCConfig
+	if err := json.Unmarshal(data, &existing); err != nil ||
+		existing.CallerPID != 0 || existing.AppUUID != appUUID {
+		return
+	}
+	log.Noticef("releaseAppVNC: removing VNC file %s of app %s", types.VmiVNCFileName, appUUID)
+	if err := os.Remove(types.VmiVNCFileName); err != nil && !os.IsNotExist(err) {
+		log.Errorf("releaseAppVNC: %v", err)
+	}
 }
 
 // canClaimVNCFile returns true if the current vmiVNC.run (if any) is safe to
