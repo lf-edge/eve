@@ -494,6 +494,16 @@ const (
 	NodeWitnessAnnotation = "witness-status"
 )
 
+const (
+	// TieBreakerConfigAppliedLabel is the node label kube-init sets to
+	// TieBreakerConfigAppliedValue on every node once it has applied the
+	// tie-breaker config. Nodes upgraded from earlier releases already
+	// carry it, so neither string may change.
+	TieBreakerConfigAppliedLabel = "tie-breaker-config-applied"
+	// TieBreakerConfigAppliedValue is the value of TieBreakerConfigAppliedLabel.
+	TieBreakerConfigAppliedValue = "1"
+)
+
 // KubeQuorumRecoveryStatus is a device's progress against
 // EdgeNodeCluster.quorum_recovery_generation. Reported by the device
 // promoted to sole bootstrap via a forced etcd quorum reset; every other

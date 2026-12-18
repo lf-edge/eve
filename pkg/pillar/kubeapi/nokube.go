@@ -73,6 +73,11 @@ func GetSupportedReplicaCountForCluster(isTwoNodeHACluster bool) (int, error) {
 	return 0, nil
 }
 
+// TieBreakerConfigApplied is a stub for non EVE-k builds
+func TieBreakerConfigApplied(tieBreakerUUID string) (bool, string) {
+	return true, ""
+}
+
 // GetStorageClassForReplicaCount is an empty implementation for non-kubevirt builds
 func GetStorageClassForReplicaCount(count int) string {
 	return ""

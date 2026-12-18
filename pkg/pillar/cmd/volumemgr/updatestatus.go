@@ -732,8 +732,8 @@ func doUpdateVol(ctx *volumemgrContext, status *types.VolumeStatus) (bool, bool)
 				}
 				return changed, false
 			}
-			if ctx.hvTypeKube && !clusterStorageReady(ctx) {
-				log.Noticef("doUpdateVol(%s): deferring blank volume create until cluster storage (longhorn/CDI) ready", status.Key())
+			if ctx.hvTypeKube && !clusterVolumeCreateReady(ctx) {
+				log.Functionf("doUpdateVol(%s): deferring blank volume create until cluster storage (longhorn/CDI) ready and tie-breaker config applied", status.Key())
 				return changed, false
 			}
 			prevState := status.State
@@ -882,8 +882,8 @@ func doUpdateVol(ctx *volumemgrContext, status *types.VolumeStatus) (bool, bool)
 				return changed, false
 			}
 
-			if ctx.hvTypeKube && !clusterStorageReady(ctx) {
-				log.Noticef("doUpdateVol(%s): deferring volume create until cluster storage (longhorn/CDI) ready", status.Key())
+			if ctx.hvTypeKube && !clusterVolumeCreateReady(ctx) {
+				log.Functionf("doUpdateVol(%s): deferring volume create until cluster storage (longhorn/CDI) ready and tie-breaker config applied", status.Key())
 				return changed, false
 			}
 			prevState := status.State

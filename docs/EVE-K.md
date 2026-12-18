@@ -295,6 +295,16 @@ image. No replica is placed on the tie-breaker either way: that is a setting
 on its Longhorn node, which an upgrade keeps. A failure to set them again is
 logged and does not fail the upgrade.
 
+A volume created before the tie-breaker node was labelled has three replicas
+instead of the two of `lh-sc-rep2`. The two storage nodes cannot hold them, so
+the volume stays degraded, and Longhorn upgrades the engine of an attached
+volume only while it is healthy. The replica count repair,
+`longhornReplicaStep` in `pkg/kube/kube-init/update/longhornreplicas.go`,
+fixes such volumes: on every poll of the wait for the Longhorn engines, in a
+cluster with a tie-breaker node, it lowers every volume asking for more than
+two replicas to two, for good. It runs only during a Longhorn upgrade, so a
+cluster already at the target Longhorn version keeps such a volume as it is.
+
 #### KubeVirt
 
 KubeVirt supports upgrading from the latest patch of one minor version to the
@@ -427,6 +437,15 @@ Volume replicas are blocked from scheduling onto a tie breaker node to decrease 
 ### Volumemgr changes
 
 Volumemgr queries the kubernetes node objects to determine if a tie breaker node exists.  If found then all volume instances are created using the above mentioned storage class 'lh-sc-rep2' which ensures that all volumes only contain 2 replicas and schedule to only nodes not set as a tie breaker.
+
+Volumemgr creates a cluster volume only once the tie breaker config is applied.
+It reads the `tie-breaker-config-applied=1` label that kube-init puts on the
+nodes once all of the tie breaker config is applied, and only on the node
+carrying the tie breaker UUID from its EdgeNodeClusterConfig, so replacing a
+storage node does not hold up volume creation. Until the label is there,
+volumemgr reads it again about every 25 seconds, shows the reason as its unmet
+condition, and creates the held volumes as soon as it sees the label. A single
+node and a cluster without a tie breaker do not wait.
 
 ## 2-Node HA
 

@@ -24,6 +24,12 @@ import (
 // engine upgrade has it lowered.
 const replicasSavedAnnotation = "eve.lfedge.org/replicas-before-engine-upgrade"
 
+// tieBreakerReplicas is the most replicas a cluster with a tie-breaker
+// can hold: the tie-breaker's Longhorn node takes no replicas, so only
+// its two other nodes do. EVE gives such a cluster's volumes the
+// lh-sc-rep2 class.
+const tieBreakerReplicas = 2
+
 // lhVolume is what the replica step reads from a Longhorn volume.
 type lhVolume struct {
 	replicas int64  // spec.numberOfReplicas
@@ -40,14 +46,26 @@ type lhVolume struct {
 // healthy, and restored once the engine is upgraded. In a cluster a
 // degraded volume has lost a replica, and is left alone. restoreAll
 // stops waiting and restores every lowered volume.
-func replicaPatch(v lhVolume, running int64, single, restoreAll bool) string {
+//
+// In a cluster with a tie-breaker, a volume asking for more than
+// tieBreakerReplicas can never be healthy, so its engine is never
+// upgraded. Such a volume was created before the tie-breaker was
+// labelled, with the three-replica class. Its count is lowered to
+// tieBreakerReplicas for good, and a restore stops there too.
+func replicaPatch(v lhVolume, running int64, single, tieBreaker, restoreAll bool) string {
 	const patch = `{"metadata":{"annotations":{%q:%s}},"spec":{"numberOfReplicas":%d}}`
 	if v.saved != "" {
 		count, err := strconv.ParseInt(v.saved, 10, 64)
 		if err != nil || (!v.upgraded && !restoreAll) {
 			return ""
 		}
+		if tieBreaker && count > tieBreakerReplicas {
+			count = tieBreakerReplicas
+		}
 		return fmt.Sprintf(patch, replicasSavedAnnotation, "null", count)
+	}
+	if tieBreaker && v.replicas > tieBreakerReplicas {
+		return fmt.Sprintf(`{"spec":{"numberOfReplicas":%d}}`, tieBreakerReplicas)
 	}
 	if !single || restoreAll || !v.degraded || v.upgraded ||
 		running < 1 || running >= v.replicas {
@@ -84,6 +102,16 @@ func longhornReplicaStep(ctx context.Context, restoreAll bool) error {
 	if err != nil {
 		return err
 	}
+	single := !encstatus.Present()
+	tieBreaker := false
+	if !single {
+		tieBreakers, err := kubeclient.Default().Clientset.CoreV1().Nodes().List(ctx,
+			metav1.ListOptions{LabelSelector: tieBreakerNodeLabel + "=true"})
+		if err != nil {
+			return err
+		}
+		tieBreaker = len(tieBreakers.Items) > 0
+	}
 	var replicas *unstructured.UnstructuredList
 	for _, vol := range vols.Items {
 		v := lhVolume{
@@ -111,7 +139,7 @@ func longhornReplicaStep(ctx context.Context, restoreAll bool) error {
 			}
 		}
 
-		patch := replicaPatch(v, running, !encstatus.Present(), restoreAll)
+		patch := replicaPatch(v, running, single, tieBreaker, restoreAll)
 		if patch == "" {
 			continue
 		}
@@ -119,8 +147,8 @@ func longhornReplicaStep(ctx context.Context, restoreAll bool) error {
 			[]byte(patch), metav1.PatchOptions{}); err != nil {
 			return fmt.Errorf("volume %s: %w", vol.GetName(), err)
 		}
-		log.Printf("update: longhorn volume %s patched for the engine upgrade: %s",
-			vol.GetName(), patch)
+		log.Printf("update: longhorn volume %s (numberOfReplicas %d) patched for the engine upgrade: %s",
+			vol.GetName(), v.replicas, patch)
 	}
 	return nil
 }

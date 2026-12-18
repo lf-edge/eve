@@ -97,6 +97,11 @@ func publishVolumeMgrStatus(ctx *volumemgrContext) {
 // getRemainingDiskSpaceAfterTrim.
 func (ctx *volumemgrContext) volumeMgrStatus(space diskSpace) types.VolumeMgrStatus {
 	state, unmet := ctx.storageReadiness()
+	tieBreakerPending := ctx.getTieBreakerPending()
+	if state == types.StorageStateReady && tieBreakerPending != "" {
+		state = types.StorageStateNotReady
+		unmet = tieBreakerPending
+	}
 	return types.VolumeMgrStatus{
 		Name:           agentName,
 		Initialized:    state == types.StorageStateReady,
@@ -117,7 +122,38 @@ func (ctx *volumemgrContext) setStorageReadiness(state types.StorageState, unmet
 	ctx.storageState = state
 	ctx.storageUnmet = unmet
 	ctx.storageMu.Unlock()
+	ctx.triggerStatus()
+}
 
+// getTieBreakerPending returns why volume creation waits for the
+// tie-breaker config, "" when it does not.
+func (ctx *volumemgrContext) getTieBreakerPending() string {
+	ctx.storageMu.Lock()
+	defer ctx.storageMu.Unlock()
+	return ctx.tieBreakerPending
+}
+
+// setTieBreakerPending records why volume creation waits for the
+// tie-breaker config, "" when it does not, and reports a change.
+func (ctx *volumemgrContext) setTieBreakerPending(why string) {
+	ctx.storageMu.Lock()
+	changed := why != ctx.tieBreakerPending
+	ctx.tieBreakerPending = why
+	ctx.storageMu.Unlock()
+	if !changed {
+		return
+	}
+	if why == "" {
+		log.Noticef("volume creation no longer waits for the tie-breaker config")
+	} else {
+		log.Noticef("volume creation waits for the tie-breaker config: %s", why)
+	}
+	ctx.triggerStatus()
+}
+
+// triggerStatus wakes the status task so a change is reported without
+// waiting for the next tick.
+func (ctx *volumemgrContext) triggerStatus() {
 	select {
 	case ctx.statusTrigger <- struct{}{}:
 	default:
