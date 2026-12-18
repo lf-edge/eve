@@ -17,8 +17,10 @@ import (
 const initialEVEVersionForKubevirt = "0.0.0-master-66475696"
 
 // initialEVEVersionForTwoNodeHA is the master build a 2-node HA cluster forms
-// on before it is upgraded: the first published one with the etcd witness.
-const initialEVEVersionForTwoNodeHA = "0.0.0-master-19dfbb77"
+// on before it is upgraded: the first published one with the etcd witness and
+// with the EVE-k container root volume build that does not stall in
+// CREATING_VOLUME (github.com/lf-edge/eve/pull/7294).
+const initialEVEVersionForTwoNodeHA = "0.0.0-master-fcdfb911"
 
 // initialEVEVersionForKubeUpgrade is the build the kube component upgrade
 // tests install before upgrading to the build under test. It is the most
