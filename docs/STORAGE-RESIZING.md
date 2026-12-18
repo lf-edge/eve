@@ -106,8 +106,9 @@ conversion declines cleanly and the device keeps running its current flavor.
   the fail-safe (reboot/abort/marker) logic lives.
 
 - **zedagent / eve-api** — the conversion is reported to the controller as a
-  dedicated device state (`CONVERTING`) with sub-states, so an operator can see
-  that a device is mid-repartition or that a conversion was declined and why.
+  dedicated device state (`CONVERTING`), with the phase in the `subStatus` of
+  the image being installed (`ZInfoDevSW`), so an operator can see that a device
+  is mid-repartition or that a conversion was declined and why.
 
 A second, important detail of the runtime layout: at runtime `/config` is **not**
 the CONFIG partition — it is a read-only tmpfs RAM copy. The backup, the shrink

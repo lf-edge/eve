@@ -274,3 +274,65 @@ func newCapabilitiesTestContext(t *testing.T, caps *types.Capabilities) *zedagen
 	}
 	return &zedagentContext{subCapabilities: sub}
 }
+
+// While a conversion is in progress the image being installed reports UPDATING
+// with the CONVERT sub-status for the phase baseosmgr has reached.
+func TestAddUserSwInfoConvert(t *testing.T) {
+	wantConvertStr := map[info.BaseOsSubStatus]string{
+		info.BaseOsSubStatus_UPDATE_CONVERT_REBOOTING_TO_RESIZE: "Rebooting to repartition the boot disk",
+		info.BaseOsSubStatus_UPDATE_CONVERT_INSTALLING:          "Installing the new base image",
+		info.BaseOsSubStatus_UPDATE_CONVERT_REBOOTING_TO_TARGET: "Rebooting into the converted EVE flavor",
+	}
+	logger = logrus.StandardLogger()
+	log = base.NewSourceLogObject(logger, agentName, 0)
+	tests := []struct {
+		name       string
+		status     info.ZSwState
+		state      string
+		swErr      *info.ErrorInfo
+		progress   uint32
+		phase      info.BaseOsSubStatus
+		want       info.BaseOsSubStatus
+		wantStatus info.BaseOsStatus
+	}{
+		{"resize", info.ZSwState_DELIVERED, "", nil, 0,
+			info.BaseOsSubStatus_UPDATE_CONVERT_REBOOTING_TO_RESIZE,
+			info.BaseOsSubStatus_UPDATE_CONVERT_REBOOTING_TO_RESIZE, info.BaseOsStatus_UPDATING},
+		{"installing", info.ZSwState_INSTALLED, "updating", nil, 0,
+			info.BaseOsSubStatus_UPDATE_CONVERT_INSTALLING,
+			info.BaseOsSubStatus_UPDATE_CONVERT_INSTALLING, info.BaseOsStatus_UPDATING},
+		{"target", info.ZSwState_INSTALLED, "updating", nil, 0,
+			info.BaseOsSubStatus_UPDATE_CONVERT_REBOOTING_TO_TARGET,
+			info.BaseOsSubStatus_UPDATE_CONVERT_REBOOTING_TO_TARGET, info.BaseOsStatus_UPDATING},
+		{"stale progress cleared", info.ZSwState_DOWNLOAD_STARTED, "", nil, 42,
+			info.BaseOsSubStatus_UPDATE_CONVERT_INSTALLING,
+			info.BaseOsSubStatus_UPDATE_CONVERT_INSTALLING, info.BaseOsStatus_UPDATING},
+		{"failed stays failed", info.ZSwState_INSTALLED, "updating",
+			&info.ErrorInfo{Description: "install failed"}, 0,
+			info.BaseOsSubStatus_UPDATE_CONVERT_INSTALLING,
+			info.BaseOsSubStatus_UPDATE_CONVERT_INSTALLING, info.BaseOsStatus_FAILED},
+		{"not converting", info.ZSwState_INSTALLED, "updating", nil, 0,
+			info.BaseOsSubStatus_NONE_SUBSTATUS,
+			info.BaseOsSubStatus_UPDATE_REBOOTING, info.BaseOsStatus_UPDATING},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			swInfo := &info.ZInfoDevSW{Status: tt.status, PartitionState: tt.state,
+				SwErr: tt.swErr, DownloadProgress: tt.progress}
+			addUserSwInfo(&zedagentContext{}, swInfo, false, tt.phase)
+			if swInfo.SubStatus != tt.want || swInfo.UserStatus != tt.wantStatus {
+				t.Fatalf("got %v/%v, want %v/%v", swInfo.UserStatus, swInfo.SubStatus,
+					tt.wantStatus, tt.want)
+			}
+			if tt.phase != info.BaseOsSubStatus_NONE_SUBSTATUS && swInfo.SubStatusProgress != 0 {
+				t.Errorf("SubStatusProgress = %d, want 0", swInfo.SubStatusProgress)
+			}
+			if swInfo.SubStatusStr == "" {
+				t.Errorf("SubStatusStr is empty")
+			}
+			if wantStr, ok := wantConvertStr[tt.phase]; ok && swInfo.SubStatusStr != wantStr {
+				t.Errorf("SubStatusStr = %q, want %q", swInfo.SubStatusStr, wantStr)
+			}
+		})
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lf-edge/eve-api/go/info"
 	"github.com/lf-edge/eve/pkg/pillar/base"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	"github.com/sirupsen/logrus"
@@ -128,26 +129,26 @@ func TestRunningEveRelease(t *testing.T) {
 func TestAdvanceSubState(t *testing.T) {
 	var st types.BaseOsStatus // ConvertSubState defaults to UNSPECIFIED
 
-	advanceSubState(&st, types.DEVICE_SUBSTATE_CONVERT_REBOOTING_TO_RESIZE)
-	if st.ConvertSubState != types.DEVICE_SUBSTATE_CONVERT_REBOOTING_TO_RESIZE {
+	advanceSubState(&st, info.BaseOsSubStatus_UPDATE_CONVERT_REBOOTING_TO_RESIZE)
+	if st.ConvertSubState != info.BaseOsSubStatus_UPDATE_CONVERT_REBOOTING_TO_RESIZE {
 		t.Fatalf("advance from UNSPECIFIED: got %v", st.ConvertSubState)
 	}
 
-	advanceSubState(&st, types.DEVICE_SUBSTATE_CONVERT_INSTALLING)
-	if st.ConvertSubState != types.DEVICE_SUBSTATE_CONVERT_INSTALLING {
+	advanceSubState(&st, info.BaseOsSubStatus_UPDATE_CONVERT_INSTALLING)
+	if st.ConvertSubState != info.BaseOsSubStatus_UPDATE_CONVERT_INSTALLING {
 		t.Fatalf("advance to INSTALLING: got %v", st.ConvertSubState)
 	}
 
 	// An earlier phase must not roll the sub-state back: the no-shrink grow
 	// path re-checks as proceed on the next update and must not regress.
-	advanceSubState(&st, types.DEVICE_SUBSTATE_CONVERT_REBOOTING_TO_RESIZE)
-	if st.ConvertSubState != types.DEVICE_SUBSTATE_CONVERT_INSTALLING {
+	advanceSubState(&st, info.BaseOsSubStatus_UPDATE_CONVERT_REBOOTING_TO_RESIZE)
+	if st.ConvertSubState != info.BaseOsSubStatus_UPDATE_CONVERT_INSTALLING {
 		t.Errorf("sub-state rolled back to %v; advance must be monotonic", st.ConvertSubState)
 	}
 
 	// Equal is a no-op.
-	advanceSubState(&st, types.DEVICE_SUBSTATE_CONVERT_INSTALLING)
-	if st.ConvertSubState != types.DEVICE_SUBSTATE_CONVERT_INSTALLING {
+	advanceSubState(&st, info.BaseOsSubStatus_UPDATE_CONVERT_INSTALLING)
+	if st.ConvertSubState != info.BaseOsSubStatus_UPDATE_CONVERT_INSTALLING {
 		t.Errorf("equal advance changed state to %v", st.ConvertSubState)
 	}
 }

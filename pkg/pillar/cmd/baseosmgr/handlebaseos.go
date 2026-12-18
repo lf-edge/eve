@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/lf-edge/eve-api/go/info"
 	"github.com/lf-edge/eve/pkg/pillar/diskconvert"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	fileutils "github.com/lf-edge/eve/pkg/pillar/utils/file"
@@ -390,8 +391,8 @@ func doBaseOsActivate(ctx *baseOsMgrContext, uuidStr string,
 	// written to this partition.
 
 	if status.Converting &&
-		status.ConvertSubState < types.DEVICE_SUBSTATE_CONVERT_INSTALLING {
-		advanceSubState(status, types.DEVICE_SUBSTATE_CONVERT_INSTALLING)
+		status.ConvertSubState < info.BaseOsSubStatus_UPDATE_CONVERT_INSTALLING {
+		advanceSubState(status, info.BaseOsSubStatus_UPDATE_CONVERT_INSTALLING)
 		publishBaseOsStatus(ctx, status)
 	}
 	// install the image at proper partition; dd etc
@@ -418,7 +419,7 @@ func doBaseOsActivate(ctx *baseOsMgrContext, uuidStr string,
 			// The install was rolled back (partition set unused); abort the
 			// conversion so the device does not stay reported as CONVERTING.
 			status.Converting = false
-			status.ConvertSubState = types.DEVICE_SUBSTATE_UNSPECIFIED
+			status.ConvertSubState = info.BaseOsSubStatus_NONE_SUBSTATUS
 			publishBaseOsStatus(ctx, status)
 			return changed
 		}
@@ -433,7 +434,7 @@ func doBaseOsActivate(ctx *baseOsMgrContext, uuidStr string,
 		// next. This is the last sub-state the current image reports before
 		// the reboot into the target flavor.
 		if status.Converting {
-			advanceSubState(status, types.DEVICE_SUBSTATE_CONVERT_REBOOTING_TO_TARGET)
+			advanceSubState(status, info.BaseOsSubStatus_UPDATE_CONVERT_REBOOTING_TO_TARGET)
 		}
 		publishBaseOsStatus(ctx, status)
 	} else {

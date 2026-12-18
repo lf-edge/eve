@@ -21,6 +21,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/lf-edge/eve-api/go/info"
 	"github.com/lf-edge/eve/pkg/pillar/base"
 	"github.com/lf-edge/eve/pkg/pillar/diskconvert"
 	"github.com/lf-edge/eve/pkg/pillar/types"
@@ -184,11 +185,11 @@ func clearResizeFailedMarker() {
 const convertResizerBinary = "/usr/bin/storage-resizer"
 
 // advanceSubState moves the reported conversion sub-state forward only. The
-// DeviceSubState enum is ordered chronologically, so a re-entrant maybeConvert
-// (the no-shrink grow path re-checks as proceed on the next update) never rolls
+// CONVERT BaseOsSubStatus values are ordered chronologically, so a re-entrant
+// maybeConvert (the no-shrink grow path re-checks as proceed on the next update) never rolls
 // the sub-state back to an earlier phase. Aborts reset it explicitly via the
 // error branches, which also clear Converting.
-func advanceSubState(status *types.BaseOsStatus, s types.DeviceSubState) {
+func advanceSubState(status *types.BaseOsStatus, s info.BaseOsSubStatus) {
 	if s > status.ConvertSubState {
 		status.ConvertSubState = s
 	}
@@ -202,7 +203,7 @@ func advanceSubState(status *types.BaseOsStatus, s types.DeviceSubState) {
 func declineConversion(ctx *baseOsMgrContext, status *types.BaseOsStatus, reason string) bool {
 	log.Error(reason)
 	status.Converting = false
-	status.ConvertSubState = types.DEVICE_SUBSTATE_UNSPECIFIED
+	status.ConvertSubState = info.BaseOsSubStatus_NONE_SUBSTATUS
 	status.SetErrorNow(reason)
 	publishBaseOsStatus(ctx, status)
 	return false
@@ -315,7 +316,7 @@ func maybeConvert(ctx *baseOsMgrContext, status *types.BaseOsStatus) bool {
 		// BaseOsStatus) performs a graceful reboot into the offline resize
 		// (shrink+grow, or grow-only); the conversion re-evaluates on the next boot.
 		status.Converting = true
-		status.ConvertSubState = types.DEVICE_SUBSTATE_CONVERT_REBOOTING_TO_RESIZE
+		status.ConvertSubState = info.BaseOsSubStatus_UPDATE_CONVERT_REBOOTING_TO_RESIZE
 		status.ClearError()
 		publishBaseOsStatus(ctx, status)
 		return false
