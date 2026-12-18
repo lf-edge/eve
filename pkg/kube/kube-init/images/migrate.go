@@ -149,7 +149,8 @@ func MigrateFromOverlayfs(ctx context.Context, socket, layoutDir, listPath strin
 			return err == nil
 		},
 		freeSpace: func() (uint64, error) {
-			return freeBytes(containerdRoot)
+			avail, _, err := fsSpace(containerdRoot)
+			return avail, err
 		},
 		progress: func(stage string) {
 			if OnProgress != nil {
@@ -761,12 +762,12 @@ func listImageFacts(ctx context.Context, client *containerd.Client) (facts []ima
 	return facts, unreadable, nil
 }
 
-// freeBytes returns the bytes free to an unprivileged writer on the
-// filesystem that holds dir.
-func freeBytes(dir string) (uint64, error) {
+// fsSpace returns the bytes free to an unprivileged writer on the
+// filesystem that holds dir, and its size.
+func fsSpace(dir string) (avail, size uint64, err error) {
 	var st unix.Statfs_t
 	if err := unix.Statfs(dir, &st); err != nil {
-		return 0, fmt.Errorf("statfs %s: %w", dir, err)
+		return 0, 0, fmt.Errorf("statfs %s: %w", dir, err)
 	}
-	return st.Bavail * uint64(st.Bsize), nil
+	return st.Bavail * uint64(st.Bsize), st.Blocks * uint64(st.Bsize), nil
 }

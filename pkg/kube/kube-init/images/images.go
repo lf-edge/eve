@@ -4,7 +4,7 @@
 // Package images makes the pre-packaged container images available to
 // the k3s user-containerd that kubelet consumes, without a first-boot
 // network pull and without copying gigabytes of layer blobs onto
-// /persist.
+// /persist while the node boots.
 //
 // The images ship as a plain OCI layout in the kube-images volume,
 // which linuxkit unpacks into the rootfs at build time and overlay-mounts
@@ -24,6 +24,13 @@
 //     initrd in the running rootfs, tagged with the running EVE release
 //     and :latest (bootimage.go). It is not in the payload, so KubeVirt
 //     boots the kernel this rootfs ships.
+//
+// The links last until the next planned reboot: before it, with k3s
+// stopped, CopyPayloadLinks turns them into copies on /persist
+// (copy.go), so a boot of another release still finds the images the
+// cluster runs. Registration keeps a previous release's copies, and
+// once the component pass has applied this build's components,
+// RemoveSupersededImages deletes them (supersede.go).
 package images
 
 import (
@@ -114,15 +121,16 @@ func DialContainerd(ctx context.Context, socket string) (*kubectlx.ContainerdCli
 //
 // Registration runs on every boot, not only after an upgrade: the
 // external-boot-image is tagged with the running EVE release, and
-// repeating it on an unchanged payload changes nothing.
-func Prepare(ctx context.Context, eveRelease string, installKubevirt, committed bool) error {
+// repeating it on an unchanged payload changes nothing. keepCopies is
+// passed on to it (see ImportAll).
+func Prepare(ctx context.Context, eveRelease string, installKubevirt, committed, keepCopies bool) error {
 	return prepare(ctx, committed,
 		func(ctx context.Context) error {
 			_, err := MigrateFromOverlayfs(ctx, state.ContainerdSocket, KubeImagesDir, catalogInLayout)
 			return err
 		},
 		func(ctx context.Context) error {
-			return ImportAll(ctx, eveRelease, installKubevirt)
+			return ImportAll(ctx, eveRelease, installKubevirt, keepCopies)
 		})
 }
 
@@ -148,10 +156,14 @@ func prepare(ctx context.Context, committed bool, migrate, register func(context
 // state machine retries IMPORTING and records the error for the status
 // socket, and reporting RUNNING with no images registered is worse than
 // retrying.
-func ImportAll(ctx context.Context, eveRelease string, installKubevirt bool) error {
+//
+// keepCopies keeps the records of a previous release's images that were
+// copied to /persist (see removeStalePayloadRecords). A node that never
+// copies, of a K3S_BASE cluster, passes false.
+func ImportAll(ctx context.Context, eveRelease string, installKubevirt, keepCopies bool) error {
 	log.Printf("importing images (release=%s, kubevirt=%v)", eveRelease, installKubevirt)
 
-	if err := registerLayout(ctx, state.ContainerdSocket, KubeImagesDir, catalogInLayout); err != nil {
+	if err := registerLayout(ctx, state.ContainerdSocket, KubeImagesDir, catalogInLayout, keepCopies); err != nil {
 		return fmt.Errorf("register kube-images: %w", err)
 	}
 	if installKubevirt {

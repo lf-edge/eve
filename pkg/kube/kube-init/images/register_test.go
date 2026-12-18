@@ -208,7 +208,7 @@ func TestRemoveStalePayloadRecords(t *testing.T) {
 	fs.images["c"] = ctrdimages.Image{Name: "c"}
 	fs.images[aID.Name], fs.images[bID.Name] = aID, bID
 
-	n, err := removeStalePayloadRecords(context.Background(), fs, map[string]struct{}{"a": {}})
+	n, err := removeStalePayloadRecords(context.Background(), fs, map[string]struct{}{"a": {}}, notCopied)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,6 +271,37 @@ func TestRemoveImagesDeletesImageIDRecords(t *testing.T) {
 	}
 }
 
+func notCopied(digest.Digest) bool { return false }
+
+// A stale record whose image was copied to /persist is a previous
+// release's image the cluster may still run: it stays until the component
+// pass has replaced it. A stale record of links goes, and a record that is
+// not the payload's is never touched.
+func TestRemoveStalePayloadRecordsKeepsCopies(t *testing.T) {
+	fs := newFakeImageStore()
+	labelled := map[string]string{payloadLabel: payloadLabelValue}
+	copiedTarget := ocispec.Descriptor{Digest: digest.FromString("copied manifest")}
+	linkedTarget := ocispec.Descriptor{Digest: digest.FromString("linked manifest")}
+	fs.images["a"] = ctrdimages.Image{Name: "a", Labels: labelled, Target: copiedTarget}
+	fs.images["b"] = ctrdimages.Image{Name: "b", Labels: labelled, Target: linkedTarget}
+	fs.images["c"] = ctrdimages.Image{Name: "c", Target: linkedTarget}
+	copied := func(d digest.Digest) bool { return d == copiedTarget.Digest }
+
+	n, err := removeStalePayloadRecords(context.Background(), fs, nil, copied)
+	if err != nil || n != 1 {
+		t.Fatalf("removed %d, err %v; want 1, nil", n, err)
+	}
+	if _, ok := fs.images["a"]; !ok {
+		t.Error("a (copied) was removed")
+	}
+	if _, ok := fs.images["b"]; ok {
+		t.Error("b (stale links) still present")
+	}
+	if _, ok := fs.images["c"]; !ok {
+		t.Error("c (not the payload's) was removed")
+	}
+}
+
 // failingDeletes is a fakeImageStore whose Delete fails for the names in
 // err, and whose List returns the records sorted by name.
 type failingDeletes struct {
@@ -301,7 +332,7 @@ func TestRemoveStalePayloadRecordsContinuesPastErrors(t *testing.T) {
 		fs.images[name] = ctrdimages.Image{Name: name, Labels: labelled}
 	}
 
-	n, err := removeStalePayloadRecords(context.Background(), fs, nil)
+	n, err := removeStalePayloadRecords(context.Background(), fs, nil, notCopied)
 	if err == nil || !strings.Contains(err.Error(), "delete b") {
 		t.Errorf("err = %v, want the failure to delete b", err)
 	}
@@ -324,11 +355,54 @@ func TestRegisterLayoutUnreachableContainerd(t *testing.T) {
 	for kind, socket := range unreachableSockets(t) {
 		t.Run(kind, func(t *testing.T) {
 			err := returnsWithin(t, 10*time.Second, func() error {
-				return registerLayout(context.Background(), socket, "testdata/layout", list)
+				return registerLayout(context.Background(), socket, "testdata/layout", list, true)
 			})
 			if err == nil || !strings.Contains(err.Error(), "containerd not reachable") {
 				t.Errorf("err = %v, want containerd not reachable", err)
 			}
 		})
+	}
+}
+
+// A copied manifest marks its image as whole on /persist, so registration
+// may link a manifest or find a copy, never write one itself.
+func TestStageManifest(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "payload-manifest")
+	if err := os.WriteFile(src, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	blobs := filepath.Join(dir, "blobs")
+
+	linked := filepath.Join(blobs, "linked")
+	if err := stageManifest(src, linked); err != nil {
+		t.Fatalf("absent: %v", err)
+	}
+	if blobKind(blobs, "linked") != "symlink" {
+		t.Errorf("absent: got %s, want a link", blobKind(blobs, "linked"))
+	}
+
+	copied := filepath.Join(blobs, "copied")
+	if err := os.WriteFile(copied, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := stageManifest(src, copied); err != nil {
+		t.Errorf("copy already there: %v", err)
+	}
+
+	dangling := filepath.Join(blobs, "dangling")
+	if err := os.Symlink(filepath.Join(dir, "gone"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	if err := stageManifest(src, dangling); err == nil {
+		t.Error("dangling link: got nil, want an error (WriteBlob would copy the manifest)")
+	}
+
+	notADir := filepath.Join(dir, "file")
+	if err := os.WriteFile(notADir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := stageManifest(src, filepath.Join(notADir, "m")); err == nil {
+		t.Error("link fails: got nil, want an error")
 	}
 }

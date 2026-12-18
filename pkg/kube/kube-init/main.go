@@ -8,8 +8,8 @@
 // actions launch background work that posts a completion event
 // back to a single event channel; the main loop dispatches on that
 // channel and never blocks. The control socket
-// (/run/k3s-supervisor.sock) accepts status/restart/stop requests
-// from the moment the daemon starts, including during long
+// (/run/k3s-supervisor.sock) accepts status/restart/stop/prepare-reboot
+// requests from the moment the daemon starts, including during long
 // first-boot install passes.
 //
 // Happy path (first boot):
@@ -32,6 +32,7 @@
 //	STOPPING_K3S         — graceful k3s shutdown in progress
 //	RUNNING_HOOKS        — operator-defined pre-restart scripts
 //	CLUSTER_TRANSITION   — single↔HA mode flip runner
+//	PREPARING_REBOOT     — k3s stopped, system images copied, reboot next
 //	SHUTTING_DOWN        — clean daemon exit
 package main
 
@@ -48,6 +49,7 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -122,6 +124,7 @@ const (
 	EvSocketRestart                    // control socket "restart"
 	EvSocketStatus                     // control socket "status"
 	EvSocketStop                       // control socket "stop"
+	EvPrepareReboot                    // control socket "prepare-reboot"
 	EvSIGHUP                           // OS SIGHUP
 	EvSIGTERM                          // OS SIGTERM / SIGINT
 	EvConfigChange                     // monitor: user override changed
@@ -134,6 +137,9 @@ const (
 	EvRecoveryDone                     // quorum runner finished
 	EvClusterToSingle                  // monitor: ENC removed
 	EvTransitionDone                   // clustermode runner finished
+	EvSupersedeDone                    // superseded-image removal finished
+	EvWorkStopped                      // cancelled work returned, or the wait for it ended
+	EvPrepareDone                      // PREPARING_REBOOT work finished, reply in Detail
 	EvError                            // async work returned err
 	EvRetry                            // re-enter current state after a delay
 )
@@ -184,6 +190,8 @@ func (e EventType) String() string {
 		return "EvSocketStatus"
 	case EvSocketStop:
 		return "EvSocketStop"
+	case EvPrepareReboot:
+		return "EvPrepareReboot"
 	case EvSIGHUP:
 		return "EvSIGHUP"
 	case EvSIGTERM:
@@ -204,6 +212,12 @@ func (e EventType) String() string {
 		return "EvClusterToSingle"
 	case EvTransitionDone:
 		return "EvTransitionDone"
+	case EvSupersedeDone:
+		return "EvSupersedeDone"
+	case EvWorkStopped:
+		return "EvWorkStopped"
+	case EvPrepareDone:
+		return "EvPrepareDone"
 	case EvError:
 		return "EvError"
 	case EvRetry:
@@ -215,9 +229,10 @@ func (e EventType) String() string {
 // Event carries a typed notification through the FSM's event channel.
 type Event struct {
 	Type   EventType
-	Err    error       // EvError, EvK3sExited
-	Reply  chan string // EvSocketStatus response channel
-	Detail string      // optional informational payload (logged via %s)
+	Err    error       // EvError, EvK3sExited, EvSupersedeDone, EvWorkStopped
+	Reply  chan string // EvSocketStatus, EvPrepareReboot response channel
+	Detail string      // informational payload; EvPrepareDone: the reply
+	InUse  bool        // EvSupersedeDone: images containers use were kept
 
 	// HookResults carries what RunHooks observed, on EvHooksDone and
 	// EvHooksFailed.
@@ -267,6 +282,7 @@ const (
 	StateShuttingDown                   // clean daemon exit
 	StateWitnessIdle                    // witness configured off, nothing running
 	StateQuorumRecovery                 // converging to the controller's recovery generation
+	StatePreparingReboot                // stop k3s and copy the system images for a reboot
 )
 
 // String renders State for logging. Switch-based for the same
@@ -312,6 +328,8 @@ func (s State) String() string {
 		return "WITNESS_IDLE"
 	case StateQuorumRecovery:
 		return "QUORUM_RECOVERY"
+	case StatePreparingReboot:
+		return "PREPARING_REBOOT"
 	}
 	return fmt.Sprintf("UNKNOWN(%d)", s)
 }
@@ -458,6 +476,13 @@ const (
 
 	kubeconfigTimeout = 30 * time.Minute
 	readinessTimeout  = 30 * time.Minute
+
+	// prepareRebootTimeout bounds a prepare-reboot request on the
+	// control socket. nodeagent gives up after 10 minutes.
+	prepareRebootTimeout = 15 * time.Minute
+	// workExitTimeout bounds how long PREPARING_REBOOT waits for the
+	// work it cancelled to return.
+	workExitTimeout = 2 * time.Minute
 )
 
 // socketPath is the control socket k3s-sctl dials. Role-dependent: both
@@ -490,7 +515,8 @@ type daemon struct {
 	recovery quorum.Intent
 
 	// deferredClusterToSingle records a withdrawal that arrived while a
-	// recovery was in flight, to be applied once it finishes.
+	// recovery or a reboot preparation was in flight, to be applied once
+	// it finishes.
 	deferredClusterToSingle bool
 
 	// witnessIP is the address this witness serves etcd on, remembered
@@ -663,6 +689,47 @@ type daemon struct {
 	// partition is committed: the migration runs only then. Defaults to
 	// images.Prepare; tests replace it.
 	prepareImages func(ctx context.Context, committed bool) error
+
+	// appliedVsBuild compares the component version the node last
+	// applied with this build's: -1 while its pass is pending, when the
+	// cluster may still run the images this payload superseded; 1 after
+	// a forced fallback, when it runs a newer release's. Superseded
+	// images go, and links become copies, only at 0. Defaults to
+	// update.AppliedVersionCmp; tests replace it.
+	appliedVsBuild func() int
+	// stopK3s stops k3s for PREPARING_REBOOT. Defaults to the
+	// supervisor's Stop; tests replace it.
+	stopK3s func() error
+	// copyPayload turns the payload's links into copies on /persist.
+	// Defaults to images.CopyPayloadLinks; tests replace it.
+	copyPayload func() (images.CopyResult, error)
+	// removeSuperseded deletes the images this payload superseded, but
+	// those containers use. Defaults to images.RemoveSupersededImages;
+	// tests replace it.
+	removeSuperseded func(context.Context) (images.SupersedeResult, error)
+	// supersededRemoved records that removeSuperseded succeeded, keeping
+	// nothing, in this process, and removingSuperseded that RUNNING runs
+	// it now. supersedeRetryAt is when RUNNING runs it again after it
+	// kept images containers use.
+	supersededRemoved  bool
+	removingSuperseded bool
+	supersedeRetryAt   time.Time
+	// k3sBase reports whether the cluster is K3S_BASE, which runs no
+	// component pass: its nodes keep the system images as links.
+	// Defaults to the cluster type; tests replace it.
+	k3sBase func() bool
+	// startServices starts RUNNING's CNI DHCP daemon and monitor.
+	// Defaults to d.startRunningServices; tests replace it.
+	startServices func(ctx context.Context)
+	// prepareResult is PREPARING_REBOOT's reply once its work is done,
+	// and prepareWaiters the requests waiting for it.
+	prepareResult  string
+	prepareWaiters []chan string
+	// unfinishedWork tracks the background work started on the loop
+	// (runningWork drops what has returned). PREPARING_REBOOT waits for
+	// it, up to workExitBound (workExitTimeout; tests shorten it).
+	unfinishedWork []workItem
+	workExitBound  time.Duration
 }
 
 // ===========================================================================
@@ -881,11 +948,25 @@ func main() {
 	d.containerdRunning = prereqs.ContainerdRunning
 	d.containerdExited = prereqs.ContainerdExited
 	d.prepareImages = func(ctx context.Context, committed bool) error {
-		return images.Prepare(ctx, d.eveRelease, d.installKubevirt, committed)
+		return images.Prepare(ctx, d.eveRelease, d.installKubevirt, committed, !d.k3sBase())
 	}
 	d.overlayfsLeft = func(ctx context.Context) (bool, error) {
 		return images.OverlayfsSnapshotsLeft(ctx, state.ContainerdSocket)
 	}
+	d.appliedVsBuild = update.AppliedVersionCmp
+	d.workExitBound = workExitTimeout
+	d.stopK3s = d.supervisor.Stop
+	d.copyPayload = func() (images.CopyResult, error) {
+		return images.CopyPayloadLinks(images.KubeImagesDir)
+	}
+	d.removeSuperseded = func(ctx context.Context) (images.SupersedeResult, error) {
+		return images.RemoveSupersededImages(ctx, state.ContainerdSocket)
+	}
+	d.k3sBase = func() bool {
+		ct, err := k3s.GetClusterType()
+		return err == nil && ct == k3s.ClusterTypeBase
+	}
+	d.startServices = d.startRunningServices
 	d.run(ctx)
 }
 
@@ -999,7 +1080,26 @@ func (d *daemon) handleEvent(ctx context.Context, ev Event) {
 			ev.Reply <- d.statusString()
 		}
 		return
+	case EvPrepareReboot:
+		d.requestPrepareReboot(ctx, ev.Reply)
+		return
+	case EvSupersedeDone:
+		d.removingSuperseded = false
+		switch {
+		case ev.Err != nil:
+			// Tried again at the next health tick.
+		case ev.InUse:
+			d.supersedeRetryAt = time.Now().Add(passRetryInterval)
+		default:
+			d.supersededRemoved = true
+		}
+		return
 	case EvRetry:
+		if d.state == StatePreparingReboot {
+			// A retry the state it left had scheduled: this one's work
+			// runs once.
+			return
+		}
 		log.Printf("retrying state %s", d.state)
 		d.enterStateFn(ctx)
 		return
@@ -1017,6 +1117,11 @@ func (d *daemon) handleEvent(ctx context.Context, ev Event) {
 		// supervisor queue it instead.
 		if d.state < StateConfiguring {
 			log.Printf("quorum recovery deferred to CONFIGURING (in %s)", d.state)
+			return
+		}
+		if d.state == StatePreparingReboot {
+			// The monitor evaluates the recovery again after the reboot.
+			log.Printf("quorum recovery not started: preparing to reboot")
 			return
 		}
 		if d.state != StateQuorumRecovery && d.state != StateClusterTransition &&
@@ -1050,6 +1155,13 @@ func (d *daemon) handleEvent(ctx context.Context, ev Event) {
 			// restart cannot drop it: the controller signals it once.
 			// Applied when the attempt ends, whether it succeeds or not.
 			log.Printf("cluster-to-single deferred: a quorum recovery is in progress")
+			d.deferredClusterToSingle = true
+			return
+		}
+		if d.state == StatePreparingReboot && d.prepareResult == "" {
+			// Remembered for the same reason, and applied once the
+			// preparation has answered.
+			log.Printf("cluster-to-single deferred: preparing to reboot")
 			d.deferredClusterToSingle = true
 			return
 		}
@@ -1098,6 +1210,8 @@ func (d *daemon) handleEvent(ctx context.Context, ev Event) {
 		d.handleWitnessIdle(ctx, ev)
 	case StateQuorumRecovery:
 		d.handleQuorumRecovery(ctx, ev)
+	case StatePreparingReboot:
+		d.handlePreparingReboot(ctx, ev)
 	case StateShuttingDown:
 		// absorb everything
 	}
@@ -1592,6 +1706,7 @@ func (d *daemon) handleRunning(ctx context.Context, ev Event) {
 	// this one included.
 
 	case EvHealthTick:
+		d.maybeRemoveSuperseded()
 		if d.mon == nil {
 			break
 		}
@@ -1605,7 +1720,11 @@ func (d *daemon) handleRunning(ctx context.Context, ev Event) {
 		// worker has stable references — leaving RUNNING nils
 		// d.mon, and racing reads from the worker would either
 		// nil-deref or trip the race detector.
-		go d.runHealthWorker(d.runningCtx, d.mon, d.supervisor, tryPass)
+		finish := d.trackWork("health check")
+		go func(ctx context.Context, mon *monitor.Monitor, sup *k3s.Supervisor) {
+			defer finish()
+			d.runHealthWorker(ctx, mon, sup, tryPass)
+		}(d.runningCtx, d.mon, d.supervisor)
 
 	case EvHealthDone:
 		d.healthInflight = false
@@ -1935,7 +2054,8 @@ func (d *daemon) transition(ctx context.Context, newState State, reason string) 
 	// Cancel the k3s exit watcher when intentionally stopping k3s
 	// so we don't see a spurious EvK3sExited racing the stop
 	// completion.
-	if newState == StateStoppingK3s || newState == StateShuttingDown {
+	if newState == StateStoppingK3s || newState == StateShuttingDown ||
+		newState == StatePreparingReboot {
 		d.cancelExitWatcher()
 	}
 
@@ -1949,8 +2069,10 @@ func (d *daemon) transition(ctx context.Context, newState State, reason string) 
 		// A health worker in flight will still post EvHealthDone,
 		// but the new state's handler doesn't consume it. Reset
 		// the gate so the next entry into RUNNING isn't stuck
-		// dropping every EvHealthTick.
+		// dropping every EvHealthTick. The superseded-image removal,
+		// cancelled with runningCtx, may not report at all.
 		d.healthInflight = false
+		d.removingSuperseded = false
 	}
 
 	if oldState == StateBackoff && newState != StateBackoff {
@@ -2125,6 +2247,9 @@ func (d *daemon) enterState(ctx context.Context) {
 
 	case StateQuorumRecovery:
 		d.enterQuorumRecovery(ctx)
+
+	case StatePreparingReboot:
+		d.enterPreparingReboot(ctx)
 	}
 }
 
@@ -2919,9 +3044,31 @@ func (d *daemon) enterRunning(ctx context.Context) {
 		log.Printf("steady-state cpus=%d", prereqs.KubeCPUCount())
 	}
 
+	d.runningCtx, d.cancelRunning = context.WithCancel(ctx)
+
+	d.servicelbCleanup.Reset()
+
+	d.startServices(d.runningCtx)
+
+	// bridgeMonitorRestarts is started once in run() on the root context
+	// — the cluster-config monitor feeds the same channel from outside
+	// RUNNING, so a per-RUNNING bridge would drop those signals.
+
+	d.healthTicker = time.NewTicker(healthCheckInterval)
+	go d.forwardHealthTicks(d.runningCtx)
+
+	d.maybeRemoveSuperseded()
+
+	d.processPendingRestart()
+}
+
+// startRunningServices does what RUNNING needs outside the daemon: it
+// logs the registration state, saves the node password, and starts the
+// CNI DHCP daemon and the monitor, which runs until runningCtx ends.
+func (d *daemon) startRunningServices(runningCtx context.Context) {
 	// One-shot status line so operators can see the registration
 	// state without scrolling through silent health-tick output.
-	components.LogRegistrationStatus(ctx)
+	components.LogRegistrationStatus(runningCtx)
 
 	// k3s is up and the supervisor is talking to it — persist the
 	// node password it generated (or confirm the one we restored
@@ -2941,21 +3088,8 @@ func (d *daemon) enterRunning(ctx context.Context) {
 		log.Printf("warning: eager DHCP daemon start: %v", err)
 	}
 
-	d.runningCtx, d.cancelRunning = context.WithCancel(ctx)
-
-	d.servicelbCleanup.Reset()
-
 	d.mon = monitor.New(d.deviceName, d.uuid, d.eveRelease, d.installKubevirt)
-	d.mon.StartWithRestartCh(d.runningCtx, d.monRestartCh)
-
-	// bridgeMonitorRestarts is started once in run() on the root context
-	// — the cluster-config monitor feeds the same channel from outside
-	// RUNNING, so a per-RUNNING bridge would drop those signals.
-
-	d.healthTicker = time.NewTicker(healthCheckInterval)
-	go d.forwardHealthTicks(d.runningCtx)
-
-	d.processPendingRestart()
+	d.mon.StartWithRestartCh(runningCtx, d.monRestartCh)
 }
 
 func (d *daemon) enterBackoff() {
@@ -3006,8 +3140,259 @@ func (d *daemon) witnessLeaveIfUnwanted(ctx context.Context) {
 }
 
 // ===========================================================================
+// Reboot preparation and superseded system images
+// ===========================================================================
+
+// requestPrepareReboot answers a prepare-reboot request, which nodeagent
+// sends before every planned reboot or power-off. The first moves the
+// daemon to PREPARING_REBOOT, whatever it was doing; one that arrives
+// while that work runs waits for its result, and one after it gets that
+// result.
+func (d *daemon) requestPrepareReboot(ctx context.Context, reply chan string) {
+	if reply == nil {
+		reply = make(chan string, 1) // a send on nil would block the loop
+	}
+	switch {
+	case d.state == StateShuttingDown:
+		reply <- "ERR: shutting down"
+	case d.state == StatePreparingReboot && d.prepareResult != "":
+		reply <- d.prepareResult
+	case d.state == StatePreparingReboot:
+		d.prepareWaiters = append(d.prepareWaiters, reply)
+	default:
+		d.prepareWaiters = append(d.prepareWaiters, reply)
+		d.transition(ctx, StatePreparingReboot, "prepare-reboot")
+	}
+}
+
+// enterPreparingReboot waits, off the loop, for the work the transition
+// cancelled to return: a registration may still be writing links, a
+// state's work may still start or stop k3s. EvWorkStopped reports the
+// wait's end.
+func (d *daemon) enterPreparingReboot(ctx context.Context) {
+	d.prepareResult = ""
+	work := d.runningWork()
+	for _, w := range work {
+		log.Printf("prepare-reboot: waiting for %s to return", w.what)
+	}
+	bound := d.workExitBound
+	workCtx, finish := d.beginWork(ctx)
+	go func() {
+		defer finish()
+		err := waitForWork(workCtx, work, bound)
+		if workCtx.Err() != nil {
+			return
+		}
+		select {
+		case d.eventCh <- Event{Type: EvWorkStopped, Err: err}:
+		case <-workCtx.Done():
+		}
+	}()
+}
+
+// startPrepareSteps decides, on the loop, what the preparation does, and
+// runs it off it; EvPrepareDone carries the reply.
+func (d *daemon) startPrepareSteps(ctx context.Context) {
+	skip := ""
+	switch vs := d.appliedVsBuild(); {
+	case role.IsWitness():
+		skip = "witness"
+	case d.k3sBase():
+		skip = "K3S_BASE cluster"
+	case vs < 0:
+		skip = "component pass pending"
+	case vs > 0:
+		skip = "components newer than this build"
+	}
+	removeFirst := skip == "" && !d.supersededRemoved
+	workCtx, finish := d.beginWork(ctx)
+	go func() {
+		defer finish()
+		reply := d.prepareForReboot(workCtx, skip, removeFirst)
+		if workCtx.Err() != nil {
+			return
+		}
+		select {
+		case d.eventCh <- Event{Type: EvPrepareDone, Detail: reply}:
+		case <-workCtx.Done():
+		}
+	}()
+}
+
+// prepareForReboot stops k3s and turns the payload's links into copies,
+// so that the next boot, of whichever release, finds the images the
+// cluster runs. It returns the reply. The superseded copies are deleted
+// first, so /persist never holds two versions of an image, but for those
+// a container still uses: the apps are halted by now, so that is rare.
+// Unless the cluster runs this build's components, nothing is copied:
+// while the pass is pending it may still run the superseded versions,
+// after a forced fallback a newer release's.
+func (d *daemon) prepareForReboot(ctx context.Context, skip string, removeFirst bool) string {
+	var removeErr error
+	if removeFirst {
+		removeErr = d.runRemoveSuperseded(ctx)
+	}
+	// Even a failed Stop has killed k3s: only its port check fails.
+	if err := d.stopK3s(); err != nil {
+		log.Printf("WARNING: stop k3s before the reboot: %v", err)
+	}
+	switch {
+	case skip != "":
+		return "OK: copy skipped: " + skip
+	case removeErr != nil:
+		return "ERR: delete superseded images: " + removeErr.Error()
+	case ctx.Err() != nil:
+		return "ERR: " + ctx.Err().Error()
+	}
+	res, err := d.copyPayload()
+	if err != nil {
+		return "ERR: " + err.Error()
+	}
+	return fmt.Sprintf("OK: copied %d blobs, %d layers, %d bytes", res.Blobs, res.Layers, res.Bytes)
+}
+
+// handlePreparingReboot starts the preparation once the cancelled work
+// has returned, and answers the waiting requests once it is done. Work
+// still running after the bound leaves everything as it is. Nothing
+// starts k3s again: the node reboots next.
+func (d *daemon) handlePreparingReboot(ctx context.Context, ev Event) {
+	switch ev.Type {
+	case EvWorkStopped:
+		if ev.Err != nil {
+			d.finishPrepare(ctx, "ERR: "+ev.Err.Error())
+			return
+		}
+		d.startPrepareSteps(ctx)
+	case EvPrepareDone:
+		d.finishPrepare(ctx, ev.Detail)
+	}
+}
+
+// finishPrepare stores the reply and answers every waiting request.
+func (d *daemon) finishPrepare(ctx context.Context, reply string) {
+	log.Printf("prepare-reboot: %s", reply)
+	d.prepareResult = reply
+	for _, r := range d.prepareWaiters {
+		r <- reply
+	}
+	d.prepareWaiters = nil
+	if d.deferredClusterToSingle {
+		d.deferredClusterToSingle = false
+		d.restartReason = restartClusterToSingle
+		d.backoff = minBackoff
+		d.transition(ctx, StateClusterTransition, "prepare-done/cluster-to-single")
+	}
+}
+
+// maybeRemoveSuperseded deletes the images this payload superseded, in
+// the background, once the component pass has applied this build's
+// components; until then the cluster may run them. Once per process,
+// again at the next health tick after an error, and every
+// passRetryInterval while containers use some.
+func (d *daemon) maybeRemoveSuperseded() {
+	if role.IsWitness() || d.supersededRemoved || d.removingSuperseded ||
+		time.Now().Before(d.supersedeRetryAt) || d.appliedVsBuild() != 0 {
+		return
+	}
+	d.removingSuperseded = true
+	finish := d.trackWork("superseded image removal")
+	go func(ctx context.Context) {
+		defer finish()
+		_ = d.runRemoveSuperseded(ctx)
+	}(d.runningCtx)
+}
+
+// runRemoveSuperseded runs removeSuperseded and reports it with
+// EvSupersedeDone. It returns its error; the images it kept are only
+// logged.
+func (d *daemon) runRemoveSuperseded(ctx context.Context) error {
+	res, err := d.removeSuperseded(ctx)
+	if res.Removed > 0 {
+		log.Printf("deleted %d superseded system image record(s)", res.Removed)
+	}
+	if len(res.InUse) > 0 {
+		log.Printf("kept %d superseded system image record(s) that containers use: %s",
+			len(res.InUse), strings.Join(res.InUse, ", "))
+	}
+	if err != nil {
+		log.Printf("WARNING: delete superseded system images: %v", err)
+	}
+	select {
+	case d.eventCh <- Event{Type: EvSupersedeDone, Err: err, InUse: len(res.InUse) > 0}:
+	case <-ctx.Done():
+	}
+	return err
+}
+
+// ===========================================================================
 // Async work pattern
 // ===========================================================================
+
+// workItem is background work the loop started: what names it in a
+// reply, and done is closed when it returns.
+type workItem struct {
+	what string
+	done chan struct{}
+}
+
+// trackWork records background work about to start and returns the func
+// its goroutine defers. Startup and cancellation stay with the caller;
+// this only lets PREPARING_REBOOT wait for the work to return.
+func (d *daemon) trackWork(what string) func() {
+	d.unfinishedWork = d.runningWork()
+	done := make(chan struct{})
+	d.unfinishedWork = append(d.unfinishedWork, workItem{what: what, done: done})
+	return func() { close(done) }
+}
+
+// runningWork returns the tracked work that has not returned yet.
+func (d *daemon) runningWork() []workItem {
+	return slices.DeleteFunc(slices.Clone(d.unfinishedWork), func(w workItem) bool {
+		select {
+		case <-w.done:
+			return true
+		default:
+			return false
+		}
+	})
+}
+
+// beginWork starts the current state's async work: the context is
+// cancelled by the next transition, and the func is deferred by the
+// work's goroutine.
+func (d *daemon) beginWork(ctx context.Context) (context.Context, func()) {
+	workCtx, cancel := context.WithCancel(ctx)
+	d.cancelWork = cancel
+	return workCtx, d.trackWork(d.state.String())
+}
+
+// waitForWork waits for every item of work to return, at most bound, and
+// names those still running then.
+func waitForWork(ctx context.Context, work []workItem, bound time.Duration) error {
+	waitCtx, cancel := context.WithTimeout(ctx, bound)
+	defer cancel()
+	for _, w := range work {
+		select {
+		case <-w.done:
+		case <-waitCtx.Done():
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var left []string
+	for _, w := range work {
+		select {
+		case <-w.done:
+		default:
+			left = append(left, w.what)
+		}
+	}
+	if len(left) > 0 {
+		return fmt.Errorf("work still running after %s: %s", bound, strings.Join(left, ", "))
+	}
+	return nil
+}
 
 // startAsync launches a goroutine to run fn. On success it sends
 // doneEv; on error it sends EvError. If the work context is
@@ -3022,10 +3407,10 @@ func (d *daemon) witnessLeaveIfUnwanted(ctx context.Context) {
 // declines to start k3s against configuration the hook was supposed to
 // install. Results are retained for the control socket.
 func (d *daemon) runHooks(ctx context.Context) {
-	workCtx, cancel := context.WithCancel(ctx)
-	d.cancelWork = cancel
+	workCtx, finish := d.beginWork(ctx)
 
 	go func() {
+		defer finish()
 		var results []k3s.HookResult
 		if d.supervisor != nil {
 			results = d.supervisor.RunHooks()
@@ -3042,10 +3427,10 @@ func (d *daemon) runHooks(ctx context.Context) {
 }
 
 func (d *daemon) startAsync(ctx context.Context, fn func(context.Context) error, doneEv EventType) {
-	workCtx, cancel := context.WithCancel(ctx)
-	d.cancelWork = cancel
+	workCtx, finish := d.beginWork(ctx)
 
 	go func() {
+		defer finish()
 		err := fn(workCtx)
 		if workCtx.Err() != nil {
 			if err != nil &&
@@ -3170,6 +3555,21 @@ func (d *daemon) handleSocketConn(conn net.Conn) {
 	case "stop":
 		d.eventCh <- Event{Type: EvSocketStop, Detail: "socket"}
 		_, _ = conn.Write([]byte("OK: stopping\n"))
+
+	case "prepare-reboot":
+		// The copy can take minutes.
+		if err := conn.SetDeadline(time.Now().Add(prepareRebootTimeout)); err != nil {
+			log.Printf("control socket: SetDeadline: %v", err)
+			return
+		}
+		replyCh := make(chan string, 1)
+		d.eventCh <- Event{Type: EvPrepareReboot, Reply: replyCh}
+		select {
+		case resp := <-replyCh:
+			_, _ = conn.Write([]byte(resp + "\n"))
+		case <-time.After(prepareRebootTimeout):
+			_, _ = conn.Write([]byte("ERR: prepare-reboot timeout\n"))
+		}
 
 	case "graph":
 		// Multi-line response terminated by conn close (deferred above).
@@ -3878,10 +4278,10 @@ func (d *daemon) stopMonitor() {
 // The delay goroutine respects cancellation so it won't fire if we
 // transition away in the meantime.
 func (d *daemon) retryCurrentState(ctx context.Context) {
-	workCtx, cancel := context.WithCancel(ctx)
-	d.cancelWork = cancel
+	workCtx, finish := d.beginWork(ctx)
 	stateName := d.state.String() // snapshot for the goroutine
 	go func() {
+		defer finish()
 		select {
 		case <-time.After(errorRetryDelay):
 			select {
@@ -3918,6 +4318,11 @@ func (d *daemon) doShutdown() {
 			log.Printf("WARNING: stop k3s during shutdown: %v", err)
 		}
 	}
+
+	for _, r := range d.prepareWaiters {
+		r <- "ERR: shutting down"
+	}
+	d.prepareWaiters = nil
 
 	log.Printf("shutdown complete")
 }
