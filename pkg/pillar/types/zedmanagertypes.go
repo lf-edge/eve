@@ -438,9 +438,6 @@ type AppInstanceStatus struct {
 	// Error* set implies error.
 	State          SwState
 	MissingNetwork bool // If some Network UUID not found
-	// NoBootPriority indicates whether the application instance has no boot priority set.
-	// If true, the application instance will not be prioritized during the boot process.
-	NoBootPriority bool
 	// Holder is set while the app holds the memory, adapters and CPUs it
 	// runs with, so that it gets them again ahead of other apps after a
 	// reboot. zedmanager keeps it, with a file per holder in

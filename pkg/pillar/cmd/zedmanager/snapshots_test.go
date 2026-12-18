@@ -14,6 +14,11 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+const (
+	appA = "6ba7b810-9dad-11d1-80b4-00c04fd430a1"
+	appB = "6ba7b810-9dad-11d1-80b4-00c04fd430a2"
+)
+
 var snapshotTestApp = uuid.Must(uuid.FromString(appA))
 
 func snapshotDesc(id string, snapshotType types.SnapshotType) types.SnapshotDesc {

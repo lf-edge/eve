@@ -16,7 +16,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/lf-edge/eve/pkg/pillar/activeapp"
 	"github.com/lf-edge/eve/pkg/pillar/agentbase"
 	"github.com/lf-edge/eve/pkg/pillar/agentlog"
 	"github.com/lf-edge/eve/pkg/pillar/base"
@@ -35,9 +34,8 @@ import (
 const (
 	agentName = "zedmanager"
 	// Time limits for event loop handlers
-	errorTime                 = 3 * time.Minute
-	warningTime               = 40 * time.Second
-	waitForAppsToStartTimeout = 5 * time.Minute
+	errorTime   = 3 * time.Minute
+	warningTime = 40 * time.Second
 )
 
 // State used by handlers
@@ -84,10 +82,6 @@ type zedmanagerContext struct {
 	currentTotalMemoryMB uint64
 	// The time from which the configured applications delays should be counted
 	delayBaseTime time.Time
-	// priorityStartTimer fires once, waitForAppsToStartTimeout after
-	// delayBaseTime, to release low-priority apps even if the high-priority
-	// apps never reach a running state (e.g. they failed to start).
-	priorityStartTimer *time.Timer
 	// cli options
 	// hypervisorPtr is the name of the hypervisor to use
 	hypervisorPtr      *string
@@ -570,15 +564,6 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 	// The ticker that triggers a check for the applications in the START_DELAYED state
 	delayedStartTicker := time.NewTicker(1 * time.Second)
 
-	// Low-priority apps are released by an event: either a high-priority app
-	// reaching a running state (observed via subAppInstanceStatus below) or the
-	// priorityStartTimer expiring. Create it stopped; it is armed when
-	// delayBaseTime is first set, see ensureDelayBaseTime.
-	ctx.priorityStartTimer = time.NewTimer(waitForAppsToStartTimeout)
-	if !ctx.priorityStartTimer.Stop() {
-		<-ctx.priorityStartTimer.C
-	}
-
 	log.Functionf("Handling all inputs")
 	for {
 		select {
@@ -611,10 +596,6 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 
 		case change := <-subAppInstanceStatus.MsgChan():
 			subAppInstanceStatus.ProcessChange(change)
-			// A high-priority app may have just reached a running state; this
-			// is the point where subAppInstanceStatus reflects it, so re-check
-			// whether low-priority apps can now be released.
-			checkLowPriorityApps(&ctx)
 
 		case change := <-subVolumesSnapshotStatus.MsgChan():
 			subVolumesSnapshotStatus.ProcessChange(change)
@@ -658,9 +639,6 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 
 		case <-delayedStartTicker.C:
 			checkDelayedStartApps(&ctx)
-
-		case <-ctx.priorityStartTimer.C:
-			checkLowPriorityApps(&ctx)
 		case <-stillRunning.C:
 		}
 		ps.StillRunning(agentName, warningTime, errorTime)
@@ -711,75 +689,6 @@ func checkDelayedStartApps(ctx *zedmanagerContext) {
 			// Change the state immediately, so we do not enter here twice
 			status.State = types.INSTALLED
 			doUpdate(ctx, config, status)
-			publishAppInstanceStatus(ctx, status)
-		}
-	}
-}
-
-// highPriorityAppsPending reports whether any high-priority app instance (one
-// that was active before the last reboot, listed in activeMap) has yet to reach
-// a running state while the post-boot startup window is still open. Low-priority
-// apps are held back only while this holds, so that high-priority apps get
-// resources first; once it returns false there is nothing left to wait for.
-func highPriorityAppsPending(ctx *zedmanagerContext, activeMap map[string]struct{}) bool {
-	if len(activeMap) == 0 {
-		return false
-	}
-	if time.Now().After(ctx.delayBaseTime.Add(waitForAppsToStartTimeout)) {
-		return false
-	}
-	return countRunningAppsForUUIDs(ctx, activeMap) < uint(len(activeMap))
-}
-
-// hasPendingLowPriorityApps reports whether any app instance is currently held
-// back waiting for high-priority apps. It is a cheap guard so the release check
-// can be driven by status-change events without doing real work on every one.
-func hasPendingLowPriorityApps(ctx *zedmanagerContext) bool {
-	for _, s := range ctx.subAppInstanceStatus.GetAll() {
-		if s.(types.AppInstanceStatus).NoBootPriority {
-			return true
-		}
-	}
-	return false
-}
-
-// loadActiveAppInstanceMap returns the set of app instance UUIDs that were
-// active before the last reboot. A load failure is treated as an empty set.
-func loadActiveAppInstanceMap() map[string]struct{} {
-	activeAppsUUIDs, err := activeapp.LoadActiveAppInstanceUUIDs(log, types.LocalActiveAppConfigDir)
-	if err != nil {
-		log.Warningf("loadActiveAppInstanceMap: failed to load active app instance UUIDs: %v", err)
-	}
-	activeMap := make(map[string]struct{}, len(activeAppsUUIDs))
-	for _, uuid := range activeAppsUUIDs {
-		activeMap[uuid] = struct{}{}
-	}
-	return activeMap
-}
-
-// Handle the applications in Low Priority state ready to be started.
-// Get the list of the Apps in High priority state and check if they are running.
-// If all the High priority apps are running or the timeout has expired, then
-// we can start the Low priority apps.
-func checkLowPriorityApps(ctx *zedmanagerContext) {
-	if !hasPendingLowPriorityApps(ctx) {
-		return
-	}
-	activeMap := loadActiveAppInstanceMap()
-	log.Functionf("check low priority apps: %v", activeMap)
-	if highPriorityAppsPending(ctx, activeMap) {
-		return
-	}
-	configs := ctx.subAppInstanceConfig.GetAll()
-	for _, c := range configs {
-		config := c.(types.AppInstanceConfig)
-		if localConfig := lookupLocalAppInstanceConfig(ctx, config.Key()); localConfig != nil {
-			config = *localConfig
-		}
-		status := lookupAppInstanceStatus(ctx, config.Key())
-		if status != nil && status.NoBootPriority {
-			doUpdate(ctx, config, status)
-			status.NoBootPriority = false
 			publishAppInstanceStatus(ctx, status)
 		}
 	}
@@ -1123,14 +1032,6 @@ func ensureDelayBaseTime(ctx *zedmanagerContext) {
 		return
 	}
 	ctx.delayBaseTime = time.Now()
-	// Arm the fallback that releases low-priority apps once the startup
-	// window closes. The extra margin keeps the timer from firing a hair
-	// before highPriorityAppsPending sees the deadline as passed, which
-	// would leave apps held with no further wakeup. Guarded because
-	// subAppInstanceConfig is activated before the timer is created.
-	if ctx.priorityStartTimer != nil {
-		ctx.priorityStartTimer.Reset(waitForAppsToStartTimeout + time.Second)
-	}
 }
 
 // appStartTime returns the moment at which the application is allowed to start,
@@ -1623,27 +1524,6 @@ func updateBasedOnProfile(ctx *zedmanagerContext, oldProfile string) {
 			}
 		}
 	}
-}
-
-// countRunningAppsForUUIDs returns the number of app instances (from the provided uuidMap)
-// that are in a running state (BOOTING, RUNNING, HALTING, START_DELAYED).
-func countRunningAppsForUUIDs(ctx *zedmanagerContext, uuidMap map[string]struct{}) (runningCount uint) {
-	sub := ctx.subAppInstanceStatus
-	items := sub.GetAll()
-	log.Functionf("countRunningAppsForUUIDs: %d items", len(items))
-	for _, s := range items {
-		status := s.(types.AppInstanceStatus)
-		log.Functionf("countRunningAppsForUUIDs: %s %s", status.UUIDandVersion, status.State)
-		// Check if this status belongs to one of the app UUIDs in our map.
-		if _, exists := uuidMap[status.UUIDandVersion.UUID.String()]; !exists {
-			continue
-		}
-		switch status.State {
-		case types.BOOTING, types.RUNNING, types.HALTING, types.START_DELAYED:
-			runningCount++
-		}
-	}
-	return runningCount
 }
 
 // returns effective Activate status based on Activate from app instance config, current profile

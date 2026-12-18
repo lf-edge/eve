@@ -235,17 +235,6 @@ func doUpdateSteps(ctx *zedmanagerContext,
 		return changed
 	}
 
-	// An app that was not active before the reboot is low-priority, but it is
-	// only held back while high-priority apps are still coming up. Outside that
-	// window (steady state, or no high-priority apps at all) it starts at once.
-	activeMap := loadActiveAppInstanceMap()
-	_, hasPriority := activeMap[config.UUIDandVersion.UUID.String()]
-	if !hasPriority && !status.NoBootPriority && highPriorityAppsPending(ctx, activeMap) {
-		log.Functionf("low priority app %s", uuidStr)
-		status.NoBootPriority = true
-		return true
-	}
-
 	// The existence of Config is interpreted to mean the
 	// AppInstance should be INSTALLED. Activate is checked separately.
 	changed, done = doInstall(ctx, config, status)

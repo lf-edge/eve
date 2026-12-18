@@ -106,7 +106,6 @@ func newRollbackTestContext(t *testing.T) (*zedmanagerContext, types.AppInstance
 	status := types.AppInstanceStatus{
 		UUIDandVersion:  snapped.UUIDandVersion,
 		State:           types.HALTED,
-		NoBootPriority:  true,
 		PurgeInprogress: types.RecreateVolumes,
 		VolumeRefStatusList: []types.VolumeRefStatus{{
 			VolumeID: volumeID,
