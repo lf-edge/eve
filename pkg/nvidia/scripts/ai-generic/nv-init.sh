@@ -4,9 +4,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Executed by pillar from /opt/vendor/nvidia/init.d/ to bring up the NVIDIA
-# x86 dGPU compute stack. Compute-only: no display/OpenGL support (see
-# Dockerfile and README.md for why nvidia_modeset/nvidia_drm and the GL
-# stack are excluded).
+# x86 dGPU stack (compute, utility, NVDEC/NVENC video). Headless: no
+# display/OpenGL support (see Dockerfile and README.md for why
+# nvidia_modeset/nvidia_drm and the GL stack are excluded).
 
 VENDOR=/opt/vendor/nvidia
 
@@ -137,7 +137,7 @@ CDI_FP="${CDI_STORE}/fingerprint"
 # generated spec. It is part of the fingerprint so an in-place EVE update
 # regenerates instead of restoring a spec built by the previous recipe - the
 # driver version and PCI inventory alone do not change across such an update.
-CDI_RECIPE=1
+CDI_RECIPE=2
 
 # The recipe, the driver version, the kernel, and every NVIDIA PCI device
 # present. Changing any of them invalidates the cached spec: a driver bump moves
