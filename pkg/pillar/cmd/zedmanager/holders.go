@@ -75,6 +75,7 @@ func syncHolders(ctx *zedmanagerContext) {
 	if ctx.subAppInstanceConfig.Restarted() {
 		forgetUnconfiguredHolders(ctx)
 	}
+	publishCPUDemandSet(ctx)
 	ctx.checkFreedResources = true
 }
 

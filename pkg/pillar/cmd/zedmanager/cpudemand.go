@@ -4,13 +4,16 @@
 package zedmanager
 
 import (
+	"slices"
 	"sort"
 
 	"github.com/lf-edge/eve/pkg/pillar/types"
 )
 
 // publishCPUDemandSet tells domainmgr which applications are intended to run,
-// and what CPU placement each asked for.
+// what CPU placement each asked for, which passthrough adapters it is
+// configured with, and which of them hold their resources (holders.go), so
+// that domainmgr gives those their CPUs and adapters first.
 //
 // domainmgr plans CPU placement over the whole set at once, so the layout does
 // not depend on the order workloads happen to start in. It cannot derive that
@@ -26,6 +29,10 @@ import (
 // Publishing an identical set is a no-op in pubsub, so callers need not check.
 func publishCPUDemandSet(ctx *zedmanagerContext) {
 	var set types.CPUDemandSet
+	holders, err := holderSet(ctx)
+	if err != nil {
+		log.Errorf("publishCPUDemandSet: the holders from before a reboot are not known: %v", err)
+	}
 	for key := range ctx.subAppInstanceConfig.GetAll() {
 		// The local config wins when there is one, exactly as handleModify
 		// resolves it, so the demand set describes the config that will
@@ -39,13 +46,18 @@ func publishCPUDemandSet(ctx *zedmanagerContext) {
 		if !effectiveActivateCombined(*config, ctx) {
 			continue
 		}
-		set.Apps = append(set.Apps, types.AppCPUDemand{
+		demand := types.AppCPUDemand{
 			UUID:               config.UUIDandVersion.UUID,
 			DisplayName:        config.DisplayName,
 			VCpus:              config.FixedResources.VCpus,
 			CPUPlacement:       config.FixedResources.CPUPlacement,
 			VirtualizationMode: config.FixedResources.VirtualizationMode,
-		})
+			Holder:             holders[config.Key()],
+		}
+		if demand.Holder {
+			demand.IoAdapterList = slices.Clone(config.IoAdapterList)
+		}
+		set.Apps = append(set.Apps, demand)
 	}
 	// GetAll iterates a map, so without this an unchanged set would be a
 	// different object on every publication.

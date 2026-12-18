@@ -99,6 +99,7 @@ func newRollbackTestContext(t *testing.T) (*zedmanagerContext, types.AppInstance
 	ctx.globalConfig.SetGlobalValueBool(types.IgnoreMemoryCheckForApps, true)
 	ctx.pubAppInstancePendingConfig = newPub(agentName, types.AppInstancePendingConfig{})
 	ctx.holderDir = t.TempDir()
+	ctx.pubCPUDemandSet = demandSetPub(t)
 	mapPublisher, err := objtonum.NewObjNumPublisher(log, ps, agentName, false, &types.UuidToNum{})
 	assert.NoError(t, err)
 	ctx.appToPurgeCounterMap = objtonum.NewPublishedMap(log, mapPublisher, "purgeCmdCounter", objtonum.AllKeys)
@@ -153,6 +154,19 @@ func configSub(t *testing.T, agent string, configs ...types.AppInstanceConfig) p
 	assert.NoError(t, err)
 	assert.NoError(t, sub.Activate())
 	return sub
+}
+
+// demandSetPub is the publication of the demand set, which zedmanager
+// republishes when an app starts or stops holding its resources.
+func demandSetPub(t *testing.T) pubsub.Publication {
+	t.Helper()
+	ps := pubsub.New(pubsub.NewMemoryDriver(), logrus.StandardLogger(), log)
+	pub, err := ps.NewPublication(pubsub.PublicationOptions{
+		AgentName: agentName,
+		TopicType: types.CPUDemandSet{},
+	})
+	assert.NoError(t, err)
+	return pub
 }
 
 // useAppConfig makes zedagent publish the given configs, and nothing else.

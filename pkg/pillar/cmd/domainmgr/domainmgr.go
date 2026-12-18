@@ -2876,6 +2876,10 @@ func checkAdapters(ctx *domainContext, config types.DomainConfig) *types.ErrorDe
 		hasIOVirtualization = capabilities.IOVirtualization
 	}
 
+	demand, _ := demandOf(ctx, config.UUIDandVersion.UUID)
+	if len(config.IoAdapterList) > 0 && !demand.Holder && !demandSetComplete(ctx) {
+		return waitingForTheDemandSet()
+	}
 	for _, adapter := range config.IoAdapterList {
 		log.Functionf("checkAdapters processing adapter %d %s",
 			adapter.Type, adapter.Name)
@@ -2897,6 +2901,11 @@ func checkAdapters(ctx *domainContext, config types.DomainConfig) *types.ErrorDe
 			}
 			log.Functionf("checkAdapters processing adapter %d %s phylabel %s",
 				adapter.Type, adapter.Name, ibp.Phylabel)
+			if ibp.UsedByUUID == nilUUID && !demand.Holder {
+				if holder, kept := keptFor(ctx, config.UUIDandVersion.UUID, ibp); kept {
+					return adapterKeptFor(adapter, holder)
+				}
+			}
 			if config.VirtualizationMode == types.NOHYPER && ibp.Type == types.IoNetEth {
 				// For NOHYPE containers we do not need IO virtualization
 				// for ethernet adapters — we move the kernel interface

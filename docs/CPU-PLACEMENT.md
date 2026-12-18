@@ -152,9 +152,13 @@ whichever starts first. `zedmanager` publishes that set (`CPUDemandSet`) as soon
 as the app configs are resolved, before any volume is ready, and `domainmgr`
 computes the plan from an empty node:
 
-1. Requests are ordered by how constrained they are (whole core with both
-   threads first, then one thread per core, then thread-granular), then by vCPU
-   count, largest first, then by UUID.
+1. Workloads that held their CPUs when the device booted and still hold them
+   (see [zedmanager.md](../pkg/pillar/docs/zedmanager.md)) come first, so after
+   a reboot the app that ran keeps its CPUs and one refused them stays refused.
+   A workload that starts during the boot does not move up: the plan it
+   started from stays as it is. Then requests are ordered by how constrained
+   they are (whole core with both threads first, then one thread per core,
+   then thread-granular), then by vCPU count, largest first, then by UUID.
 2. A whole-core request takes free cores in `(socket, core_id)` order. Under
    `SINGLE_NUMA_NODE` and `BEST_EFFORT` it takes them from the lowest-numbered
    NUMA node with enough free cores. When no node has enough, `BEST_EFFORT`
@@ -170,10 +174,11 @@ efficiency cores, a one-thread-per-core or thread-granular workload may get
 efficiency cores, or a mix; whole core with both threads fits only two-thread
 cores, which on such parts are the performance cores.
 
-The plan is a function of the topology, the reserved CPUs, the isolated CPUs and
-the configured workloads, so the same set of workloads lands on the same CPUs on
-every boot and in any start order. It is recomputed rather than stored;
-`/run/domainmgr/cpuplan.json` mirrors it for inspection only.
+The plan is a function of the topology, the reserved CPUs, the isolated CPUs,
+the configured workloads and which of them held their CPUs when the device
+booted, so the same set of workloads lands on the same CPUs in any start order.
+It is recomputed rather than stored; `/run/domainmgr/cpuplan.json` mirrors it
+for inspection only.
 
 The workloads planned for are those the controller intends to run: the ones
 `zedmanager`'s demand set names, which it publishes as soon as an app's config

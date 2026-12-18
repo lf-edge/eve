@@ -233,14 +233,6 @@ func TestTheRecordOutlivesAReboot(t *testing.T) {
 		assert.False(t, rebooted.Activated)
 		assert.True(t, rebooted.Holder)
 	}
-
-	ps := pubsub.New(pubsub.NewMemoryDriver(), logrus.StandardLogger(), log)
-	var err error
-	ctx.pubCPUDemandSet, err = ps.NewPublication(pubsub.PublicationOptions{
-		AgentName: agentName,
-		TopicType: types.CPUDemandSet{},
-	})
-	assert.NoError(t, err)
 	handleConfigRestart(ctx, 0)
 	assert.True(t, holderOnDisk(ctx, config))
 	assert.False(t, isHolderOnDisk(ctx, gone))
@@ -496,4 +488,36 @@ func TestARunningAppCountsItsRunningMemory(t *testing.T) {
 	remaining, _, _, err := getRemainingMemory(ctx, &other)
 	assert.NoError(t, err)
 	assert.Equal(t, uint64(2<<30), remaining, "3 GiB for apps, 1 used")
+}
+
+// The demand set tells domainmgr which apps hold their resources and which
+// adapters each is configured with, and follows a change of holding.
+func TestTheDemandSetNamesHolders(t *testing.T) {
+	ctx, config, status := runningTestApp(t)
+	config.IoAdapterList = []types.IoAdapter{{Type: types.IoNetEth, Name: "eth1"}}
+	useAppConfig(t, ctx, config)
+	publishAppInstanceStatus(ctx, status)
+	set := publishedDemandSet(t, ctx)
+	if assert.Len(t, set.Apps, 1) {
+		assert.True(t, set.Apps[0].Holder)
+		assert.Equal(t, config.IoAdapterList, set.Apps[0].IoAdapterList)
+	}
+
+	config.StopForDeviceOperation = true
+	config.Activate = false
+	useAppConfig(t, ctx, config)
+	publishAppInstanceStatus(ctx, status)
+	assert.True(t, status.Holder)
+
+	config.StopForDeviceOperation = false
+	useAppConfig(t, ctx, config)
+	config.Activate = true
+	useAppConfig(t, ctx, config)
+	status.Activated = false
+	setCondition(&status.Conditions.Config, types.ErrorDescription{Error: "invalid config"})
+	publishAppInstanceStatus(ctx, status)
+	set = publishedDemandSet(t, ctx)
+	if assert.Len(t, set.Apps, 1) {
+		assert.False(t, set.Apps[0].Holder)
+	}
 }

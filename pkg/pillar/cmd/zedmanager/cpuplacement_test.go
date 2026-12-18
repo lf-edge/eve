@@ -66,6 +66,7 @@ func newCPUPlacementTestContext(t *testing.T, ds *types.DomainStatus,
 	}
 	ctx.pubAppInstancePendingConfig = newPub(agentName, types.AppInstancePendingConfig{})
 	ctx.holderDir = t.TempDir()
+	ctx.pubCPUDemandSet = demandSetPub(t)
 	return ctx
 }
 

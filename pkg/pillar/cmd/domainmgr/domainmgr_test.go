@@ -850,6 +850,7 @@ func TestReserveAdaptersWarningVsError(t *testing.T) {
 			assignableAdapters:    aa,
 			pubAssignableAdapters: pubAA,
 			pubCapabilities:       pubCap,
+			subCPUDemandSet:       testCPUDemandSub(t, ps),
 		}
 	}
 

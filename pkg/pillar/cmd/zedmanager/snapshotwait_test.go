@@ -80,6 +80,7 @@ func newSnapshotWaitTestContext(t *testing.T, configs []types.VolumesSnapshotCon
 	})
 	assert.NoError(t, err)
 	ctx.holderDir = t.TempDir()
+	ctx.pubCPUDemandSet = demandSetPub(t)
 	return ctx
 }
 

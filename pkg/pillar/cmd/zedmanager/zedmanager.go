@@ -932,7 +932,7 @@ func publishAppInstanceStatus(ctx *zedmanagerContext,
 
 	key := status.Key()
 	log.Tracef("publishAppInstanceStatus(%s)", key)
-	updateHolder(ctx, lookupAppInstanceConfig(ctx, key, true), status)
+	holderChanged := updateHolder(ctx, lookupAppInstanceConfig(ctx, key, true), status)
 	showTopCondition(status)
 	pub := ctx.pubAppInstanceStatus
 	if ctx.hvTypeKube {
@@ -991,6 +991,9 @@ func publishAppInstanceStatus(ctx *zedmanagerContext,
 		}
 	}
 	pub.Publish(key, published)
+	if holderChanged {
+		publishCPUDemandSet(ctx)
+	}
 }
 
 func clusterStatusAllowsDNIDUpload(clusterStatus types.ENClusterAppStatus) bool {
@@ -1006,17 +1009,19 @@ func unpublishAppInstanceStatus(ctx *zedmanagerContext,
 
 	key := status.Key()
 	log.Tracef("unpublishAppInstanceStatus(%s)", key)
-	dropHolder(ctx, status)
+	holderChanged := dropHolder(ctx, status)
 	if _, err := ctx.pubAppInstancePendingConfig.Get(key); err == nil {
 		ctx.pubAppInstancePendingConfig.Unpublish(key)
 	}
 	pub := ctx.pubAppInstanceStatus
-	st, _ := pub.Get(key)
-	if st == nil {
+	if st, _ := pub.Get(key); st != nil {
+		pub.Unpublish(key)
+	} else {
 		log.Errorf("unpublishAppInstanceStatus(%s) not found", key)
-		return
 	}
-	pub.Unpublish(key)
+	if holderChanged {
+		publishCPUDemandSet(ctx)
+	}
 }
 
 func handleAppInstanceConfigDelete(ctxArg interface{}, key string,

@@ -48,7 +48,7 @@ The purge orchestration takes pains to minimize the downtime for the application
 
 ### The running config and changes waiting for a restart or a purge
 
-Some settings apply only when the application instance starts: the VM settings (FixedResources), the directly assigned (passthrough) I/O adapters and the virtual network adapters. The volumes change only with a purge. zedmanager keeps what the running instance was started with in `AppInstanceStatus.RunningConfig`. It writes it when it starts the instance (each start of an instance that does not run, and when a restart has brought the domain down) and, for the volumes, when the application instance is created and when a purge recreates them. Until the instance starts, it follows the config. The DomainConfig and the AppNetworkConfig are published from it, so a change to any of these settings waits for the next start or purge, and neither domainmgr nor zedrouter reconfigures anything underneath the running guest. Everything else applies at once, the ACLs of the network adapters included.
+Some settings apply only when the application instance starts: the VM settings (FixedResources), the directly assigned (passthrough) I/O adapters and the virtual network adapters. The volumes change only with a purge. zedmanager keeps what the running instance was started with in `AppInstanceStatus.RunningConfig`. Until the instance starts, it follows the config: zedmanager takes the config as the running config on every update until then, and at the start, which includes the start after a restart has brought the domain down. The volumes change only when the application instance is created and when a purge recreates them; of the volumes, only where each is mounted follows the config at each start. The DomainConfig and the AppNetworkConfig are published from it, so a change to any of these settings waits for the next start or purge, and neither domainmgr nor zedrouter reconfigures anything underneath the running guest. Everything else applies at once, the ACLs of the network adapters included.
 
 While such a change waits, the application instance carries one warning, worked out from the current state on every update:
 
@@ -59,7 +59,7 @@ Purge required to apply the changed settings: volume 1 replaced; VCpus 1 -> 2
 
 The list names the settings; it shows old and new values only for numbers, booleans and enums, so that no string such as a VNC password, no MAC and no IP address reaches the controller. A change that needs a restart is reported while the instance runs and is meant to keep running, and no restart or purge is under way; otherwise the next start applies it. A change that needs a purge is reported until a purge is under way, also when the application instance is halted.
 
-For debugging, zedmanager publishes the pending config, what the instance runs with after its next start or purge, as `AppInstancePendingConfig` next to the status: a diff of `/run/zedmanager/AppInstanceStatus/<uuid>.json` (its `RunningConfig`) and `/run/zedmanager/AppInstancePendingConfig/<uuid>.json` shows what waits. Nothing subscribes to it.
+For debugging, zedmanager publishes the pending config, what the instance runs with after its next start or purge, as `AppInstancePendingConfig` next to the status: a diff of `/run/zedmanager/AppInstanceStatus/<uuid>.json` (its `RunningConfig`) and `/run/zedmanager/AppInstancePendingConfig/<uuid>.json` shows what waits, apart from ACL changes, which apply at once. Nothing subscribes to it.
 
 ### Applications that hold their resources across a reboot
 
@@ -71,6 +71,8 @@ When applications compete for memory, a passthrough adapter or CPUs, the one tha
 A restart, a purge, a reboot, a shutdown and a power loss do not end holding. zedagent stops the applications for a device reboot, shutdown or poweroff with Activate off and `StopForDeviceOperation` set in the same config, which tells such a stop from one by the user.
 
 zedmanager is the only writer of the record: `AppInstanceStatus.Holder`, and one file per holder in `/persist/vault/active-app-instance-config/` that carries it across the reboot. Once the whole config has arrived after a boot, the files of applications that are no longer configured are removed. The memory check counts a holder that has not started yet as using the memory of its config, and, unless `memory.apps.ignore.check` is set, until the whole config has arrived only holders start.
+
+zedmanager tells domainmgr which applications are holders, and which adapters each is configured with, in its demand set (`CPUDemandSet`). domainmgr plans ahead of the others the holders that held their CPUs when the device booted, so a start during the boot does not move the plan ([CPU-PLACEMENT.md](../../../docs/CPU-PLACEMENT.md)), and keeps the adapters a holder is configured with for it until it starts ([domainmgr.md](domainmgr.md)).
 
 ## Communication
 
