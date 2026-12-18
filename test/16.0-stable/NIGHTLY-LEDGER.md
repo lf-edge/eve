@@ -2,6 +2,28 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-18 -- 0.0.0-16.0-stable-5dc70a93 (run #161)](https://github.com/lf-edge/eve/actions/runs/50213699625)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/161/)
+
+### TestUpgradeSuite: failure analysis
+
+#### TestEVEUpgradeKVMtoKVMWithOCIDatastore
+
+##### Failure
+
+```
+Timed out waiting for device "edge-dev" to upgrade to 0.0.0-16.0-stable-5dc70a93-kvm-amd64
+```
+
+##### Claude's conclusion
+
+Confirmed: IMGB is still `partitionState:"unused", status:INITIAL` — the new image never got activated or mounted. This matches the exact recurring signature from every prior night.
+
+Likely root cause: `baseosmgr` on device "edge-dev" hung permanently mid-install, identical to the preceding six nights. Live logs show it reached `WriteToPartition IMGB, /dev/vda3` and logged `Waiting for image to be mounted` at 03:51:01.254, producing zero further `baseosmgr` log lines in the ~19 minutes since (now 04:10:02), while `zedagent` continues logging normally (metrics/network updates at 04:09:59–04:10:00) — confirming a localized stall rather than a general device freeze. Live device info confirms `IMGB` is still stuck at `partitionState:"unused", status:INITIAL`, so the new partition was never activated and the device never rebooted. The broker host is healthy (11% CPU, no swap, 73% memory committed to VMs), ruling out host overcommit.
+
+This is a **known, recurring issue** dating back at least to 2026-12-12, with this exact test failing from this exact `baseosmgr` install/activate hang at "Waiting for image to be mounted" on 2026-12-12 through 2026-12-17 without a break — tonight (2026-12-18) is at least the **seventh consecutive night** of the same underlying EVE bug, now on a new commit (5dc70a93 vs. the prior six nights' 659fa781), confirming it persists across commits rather than being tied to one change. No PR diff was provided for this investigation.
+
 ## [2026-12-17 -- 0.0.0-16.0-stable-659fa781 (run #156)](https://github.com/lf-edge/eve/actions/runs/49963892832)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/156/)
