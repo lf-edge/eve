@@ -2,6 +2,51 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-19 -- 0.0.0-16.0-stable-e2ab0c19 (run #166)](https://github.com/lf-edge/eve/actions/runs/50434914697)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/166/)
+
+### TestAppNICsSuite: failure analysis
+
+#### TestSRIOVInterfaceOrder
+
+##### Failure
+
+```
+Device "edge-dev" failed to confirm the latest config (version 1): timed out waiting for LastProcessedConfig >= 2026-12-19 03:16:55.619563164 +0000 UTC
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is a timing race, not a product bug — confirmed live. The test submitted config version 1 at 03:16:55.619563164, which reassigned `eth0` from the mgmt "lastresort" DPC into the SR-IOV test's dedicated network (`ethernet0`/NetworkUUID `ff5a0b82…`). During that port-role transition both `eth0` and `eth1` briefly lost DNS resolution (`"no DNS server available"`, 03:17:10–03:17:17), and the new DPC didn't pass its network test and reach `DPC_SUCCESS` until 03:17:42 — well inside the 2‑minute confirm window.
+
+The actual culprit is a metrics report: zedagent started a `/metrics` POST at 03:17:06, right as the transition began. The `eth1` attempt failed immediately (`bind: cannot assign requested address`, its IP was being torn down), but the `eth0` attempt hung in DNS resolution for the full 120s client timeout, only giving up with `context deadline exceeded` at **03:19:06.742** — about 10 seconds after the harness's confirm deadline (~03:18:55) and 10 seconds after the harness already declared failure at 03:18:56. Checking the device live right now, its current metrics already show `last_processed_config: 2026-12-19 03:16:55.619563164` (exactly the target), confirming EVE did process the config correctly — the harness just didn't see it in time because the carrying metrics POST was stuck. The broker host is healthy (19% CPU, no swap, 75% memory committed to VMs), ruling out host overcommit.
+
+This is the **same known, recurring signature** logged for this exact test on 2026-12-16 (run #151): a stuck `/metrics` POST racing the 2-minute `LastProcessedConfig` confirm window during an uplink's role transition (there it was `eth1` becoming the SR-IOV PF; tonight it's `eth0`'s network reassignment). No other failure occurred earlier in tonight's run to share a cause with (`TestNetworkAdapterPassthrough` in this same suite ran separately). No PR diff was provided for this investigation, so I'm omitting the RELATED line.
+
+### TestDatastoreSuite: failure analysis
+
+#### TestDownloadBurstWithDeadMgmtPorts
+
+##### Failure
+
+```
+
+Timed out after 300.002s.
+the downloader did not report a transport with 1 worker(s) after the reboot, so the downloader.transport.handlers property did not take effect
+Expected
+    <[]evetest.LogMsg | len:0, cap:0>: nil
+not to be empty
+```
+
+##### Claude's conclusion
+
+Root cause: the device rebooted at ~03:23:50 (current uptime is 6 min as of 03:29:50), and `newlogd` wrote its first post-reboot collect file (`dev.log.keep.512046000`) at 03:24:13 — but that file has not grown since (still 368530 bytes, mtime frozen at 03:24:13:199, now 5+ minutes later). Live inspection of `/proc/net/unix` shows `newlogd`'s listening sockets `/run/devUpload_sink.sock` and `/run/devKeep_sink.sock` have zero connected peers, and `vector`'s own fd list holds no socket matching those inodes — i.e. nothing is draining newlogd into vector's upload pipeline, so no device logs (including the downloader's "transport handlers: 1" message the test waits for) ever reach the controller, which is exactly why the harness observed `len:0` log messages for the full 300s.
+
+This is the same root cause as the ledger's 2026-12-14 entry for this identical test/failure message (`baseosmgr`... no, same test `TestDownloadBurstWithDeadMgmtPorts`, same "downloader did not report a transport with 1 worker(s) after the reboot" message), which was itself a recurrence first seen 2026-12-06, then 2026-12-08, 2026-12-12, and 2026-12-14. This is a **known, recurring issue going back at least to 2026-12-06** — a post-reboot `newlogd`→`vector` log-pipeline connection stall that silently drops all device logs from reaching the controller, now recurring again tonight (2026-12-19). The broker host is healthy (24% CPU, no swap, 73% memory committed), ruling out environment overcommit as a cause.
+
 ## [2026-12-18 -- 0.0.0-16.0-stable-5dc70a93 (run #161)](https://github.com/lf-edge/eve/actions/runs/50213699625)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/161/)
