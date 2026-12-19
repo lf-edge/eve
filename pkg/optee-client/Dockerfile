@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Zededa, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-FROM lfedge/eve-alpine:313e46f544cbd964fe6f01fb297ec340023ea3ad AS build-arm64
+FROM lfedge/eve-alpine:2965d1b694b97897dfae2e452c1a39d9209ed050 AS build-arm64
 
 ARG BUILD_PKGS="bash binutils-dev bsd-compat-headers build-base bc bison \
   cmake flex openssl-dev util-linux-dev linux-headers swig git gnutls-dev \

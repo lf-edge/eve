@@ -43,7 +43,7 @@ done
 RUN cp /mirror/${ALPINE_VERSION}/rootfs/etc/apk/repositories /etc/apk
 RUN apk update
 
-FROM lfedge/eve-alpine-base:77cc1495c875b7468dbf4123210abf86a1ffb852-07a6e7df6 AS compactor
+FROM lfedge/eve-alpine-base:77cc1495c875b7468dbf4123210abf86a1ffb852 AS compactor
 ARG TARGETARCH
 ARG GO_VERSION=1.26.10
 
