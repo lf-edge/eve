@@ -27,6 +27,7 @@ zedmanager publishes DomainConfig and subscribes to DomainStatus, while zedagent
 - Domain Manager assigns PCI devices that are not in use by the host to `vfio-pci` for use in guest domains, i.e. all PCI networking devices are assigned unless they are a port in DeviceNetworkStatus (from `pillar/cmd/nim`), and all USB controllers are assigned unless debug.enable.usb is set to true in the device configuration.
 - Note that the assigning away doesn’t happen until domainmgr starts. domainmgr starts once the device has been successfully onboarded in the Cloud controller.
 - Since each hardware model can have different set of network or USB adapters, for every hardware model, the controller provides a [PhysicalIO](https://github.com/lf-edge/eve-api/tree/main/proto/config/devmodel.proto) in the API which zedagent publishes as `PhysicalIOAdapterList`.
+- An application gets a passthrough adapter when it starts, if no other application uses it. Applications that hold their resources across a reboot ([zedmanager.md](zedmanager.md)) come first: an adapter a holder is configured with is kept for it until it starts, and an application that is not a holder waits for it with a Warning naming the holder. zedmanager's demand set (`CPUDemandSet`) says which applications are holders and which adapters each is configured with; until it is complete after a boot, only holders are given adapters. Among holders, the first to start gets a shared adapter.
 
 ## Internal Operation
 

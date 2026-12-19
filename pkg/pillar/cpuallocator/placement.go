@@ -84,6 +84,11 @@ type Request struct {
 	// placed off its plan takes them only at the cost of the one they are
 	// planned for, which would make the layout depend on start order.
 	Avoid []cputopology.LCPU
+	// HeldAtBoot: the workload held its CPUs when the device booted and still
+	// does, so Plan places it ahead of those that do not. Unlike Holders,
+	// the workloads that hold CPUs at this moment, it does not change when
+	// a workload starts, so a start does not move the plan.
+	HeldAtBoot bool
 }
 
 // Assignment is the result of a successful placement.

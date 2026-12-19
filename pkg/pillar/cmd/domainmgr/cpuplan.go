@@ -48,30 +48,41 @@ type cpuPlan struct {
 // layout depend on download order. Each source covers what the other may not
 // have yet: an app is planned if the demand set names it or its DomainConfig
 // asks for activation, and the DomainConfig's intent wins, being the one the
-// workload is created from.
-func plannedIntents(ctx *domainContext) map[uuid.UUID]cpuIntent {
+// workload is created from. Whether the app is planned first as a holder
+// from before the boot comes from heldAtBoot either way.
+func plannedIntents(ctx *domainContext, heldAtBoot map[uuid.UUID]bool) map[uuid.UUID]cpuIntent {
 	intents := map[uuid.UUID]cpuIntent{}
-	if item, err := ctx.subCPUDemandSet.Get("global"); err == nil {
-		for _, app := range item.(types.CPUDemandSet).Apps {
-			intents[app.UUID] = intentOfDemand(app)
-		}
+	for _, app := range demandSet(ctx).Apps {
+		intent := intentOfDemand(app)
+		intent.heldAtBoot = heldAtBoot[app.UUID]
+		intents[app.UUID] = intent
 	}
 	ctx.subDomainConfig.Iterate(func(_ string, item interface{}) bool {
 		config := item.(types.DomainConfig)
 		id := config.UUIDandVersion.UUID
-		if _, demanded := intents[id]; demanded || config.Activate {
-			intents[id] = intentOfConfig(&config)
+		if demand, demanded := intents[id]; demanded || config.Activate {
+			intent := intentOfConfig(&config)
+			intent.heldAtBoot = demand.heldAtBoot
+			intents[id] = intent
 		}
 		return true
 	})
 	return intents
 }
 
+// demandSet is zedmanager's demand set, empty until zedmanager publishes it.
+func demandSet(ctx *domainContext) types.CPUDemandSet {
+	item, err := ctx.subCPUDemandSet.Get("global")
+	if err != nil {
+		return types.CPUDemandSet{}
+	}
+	return item.(types.CPUDemandSet)
+}
+
 // demandSetComplete reports whether zedmanager has published the whole set of
 // apps intended to run, rather than the part of it processed so far.
 func demandSetComplete(ctx *domainContext) bool {
-	item, err := ctx.subCPUDemandSet.Get("global")
-	return err == nil && item.(types.CPUDemandSet).Complete
+	return demandSet(ctx).Complete
 }
 
 // planFor computes the placement plan for every planned workload that gets

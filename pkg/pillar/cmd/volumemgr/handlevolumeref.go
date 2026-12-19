@@ -242,17 +242,22 @@ func checkReferences(vs *types.VolumeStatus, vrs *types.VolumeRefStatus) {
 		return
 	}
 
-	activeAppsUUIDs, err := activeapp.LoadActiveAppInstanceUUIDs(log)
+	activeAppsUUIDs, err := activeapp.LoadActiveAppInstanceUUIDs(log, types.LocalActiveAppConfigDir)
 	if err != nil {
-		log.Warningf("checkReferences: failed to load active app instance UUIDs: %v", err)
-		activeAppsUUIDs = []string{} // Fallback to an empty list
+		// Without the record a holder would look like an app trying to
+		// start: the check waits for the next update of the volume.
+		log.Errorf("checkReferences(%s): cannot read the record of the holders: %v",
+			vrs.Key(), err)
+		return
 	}
 	appIsActive := slices.Contains(activeAppsUUIDs, vrs.AppUUID.String())
 
 	// when sharing a persistent volume between multiple apps, one must use a container-based volume
 	// a file-based volume cannot be shared and would result in a race condition and error - thus we check for that and log error
 	// this error takes precedence over the errors coming from the volume itself
-	// also this error doesn't apply to the apps that were able to run successfully (active) - only to the new ones trying to start
+	// also this error doesn't apply to the apps that hold their resources (zedmanager's record of
+	// holders: the running apps, and after a reboot those that ran before it) - only to the others
+	// trying to start
 	if vs.RefCount > 2 && !vs.IsContainer() && !vs.ReadOnly && !appIsActive {
 		errStr := fmt.Sprintf("Multiple app instances (%d) are trying to use the same file-based volume %s",
 			vs.RefCount-1, vs.DisplayName)

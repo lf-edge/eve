@@ -70,6 +70,7 @@ func newDemandTestContext(t *testing.T, configs ...types.AppInstanceConfig) *zed
 	ctx.subAppInstanceConfig = configSub
 	ctx.subLocalAppInstanceConfig = localSub
 	ctx.pubCPUDemandSet = newPub(types.CPUDemandSet{})
+	ctx.holderDir = t.TempDir()
 	ctx.pubAppInstanceStatus = newPub(types.AppInstanceStatus{})
 	// handleConfigRestart passes the restart on.
 	ctx.pubAppNetworkConfig = newPub(types.AppNetworkConfig{})

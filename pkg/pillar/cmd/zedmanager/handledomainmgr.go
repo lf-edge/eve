@@ -6,7 +6,6 @@ package zedmanager
 import (
 	"errors"
 	"fmt"
-	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -54,27 +53,9 @@ func MaybeAddDomainConfig(ctx *zedmanagerContext,
 	} else {
 		log.Functionf("Domain config add for %s", key)
 	}
-	// Stage direct-attach adapter changes while domainmgr holds adapters:
-	// keep publishing the held IoAdapterList and let the new one take effect
-	// when the domain is next created by domainmgr's doActivate, which
-	// re-runs adapter reservation and assignment.
-	// This matches the staging of virtual network adapters in
-	// MaybeAddAppNetworkConfig. Staging is keyed on domainmgr still holding
-	// adapters for this app (running, or boot-failed with the old adapters
-	// still reserved — maybeRetryBoot re-runs Setup without re-reserving, so
-	// it must keep seeing the reserved list). With no DomainStatus, or its
-	// IoAdapterList nil, nothing is held and the change applies immediately.
-	// domainmgr publishes the halt and the adapter release in one message,
-	// so the restart flush needs no RestartInprogress bookkeeping: the first
-	// status showing the domain down already carries a nil list.
-	ioAdapterList := aiConfig.IoAdapterList
-	ds := lookupDomainStatus(ctx, key)
-	if ds != nil && ds.IoAdapterList != nil &&
-		!reflect.DeepEqual(ds.IoAdapterList, aiConfig.IoAdapterList) {
-		log.Noticef("MaybeAddDomainConfig(%s): I/O adapter change staged; "+
-			"will be applied when the application is restarted", key)
-		ioAdapterList = ds.IoAdapterList
-	}
+	// The domain runs with what the instance was started with; a change in
+	// the config waits for the next start (startInstance).
+	running := aiStatus.RunningConfig
 	AppNum := 0
 	if ns != nil {
 		AppNum = ns.AppNum
@@ -93,8 +74,8 @@ func MaybeAddDomainConfig(ctx *zedmanagerContext,
 		AppNum:            AppNum,
 		PurgeCounter:      aiConfig.PurgeCmd.Counter + aiConfig.LocalPurgeCmd.Counter,
 		RestartCounter:    aiConfig.RestartCmd.Counter + aiConfig.LocalRestartCmd.Counter,
-		VmConfig:          aiConfig.FixedResources,
-		IoAdapterList:     ioAdapterList,
+		VmConfig:          running.FixedResources,
+		IoAdapterList:     running.IoAdapterList,
 		CloudInitUserData: aiConfig.CloudInitUserData,
 		CipherBlockStatus: aiConfig.CipherBlockStatus,
 		GPUConfig:         "legacy",
@@ -112,7 +93,7 @@ func MaybeAddDomainConfig(ctx *zedmanagerContext,
 	}
 
 	dc.DiskConfigList = make([]types.DiskConfig, 0, len(aiStatus.VolumeRefStatusList))
-	for _, vrc := range aiConfig.VolumeRefConfigList {
+	for _, vrc := range running.Volumes {
 		vrs := getVolumeRefStatusFromAIStatus(&aiStatus, vrc)
 		if vrs == nil {
 			log.Errorf("Missing VolumeRefStatus for "+
@@ -142,7 +123,7 @@ func MaybeAddDomainConfig(ctx *zedmanagerContext,
 		// For NOHYPER type virtualization mode pass the KubeImageName to domainmgr
 		// pods will be launched using that KubeImageName in EVE 'k'
 		// Reference name can be empty for non-k EVE and KubeImageName will be ignored in such cases.
-		if aiConfig.FixedResources.VirtualizationMode == types.NOHYPER {
+		if running.FixedResources.VirtualizationMode == types.NOHYPER {
 			dc.VirtualizationMode = types.NOHYPER
 			// App may have a second disk passed in which is an
 			// empty persistent disk.  Don't overwrite the DomainConfig

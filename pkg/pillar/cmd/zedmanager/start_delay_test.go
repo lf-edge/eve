@@ -14,16 +14,11 @@ import (
 )
 
 // newStartDelayTestContext builds the minimal context the start delay
-// computation needs: no base time yet and a stopped fallback timer.
+// computation needs: no base time yet.
 func newStartDelayTestContext(t *testing.T) *zedmanagerContext {
 	t.Helper()
 	log = base.NewSourceLogObject(logrus.StandardLogger(), agentName, 0)
-
-	timer := time.NewTimer(waitForAppsToStartTimeout)
-	if !timer.Stop() {
-		<-timer.C
-	}
-	return &zedmanagerContext{priorityStartTimer: timer}
+	return &zedmanagerContext{}
 }
 
 // TestAppStartTimeConfigBeforeZedAgentStatus covers the ordering where an
@@ -54,10 +49,6 @@ func TestAppStartTimeConfigBeforeZedAgentStatus(t *testing.T) {
 
 	// An app without a delay is not held back.
 	assert.False(t, time.Now().Before(appStartTime(ctx, types.AppInstanceConfig{})))
-
-	// Establishing the base time must arm the fallback that releases
-	// low-priority apps; Stop reports true only for a timer that is running.
-	assert.True(t, ctx.priorityStartTimer.Stop())
 }
 
 // TestAppStartTimeZedAgentStatusFirst is the ordering that used to work: the

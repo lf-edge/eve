@@ -100,3 +100,29 @@ func TestProxyToContract_ManualByScheme(t *testing.T) {
 		t.Fatalf("expected ProxyManual, got %T", p)
 	}
 }
+
+// The monitor shows any error it gets as the app's failure, so only an
+// Error-severity condition reaches it.
+func TestAppsListToContract_OnlyErrorsAreErrors(t *testing.T) {
+	failed := types.AppInstanceStatus{DisplayName: "failed"}
+	failed.Conditions.Domain = types.ErrorDescription{Error: "boot failed",
+		ErrorSeverity: types.ErrorSeverityError}
+	failed.Error = "boot failed"
+	waiting := types.AppInstanceStatus{DisplayName: "waiting"}
+	waiting.Conditions.Pending = types.ErrorDescription{Error: "Restart required",
+		ErrorSeverity: types.ErrorSeverityWarning}
+	waiting.Error = "Restart required"
+	unset := types.AppInstanceStatus{DisplayName: "unset"}
+	unset.Conditions.Network = types.ErrorDescription{Error: "no IP"}
+	unset.Error = "no IP"
+
+	got := appsListToContract([]types.AppInstanceStatus{failed, waiting, unset})
+	if len(got.Instances) != 3 {
+		t.Fatalf("got %d instances, want 3", len(got.Instances))
+	}
+	for i, want := range []string{"boot failed", "", "no IP"} {
+		if got.Instances[i].Error != want {
+			t.Errorf("%s: error %q, want %q", got.Instances[i].Name, got.Instances[i].Error, want)
+		}
+	}
+}

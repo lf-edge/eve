@@ -5,9 +5,9 @@ package zedmanager
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
-	"github.com/lf-edge/eve/pkg/pillar/hypervisor"
 	uuid "github.com/satori/go.uuid"
 
 	"github.com/google/go-cmp/cmp"
@@ -150,12 +150,34 @@ func removeAIStatus(ctx *zedmanagerContext, status *types.AppInstanceStatus) {
 	}
 }
 
-// doUpdate will set checkFreedResources in context if some resources
-// might have been freed up.
+// doUpdate takes the app as far as its state allows, then works out what
+// waits for a restart or a purge. It sets ctx.checkFreedResources when memory
+// may have come free.
 func doUpdate(ctx *zedmanagerContext,
 	config types.AppInstanceConfig,
 	status *types.AppInstanceStatus) bool {
 
+	changed := doUpdateSteps(ctx, &config, status)
+	publishPendingConfig(ctx, config)
+	// Also when doUpdateSteps stops early, so that a pending purge lists only
+	// what the purge applies.
+	if followPendingConfig(ctx, config, status) {
+		changed = true
+	}
+	if updatePendingCondition(ctx, config, status) {
+		changed = true
+	}
+	return changed
+}
+
+// doUpdateSteps takes the app as far as its state allows. A rollback that
+// cannot be started goes back to the config of the controller, which it
+// leaves in configPtr for the rest of doUpdate.
+func doUpdateSteps(ctx *zedmanagerContext,
+	configPtr *types.AppInstanceConfig,
+	status *types.AppInstanceStatus) bool {
+
+	config := *configPtr
 	uuidStr := status.Key()
 	changed := false
 	done := false
@@ -195,12 +217,13 @@ func doUpdate(ctx *zedmanagerContext,
 			errDesc.Error = errStr
 			log.Error(errStr)
 			errDesc.ErrorSeverity = types.ErrorSeverityWarning
-			status.SetErrorWithSourceAndDescription(errDesc, types.AppInstanceStatus{})
+			setCondition(&status.Conditions.Rollback, errDesc)
 			status.SnapStatus.RollbackInProgress = false
 			unpublishLocalAppInstanceConfig(ctx, uuidStr)
 			publishAppInstanceStatus(ctx, status)
 			if controllerConfig := lookupAppInstanceConfig(ctx, uuidStr, false); controllerConfig != nil {
 				config = *controllerConfig
+				*configPtr = config
 			}
 			changed = true
 		}
@@ -210,17 +233,6 @@ func doUpdate(ctx *zedmanagerContext,
 	if snapshotOpInProgress(ctx, status.UUIDandVersion.UUID) {
 		log.Noticef("doUpdate(%s): waiting for snapshot", uuidStr)
 		return changed
-	}
-
-	// An app that was not active before the reboot is low-priority, but it is
-	// only held back while high-priority apps are still coming up. Outside that
-	// window (steady state, or no high-priority apps at all) it starts at once.
-	activeMap := loadActiveAppInstanceMap()
-	_, hasPriority := activeMap[config.UUIDandVersion.UUID.String()]
-	if !hasPriority && !status.NoBootPriority && highPriorityAppsPending(ctx, activeMap) {
-		log.Functionf("low priority app %s", uuidStr)
-		status.NoBootPriority = true
-		return true
 	}
 
 	// The existence of Config is interpreted to mean the
@@ -309,6 +321,10 @@ func doUpdate(ctx *zedmanagerContext,
 	effectiveActivate := effectiveActivateCombined(config, ctx)
 
 	if !effectiveActivate {
+		// An app that is not to run does not wait for memory.
+		if clearCondition(&status.Conditions.Memory) {
+			changed = true
+		}
 		if status.Activated || status.ActivateInprogress {
 			c := doInactivateHalt(ctx, config, status)
 			changed = changed || c
@@ -364,23 +380,16 @@ func doInstall(ctx *zedmanagerContext,
 
 	log.Functionf("doInstall: UUID: %s", uuidStr)
 	var volumeErrors []string
-	var errorSource interface{}
 	var errorTime time.Time
 	var entities []*types.ErrorEntity
 	var severity types.ErrorSeverity
 	var retryCondition string //propagate only one
 	changed := false
 
-	if len(config.VolumeRefConfigList) != len(status.VolumeRefStatusList) {
-		errString := fmt.Sprintf("Mismatch in volumeRefConfig vs. Status length: %d vs %d",
-			len(config.VolumeRefConfigList),
-			len(status.VolumeRefStatusList))
-		if status.PurgeInprogress == types.NotInprogress {
-			log.Errorln(errString)
-			status.SetError(errString, time.Now())
-			return true, false
-		}
-		log.Warnln(errString)
+	// Volumes change only with a purge: outside one, the installed volumes
+	// stay, and a change to them waits as a pending change.
+	if status.PurgeInprogress == types.NotInprogress {
+		config.VolumeRefConfigList = slices.Clone(status.RunningConfig.Volumes)
 	}
 
 	// Removing VolumeRefConfig which are removed from the AppInstanceConfig
@@ -407,10 +416,6 @@ func doInstall(ctx *zedmanagerContext,
 			}
 			log.Functionf("Removing potentially bad VolumeRefStatus %v",
 				vrs)
-			if status.IsErrorSource(vrs.ErrorSourceType) {
-				log.Functionf("Removing error %s", status.Error)
-				status.ClearErrorWithSource()
-			}
 			MaybeRemoveVolumeRefConfig(ctx, config.UUIDandVersion.UUID,
 				vrs.VolumeID, vrs.GenerationCounter, vrs.LocalGenerationCounter)
 			if !vrs.PendingAdd {
@@ -448,16 +453,6 @@ func doInstall(ctx *zedmanagerContext,
 		vrs := getVolumeRefStatusFromAIStatus(status, vrc)
 		if vrs != nil {
 			continue
-		}
-		if status.PurgeInprogress == types.NotInprogress {
-			errString := fmt.Sprintf(
-				"New volumeRefConfig (VolumeID: %s, GenerationCounter: %d, "+
-					"LocalGenerationCounter: %d) found. "+
-					"New Storage configs are not allowed unless purged",
-				vrc.VolumeID, vrc.GenerationCounter, vrc.LocalGenerationCounter)
-			log.Error(errString)
-			status.SetError(errString, time.Now())
-			return true, false
 		}
 		newVrs := types.VolumeRefStatus{
 			VolumeID:               vrc.VolumeID,
@@ -510,7 +505,6 @@ func doInstall(ctx *zedmanagerContext,
 		replaced := status.PurgeInprogress == types.DownloadAndVerify &&
 			getVolumeRefConfigFromAIConfig(&config, vrs) == nil
 		if vrs.HasError() && !replaced {
-			errorSource = vrs.ErrorSourceType
 			errorTime = vrs.ErrorTime
 			volumeErrors = append(volumeErrors, vrs.Error)
 			entities = append(entities, &types.ErrorEntity{EntityID: vrs.VolumeID.String(), EntityType: types.ErrorEntityVolume})
@@ -537,22 +531,19 @@ func doInstall(ctx *zedmanagerContext,
 	// app-level error is their bounded sum, not another full copy of each.
 	allErrors := types.JoinMaxErrorStrings(volumeErrors, "\n\n", types.MaxErrorLen)
 	if allErrors == "" {
-		status.ClearErrorWithSource()
-	} else if errorSource == nil {
-		status.SetError(allErrors, errorTime)
+		clearCondition(&status.Conditions.Volumes)
 	} else {
 		if retryCondition == "" {
 			// if no retry condition it is an error
 			severity = types.ErrorSeverityError
 		}
-		description := types.ErrorDescription{
+		setCondition(&status.Conditions.Volumes, types.ErrorDescription{
 			Error:               allErrors,
 			ErrorEntities:       entities,
 			ErrorSeverity:       severity,
 			ErrorRetryCondition: retryCondition,
 			ErrorTime:           errorTime,
-		}
-		status.SetErrorWithSourceAndDescription(description, errorSource)
+		})
 	}
 	if allErrors != "" {
 		log.Errorf("Volumemgr error for %s: %s", uuidStr, allErrors)
@@ -641,8 +632,6 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 	// Are we doing a restart and it came down?
 	switch status.RestartInprogress {
 	case types.BringDown:
-		// If !status.Activated e.g, due to error, then
-		// need to bring down first.
 		ds := lookupDomainStatus(ctx, config.Key())
 		if ds != nil {
 			if status.DomainName != ds.DomainName {
@@ -660,59 +649,65 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 			if c {
 				changed = true
 			}
-			if !ds.Activated && !ds.HasError() {
-				log.Functionf("RestartInprogress(%s) came down - set bring up",
-					status.Key())
-				status.RestartInprogress = types.BringUp
-				changed = true
-			}
+		}
+		// Nothing to bring down: the instance never started, or its
+		// domain came down.
+		if !instanceStarted(ctx, status) || (ds != nil && !ds.Activated && !ds.HasError()) {
+			log.Functionf("RestartInprogress(%s) came down - set bring up",
+				status.Key())
+			status.RestartInprogress = types.BringUp
+			changed = true
 		}
 	}
 
-	// Check that if we have sufficient memory
-	if !status.ActivateInprogress && !status.Activated &&
-		!ctx.globalConfig.GlobalValueBool(types.IgnoreMemoryCheckForApps) {
+	// A restart that has brought the domain down starts the instance anew.
+	started := instanceStarted(ctx, status) && !restartComesUp(ctx, status)
+	if !started && startInstance(ctx, config, status) {
+		changed = true
+	}
 
-		// If we have not yet calculated memory overhead - do it now
-		if status.MemOverhead == 0 {
-			// NOHYPER runs containers directly without a VMM, so there is no hypervisor overhead.
-			if config.FixedResources.VirtualizationMode == types.NOHYPER {
-				log.Functionf("doActivate(%s): skipping VMM overhead for NOHYPER virtualization mode",
-					status.Key())
-			} else {
-				// Get hypervisor
-				hyp, err := hypervisor.GetHypervisor(*ctx.hypervisorPtr)
-				if err != nil {
-					log.Fatalf("Cannot get hypervisor: %s", err)
-				}
+	// Until the instance starts, it has to fit in memory: also once it is on
+	// its way, since what it starts with may still change.
+	if !started && !ctx.globalConfig.GlobalValueBool(types.IgnoreMemoryCheckForApps) {
 
-				status.MemOverhead, err = hyp.CountMemOverhead(status.DomainName, config.UUIDandVersion.UUID,
-					int64(config.FixedResources.Memory), int64(config.FixedResources.VMMMaxMem),
-					int64(config.FixedResources.MaxCpus), int64(config.FixedResources.VCpus), config.IoAdapterList,
-					ctx.assignableAdapters, ctx.globalConfig)
-				// We have to publish the status here, because we need to save the memory overhead value, it's used in getRemainingMemory
-				publishAppInstanceStatus(ctx, status)
-			}
+		// The memory overhead of an adapter is known once domainmgr has
+		// told which adapters the device has.
+		if len(status.RunningConfig.IoAdapterList) > 0 && !ctx.assignableAdapters.Initialized {
+			waitToStart(ctx, status, types.ErrorDescription{
+				Error:               "Waiting for the adapters of the device to be known",
+				ErrorSeverity:       types.ErrorSeverityNotice,
+				ErrorRetryCondition: "Will retry when the adapters of the device are known",
+			})
+			return true
 		}
 
-		remaining, latent, halting, err := getRemainingMemory(ctx)
+		// Until the whole config has arrived, a holder may still be
+		// unknown, so only holders start, once the holders ahead of them
+		// in the memory check are known.
+		if !ctx.subAppInstanceConfig.Restarted() &&
+			(!status.Holder || holderAheadUnknown(ctx, status)) {
+			waitToStart(ctx, status, types.ErrorDescription{
+				Error:               "Waiting for the configuration of all applications",
+				ErrorSeverity:       types.ErrorSeverityNotice,
+				ErrorRetryCondition: "Will retry when the configuration of all applications has arrived",
+			})
+			return true
+		}
+		remaining, latent, halting, err := getRemainingMemory(ctx, status)
 		if err != nil {
 			errStr := fmt.Sprintf("getRemainingMemory failed: %s\n",
 				err)
 			log.Errorf("doActivate(%s) failed: %s",
 				status.Key(), errStr)
-			description := types.ErrorDescription{
+			ctx.checkFreedResources = true
+			waitToStart(ctx, status, types.ErrorDescription{
 				Error:               errStr,
 				ErrorSeverity:       types.ErrorSeverityNotice,
 				ErrorRetryCondition: "Will retry when information about memory will be available in zedmanager",
-			}
-			status.SetErrorWithSourceAndDescription(description,
-				types.AppInstanceConfig{})
-			status.MissingMemory = true
-			changed = true
-			return changed
+			})
+			return true
 		}
-		need := uint64(config.FixedResources.Memory)<<10 + status.MemOverhead
+		need := memoryOf(status.RunningConfig.FixedResources, status.MemOverhead)
 		if remaining < need {
 			var errStr string
 			var entities []*types.ErrorEntity
@@ -726,41 +721,44 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 				errSeverity = types.ErrorSeverityNotice
 			}
 			for _, st := range ctx.pubAppInstanceStatus.GetAll() {
-				status := st.(types.AppInstanceStatus)
-				if status.Activated || status.ActivateInprogress {
-					entities = append(entities, &types.ErrorEntity{EntityID: status.UUIDandVersion.UUID.String(), EntityType: types.ErrorEntityAppInstance})
+				other := st.(types.AppInstanceStatus)
+				if other.Key() == status.Key() {
+					continue
+				}
+				if other.Activated || other.ActivateInprogress || other.Holder {
+					entities = append(entities, &types.ErrorEntity{EntityID: other.UUIDandVersion.UUID.String(), EntityType: types.ErrorEntityAppInstance})
 				}
 			}
 			retryCondition := ""
 			if len(entities) > 0 {
 				if errSeverity == types.ErrorSeverityError {
-					//reduce error severity due to domains with status.Activated || status.ActivateInprogress
+					// Other apps run or hold their memory: this app waits for them.
 					errSeverity = types.ErrorSeverityWarning
 				}
 				retryCondition = "Retry will be triggered when one or more apps will shutdown"
 			}
 			log.Errorf("doActivate(%s) failed: %s",
 				status.Key(), errStr)
-			description := types.ErrorDescription{
+			waitToStart(ctx, status, types.ErrorDescription{
 				Error:               errStr,
 				ErrorSeverity:       errSeverity,
 				ErrorRetryCondition: retryCondition,
 				ErrorEntities:       entities,
-			}
-			status.SetErrorWithSourceAndDescription(description, types.AppInstanceConfig{})
-			status.MissingMemory = true
-			changed = true
-			return changed
+			})
+			return true
 		}
 		if remaining < latent+need {
 			log.Warnf("Deploying %s memory %d kB remaining %d kB but latent memory use %d kB",
-				config.DisplayName, config.FixedResources.Memory,
+				config.DisplayName, status.RunningConfig.FixedResources.Memory,
 				remaining>>10, latent>>10)
 		} else {
 			log.Functionf("Deploying %s memory %d kB remaining %d kB latent %d kB",
-				config.DisplayName, config.FixedResources.Memory,
+				config.DisplayName, status.RunningConfig.FixedResources.Memory,
 				remaining>>10, latent>>10)
 		}
+	}
+	if clearCondition(&status.Conditions.Memory) {
+		changed = true
 	}
 	// Commit that we will be using memory and
 	// Track that we have cleanup work in case something fails
@@ -782,10 +780,12 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 	if ns.HasError() {
 		log.Errorf("Received error from zedrouter for %s: %s",
 			uuidStr, ns.Error)
-		status.SetErrorWithSource(ns.Error, types.AppNetworkStatus{},
-			ns.ErrorTime)
+		setCondition(&status.Conditions.Network, ns.ErrorDescription)
 		changed = true
 		return changed
+	}
+	if clearCondition(&status.Conditions.Network) {
+		changed = true
 	}
 	if ns.AwaitNetworkInstance {
 		log.Functionf("Waiting for required network instances to arrive for %s", uuidStr)
@@ -798,19 +798,14 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 		log.Functionf("Waiting for AppNetworkStatus Activated for %s", uuidStr)
 		return changed
 	}
-	if status.IsErrorSource(types.AppNetworkStatus{}) {
-		log.Functionf("Clearing zedrouter error %s", status.Error)
-		status.ClearErrorWithSource()
-		changed = true
-	}
-	// A staged set of network adapters is handed to zedrouter only once the
-	// domain came down (see MaybeAddAppNetworkConfig). Wait for zedrouter to
-	// apply it before re-creating the domain, whose VIFs would otherwise be
-	// built from the adapters that are being replaced.
-	if status.RestartInprogress == types.BringUp &&
-		!appNetAdaptersApplied(config, *ns) {
-		log.Noticef("RestartInprogress(%s) waiting for zedrouter to apply "+
-			"the new network adapters", status.Key())
+	// Before the domain is created, zedrouter has to have applied the
+	// adapters of the running config, which follow the config until the
+	// instance starts and change when a restart has brought it down: the
+	// VIFs are built from them.
+	if (!started || status.RestartInprogress == types.BringUp) &&
+		!appNetAdaptersApplied(ctx, uuidStr, *ns) {
+		log.Noticef("doActivate(%s) waiting for zedrouter to apply "+
+			"the network adapters", status.Key())
 		return changed
 	}
 	log.Tracef("Done with AppNetworkStatus for %s", uuidStr)
@@ -831,9 +826,9 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 	}
 
 	// delay this if referencename is not set
-	if ctx.hvTypeKube && config.FixedResources.VirtualizationMode == types.NOHYPER {
+	if ctx.hvTypeKube && status.RunningConfig.FixedResources.VirtualizationMode == types.NOHYPER {
 		var findcontainer bool
-		for _, vrc := range config.VolumeRefConfigList {
+		for _, vrc := range status.RunningConfig.Volumes {
 			vrs := lookupVolumeRefStatus(ctx, vrc.Key())
 			if vrs == nil || !vrs.IsContainer() {
 				continue
@@ -864,8 +859,7 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 	if err != nil {
 		log.Errorf("Error from MaybeAddDomainConfig for %s: %s",
 			uuidStr, err)
-		status.SetErrorWithSource(err.Error(), types.DomainStatus{},
-			time.Now())
+		setCondition(&status.Conditions.Domain, types.ErrorDescription{Error: err.Error()})
 		changed = true
 		log.Functionf("Waiting for DomainStatus Activated for %s",
 			uuidStr)
@@ -918,15 +912,6 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 			log.Functionf("RestartInprogress(%s) Clear Activate",
 				status.Key())
 			dc.Activate = false
-		} else if !ds.Activated {
-			log.Functionf("RestartInprogress(%s) Set Activate",
-				status.Key())
-			status.RestartInprogress = types.BringUp
-			changed = true
-			dc.Activate = true
-		} else {
-			log.Functionf("RestartInprogress(%s) waiting for domain down",
-				status.Key())
 		}
 	}
 	publishDomainConfig(ctx, dc)
@@ -935,11 +920,9 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 		if ds.HasError() {
 			log.Errorf("Received error from domainmgr for %s: %s",
 				uuidStr, ds.Error)
-			status.SetErrorWithSourceAndDescription(ds.ErrorDescription, types.DomainStatus{})
+			setCondition(&status.Conditions.Domain, ds.ErrorDescription)
 			changed = true
-		} else if status.IsErrorSource(types.DomainStatus{}) {
-			log.Functionf("Clearing domainmgr error %s", status.Error)
-			status.ClearErrorWithSource()
+		} else if clearCondition(&status.Conditions.Domain) {
 			changed = true
 		}
 	} else {
@@ -947,9 +930,7 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 			log.Warnf("bringDown sees error from domainmgr for %s: %s",
 				uuidStr, ds.Error)
 		}
-		if status.IsErrorSource(types.DomainStatus{}) {
-			log.Functionf("Clearing domainmgr error %s", status.Error)
-			status.ClearErrorWithSource()
+		if clearCondition(&status.Conditions.Domain) {
 			changed = true
 		}
 	}
@@ -962,7 +943,11 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 	// XXX compare with equal before setting changed?
 	status.IoAdapterList = ds.IoAdapterList
 	changed = true
-	if ds.State < types.BOOTING {
+	// Until domainmgr boots the domain for a new start, it reports the state
+	// the last stop left, HALTING or HALTED, also while it waits for or
+	// refuses the app's CPUs or adapters.
+	stopLeft := ds.State == types.HALTING || ds.State == types.HALTED
+	if ds.State < types.BOOTING || (!status.Activated && stopLeft) {
 		log.Functionf("Waiting for DomainStatus to BOOTING for %s",
 			uuidStr)
 		return changed
@@ -1031,6 +1016,7 @@ func purgeCmdDone(ctx *zedmanagerContext, config types.AppInstanceConfig,
 	status *types.AppInstanceStatus) bool {
 
 	log.Functionf("purgeCmdDone(%s) for %s", config.Key(), config.DisplayName)
+	installVolumes(config, status)
 
 	changed := false
 	// Process the StorageStatusList items which are not in StorageConfigList
@@ -1164,18 +1150,18 @@ func doInactivate(ctx *zedmanagerContext, appInstID uuid.UUID,
 		if ds.HasError() {
 			log.Errorf("Received error from domainmgr for %s: %s",
 				uuidStr, ds.Error)
-			status.SetErrorWithSource(ds.Error, types.DomainStatus{},
-				ds.ErrorTime)
+			setCondition(&status.Conditions.Domain, ds.ErrorDescription)
 			changed = true
-		} else if status.IsErrorSource(types.DomainStatus{}) {
-			log.Functionf("Clearing domainmgr error %s",
-				status.Error)
-			status.ClearErrorWithSource()
+		} else if clearCondition(&status.Conditions.Domain) {
 			changed = true
 		}
 		return changed, done
 	}
 	log.Functionf("Done with DomainStatus removal/deactivate for %s", uuidStr)
+	// The domain is down: what it reported is over, a crash included.
+	if clearCondition(&status.Conditions.Domain) {
+		changed = true
+	}
 
 	// The workload holds no CPUs any more, so there is no placement to judge.
 	if !status.Placement.Equal(types.CPUPlacementState{}) {
@@ -1212,17 +1198,17 @@ func doInactivate(ctx *zedmanagerContext, appInstID uuid.UUID,
 		if ns.HasError() {
 			log.Errorf("Received error from zedrouter for %s: %s",
 				uuidStr, ns.Error)
-			status.SetErrorWithSource(ns.Error, types.AppNetworkStatus{},
-				ns.ErrorTime)
+			setCondition(&status.Conditions.Network, ns.ErrorDescription)
 			changed = true
-		} else if status.IsErrorSource(types.AppNetworkStatus{}) {
-			log.Functionf("Clearing zedrouter error %s", status.Error)
-			status.ClearErrorWithSource()
+		} else if clearCondition(&status.Conditions.Network) {
 			changed = true
 		}
 		return changed, done
 	}
 	log.Functionf("Done with AppNetworkStatus removal/deactivate for %s", uuidStr)
+	if clearCondition(&status.Conditions.Network) {
+		changed = true
+	}
 	done = true
 	status.Activated = false
 	status.ActivateInprogress = false
@@ -1307,6 +1293,14 @@ func doInactivateHalt(ctx *zedmanagerContext,
 	log.Functionf("doInactivateHalt for %s", uuidStr)
 	changed := false
 
+	// Nothing runs yet: halting gives back the memory its start committed.
+	if !instanceStarted(ctx, status) {
+		log.Functionf("doInactivateHalt(%s): not started", uuidStr)
+		status.ActivateInprogress = false
+		ctx.checkFreedResources = true
+		return true
+	}
+
 	// Check AppNetworkStatus
 	ns := lookupAppNetworkStatus(ctx, uuidStr)
 	if ns == nil {
@@ -1322,13 +1316,10 @@ func doInactivateHalt(ctx *zedmanagerContext,
 	if ns.HasError() {
 		log.Errorf("Received error from zedrouter for %s: %s",
 			uuidStr, ns.Error)
-		status.SetErrorWithSource(ns.Error, types.AppNetworkStatus{},
-			ns.ErrorTime)
+		setCondition(&status.Conditions.Network, ns.ErrorDescription)
 		changed = true
 		return changed
-	} else if status.IsErrorSource(types.AppNetworkStatus{}) {
-		log.Functionf("Clearing zedrouter error %s", status.Error)
-		status.ClearErrorWithSource()
+	} else if clearCondition(&status.Conditions.Network) {
 		changed = true
 	}
 	log.Tracef("Done with AppNetworkStatus for %s", uuidStr)
@@ -1342,7 +1333,7 @@ func doInactivateHalt(ctx *zedmanagerContext,
 	if err != nil {
 		log.Errorf("Error from MaybeAddDomainConfig for %s: %s",
 			uuidStr, err)
-		status.SetError(err.Error(), time.Now())
+		setCondition(&status.Conditions.Domain, types.ErrorDescription{Error: err.Error()})
 		changed = true
 		log.Functionf("Waiting for DomainStatus Activated for %s",
 			uuidStr)
@@ -1380,9 +1371,7 @@ func doInactivateHalt(ctx *zedmanagerContext,
 		log.Warnf("doInactivateHalt sees error from domainmgr for %s: %s",
 			uuidStr, ds.Error)
 	}
-	if status.IsErrorSource(types.DomainStatus{}) {
-		log.Functionf("Clearing domainmgr error %s", status.Error)
-		status.ClearErrorWithSource()
+	if clearCondition(&status.Conditions.Domain) {
 		changed = true
 	}
 	// XXX compare with equal before setting changed?

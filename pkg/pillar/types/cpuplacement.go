@@ -495,9 +495,10 @@ type CPUPoolWarning struct {
 }
 
 // AppCPUDemand is one application's CPU-relevant configuration, as the
-// controller expressed it. It carries only what a placement decision needs --
-// not the whole VmConfig -- so the demand set stays independent of everything
-// else an app config describes.
+// controller expressed it, whether it holds its resources and, for a holder,
+// the passthrough adapters it is configured with. It carries only what a
+// placement decision needs -- not the whole VmConfig -- so the demand set
+// stays independent of everything else an app config describes.
 type AppCPUDemand struct {
 	UUID uuid.UUID
 	// DisplayName is for logs and diagnostics only; nothing keys off it.
@@ -507,10 +508,21 @@ type AppCPUDemand struct {
 	// VirtualizationMode tells a container (NOHYPER), which has no vCPUs to
 	// pin, from a VM.
 	VirtualizationMode VmMode
+	// Holder: the app holds the resources it runs with, also across a
+	// reboot (zedmanager.md). domainmgr keeps a holder's adapters for it,
+	// and plans first the holders that held their CPUs when the device
+	// booted (cpuPlacement.heldAtBoot).
+	Holder bool
+	// IoAdapterList is a holder's passthrough adapters, for domainmgr to
+	// keep them for it until it claims them; empty for other apps, so their
+	// adapter edits do not change the set.
+	IoAdapterList []IoAdapter
 }
 
 // CPUDemandSet is every application intended to run on this node, with its CPU
-// intent -- the demand domainmgr plans CPU placement against.
+// intent -- the demand domainmgr plans CPU placement against -- and, for the
+// apps that hold their resources (AppCPUDemand.Holder), the passthrough
+// adapters they hold.
 //
 // It exists because a DomainConfig is not published until an app's volumes and
 // network are ready, so domainmgr's view of "the configured apps" is really

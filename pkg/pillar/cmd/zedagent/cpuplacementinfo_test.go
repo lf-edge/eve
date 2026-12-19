@@ -215,13 +215,13 @@ func TestCPUPlacementAdvisory_TimestampIsStable(t *testing.T) {
 // the app's errors, then reportAppCPUPlacement's advisory.
 func TestCPUPlacementAdvisory_RidesAlongsideARealAppError(t *testing.T) {
 	status := repackableApp()
-	status.SetErrorWithSourceAndDescription(types.ErrorDescription{
+	status.Conditions.Domain = types.ErrorDescription{
 		Error:         "domain failed to attach a passthrough device",
 		ErrorSeverity: types.ErrorSeverityError,
 		ErrorTime:     time.Date(2026, 8, 8, 12, 5, 0, 0, time.UTC),
-	}, types.DomainStatus{})
+	}
 
-	appErr := status.ErrorAndTimeWithSource.ErrorDescription.ToProto()
+	appErr := status.Conditions.Domain.ToProto()
 	advisory := cpuPlacementAdvisory(status)
 	if appErr == nil {
 		t.Fatal("the app's own error must still be reported")

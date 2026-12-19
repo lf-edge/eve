@@ -156,6 +156,7 @@ func (r resolvedPlacement) request(intent cpuIntent, avoid []cputopology.LCPU) c
 		NUMA:            r.NUMA,
 		RequireIsolated: r.RequireIsolated,
 		Avoid:           avoid,
+		HeldAtBoot:      intent.heldAtBoot,
 	}
 }
 
@@ -409,6 +410,11 @@ type cpuIntent struct {
 	policy      types.CPUPlacementPolicy
 	// container is a workload without vCPUs (NOHYPER).
 	container bool
+	// heldAtBoot: the workload held its CPUs before the device booted and
+	// still does, so it is planned ahead of those that do not. Not the same
+	// as AppCPUDemand.Holder, which is whether it holds them now: a workload
+	// that starts must not move the plan.
+	heldAtBoot bool
 }
 
 func intentOfConfig(config *types.DomainConfig) cpuIntent {

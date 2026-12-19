@@ -154,6 +154,38 @@ func TestPlan_TightestConstraintFirst(t *testing.T) {
 	}
 }
 
+// A workload that held its CPUs before is planned ahead of one that did not,
+// whatever their shape and identity: after a reboot the app that was running
+// gets its core again, and the one that was refused it stays refused.
+func TestPlan_HoldersFirst(t *testing.T) {
+	oneCore := cputopology.Build([]cputopology.CPU{
+		{ID: 0, Socket: 0, Core: 0, NUMA: 0, L3: cputopology.CacheID{ID: 0, Known: true}},
+		{ID: 1, Socket: 0, Core: 0, NUMA: 0, L3: cputopology.CacheID{ID: 0, Known: true}},
+	})
+	first, last := u("twin-a"), u("twin-b")
+	if last.String() < first.String() {
+		first, last = last, first
+	}
+	for _, holder := range []uuid.UUID{first, last} {
+		requests := []Request{
+			{UUID: first, NumVCPUs: 2, Mode: ModeWholeCoreSMT, NUMA: NUMABestEffort},
+			{UUID: last, NumVCPUs: 2, Mode: ModeWholeCoreSMT, NUMA: NUMABestEffort},
+		}
+		for i := range requests {
+			requests[i].HeldAtBoot = requests[i].UUID == holder
+		}
+		for _, order := range permutationsOf(requests) {
+			plan := testPlacer(t, oneCore, 0, nil).Plan(order)
+			for _, r := range requests {
+				if got, want := plan[r.UUID].Status == Success, r.HeldAtBoot; got != want {
+					t.Errorf("holder %s: %s placed %v, want %v (%s)",
+						holder, r.UUID, got, want, plan[r.UUID].Message)
+				}
+			}
+		}
+	}
+}
+
 // Planned workloads must never be given overlapping CPUs, including the
 // siblings parked by a one-per-core request.
 func TestPlan_AssignmentsAreDisjoint(t *testing.T) {
