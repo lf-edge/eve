@@ -2,6 +2,45 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-19 -- 0.0.0-14.5-stable-47164c8a (run #167)](https://github.com/lf-edge/eve/actions/runs/50440712189)
+
+[Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/167/)
+
+### TestSecuritySuite: failure analysis
+
+#### TestAppVTPM
+
+##### Failure
+
+```
+
+Timed out after 120.000s.
+The function passed to Eventually failed at /evetest/tests/security/vtpm_test.go:187 with:
+no SWTPM process for app 19d8a90b-3a55-46d6-960c-0ad4046aed4d found on the host: SWTPM_OWNER=none
+STATE_ENCRYPTED=false
+
+Expected
+    <string>: SWTPM_OWNER=none
+    STATE_ENCRYPTED=false
+    
+not to contain substring
+    <string>: SWTPM_OWNER=none
+```
+
+##### Claude's conclusion
+
+Host looks healthy (13% CPU, plenty of memory free) — environment is not the cause. The decisive evidence is the domainmgr error log itself.
+
+###### Root cause
+
+This is a genuine regression from the top-of-branch vTPM commits, not an environment or flakiness issue. Live evidence from the device logs:
+
+- `vaultmgr`: `"neither legacy nor sealed disk key present, generating a fresh key"` then `"sealed disk key present int TPM, about to unseal it"` — the device's vault key is sealed to the TPM.
+- `vtpm`: `"SHA-256 PCR bank supported: false (TPM enabled: false)"` — the new probe (from `8aa33632d`/`47164c8a7`) reports no SHA-256 bank.
+- `domainmgr` (the actual fatal error, otherwise swallowed as only a log entry): `"Failed to setup vTPM ... failed to get SWTPM state encryption key : refusing the legacy disk key: the TPM reports no SHA-256 PCR bank but holds a sealed disk key"` — exactly the new refusal path added in `3f1d28aad` (`FetchLegacyVaultKey`).
+
+On the host, `/persist/swtpm/tpm-state-19d8a90b.../swtpm.log` is empty and no `swtpm` process exists for the app, confirming SWTPM was never launched — domainmgr just logged the error and booted the domain without a TPM device, matching the test file's own doc comment about this exact failure mode. Since `3f1d28aad` ("vtpm: fail a launch when the PCR bank probe fails") intentionally made the vTPM launch refuse (rather than silently fall back) whenever the TPM reports no SHA-256 bank but already holds a sealed disk key, this device (TPM has a sealed vault key but the SHA-256 PCR-bank probe reads as unsupported) now hits that refusal on every vTPM app launch. This isn't in the ledger (no prior vtpm/SWTPM entries), so it's new, and it directly traces to the series of commits (`d57503677`, `3f1d28aad`, `8a8b68a4f`, `8aa33632d`, `47164c8a7`) at the tip of this branch.
+
 ## [2026-12-18 -- 0.0.0-14.5-stable-d5577c4f (run #162)](https://github.com/lf-edge/eve/actions/runs/50221301077)
 
 [Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/162/)
