@@ -35,6 +35,10 @@ func runResolveHandler(ctx *downloaderContext, key string, updateChan <-chan Not
 		case _, ok := <-updateChan:
 			if ok {
 				rc := lookupResolveConfig(ctx, key)
+				if rc == nil {
+					log.Errorf("runResolveHandler no config for %s", key)
+					continue
+				}
 				resolveTagsToHash(ctx, *rc, receiveChan)
 			} else {
 				// Closed

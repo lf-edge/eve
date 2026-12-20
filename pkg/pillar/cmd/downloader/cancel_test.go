@@ -257,16 +257,24 @@ func handlerTestContext(t *testing.T) *downloaderContext {
 	}
 }
 
-// requireClosedWhenDone runs a handler goroutine for an object that is deleted
-// before it does anything, and fails unless the goroutine closes its receive
-// channel when it exits: nothing else closes it, and its tracker would never
-// end.
-func requireClosedWhenDone(t *testing.T, run func(updateChan <-chan Notify,
-	receiveChan chan<- CancelChannel)) {
+// deletedObject returns the update channel of an object deleted before its
+// handler goroutine started, after a config change if notified is set.
+func deletedObject(notified bool) <-chan Notify {
+	updateChan := make(chan Notify, 1)
+	if notified {
+		updateChan <- Notify{}
+	}
+	close(updateChan)
+	return updateChan
+}
+
+// requireClosedWhenDone runs a handler goroutine on updateChan and fails unless
+// the goroutine closes its receive channel when it exits: nothing else closes
+// it, and its tracker would never end.
+func requireClosedWhenDone(t *testing.T, updateChan <-chan Notify,
+	run func(updateChan <-chan Notify, receiveChan chan<- CancelChannel)) {
 
 	t.Helper()
-	updateChan := make(chan Notify)
-	close(updateChan)
 	receiveChan := make(chan CancelChannel, 1)
 	go run(updateChan, receiveChan)
 	select {
@@ -281,7 +289,7 @@ func requireClosedWhenDone(t *testing.T, run func(updateChan <-chan Notify,
 
 func TestDownloadHandlerClosesItsReceiveChannel(t *testing.T) {
 	ctx := handlerTestContext(t)
-	requireClosedWhenDone(t, func(updateChan <-chan Notify,
+	requireClosedWhenDone(t, deletedObject(false), func(updateChan <-chan Notify,
 		receiveChan chan<- CancelChannel) {
 		runHandler(ctx, "test", updateChan, receiveChan)
 	})
@@ -289,7 +297,22 @@ func TestDownloadHandlerClosesItsReceiveChannel(t *testing.T) {
 
 func TestResolveHandlerClosesItsReceiveChannel(t *testing.T) {
 	ctx := handlerTestContext(t)
-	requireClosedWhenDone(t, func(updateChan <-chan Notify,
+	requireClosedWhenDone(t, deletedObject(false), func(updateChan <-chan Notify,
+		receiveChan chan<- CancelChannel) {
+		runResolveHandler(ctx, "test", updateChan, receiveChan)
+	})
+}
+
+// A config change followed by a delete, both while a handler is busy, reaches
+// the handler goroutine after pubsub has dropped the config: the goroutine
+// skips the change and ends.
+func TestHandlersSkipADeletedConfig(t *testing.T) {
+	ctx := handlerTestContext(t)
+	requireClosedWhenDone(t, deletedObject(true), func(updateChan <-chan Notify,
+		receiveChan chan<- CancelChannel) {
+		runHandler(ctx, "test", updateChan, receiveChan)
+	})
+	requireClosedWhenDone(t, deletedObject(true), func(updateChan <-chan Notify,
 		receiveChan chan<- CancelChannel) {
 		runResolveHandler(ctx, "test", updateChan, receiveChan)
 	})
