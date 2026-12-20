@@ -268,6 +268,7 @@ func runHandler(ctx *downloaderContext, key string, updateChan <-chan Notify,
 	min := max * 0.3
 	ticker := flextimer.NewRangeTicker(time.Duration(min),
 		time.Duration(max))
+	defer ticker.StopTicker()
 	closed := false
 	for !closed {
 		select {

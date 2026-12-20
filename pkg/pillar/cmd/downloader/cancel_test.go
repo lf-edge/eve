@@ -4,7 +4,10 @@
 package downloader
 
 import (
+	"bytes"
 	"context"
+	"runtime/pprof"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -268,13 +271,22 @@ func deletedObject(notified bool) <-chan Notify {
 	return updateChan
 }
 
+// flexTickers counts the goroutines of running flex tickers.
+func flexTickers() int {
+	var buf bytes.Buffer
+	_ = pprof.Lookup("goroutine").WriteTo(&buf, 2)
+	return strings.Count(buf.String(), "flextimer.flexTicker(")
+}
+
 // requireClosedWhenDone runs a handler goroutine on updateChan and fails unless
-// the goroutine closes its receive channel when it exits: nothing else closes
-// it, and its tracker would never end.
+// the goroutine closes its receive channel and stops its retry ticker when it
+// exits: nothing else closes the channel or stops the ticker, and the tracker
+// and the ticker would run for as long as pillar does.
 func requireClosedWhenDone(t *testing.T, updateChan <-chan Notify,
 	run func(updateChan <-chan Notify, receiveChan chan<- CancelChannel)) {
 
 	t.Helper()
+	tickers := flexTickers()
 	receiveChan := make(chan CancelChannel, 1)
 	go run(updateChan, receiveChan)
 	select {
@@ -284,6 +296,13 @@ func requireClosedWhenDone(t *testing.T, updateChan <-chan Notify,
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the handler goroutine did not close its receive channel")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for flexTickers() > tickers {
+		if time.Now().After(deadline) {
+			t.Fatal("the handler goroutine left its retry ticker running")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
