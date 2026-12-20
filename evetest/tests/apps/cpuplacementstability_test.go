@@ -23,7 +23,6 @@ import (
 	"github.com/lf-edge/eve/evetest"
 	"github.com/lf-edge/eve/evetest/matchers"
 	"github.com/lf-edge/eve/evetest/netmodels"
-	pillartypes "github.com/lf-edge/eve/pkg/pillar/types"
 )
 
 const (
@@ -393,9 +392,10 @@ func TestCPUPlacementStability(test *testing.T) {
 	// from the zero time, which no clock can produce.
 	var startTime time.Time
 	t.Eventually(func(g Gomega) {
-		var err error
-		startTime, err = appStartTime(device, smtApp.uuid)
-		g.Expect(err).ToNot(HaveOccurred())
+		var found bool
+		startTime, found = appStartTime(device, smtApp.uuid)
+		g.Expect(found).To(BeTrue(), "zedmanager publishes no status for %q",
+			smtApp.spec.appName)
 	}, stabilityDelayReportTimeout, placementPolling).Should(Succeed())
 	evetest.Logger().Infof("the device will start %q at %s", smtApp.spec.appName, startTime)
 	t.Expect(startTime).To(BeTemporally(">", time.Now()),
@@ -592,17 +592,6 @@ func intersectCPUs(a, b []uint32) []uint32 {
 	return slices.DeleteFunc(slices.Clone(a), func(cpu uint32) bool {
 		return !slices.Contains(b, cpu)
 	})
-}
-
-// appStartTime reads the moment the device decided an application may start.
-//
-// It is read for diagnosis only, never as the property under test: the point of
-// the phase is what the placement does, and this only tells the reader whether
-// the device set the phase up as the test asked it to.
-func appStartTime(device *evetest.EdgeDevice, appUUID uuid.UUID) (time.Time, error) {
-	var status pillartypes.AppInstanceStatus
-	err := evetest.ReadPublication(device, "zedmanager", false, appUUID.String(), &status)
-	return status.StartTime, err
 }
 
 // cpuAssignment is what a pinned application holds: the host CPU behind each

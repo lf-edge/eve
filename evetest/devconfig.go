@@ -987,6 +987,16 @@ type CPUPlacementConfig struct {
 	IOPlacement    eveconfig.IoPlacement
 }
 
+// applyTo sets the CPU placement fields of vmConfig, and no other field.
+func (placement CPUPlacementConfig) applyTo(vmConfig *eveconfig.VmConfig) {
+	vmConfig.CpuPolicy = placement.Policy
+	vmConfig.PinCpu = placement.PinCPU
+	vmConfig.FullPcpusOnly = placement.FullPCPUsOnly
+	vmConfig.ThreadsPerCore = placement.ThreadsPerCore
+	vmConfig.NumaPolicy = placement.NUMAPolicy
+	vmConfig.IoPlacement = placement.IOPlacement
+}
+
 // MountConfig attaches an existing volume to an application, in addition to
 // its root disk. The volume must already exist in the device configuration
 // (created via EdgeDeviceConfig.AddVolume or AddBlankVolume) --
@@ -1023,13 +1033,8 @@ func (config ApplicationInstanceConfig) toProto(th *TestHarness, devName string,
 		VncPasswd:                    config.VNCPassword,
 		DisableLogs:                  config.DisableLogs,
 		EnforceNetworkInterfaceOrder: config.EnforceNetIntfOrder,
-		CpuPolicy:                    config.CPUPlacement.Policy,
-		PinCpu:                       config.CPUPlacement.PinCPU,
-		FullPcpusOnly:                config.CPUPlacement.FullPCPUsOnly,
-		ThreadsPerCore:               config.CPUPlacement.ThreadsPerCore,
-		NumaPolicy:                   config.CPUPlacement.NUMAPolicy,
-		IoPlacement:                  config.CPUPlacement.IOPlacement,
 	}
+	config.CPUPlacement.applyTo(vmConfig)
 	if config.MemoryBytes != 0 {
 		vmConfig.Memory = uint32(config.MemoryBytes / KiB)
 	}
@@ -2618,6 +2623,24 @@ func (dc *EdgeDeviceConfig) UpdateApplication(
 			dc.Apps[i].Adapters = newProtoConfig.Adapters
 			dc.Apps[i].Interfaces = newProtoConfig.Interfaces
 			dc.Apps[i].VolumeRefList = append(app.VolumeRefList[:1:1], newMountRefs...)
+			return
+		}
+	}
+	dc.th.t.Fatalf("Application instance with UUID %q was not found",
+		appUUID.String())
+}
+
+// SetApplicationCPUPlacement changes the CPU placement of an existing
+// application instance identified by its UUID, and nothing else. The placement
+// is part of the application's fixed resources, which UpdateApplication refuses
+// to change: EVE applies it only when the application is restarted (see
+// EdgeDevice.RebootApplication). Until then the application keeps running with
+// the placement it was started with.
+func (dc *EdgeDeviceConfig) SetApplicationCPUPlacement(
+	appUUID uuid.UUID, placement CPUPlacementConfig) {
+	for _, app := range dc.Apps {
+		if app.Uuidandversion.Uuid == appUUID.String() {
+			placement.applyTo(app.Fixedresources)
 			return
 		}
 	}

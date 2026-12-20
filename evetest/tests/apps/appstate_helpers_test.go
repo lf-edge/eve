@@ -13,6 +13,7 @@ package apps_test
 
 import (
 	"strconv"
+	"time"
 
 	"github.com/lf-edge/eve/evetest"
 	"github.com/lf-edge/eve/pkg/pillar/types"
@@ -59,6 +60,17 @@ func appPurgePhase(dev *evetest.EdgeDevice, appUUID uuid.UUID) (
 		return state, purge, false
 	}
 	return status.State, status.PurgeInprogress, true
+}
+
+// appStartTime returns the moment zedmanager decided the app may start
+// (AppInstanceStatus.StartTime): the moment it counts start delays from, plus
+// the app's own delay. It is never the property under test. Tests read it for
+// diagnosis, to tell whether the device set a phase up as asked, or wait for
+// it to move by a new start delay, which is how they know zedmanager has
+// handled that config change.
+func appStartTime(dev *evetest.EdgeDevice, appUUID uuid.UUID) (time.Time, bool) {
+	status, found := appPublication[types.AppInstanceStatus](dev, "zedmanager", appUUID)
+	return status.StartTime, found
 }
 
 // appDomainStatus returns domainmgr's published DomainStatus for the app. There
