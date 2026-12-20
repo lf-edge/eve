@@ -2,6 +2,63 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-20 -- 0.0.0-13.4-stable-70280308 (run #173)](https://github.com/lf-edge/eve/actions/runs/50583570589)
+
+[Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/173/)
+
+### TestSecuritySuite: failure analysis
+
+#### TestAppVTPM
+
+##### Failure
+
+```
+
+Timed out after 120.000s.
+The function passed to Eventually failed at /evetest/tests/security/vtpm_test.go:187 with:
+no SWTPM process for app bca9ff40-adfd-4286-8ef9-e03fd6799e12 found on the host: SWTPM_OWNER=none
+STATE_ENCRYPTED=false
+
+Expected
+    <string>: SWTPM_OWNER=none
+    STATE_ENCRYPTED=false
+    
+not to contain substring
+    <string>: SWTPM_OWNER=none
+```
+
+##### Claude's conclusion
+
+Host is healthy (17% CPU, no swap, 73% memory committed but not swapping) — ruling out infra contention as the cause here.
+
+###### Root cause
+
+This is a repeat, with a new app UUID, of the exact failure already recorded in `live-ledger.md` for yesterday's run (#168, 2026-12-19), first seen there. Live evidence confirms the same mechanism: `vaultmgr`/zedbox probes the TPM at 05:13:32 and sees `SHA-256 PCR bank supported: true`, but the separate `vtpm` service process runs its own independent probe at 05:15:45 — just before app `bca9ff40-adfd-4286-8ef9-e03fd6799e12`'s launch — and gets `SHA-256 PCR bank supported: false (TPM enabled: false)`. `domainmgr` then logs `Failed to setup vTPM ...: refusing the legacy disk key: the TPM reports no SHA-256 PCR bank but holds a sealed disk key`, so the SWTPM instance never starts, which is exactly what the test observes as `SWTPM_OWNER=none`.
+
+This is the same bug flagged yesterday: the fail-fast guard added in commit `6fa27fa9d` (vendored into `13.4-stable` on 2026-12-18) is working as intended (refusing rather than silently misusing a legacy key), but it exposes a pre-existing, independent problem — the `vtpm` container's `IsTpmEnabled()`/PCR-bank probe reads a stale/inconsistent view of TPM state shortly after onboarding, differing from zedbox's own (correct) probe. Since this is the second occurrence in as many nightly runs with an identical signature and mechanism, this is now a known, recurring issue dating from 2026-12-19 (run #168), not a new one-off.
+
+No PR diff was supplied for this investigation, so no RELATED line.
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.001646454s (excluding download) waiting for app "0a1d3fc0-cbbf-45c2-8a46-0a864ef1a4df" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+`acl-app-1`'s content tree (`0d496386-b500-4eb3-8eb3-4d98ccc20040`) never advanced past `RESOLVING_TAG`. Device logs show `downloader` issued the `oci syncOp`/`manifestsDescImg(192.168.170.2:5000/lfedge/evetest-ubuntu-ctr:1.0)` resolve call at 05:38:40.123, and it is the last log line ever emitted for that resolve request — no completion, retry, or error logged through the 5-minute timeout and up through my live check at 05:44. The device itself is healthy and idle (`load average 0.22/0.36/0.34`, no CPU/IO pressure), and a live `curl` from the device to the exact same registry endpoint returns promptly (0.29s), confirming the registry is reachable and fast — the resolve goroutine itself simply stalled and never returned.
+
+This is the identical signature documented repeatedly in `live-ledger.md` for the `TestFlowLog`/`TestSwitchNetInstanceACLsWithFlowLog` family hanging in `RESOLVING_TAG` against this same registry, tracing back to 2026-11-20 (run #30), and attributed each time to `downloader`'s stall-detector (`maxStalledTime`, default 600s) being structurally unable to fire before the test's fixed 5-minute timeout. It's at least the fifth recorded occurrence of this exact pattern, making this a known, long-standing recurring issue rather than a new regression. Earlier in this same run, two other tests in this suite (`TestFlowLog`, `TestSwitchNetInstanceACLs` — see ledger lines ~578/719) hit the same `RESOLVING_TAG` stall; this failure plausibly shares that same transient OCI-resolve-stall root cause, though each occurrence is a distinct stalled goroutine instance.
+
+No PR diff was provided for this investigation, so no RELATED verdict applies.
+
 ## [2026-12-19 -- 0.0.0-13.4-stable-70280308 (run #168)](https://github.com/lf-edge/eve/actions/runs/50446319771)
 
 [Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/168/)
