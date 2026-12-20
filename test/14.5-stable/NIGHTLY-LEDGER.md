@@ -2,6 +2,85 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-20 -- 0.0.0-14.5-stable-47164c8a (run #172)](https://github.com/lf-edge/eve/actions/runs/50578423837)
+
+[Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/172/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestDNSFunctionality
+
+##### Failure
+
+```
+
+Timed out after 420.000s.
+When passed a matcher, ReceiveMatcher's channel *must* receive something.
+```
+
+##### Claude's conclusion
+
+Host is lightly loaded (10% CPU, 71% of memory assigned to VMs but no swap), ruling out broker contention as a contributing factor.
+
+I have enough evidence to write the conclusion.
+
+**Root cause:** This is the same known, recurring "check-then-watch gap" first documented in the ledger on 2026-12-06 (run #110), and seen again on 2026-12-14 (run #142) and most recently 2026-12-18 (run #162) — this is the third occurrence in the last week.
+
+Live evidence matches the pattern exactly: the test reached its `config-applied` checkpoint and entered Phase 1's 420s wait at 04:27:20. The live device state is actually already correct and has been for most of the wait: `/run/nim/DeviceNetworkStatus/global.json` (fetched live, post-pause) shows eth0/eth1/eth2 with valid `DNSServers` and no `LastError`, while eth3 retains its expected, deliberately-injected `"...no DNS server available"` error — exactly the condition the test is waiting to observe. But the Adam controller's `adam-db` info snapshots show only **one** full `ZiDevice` report (carrying `DeviceNetworkStatus`) arriving at 04:27:35, just after the wait began, followed only by two `ZiNTPSources`-only reports at 04:28:35 and 04:30:45 — and then nothing further until well after the test's 420s timeout at 04:34:20. zedagent never re-published a full `ZiDevice`/`DeviceNetworkStatus` report once convergence happened, so the test's `WatchDeviceInfo` channel had nothing new to deliver within budget, even though polling the live device would have shown success throughout. `evetest broker status` confirms the host is lightly loaded (10% CPU, no swap), ruling out environmental contention.
+
+This does not appear to be a new regression tied to the top-of-branch vTPM commits (`d57503677`..`47164c8a7`) — the failure mechanism is purely in zedagent's info-publish deduplication/watch-channel timing, unrelated to vTPM/SWTPM code paths, and this exact signature predates those commits in the ledger.
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+
+Timed out after 180.000s.
+EVE should get device metrics through to the controller via the app-routed management path (firewall restricted, check 1/2)
+Expected
+    <<-chan *metrics.DeviceMetric | len:0, cap:100>: 0x1a6879e7b1f0
+to receive something.
+```
+
+##### Claude's conclusion
+
+**Root cause:** This is a different failure mode than the ledger's long-running `TestMgmtTrafficRoutedViaApp` DPC-reconciler-stall — Phase 4 (migrating mgmt traffic to the gateway app) actually succeeded quickly this run (`mgmt-via-app-active` checkpoint hit at 05:04:43, with a `/metrics` POST reaching Adam at that exact instant), so the timeout happened in Phase 5 while waiting for a fresh metric push after the firewall was restricted to only the gateway app's WAN IP.
+
+Live inspection shows the actual cause: zedrouter's `ni-wan` network instance hit a `TCIngress/eth0` "Exclusivity flag on, cannot modify" reconcile error at 05:08:47 (right after the test's window), and critically, `ip link show`/`bridge link show` on the live device shows the gateway app's LAN-side vif `nbu2x1` has **no master** — it was never attached to the `eth1` bridge backing the `ni-lan` network instance, even though `NetworkInstanceStatus` claims `Activated:true` with no error. Since `nbu2x1` carries the gateway's IP `10.60.20.150` (per `IPAssignments`), this leaves it completely unreachable — confirmed by `ip neigh` showing ARP `FAILED` for `10.60.20.150` from the device, and direct pings to it timing out. With the gateway app's LAN interface effectively disconnected, EVE's management traffic (now restricted to route only through that app) had nowhere to go, so no metrics could reach the controller within the 180s budget.
+
+This exact signature (same test, same "firewall restricted, check 1/2" failure point, same `nbu2x1`-unattached-from-bridge symptom, same TCIngress exclusivity-flag error) is a known, recurring issue first logged in the ledger on **2026-12-04 (run #100)** as a "genuine EVE/zedrouter network-instance-reconciler bug," and seen again with the same failure-point message on **2026-12-07 (run #115)** — this is at least its third occurrence. `evetest broker status` shows the host at 24% CPU with no swap, ruling out host contention. This does not share a root cause with this run's earlier `TestDNSFunctionality` failure (a distinct zedagent info-republish/watch-gap issue per `live-investigation.md`).
+
+### TestSecuritySuite: failure analysis
+
+#### TestAppVTPM
+
+##### Failure
+
+```
+
+Timed out after 120.000s.
+The function passed to Eventually failed at /evetest/tests/security/vtpm_test.go:187 with:
+no SWTPM process for app 19c4e443-abeb-49e3-b840-45e7bf4c54a5 found on the host: SWTPM_OWNER=none
+STATE_ENCRYPTED=false
+
+Expected
+    <string>: SWTPM_OWNER=none
+    STATE_ENCRYPTED=false
+    
+not to contain substring
+    <string>: SWTPM_OWNER=none
+```
+
+##### Claude's conclusion
+
+Host is healthy (20% CPU, ample memory/storage), ruling out environment contention as a cause.
+
+###### Root cause
+
+This is a repeat of the exact same regression documented in the ledger yesterday (2026-12-19, run #167). Live evidence confirms the identical mechanism: `vtpm` logs `"SHA-256 PCR bank supported: false (TPM enabled: false)"`, `vaultmgr` logs show this device has a TPM-sealed vault disk key (`"sealed disk key present int TPM, about to unseal it"`), and `domainmgr` then fatally logs `"Failed to setup vTPM for 19c4e443-...: ... refusing the legacy disk key: the TPM reports no SHA-256 PCR bank but holds a sealed disk key"` — exactly the refusal path intentionally added in `3f1d28aad` ("vtpm: fail a launch when the PCR bank probe fails"). Live SSH confirms `/persist/swtpm/tpm-state-19c4e443.../` exists but no SWTPM process was ever started, matching the test's failure signature.
+
+This is a known, recurring issue dating from yesterday's run #167 (not newly introduced today) — the top-of-branch vTPM commits (`d57503677`, `3f1d28aad`, `8a8b68a4f`, `8aa33632d`, `47164c8a7`) are still at HEAD (confirmed via `git log`), so the same device/TPM condition (sealed vault key + SHA-256 PCR bank probed as unsupported) continues to trip the new refusal path on every vTPM app launch. No PR diff was provided for this investigation.
+
 ## [2026-12-19 -- 0.0.0-14.5-stable-47164c8a (run #167)](https://github.com/lf-edge/eve/actions/runs/50440712189)
 
 [Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/167/)
