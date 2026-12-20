@@ -82,7 +82,7 @@ func (r *resolveHandler) delete(ctxArg interface{},
 		return
 	}
 
-	h.cancel("deleted")
+	h.cancelAll("deleted")
 	log.Functionf("Closing update channel")
 	close(h.updateChan)
 	h.updateChan = nil

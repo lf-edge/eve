@@ -38,6 +38,7 @@ type handlerChannels struct {
 
 	mu                sync.Mutex
 	currentCancelChan chan<- Notify
+	deleted           bool // cancel every operation that starts from now on
 }
 
 // trackCancelChannels keeps the cancel channel of the operation in progress
@@ -45,6 +46,14 @@ type handlerChannels struct {
 func (h *handlerChannels) trackCancelChannels(receiveChan <-chan CancelChannel) {
 	for ch := range receiveChan {
 		h.mu.Lock()
+		if ch != nil && h.deleted {
+			log.Noticef("%s cancels an operation started after the delete",
+				h.name)
+			ch <- Notify{}
+			close(ch)
+			h.mu.Unlock()
+			continue
+		}
 		if h.currentCancelChan != nil && ch != nil {
 			log.Noticef("%s received updated cancelChan %v old %v",
 				h.name, ch, h.currentCancelChan)
@@ -65,6 +74,21 @@ func (h *handlerChannels) trackCancelChannels(receiveChan <-chan CancelChannel) 
 func (h *handlerChannels) cancel(reason string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.cancelLocked(reason)
+}
+
+// cancelAll cancels the operation in progress and every one that starts after
+// it, because the object is deleted: the handler goroutine sees the delete
+// only once it has finished the attempts it is making, on other interfaces or
+// datastores, and those should stop at once too.
+func (h *handlerChannels) cancelAll(reason string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.deleted = true
+	h.cancelLocked(reason)
+}
+
+func (h *handlerChannels) cancelLocked(reason string) {
 	if h.currentCancelChan == nil {
 		return
 	}
@@ -149,7 +173,7 @@ func (d *downloadHandler) delete(ctxArg interface{}, key string,
 		log.Functionf("downloadHandler.delete: unknown %s", key)
 		return
 	}
-	h.cancel("deleted")
+	h.cancelAll("deleted")
 	log.Functionf("Closing update channel")
 	close(h.updateChan)
 	h.updateChan = nil

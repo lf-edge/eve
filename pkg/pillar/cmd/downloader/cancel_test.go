@@ -166,6 +166,34 @@ func TestFinishedRequestIsNotCancelled(t *testing.T) {
 	h.cancel("test")
 }
 
+// A delete cancels the operations that start after it, which the handler
+// goroutine makes until it sees the delete, while a cancel for a refcount of
+// zero stops only the operation in progress: the refcount may rise again.
+func TestDeleteCancelsLaterOperations(t *testing.T) {
+	h, receiveChan, closeHandler := trackedHandler(t)
+	defer closeHandler()
+
+	h.cancel("RefCount 0")
+	stop, reqCtx := startWatch(t, h, receiveChan)
+	awaitCancelChannel(t, h)
+	if stop() || reqCtx.Err() != nil {
+		t.Fatal("a cancel with no operation in progress cancelled a later one")
+	}
+
+	h.cancelAll("deleted")
+	for i := 0; i < 2; i++ {
+		stop, reqCtx = startWatch(t, h, receiveChan)
+		select {
+		case <-reqCtx.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatalf("operation %d, started after the delete, was not cancelled", i)
+		}
+		if !stop() {
+			t.Fatalf("the watch of operation %d did not report the cancel", i)
+		}
+	}
+}
+
 // A cancel racing the end of a request closes the request's cancel channel
 // exactly once, whichever of the two comes first, and the watch reports the
 // cancel exactly when it cancelled the request: closing the channel twice
