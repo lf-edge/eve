@@ -293,29 +293,11 @@ func download(ctx *downloaderContext, trType zedUpload.SyncTransportType,
 	req = req.WithContext(reqCtx)
 	req = req.WithLogger(logger)
 
-	// Tell caller where we can be cancelled
-	cancelChan := make(chan Notify, 1)
-	receiveChan <- cancelChan
-	// if we are done before event from cancelChan do nothing
-	doneChan := make(chan Notify)
-	defer close(doneChan)
-	go func() {
-		select {
-		case <-doneChan:
-			log.Functionf("doneChan")
-			// remove cancel channel
-			receiveChan <- nil
-		case _, ok := <-cancelChan:
-			if ok {
-				cancel = true
-				errStr := fmt.Sprintf("cancelled by user: <%s>, <%s>, <%s>",
-					dpath, region, filename)
-				log.Error(errStr)
-				cancelReq()
-			} else {
-				log.Warnf("cancelChan closed")
-				return
-			}
+	stopWatch := watchCancel(receiveChan, cancelReq,
+		fmt.Sprintf("<%s>, <%s>, <%s>", dpath, region, filename))
+	defer func() {
+		if stopWatch() {
+			cancel = true
 		}
 	}()
 
@@ -402,13 +384,11 @@ func download(ctx *downloaderContext, trType zedUpload.SyncTransportType,
 func objectMetadata(ctx *downloaderContext, trType zedUpload.SyncTransportType,
 	syncOp zedUpload.SyncOpType, downloadURL, netTraceFolder string,
 	auth *zedUpload.AuthInput, dpath, region string, certs [][]byte, ifname string,
-	ipSrc net.IP, filename string, receiveChan chan<- CancelChannel) (string, bool, error) {
+	ipSrc net.IP, filename string, receiveChan chan<- CancelChannel) (
+	sha256 string, cancel bool, err error) {
 
 	// create Endpoint
 	var dEndPoint zedUpload.DronaEndPoint
-	var err error
-	var cancel bool
-	var sha256 string
 	switch trType {
 	case zedUpload.SyncOCIRegistryTr:
 		dEndPoint, err = ctx.dCtx.NewSyncerDest(trType, downloadURL, netTraceFolder, filename, auth)
@@ -455,29 +435,11 @@ func objectMetadata(ctx *downloaderContext, trType zedUpload.SyncTransportType,
 	defer cancelReq()
 	req = req.WithContext(reqCtx)
 
-	// Tell caller where we can be cancelled
-	cancelChan := make(chan Notify, 1)
-	receiveChan <- cancelChan
-	// if we are done before event from cancelChan do nothing
-	doneChan := make(chan Notify)
-	defer close(doneChan)
-	go func() {
-		select {
-		case <-doneChan:
-			log.Functionf("doneChan")
-			// remove cancel channel
-			receiveChan <- nil
-		case _, ok := <-cancelChan:
-			if ok {
-				cancel = true
-				errStr := fmt.Sprintf("cancelled by user: <%s>, <%s>, <%s>",
-					dpath, region, filename)
-				log.Error(errStr)
-				cancelReq()
-			} else {
-				log.Warnf("cancelChan closed")
-				return
-			}
+	stopWatch := watchCancel(receiveChan, cancelReq,
+		fmt.Sprintf("<%s>, <%s>, <%s>", dpath, region, filename))
+	defer func() {
+		if stopWatch() {
+			cancel = true
 		}
 	}()
 
@@ -584,6 +546,43 @@ func awaitResponse(respChan <-chan *zedUpload.DronaRequest, stallCheck <-chan ti
 					name, stalled)
 			}
 		}
+	}
+}
+
+// watchCancel sends the handler a channel through which it can cancel the
+// request in progress, and cancels the request with cancelReq when the handler
+// does. The returned stop ends the watch, waits for it, and reports whether the
+// request was cancelled. The caller must call stop before it returns: the
+// handler goroutine closes receiveChan when it exits, so nothing may send on it
+// once the operation is over.
+func watchCancel(receiveChan chan<- CancelChannel, cancelReq context.CancelFunc,
+	what string) (stop func() bool) {
+
+	cancelChan := make(chan Notify, 1)
+	receiveChan <- cancelChan
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	cancelled := false
+	go func() {
+		defer close(stopped)
+		select {
+		case <-done:
+			// The handler forgets the cancel channel of a finished request.
+			receiveChan <- nil
+		case _, ok := <-cancelChan:
+			if !ok {
+				log.Warnf("cancelChan closed")
+				return
+			}
+			cancelled = true
+			log.Errorf("cancelled by user: %s", what)
+			cancelReq()
+		}
+	}()
+	return func() bool {
+		close(done)
+		<-stopped
+		return cancelled
 	}
 }
 

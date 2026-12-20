@@ -260,6 +260,9 @@ func runHandler(ctx *downloaderContext, key string, updateChan <-chan Notify,
 	receiveChan chan<- CancelChannel) {
 
 	log.Functionf("runHandler starting")
+	// Only the operations this goroutine runs send on receiveChan, and they
+	// are done when it returns, so it closes receiveChan.
+	defer close(receiveChan)
 
 	max := float64(retryTime)
 	min := max * 0.3
