@@ -4,6 +4,8 @@
 package downloader
 
 import (
+	"sync"
+
 	"github.com/lf-edge/eve/pkg/pillar/agentlog"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 )
@@ -22,16 +24,59 @@ type downloadHandler struct {
 	handlers map[string]*handlerChannels
 }
 
-// updateChan is used to send notifications about config (add and updates)
-// receiveChan is passed to the networking code so that it can feed
-// back a per-operation cancel channel, which we use if we need to cancel.
-// cancelChan is used when refcount goes from N->0 to cancel
-// pending downloads
-// Both update and receive channels are closed when the object is deleted
+// handlerChannels connects the pubsub handlers to the goroutine working on one
+// object. updateChan notifies it of config changes and is closed when the
+// object is deleted. The operations that goroutine runs send their cancel
+// channel on a receive channel, which trackCancelChannels reads into
+// currentCancelChan, so that cancel can stop the operation in progress when
+// the refcount drops to zero or the object is deleted. Only those operations
+// send on the receive channel, and they are done when the goroutine exits, so
+// the goroutine closes it.
 type handlerChannels struct {
-	updateChan        chan<- Notify
-	receiveChan       chan CancelChannel
+	name       string // for logs: the handler and the object's key
+	updateChan chan<- Notify
+
+	mu                sync.Mutex
 	currentCancelChan chan<- Notify
+}
+
+// trackCancelChannels keeps the cancel channel of the operation in progress
+// until receiveChan is closed.
+func (h *handlerChannels) trackCancelChannels(receiveChan <-chan CancelChannel) {
+	for ch := range receiveChan {
+		h.mu.Lock()
+		if h.currentCancelChan != nil && ch != nil {
+			log.Noticef("%s received updated cancelChan %v old %v",
+				h.name, ch, h.currentCancelChan)
+		}
+		if ch != h.currentCancelChan {
+			if h.currentCancelChan != nil {
+				close(h.currentCancelChan)
+			}
+			h.currentCancelChan = ch
+		}
+		h.mu.Unlock()
+	}
+	log.Functionf("%s receive channel closed", h.name)
+}
+
+// cancel asks the operation in progress, if any, to stop. An operation is
+// cancelled at most once.
+func (h *handlerChannels) cancel(reason string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.currentCancelChan == nil {
+		return
+	}
+	select {
+	case h.currentCancelChan <- Notify{}:
+		log.Noticef("%s sent cancel (%s) to %v", h.name, reason,
+			h.currentCancelChan)
+	default:
+		log.Warnf("%s NOT sent cancel (%s). Slow handler?", h.name, reason)
+	}
+	close(h.currentCancelChan)
+	h.currentCancelChan = nil
 }
 
 func makeDownloadHandler() *downloadHandler {
@@ -59,21 +104,8 @@ func (d *downloadHandler) modify(ctxArg interface{},
 		log.Warnf("downloadHandler.modify(%s) NOT sent update. Slow handler?", key)
 	}
 	// Cancel a download if client/user set RefCount = 0
-	if h.currentCancelChan != nil && config.RefCount == 0 {
-		select {
-		case h.currentCancelChan <- Notify{}:
-			log.Noticef("downloadHandler.modify(%s) sent cancel to %v",
-				key, h.currentCancelChan)
-		default:
-			// handler is slow
-			log.Warnf("downloadHandler.modify(%s) NOT sent cancel",
-				key)
-		}
-		// We only cancel one operation once
-		log.Noticef("downloadHandler.modify(%s) closing cancel channel %v",
-			key, h.currentCancelChan)
-		close(h.currentCancelChan)
-		h.currentCancelChan = nil
+	if config.RefCount == 0 {
+		h.cancel("RefCount 0")
 	}
 }
 
@@ -89,31 +121,12 @@ func (d *downloadHandler) create(ctxArg interface{},
 	}
 	updateChan := make(chan Notify, 1)
 	receiveChan := make(chan CancelChannel, 1)
-	h := handlerChannels{
-		updateChan:  updateChan,
-		receiveChan: receiveChan,
+	h := &handlerChannels{
+		name:       "downloadHandler(" + key + ")",
+		updateChan: updateChan,
 	}
-	d.handlers[config.Key()] = &h
-
-	// Pick up the current cancel channel from the receiveChan and save
-	// it so it can be used if there is a cancel
-	go func() {
-		for ch := range receiveChan {
-			if h.currentCancelChan != nil && ch != nil {
-				log.Noticef("downloadHandler(%s) received updated cancelChan %v old %v",
-					key, ch, h.currentCancelChan)
-			}
-			if ch != h.currentCancelChan {
-				if h.currentCancelChan != nil {
-					close(h.currentCancelChan)
-				}
-				h.currentCancelChan = ch
-			}
-		}
-		if h.currentCancelChan != nil {
-			log.Noticef("downloadHandler(%s) receiveChan func done", key)
-		}
-	}()
+	d.handlers[config.Key()] = h
+	go h.trackCancelChannels(receiveChan)
 
 	log.Functionf("Creating %s at %s", "runHandler", agentlog.GetMyStack())
 	go runHandler(ctx, key, updateChan, receiveChan)
@@ -136,26 +149,10 @@ func (d *downloadHandler) delete(ctxArg interface{}, key string,
 		log.Functionf("downloadHandler.delete: unknown %s", key)
 		return
 	}
-	if h.currentCancelChan != nil {
-		select {
-		case h.currentCancelChan <- Notify{}:
-			log.Noticef("downloadHandler.delete(%s) sent cancel to %v",
-				key, h.currentCancelChan)
-		default:
-			// handler is slow
-			log.Warnf("downloadHandler.delete(%s) NOT sent cancel. Slow handler?", key)
-		}
-		// We only cancel one operation once
-		close(h.currentCancelChan)
-		h.currentCancelChan = nil
-	}
+	h.cancel("deleted")
 	log.Functionf("Closing update channel")
 	close(h.updateChan)
 	h.updateChan = nil
-
-	log.Functionf("Closing receive channel")
-	close(h.receiveChan)
-	h.receiveChan = nil
 
 	delete(d.handlers, key)
 	log.Functionf("downloadHandler.delete(%s) done", key)

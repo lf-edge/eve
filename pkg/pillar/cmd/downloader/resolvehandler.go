@@ -34,29 +34,12 @@ func (r *resolveHandler) create(ctxArg interface{},
 	}
 	updateChan := make(chan Notify, 1)
 	receiveChan := make(chan CancelChannel, 1)
-	h := handlerChannels{
-		updateChan:  updateChan,
-		receiveChan: receiveChan,
+	h := &handlerChannels{
+		name:       "resolveHandler(" + key + ")",
+		updateChan: updateChan,
 	}
-	r.handlers[key] = &h
-
-	// Pick up the current cancel channel from the receiveChan and save
-	// it so it can be used if there is a cancel
-	go func() {
-		for ch := range receiveChan {
-			if h.currentCancelChan != nil && ch != nil {
-				log.Noticef("resolveHandler(%s) received updated cancelChan %v",
-					key, ch)
-			}
-			if h.currentCancelChan != nil {
-				close(h.currentCancelChan)
-			}
-			h.currentCancelChan = ch
-		}
-		if h.currentCancelChan != nil {
-			log.Noticef("resolveHandler(%s) receiveChan func done", key)
-		}
-	}()
+	r.handlers[key] = h
+	go h.trackCancelChannels(receiveChan)
 
 	log.Functionf("Creating %s at %s", "runResolveHandler",
 		agentlog.GetMyStack())
@@ -99,29 +82,10 @@ func (r *resolveHandler) delete(ctxArg interface{},
 		return
 	}
 
-	if h.currentCancelChan != nil {
-		select {
-		case h.currentCancelChan <- Notify{}:
-			log.Noticef("resolveHandler.delete(%s) sent cancel to %v",
-				key, h.currentCancelChan)
-		default:
-			// handler is slow
-			log.Warnf("resolveHandler.delete(%s) NOT sent cancel",
-				key)
-		}
-		// We only cancel one operation once
-		log.Noticef("resolveHandler.modify(%s) closing cancel channel %v",
-			key, h.currentCancelChan)
-		close(h.currentCancelChan)
-		h.currentCancelChan = nil
-	}
+	h.cancel("deleted")
 	log.Functionf("Closing update channel")
 	close(h.updateChan)
 	h.updateChan = nil
-
-	log.Functionf("Closing receive channel")
-	close(h.receiveChan)
-	h.receiveChan = nil
 
 	delete(r.handlers, key)
 	log.Functionf("resolveHandler.delete(%s) done", key)

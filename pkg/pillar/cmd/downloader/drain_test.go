@@ -62,9 +62,10 @@ func (r *progressRecorder) Progress(p uint, currentSize, totalSize int64) bool {
 }
 
 // runDownload downloads the blob from srv through the downloader's own
-// download function, over a fresh transport, and returns the local file and
-// what the function returned.
-func runDownload(t *testing.T, srv *httptest.Server) (string, error) {
+// download function, over a fresh transport, reporting its cancel channels on
+// receiveChan, and returns the local file and what the function returned.
+func runDownload(t *testing.T, srv *httptest.Server,
+	receiveChan chan<- CancelChannel) (string, bool, error) {
 	t.Helper()
 	transport, err := zedUpload.NewDronaCtx("test", 1)
 	if err != nil {
@@ -75,12 +76,17 @@ func runDownload(t *testing.T, srv *httptest.Server) (string, error) {
 		globalConfig: *pillartypes.DefaultConfigItemValueMap(),
 	}
 	localFile := filepath.Join(t.TempDir(), "blob")
-	// download reports its cancel channel here and takes it back when done.
-	receiveChan := make(chan CancelChannel, 2)
-	_, _, _, err = download(ctx, zedUpload.SyncHttpTr, &progressRecorder{},
+	_, cancelled, _, err := download(ctx, zedUpload.SyncHttpTr, &progressRecorder{},
 		zedUpload.SyncOpDownload, srv.URL, "", nil, "", "", 0, "", nil, "blob",
 		localFile, nil, false, nil, receiveChan)
-	return localFile, err
+	return localFile, cancelled, err
+}
+
+// untrackedReceiveChan returns a receive channel with room for everything one
+// download sends on it, its cancel channel and the nil that takes it back, for
+// a test with no handler reading it.
+func untrackedReceiveChan() chan CancelChannel {
+	return make(chan CancelChannel, 2)
 }
 
 // requireDownloaded fails unless the whole blob has arrived in localFile.
@@ -128,7 +134,7 @@ func requireNoTransportSenders(t *testing.T) {
 // channel, although the transport may post once or twice after the final
 // response.
 func TestTransportSendersFinishAfterDownload(t *testing.T) {
-	localFile, err := runDownload(t, blobServer(t, false))
+	localFile, _, err := runDownload(t, blobServer(t, false), untrackedReceiveChan())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +149,7 @@ func TestTransportSendersFinishAfterDownload(t *testing.T) {
 func TestTransportSendersFinishAfterGivingUp(t *testing.T) {
 	defer func(d time.Duration) { maxStalledTime = d }(maxStalledTime)
 	maxStalledTime = 1500 * time.Millisecond
-	_, err := runDownload(t, blobServer(t, true))
+	_, _, err := runDownload(t, blobServer(t, true), untrackedReceiveChan())
 	if err == nil || !strings.Contains(err.Error(), "no progress") {
 		t.Fatalf("expected the download to be given up for making no progress, got: %v", err)
 	}
