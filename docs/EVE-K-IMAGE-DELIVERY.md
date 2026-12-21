@@ -202,10 +202,15 @@ To bump a component:
 1. Change its version where it is set (both places for KubeVirt and Multus).
    For k3s, also add the release's `k3s-images.txt` as
    `pkg/kube-images/k3s-images-<version>.txt`; the catalog fails without it.
-2. Run `make kube-images-catalog-pin`. It re-derives the list, keeps the
+2. For KubeVirt, CDI and Longhorn, add the new version's manifests that the
+   kube container ships, as upstream publishes them
+   (`pkg/kube/kubevirt-cr-<version>.yaml`, `cdi-operator-<version>.yaml`,
+   `cdi-cr-<version>.yaml`, `lh-uninstall-<version>.yaml`), with their `COPY`
+   lines in `pkg/kube/Dockerfile`. `TestShippedManifests` fails without them.
+3. Run `make kube-images-catalog-pin`. It re-derives the list, keeps the
    recorded digest of every reference that did not change, and resolves a
    digest for each new tag with `skopeo`, so it needs the network.
-3. Commit the list with the version change. The list is a file of
+4. Commit the list with the version change. The list is a file of
    `pkg/kube-images`, so the package's tag changes and the next `make pkgs`
    builds the new payload.
 

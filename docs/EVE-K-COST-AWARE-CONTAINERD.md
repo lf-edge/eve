@@ -2,10 +2,10 @@
 
 When EVE is built for Kubernetes (`HV=k`), several downloads happen outside
 pillar's own downloader: the kube containerd pulls pod and system images, the
-k3s installer fetches the k3s script and binary, and `kubectl apply -f
-https://...` fetches component manifests. This document describes how EVE makes
-those downloads honor the `network.download.max.cost` configuration through the
-`mgmtproxy` pillar agent.
+k3s installer fetches the k3s script and binary, and a component manifest the
+kube container does not ship is downloaded. This document describes how EVE
+makes those downloads honor the `network.download.max.cost` configuration
+through the `mgmtproxy` pillar agent.
 
 The `mgmtproxy` agent only exists in `HV=k` builds; on KVM builds it is a
 no-op stub. Everything described here applies to Kubernetes-driven downloads
@@ -147,10 +147,7 @@ in-cluster HTTPS through the proxy and break the cluster.
 | k3s installer script + binary download | curl + spawned installer in `cluster-update.sh` | Yes — `HTTPS_PROXY` exported on both |
 | Pod / system images (pause, CoreDNS, Longhorn, KubeVirt, Multus, app images) | kube containerd CRI | Yes — `HTTPS_PROXY` on containerd |
 | External boot image import | `k3s ctr image import` → containerd socket | Yes — covered by containerd's env |
-| KubeVirt CR install | `kubectl apply -f https://...` via `mgmtproxy_run` | Yes |
-| CDI install / uninstall | `kubectl create/delete -f https://...` via `mgmtproxy_run` | Yes |
-| Longhorn uninstall | `kubectl create/delete -f https://...` via `mgmtproxy_run` | Yes |
-| Dynamic component upgrade | Go `KubectlApply` in `update-component`, injects `cmd.Env` for HTTPS paths | Yes |
+| Component manifests (KubeVirt CR, CDI, Longhorn uninstall, component upgrades) | Shipped in the kube container for the versions it runs; another version's is downloaded by kube-init's `kubectlx` client or update-component's `KubectlApply` | Yes, for the downloads |
 | CDI importer pods (`source.http.url` DataVolumes) | CDI CR `importProxy.HTTPSProxy` → cni0 listener | Yes |
 | KubeVirt launcher image | bundled in kube package, `PullNever` | n/a — never pulled at runtime |
 | VM disk images | pillar downloader → PVC | already cost-aware |

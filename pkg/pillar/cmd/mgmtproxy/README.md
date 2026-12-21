@@ -97,13 +97,12 @@ the first port whose dial succeeds.
 - The k3s installer download (`curl https://get.k3s.io`) in `update_k3s`
   (`pkg/kube/cluster-update.sh`), via the same `HTTPS_PROXY` exported into
   the curl environment.
-- **`kubectl apply -f https://...` manifest fetches** — KubeVirt CR, CDI
-  operator/CR install + uninstall, and Longhorn uninstall use the
-  `mgmtproxy_run` helper in `pkg/kube/cluster-utils.sh`. These calls
-  bypass containerd entirely (kubectl does its own HTTP fetch) and would
-  otherwise route through `table main` on every install/uninstall. Each call
-  writes a `mgmtproxy_run: routing through proxy ...` line to the kube install
-  log so it pairs 1:1 with the pillar-side `mgmtproxy: CONNECT ...` entry.
+- **Component manifest downloads** — the kube container ships the KubeVirt
+  CR, CDI and Longhorn uninstall manifests of the versions it runs. For any
+  other version kube-init downloads the release's copy with `kubectlx`'s HTTP
+  client, whose proxy is mgmtproxy (unless the off-switch is set). These
+  downloads bypass containerd entirely and would otherwise route through
+  `table main`.
 - **Dynamic component upgrades** — the Go `KubectlApply` in
   `pkg/kube/update-component/upgrades.go` injects `HTTPS_PROXY`/`NO_PROXY`
   into the `kubectl apply -f https://...` subprocess when the path is an

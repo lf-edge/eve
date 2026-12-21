@@ -25,7 +25,10 @@ import (
 
 const (
 	longhornUninstallSettings = "/etc/longhorn_uninstall_settings.yaml"
-	longhornUninstallJobURL   = "https://raw.githubusercontent.com/longhorn/longhorn/" +
+	longhornUninstallJob      = "/etc/lh-uninstall-" + versions.Longhorn + ".yaml"
+	// The release copies, used only when the kube container does not
+	// ship that Longhorn version.
+	longhornUninstallJobURL = "https://raw.githubusercontent.com/longhorn/longhorn/" +
 		versions.Longhorn + "/uninstall/uninstall.yaml"
 	longhornDeployURL = "https://raw.githubusercontent.com/longhorn/longhorn/" +
 		versions.Longhorn + "/deploy/longhorn.yaml"
@@ -118,17 +121,20 @@ func UninstallLonghorn(ctx context.Context) error {
 		longhornUninstallSettings, kubectlx.ApplyOptions{}); err != nil {
 		return fmt.Errorf("apply longhorn uninstall settings: %w", err)
 	}
-	if err := kubectlx.ApplyURL(ctx, kc,
-		longhornUninstallJobURL, kubectlx.ApplyOptions{}); err != nil {
+	if err := kubectlx.ApplyFileOrURL(ctx, kc,
+		longhornUninstallJob, longhornUninstallJobURL, kubectlx.ApplyOptions{}); err != nil {
 		return fmt.Errorf("create longhorn uninstall job: %w", err)
 	}
 	if err := waitForLonghornUninstallJob(ctx); err != nil {
 		return fmt.Errorf("wait for longhorn uninstall job: %w", err)
 	}
 
-	for _, url := range []string{longhornDeployURL, longhornUninstallJobURL} {
-		if err := kubectlx.DeleteURL(ctx, kc, url); err != nil {
-			log.Printf("warning: delete %s: %v", url, err)
+	for _, m := range [][2]string{
+		{longhornCfg, longhornDeployURL},
+		{longhornUninstallJob, longhornUninstallJobURL},
+	} {
+		if err := kubectlx.DeleteFileOrURL(ctx, kc, m[0], m[1]); err != nil {
+			log.Printf("warning: delete %s: %v", m[0], err)
 		}
 	}
 	if err := deleteLonghornStorageClasses(ctx); err != nil {
@@ -145,15 +151,12 @@ func UninstallLonghorn(ctx context.Context) error {
 func UninstallCDI(ctx context.Context) error {
 	log.Printf("uninstalling CDI")
 	kc := kubeclient.Default()
-	cdiOperatorURL := fmt.Sprintf(
-		"https://github.com/kubevirt/containerized-data-importer/releases/download/%s/cdi-operator.yaml",
-		cdiVersion)
-	cdiCRURL := fmt.Sprintf(
-		"https://github.com/kubevirt/containerized-data-importer/releases/download/%s/cdi-cr.yaml",
-		cdiVersion)
-	for _, url := range []string{cdiCRURL, cdiOperatorURL} {
-		if err := kubectlx.DeleteURL(ctx, kc, url); err != nil {
-			log.Printf("warning: delete %s: %v", url, err)
+	for _, m := range [][2]string{
+		{cdiCR, cdiReleaseURL("cdi-cr.yaml")},
+		{cdiOperator, cdiReleaseURL("cdi-operator.yaml")},
+	} {
+		if err := kubectlx.DeleteFileOrURL(ctx, kc, m[0], m[1]); err != nil {
+			log.Printf("warning: delete %s: %v", m[0], err)
 		}
 	}
 	log.Printf("CDI uninstall complete")
