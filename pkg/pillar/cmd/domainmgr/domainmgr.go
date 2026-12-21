@@ -557,17 +557,6 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 	}
 	log.Noticef("processed GCComplete")
 
-	// The Kubernetes node name is derived from EdgeNodeInfo, which is static
-	// for the lifetime of a boot; resolve it once up front.
-	if domainCtx.hvTypeKube {
-		domainCtx.nodeName, err = wait.WaitForNodeName(ps, log, agentName,
-			warningTime, errorTime, 0)
-		if err != nil {
-			log.Fatal(err)
-		}
-		log.Noticef("Got nodeName %s", domainCtx.nodeName)
-	}
-
 	if !domainCtx.setInitialUsbAccess {
 		log.Functionf("GCComplete but not setInitialUsbAccess => first boot")
 		// Enable USB keyboard and storage
@@ -591,6 +580,20 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 		domainCtx.consoleAccess = !isDeviceOnboarded(ps)
 		updateConsoleAccess(&domainCtx)
 		domainCtx.setInitialConsoleAccess = true
+	}
+
+	// The Kubernetes node name is derived from EdgeNodeInfo, which is static
+	// for the lifetime of a boot; resolve it once up front. zedagent publishes
+	// EdgeNodeInfo only once the device has config from a controller, so wait
+	// only after the first-boot USB, VGA and console access above: a device
+	// that is not onboarded yet needs its local keyboard and console.
+	if domainCtx.hvTypeKube {
+		domainCtx.nodeName, err = wait.WaitForNodeName(ps, log, agentName,
+			warningTime, errorTime, 0)
+		if err != nil {
+			log.Fatal(err)
+		}
+		log.Noticef("Got nodeName %s", domainCtx.nodeName)
 	}
 
 	// Pick up debug aka log level before we start real work
