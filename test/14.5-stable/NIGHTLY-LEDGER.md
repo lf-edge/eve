@@ -2,6 +2,60 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-21 -- 0.0.0-14.5-stable-47164c8a (run #177)](https://github.com/lf-edge/eve/actions/runs/50724920763)
+
+[Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/177/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+
+Timed out after 180.001s.
+EVE should get device metrics through to the controller via the app-routed management path (mgmt path migrated to the gateway app)
+Expected
+    <<-chan *metrics.DeviceMetric | len:0, cap:100>: 0x1d32330fb90
+to receive something.
+```
+
+##### Claude's conclusion
+
+Host is lightly loaded (7% CPU, no swap), ruling out broker contention.
+
+Root cause: this is the same long-standing, recurring `TestMgmtTrafficRoutedViaApp` DPC-reconciler-stall documented in the ledger continuously since 2026-11-20 (run #29), recurring in nearly every run since (most recently 2026-12-18/run #162 and 2026-12-16/run #152, with the same error signature "mgmt path migrated to the gateway app"). Live evidence confirms the identical mechanism: config v3 (static IP migration, eth1 → 10.60.20.5/24, gateway 10.60.20.150) was fetched at 04:45:33, and the controller's log (`adam-stdout`) shows device metrics POSTs stopped after 04:45:30 and did not resume until 04:49:01 — over 3 minutes after the switch and 28s past the test's 180s timeout at 04:48:33. The live `DeviceNetworkStatus/global.json` fetched post-pause confirms eth1 only reached `LastSucceeded` at 04:49:07, i.e. nim's DPC reconciler simply took longer to converge to the new static/gateway-app-routed config than the test's budget allowed, not a functional break in the app-routed management path. `evetest broker status` shows the host lightly loaded (7% CPU, no swap), ruling out environmental contention. This does not appear to share a root cause with the different "firewall restricted, check 1/2" variant of this same test seen yesterday (run #172) — today's failure is the earlier, classic DPC-convergence-timing variant. No PR diff was provided for this investigation.
+
+### TestSecuritySuite: failure analysis
+
+#### TestAppVTPM
+
+##### Failure
+
+```
+
+Timed out after 120.000s.
+The function passed to Eventually failed at /evetest/tests/security/vtpm_test.go:187 with:
+no SWTPM process for app 2dc3f044-2543-4aae-95e1-041898dcfca1 found on the host: SWTPM_OWNER=none
+STATE_ENCRYPTED=false
+
+Expected
+    <string>: SWTPM_OWNER=none
+    STATE_ENCRYPTED=false
+    
+not to contain substring
+    <string>: SWTPM_OWNER=none
+```
+
+##### Claude's conclusion
+
+Confirms no SWTPM process is running, matching the test failure. Enough evidence gathered.
+
+**Root cause:** This is the same regression documented in the ledger for run #167 (2026-12-19, first occurrence) and run #172 (2026-12-20, second occurrence). Live logs confirm the identical mechanism: `vtpm` logs `"SHA-256 PCR bank supported: false (TPM enabled: false)"`, and `domainmgr` fatally logs `"Failed to setup vTPM for 2dc3f044-...: ... refusing the legacy disk key: the TPM reports no SHA-256 PCR bank but holds a sealed disk key"` — the intentional refusal path added in `3f1d28aad` ("vtpm: fail a launch when the PCR bank probe fails"). Live SSH confirms `/persist/swtpm/tpm-state-2dc3f044-.../` exists but no `swtpm` process is running for the app, matching the test's assertion failure exactly.
+
+This is a known, recurring issue, now in its third consecutive nightly occurrence (2026-12-19 run #167 → 2026-12-20 run #172 → today's run #173), with the same device condition (sealed vault disk key + SHA-256 PCR bank probed unsupported) tripping the refusal path on every vTPM app launch. The vTPM commits at HEAD (`d57503677`..`47164c8a7`) remain unchanged since the prior occurrences, so this is a persistent environment/TPM-compatibility issue rather than a new regression. No PR diff was provided for this investigation.
+
 ## [2026-12-20 -- 0.0.0-14.5-stable-47164c8a (run #172)](https://github.com/lf-edge/eve/actions/runs/50578423837)
 
 [Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/172/)
