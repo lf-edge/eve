@@ -2,6 +2,84 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-21 -- 17.0.2-rc3 (run #175)](https://github.com/lf-edge/eve/actions/runs/50704501337)
+
+[Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/175/)
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.001s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+###### Root cause assessment
+
+This is the same known, recurring `zedkube`/`zedmanager` failover-designation deadlock documented repeatedly in the ledger for this exact test. Live state confirms it: `edge-dev1` (the app's designated node) is `NotReady`/`SUSPECT` after being powered off, while `edge-dev2` and `edge-dev3` are `Ready`, yet a live `kubectl get vmirs -A` / `kubectl get vmi -A` on `edge-dev2` returns **"No resources found"** on both — no VMIRS exists anywhere in the cluster, consistent with the test's "found []" failure at `purge_during_failover_test.go:169`. Live `zedkube`/`zedmanager` logs on `edge-dev2` show the identical stuck loop described in the ledger: `checkAppsStatus` continuously reports `IsDNidNode:false ScheduledOnThisNode:false AppKubeStatus:NotInCluster` for the app (`5c7f8c4b-9403-4569-8ad9-46942b86cc88`), and `zedmanager.getKubeAppActivateStatus` logs `"not designated"` with `publishAppInstanceStatus ... suppressed` repeating every ~10s from well before the timeout through the current moment — the app is never (re-)designated to any surviving node, so no VMIRS is ever created.
+
+Per `live-ledger.md`, this exact failure signature for `TestVMAppPurgeDuringFailover` is a known, recurring issue first seen 2026-11-15/19 and recurring on nearly every nightly run since, most recently captured in this same ledger on 2026-12-20 (run #170) with an identical root-cause description — tonight's occurrence is a continuation of that same unresolved bug, not a new regression. The broker host is healthy (15% CPU, no swap used, ample free memory), ruling out infra contention as a contributing factor.
+
+### TestNodeClusterSuite: failure analysis
+
+#### TestTieBreakerCluster
+
+##### Failure
+
+```
+Device "edge-dev1": expected 0 reboot(s) but observed 1
+Device "edge-dev3": expected 0 reboot(s) but observed 1
+```
+
+##### Claude's conclusion
+
+**Root cause:** Both `edge-dev1` and `edge-dev3` hit the chronic early-boot mdev/udev-coldplug OOM-killer storm. Live console output for both devices shows hundreds of `mdev`/`udevd` processes being killed by the OOM-killer during early userspace bring-up (`uptime ~176-300s` on edge-dev1, `~18-21s` on edge-dev3), with udevd workers being signal-9'd while handling module coldplug events, followed directly by a fresh GRUB/BIOS boot sequence and no panic/oops/kcrash text in between — i.e. an unexplained external hard reset, not a captured kernel panic. This matches `evetest eve info`'s `lastRebootReason:"Unknown reboot reason - power failure or crash"` with `restartCounter:1` on both devices (edge-dev1 at 02:53:33Z, edge-dev3 at 02:53:23Z). `gotest.json` confirms the test itself passed every functional checkpoint (`app-is-running`, `tie-breaker-placement-verified`, `tie-breaker-drained`, `tie-breaker-longhorn-verified`) and only failed on the `Close()` reboot-count assertion. The broker is healthy (49% CPU, no swap, 72% VM memory assigned — not overcommitted), ruling out host contention. This is a known, recurring issue per `live-ledger.md`: the identical signature for this exact test was first seen 2026-12-07 (run #113, on edge-dev1) and recurred again 2026-12-19 (run #165, on edge-dev3) — tonight's failure is the same long-standing, unfixed early-boot OOM bug, now hitting both edge-dev1 and edge-dev3 simultaneously, not a new regression.
+#### TestClusterToSingleConversion
+
+##### Failure
+
+```
+Device "edge-dev3": expected 1 reboot(s) but observed 2
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+`edge-dev3` took a genuine kernel panic during the cluster-ready wait, well before the test's own deliberate reboot. Its `/persist/kcrashes/dmesg-2026-12-21T03:20:44+00:00.log` shows CPU#3 soft-locked for 22s (kernel uptime 464s) inside the `switchdev_deferred_process_work` workqueue, with the stuck stack `cache_tag_flush_range → intel_iommu_tlb_sync → __iommu_dma_unmap → vring_unmap_one_split → virtnet_poll → net_rx_action`, escalating to `Kernel panic - not syncing: softlockup: hung tasks` and an automatic kdump reboot. This matches the harness exactly: `edge-dev3` rebooted once unexpectedly (restart counter 0→1, boot 03:23:15) while waiting for the 3-node cluster to become ready, then rebooted again as expected (restart counter 1→2, boot 03:28:15, `lastRebootReason: BootReasonKubeTransition`) when the test withdrew the cluster config — pushing the total to 2 against the expected baseline of 1.
+
+This does **not** share a root cause with the earlier `TestTieBreakerCluster` failure recorded in this run's `live-investigation.md` — that one was the OOM-killer/unexplained-hard-reset mechanism (no kcrash captured), whereas this one is a confirmed, captured kernel panic; different mechanism, even though both happened to hit `edge-dev3` in the same nightly run. It **is** a known, long-recurring issue per `live-ledger.md`: this exact IOMMU/virtio-net `cache_tag_flush_range`/`intel_iommu_tlb_sync`/`virtnet_poll`/`switchdev_deferred_process_work` softlockup-panic signature was first recorded 2026-12-03 (run #93), and has hit this very same test, `TestClusterToSingleConversion`, before — on 2026-12-04 and again on 2026-12-08 (run #118) — plus numerous other tests/devices across many nights since. This is a long-standing, unfixed EVE kernel networking-driver (bridge + virtio-net + IOMMU TLB-flush) reliability bug, not a new regression.
+
+No PR diff was supplied for this investigation, so no RELATED line is given.
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNIDeletedWithAppsAttached
+
+##### Failure
+
+```
+timed out after 5m0.000196837s (excluding download) waiting for app "e4113869-a511-4c7c-a859-a553e2326c91" (app-2) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence on `edge-dev` confirms the app genuinely got stuck in `RESOLVING_TAG`: `volumemgr` logs show `MaybeAddResolveConfig for dd518070-c954-4199-9d93-cf10bcdb6d3f` (content tree `app-2-image`, image `lfedge/evetest-ubuntu-ctr:1.2`) fired at `02:09:14`, but `downloader` never logs a single entry for that content tree/image afterward — no resolve attempt, no error, no `ResolveStatus`. Meanwhile the sibling content tree for `app-1` (`553c5eb0…`) resolved and downloaded normally in the same window (`02:12:04` `handleResolveStatusImpl`), so the downloader process itself was alive and functioning, just silently dropping this one resolve request. `/run/downloader/ResolveStatus/` on the device only contains a `restarted` marker, never a status file for this content tree, and `volumemgr` kept retrying every ~6s ("waiting for content tree status app-2-image to be LOADED") for the full 5-minute test timeout with no progress.
+
+This is the same known, long-recurring bug already catalogued multiple times in `live-ledger.md` for this exact test (`TestSwitchNIDeletedWithAppsAttached`): the downloader's OCI tag-resolve path silently wedging with no timeout, first attributed on 2026-11-15 (run #19) and recurring on 2026-11-17, 2026-11-23, 2026-11-26/27, 2026-11-28, and 2026-12-01 (with 2026-11-17 and 2026-11-23 specifically on this same test). Tonight's occurrence is another instance of that same unfixed issue, not a new regression. Broker host is moderately loaded (32% CPU, 73% of memory assigned to VMs, no swap) but not overcommitted, so infra contention doesn't look like the cause. No other paused failure exists in this run to compare against.
+
 ## [2026-12-20 -- 17.0.2-rc3 (run #170)](https://github.com/lf-edge/eve/actions/runs/50562389797)
 
 [Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/170/)
