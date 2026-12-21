@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: eriknordmark <erik@zededa.com>
+Date: Mon, 21 Dec 2026 15:00:00 +0000
+Subject: [PATCH] squash4: digest the whole filesystem, not its low 32 bits
+
+grub_squash_digest read the 64-bit total_size field with
+grub_le_to_cpu32 into an int, so measurefs hashed a truncated length for
+a squashfs of 2 GiB or more, and nothing when the low 32 bits came out
+negative. Read it as 64 bits.
+
+Signed-off-by: eriknordmark <erik@zededa.com>
+---
+ grub-core/fs/squash4.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/grub-core/fs/squash4.c b/grub-core/fs/squash4.c
+index 9bee112..d79cda3 100644
+--- a/grub-core/fs/squash4.c
++++ b/grub-core/fs/squash4.c
+@@ -1040,7 +1040,7 @@ grub_squash_digest  (grub_device_t device, char* hashalg, void *result, int* len
+   grub_err_t err = GRUB_ERR_NONE;
+   int size = BUF_SIZE;
+   int sector = 0;
+-  int bytes_to_read;
++  grub_uint64_t bytes_to_read;
+ 
+   void *context = NULL;
+   grub_uint8_t *readbuf = NULL;
+@@ -1069,9 +1069,9 @@ grub_squash_digest  (grub_device_t device, char* hashalg, void *result, int* len
+ 
+   hash->init (context);
+ 
+-  bytes_to_read = grub_le_to_cpu32(data->sb.total_size);
++  bytes_to_read = grub_le_to_cpu64 (data->sb.total_size);
+ 
+-  grub_dprintf("squash4", "Size of squash4 data: %d\n", bytes_to_read);
++  grub_dprintf("squash4", "Size of squash4 data: %" PRIuGRUB_UINT64_T "\n", bytes_to_read);
+ 
+   while(bytes_to_read > 0 ) {
+     if (bytes_to_read < BUF_SIZE) {
+-- 
+2.43.0
+
