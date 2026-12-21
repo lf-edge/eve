@@ -269,7 +269,7 @@ type State int
 // every value in the same order.
 const (
 	StateInit              State = iota // run system prerequisites
-	StateInstalling                     // download / unpack k3s
+	StateInstalling                     // install / unpack k3s
 	StateStartingCtrd                   // start user containerd, wait for socket
 	StateWaitingCommit                  // hold an overlayfs upgrade until the commit
 	StateConfiguring                    // write k3s config drop-ins
@@ -2413,13 +2413,15 @@ func retryK3sUpdate(ctx context.Context, check func(context.Context) (bool, erro
 }
 
 // workInstall checks the desired k3s version and runs
-// EnsureInstalled. A failed download is non-fatal: install will
-// proceed with whatever binary is already on disk so a transient
-// network outage cannot trap a fresh device in INSTALLING forever.
+// EnsureInstalled. The image's own version is installed from the copy
+// the kube container ships; only a k3s.version override is downloaded.
+// A failed download is non-fatal: install proceeds with whatever binary
+// is already on disk, so a network outage cannot keep a node that has
+// k3s from starting it.
 func (d *daemon) workInstall(workCtx context.Context) error {
 	state.WaitForItem(workCtx, "k3s-install")
 	if role.IsWitness() {
-		// The witness reuses the binary the kube container downloaded
+		// The witness reuses the binary the kube container installed
 		// rather than fetching its own: it has no route off the cluster
 		// network, and a second copy of k3s in its image would be paid
 		// for in the rootfs of every eve-k device.
@@ -2435,7 +2437,7 @@ func (d *daemon) workInstall(workCtx context.Context) error {
 		log.Printf("WARNING: k3s version check failed: %v (continuing with whatever is on disk)",
 			err)
 	} else if updated {
-		log.Printf("k3s downloaded/updated — proceeding with install")
+		log.Printf("k3s binary updated — proceeding with install")
 	}
 	if err := k3s.EnsureInstalled(workCtx); err != nil {
 		return err

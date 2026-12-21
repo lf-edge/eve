@@ -94,9 +94,9 @@ the first port whose dial succeeds.
 - `k3s ctr image import` for the external boot image — the `ctr` CLI talks to
   the running containerd's socket, so its env doesn't matter; what matters is
   that containerd dials outbound through the proxy.
-- The k3s installer download (`curl https://get.k3s.io`) in `update_k3s`
-  (`pkg/kube/cluster-update.sh`), via the same `HTTPS_PROXY` exported into
-  the curl environment.
+- The k3s binary download in kube-init (`downloadK3s`), via `HTTPS_PROXY`
+  set on its curl. Only a version set with `k3s.version` is downloaded: the
+  kube container ships the k3s binary of the image's own version.
 - **Component manifest downloads** — the kube container ships the KubeVirt
   CR, CDI and Longhorn uninstall manifests of the versions it runs. For any
   other version kube-init downloads the release's copy with `kubectlx`'s HTTP
@@ -424,8 +424,8 @@ The proxy env is **per-command, not per-shell**. Specifically:
   do **not** see `HTTPS_PROXY`. This is intentional: a global export here would
   route
   intra-cluster HTTPS through the proxy and break the cluster.
-- `cluster-update.sh:update_k3s` prepends `HTTPS_PROXY=...` inline on the
-  `curl https://get.k3s.io` and the spawned installer subprocess.
+- kube-init's `curlDownload` sets `HTTPS_PROXY=...` on the curl that
+  downloads a k3s binary.
 - `cluster-utils.sh:mgmtproxy_run` (helper) prepends `HTTPS_PROXY=...` on
   whichever command is passed to it — used by `kubevirt-utils.sh` and
   `longhorn-utils.sh` to wrap `kubectl apply/create/delete -f https://...`

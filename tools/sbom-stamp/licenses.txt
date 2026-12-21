@@ -83,6 +83,7 @@ pkg:golang/github.com/containerd/nri	Apache-2.0
 pkg:golang/github.com/containerd/otelttrpc	Apache-2.0
 pkg:golang/github.com/containerd/platforms	Apache-2.0
 pkg:golang/github.com/containerd/plugin	Apache-2.0
+pkg:golang/github.com/containerd/stargz-snapshotter/estargz	Apache-2.0
 pkg:golang/github.com/containerd/ttrpc	Apache-2.0
 pkg:golang/github.com/containerd/typeurl/v2	Apache-2.0
 pkg:golang/github.com/containerd/zfs/v2	Apache-2.0
@@ -176,6 +177,7 @@ pkg:golang/github.com/josharian/native	MIT
 pkg:golang/github.com/jpillora/backoff	MIT
 pkg:golang/github.com/jsimonetti/rtnetlink/v2	MIT
 pkg:golang/github.com/json-iterator/go	MIT
+pkg:golang/github.com/k3s-io/k3s	Apache-2.0
 pkg:golang/github.com/k8snetworkplumbingwg/network-attachment-definition-client	Apache-2.0
 pkg:golang/github.com/k8snetworkplumbingwg/sriov-cni	Apache-2.0
 pkg:golang/github.com/klauspost/compress	BSD-3-Clause AND Apache-2.0 AND MIT
@@ -247,6 +249,7 @@ pkg:golang/github.com/pandatix/go-abnf	MIT
 pkg:golang/github.com/pelletier/go-toml	MIT AND Apache-2.0
 pkg:golang/github.com/pelletier/go-toml/v2	MIT
 pkg:golang/github.com/peterbourgon/diskv	MIT
+pkg:golang/github.com/pierrec/lz4	BSD-3-Clause
 pkg:golang/github.com/pierrec/lz4/v4	BSD-3-Clause
 pkg:golang/github.com/pkg/errors	BSD-2-Clause
 pkg:golang/github.com/pkg/sftp	BSD-2-Clause
@@ -261,6 +264,7 @@ pkg:golang/github.com/prometheus/common	Apache-2.0
 pkg:golang/github.com/prometheus/exporter-toolkit	Apache-2.0
 pkg:golang/github.com/prometheus/node_exporter	Apache-2.0
 pkg:golang/github.com/prometheus/procfs	Apache-2.0
+pkg:golang/github.com/rancher/wharfie	Apache-2.0
 pkg:golang/github.com/rivo/uniseg	MIT
 pkg:golang/github.com/robertkrimen/otto	MIT
 pkg:golang/github.com/russross/blackfriday/v2	BSD-2-Clause
@@ -289,6 +293,7 @@ pkg:golang/github.com/u-root/uio	BSD-3-Clause
 pkg:golang/github.com/ulikunitz/xz	BSD-3-Clause
 pkg:golang/github.com/urfave/cli	MIT
 pkg:golang/github.com/urfave/cli-altsrc/v3	MIT
+pkg:golang/github.com/vbatts/tar-split	BSD-3-Clause
 pkg:golang/github.com/vishvananda/netlink	Apache-2.0
 pkg:golang/github.com/vishvananda/netns	Apache-2.0
 pkg:golang/github.com/x448/float16	MIT
