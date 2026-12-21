@@ -22,6 +22,7 @@ import (
 //     and device reboots.
 //   - TestAppVTPMBackupRecoversPrimaryCorruption -- encrypted backup recovery.
 //   - TestAppVTPMProtectedFailurePreservesState -- fail closed on bad protected state.
+//   - TestAppVTPMStartupRetryRecovery -- recover from a timed-out launch with the same TPM state.
 //   - TestAppVTPMCorruptStateRetention -- preserve bad bytes, reset, and prune archives.
 //   - TestAppVTPMIsolation -- two apps have separate state and purge boundaries.
 //   - TestAppVTPMProtectedKeyPath -- SHA256 mode and AppArmor access.
@@ -62,6 +63,7 @@ func TestSecuritySuite(test *testing.T) {
 		evetest.TestCase{Test: TestAppVTPMIdentitySurvivesReboots},
 		evetest.TestCase{Test: TestAppVTPMBackupRecoversPrimaryCorruption},
 		evetest.TestCase{Test: TestAppVTPMProtectedFailurePreservesState},
+		evetest.TestCase{Test: TestAppVTPMStartupRetryRecovery},
 		evetest.TestCase{Test: TestAppVTPMCorruptStateRetention},
 		evetest.TestCase{Test: TestAppVTPMIsolation},
 		evetest.TestCase{Test: TestAppVTPMProtectedKeyPath},

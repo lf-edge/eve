@@ -66,15 +66,11 @@ fi
 //
 // The vtpm service runs under a non-root user and, on a device with a TPM,
 // unseals the vault key from the device TPM to encrypt each SWTPM instance's
-// on-disk state. Both properties are easy to break from the outside (e.g. by
-// tightening permissions of a file the unprivileged service must read), and
-// a broken SWTPM launch does NOT fail the application -- domainmgr only logs
-// the error and boots the domain without a TPM device -- so only checks like
-// the ones below catch a regression.
+// on-disk state. These checks cover guest TPM access, process ownership and
+// state encryption. A failed SWTPM launch must prevent application startup.
 //
-// The vTPM is only implemented by the KVM hypervisor backend (the xen,
-// kubevirt and containerd backends return "not implemented", and domainmgr
-// then boots domains without a TPM), so the test skips on other hypervisors.
+// The vTPM is only implemented by the KVM hypervisor backend. Other backends
+// report that vTPM is unsupported, so the test skips on those hypervisors.
 //
 // Network model
 // -------------

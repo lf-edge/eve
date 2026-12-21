@@ -14,6 +14,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/lf-edge/eve/evetest"
+	pillartypes "github.com/lf-edge/eve/pkg/pillar/types"
 )
 
 // TestAppVTPMIdentitySurvivesReboots writes a value into guest TPM NV, then
@@ -183,9 +184,9 @@ func TestAppVTPMBackupRecoversPrimaryCorruption(test *testing.T) {
 }
 
 // TestAppVTPMProtectedFailurePreservesState corrupts both encrypted copies
-// after the one-way PCR marker has been written. The guest may still boot, but
-// it must have no vTPM; vtpmd must preserve the bytes and must not reset TPM
-// identity or try the legacy key. Restoring the copies must restore the NV value.
+// after the one-way PCR marker has been written. Activation must fail without
+// starting QEMU, and vtpmd must preserve the bytes and TPM identity. Restoring
+// the copies must allow activation with the original guest NV value.
 func TestAppVTPMProtectedFailurePreservesState(test *testing.T) {
 	evetestT := evetest.Init(test)
 	t := NewGomegaWithT(evetestT)
@@ -229,14 +230,10 @@ done`, primary, backup, corruptText)
 	t.Expect(err).ToNot(HaveOccurred(), "inject bad protected state: %s", stderr)
 	evetest.Checkpoint("vtpm-protected-state-corrupted")
 
-	device.ActivateApplication(id, true, appRunningTimeout)
-	t.Eventually(func(g Gomega) {
-		_, _, sshErr := device.RunShellScriptInsideApp(id, appAuth, "echo ready", appSSHTimeout, 0)
-		g.Expect(sshErr).ToNot(HaveOccurred())
-	}, vtpmGuestWaitTime, pollingInterval).Should(Succeed())
-	_, _, err = device.RunShellScriptInsideApp(id, appAuth,
-		"test ! -c /dev/tpmrm0 && test ! -c /dev/tpm0", appSSHTimeout, 0)
-	t.Expect(err).ToNot(HaveOccurred(), "guest received a new vTPM after protected state failed")
+	device.ActivateApplication(id, false, 0)
+	expectVTPMStartupFailure(t, device, id)
+	expectSwtpmProcessCount(t, device, id, 0)
+	evetest.Checkpoint("vtpm-protected-failure-blocked-activation")
 	for _, file := range []string{primary, backup} {
 		data, readErr := device.ReadFile(file)
 		t.Expect(readErr).ToNot(HaveOccurred())
@@ -247,6 +244,16 @@ done`, primary, backup, corruptText)
 	evetest.Checkpoint("vtpm-protected-state-preserved")
 
 	device.DeactivateApplication(id, true, appRunningTimeout)
+	// The failed app already reports HALTED. Wait for domainmgr to process
+	// Activate=false before sending Activate=true, or the controller may
+	// coalesce both updates and leave the app in its failed-boot cooldown.
+	t.Eventually(func(g Gomega) {
+		var status pillartypes.DomainStatus
+		g.Expect(evetest.ReadPublication(device, "domainmgr", false, id.String(), &status)).To(Succeed())
+		g.Expect(status.HasError()).To(BeFalse())
+		g.Expect(status.PendingModify).To(BeFalse())
+		g.Expect(status.BootFailed).To(BeFalse())
+	}, appRunningTimeout, pollingInterval).Should(Succeed())
 	expectSwtpmProcessCount(t, device, id, 0)
 	restore := fmt.Sprintf(`set -eu
 for f in %q %q; do cp -p "$f.evetest" "$f"; rm -f "$f.evetest"; done`, primary, backup)
