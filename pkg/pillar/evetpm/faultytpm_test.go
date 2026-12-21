@@ -46,12 +46,13 @@ const (
 // still works: the state in which a TPM error taken for an absent key
 // replaces the vault key.
 type faultyTPM struct {
-	path     string
-	cmd      tpmutil.Command
-	rc       uint32
-	mu       sync.Mutex
-	faults   int
-	injected int
+	path           string
+	cmd            tpmutil.Command
+	rc             uint32
+	mu             sync.Mutex
+	faults         int
+	injected       int
+	randomResponse []byte // last GetRandom response on the wire, protected by mu
 }
 
 func startFaultyTPM(t *testing.T, cmd tpmutil.Command, rc uint32, faults int) *faultyTPM {
@@ -104,13 +105,19 @@ func (f *faultyTPM) relay(client net.Conn) {
 			return
 		}
 		var rsp []byte
-		if tpmutil.Command(binary.BigEndian.Uint32(cmd[6:10])) == f.cmd && f.takeFault() {
+		code := tpmutil.Command(binary.BigEndian.Uint32(cmd[6:10]))
+		if code == f.cmd && f.takeFault() {
 			rsp = make([]byte, tpmHeaderSize)
 			binary.BigEndian.PutUint16(rsp[0:2], uint16(tpm2.TagNoSessions))
 			binary.BigEndian.PutUint32(rsp[2:6], tpmHeaderSize)
 			binary.BigEndian.PutUint32(rsp[6:10], f.rc)
 		} else if rsp, err = simTPMCommand(cmd); err != nil {
 			return
+		}
+		if code == tpm2.CmdGetRandom {
+			f.mu.Lock()
+			f.randomResponse = rsp
+			f.mu.Unlock()
 		}
 		// The go-tpm emulator transport takes a response in a single Read.
 		if _, err := client.Write(rsp); err != nil {
@@ -177,6 +184,82 @@ func useTPMPath(t *testing.T, path string) {
 	saved := TpmDevicePath
 	TpmDevicePath = path
 	t.Cleanup(func() { TpmDevicePath = saved })
+}
+
+func TestGetRandomResponseEncryption(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		rc      uint32
+		faults  int
+		wantTag tpmutil.Tag
+	}{
+		{"supported", 0, 0, tpm2.TagSessions},
+		{"transient probe failure", tpmRCFailure, 1, tpm2.TagSessions},
+		{"unsupported", tpmRCSymmetricParam1, 1, tpm2.TagNoSessions},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tpm := startFaultyTPM(t, cmdTestParms, tt.rc, tt.faults)
+			useTPMPath(t, tpm.path)
+			seed, err := GetRandom(vaultKeyLength)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(seed) != vaultKeyLength {
+				t.Fatalf("GetRandom returned %d bytes, want %d", len(seed), vaultKeyLength)
+			}
+			if n := tpm.Injected(); n != tt.faults {
+				t.Fatalf("injected %d TestParms faults, want %d", n, tt.faults)
+			}
+			tpm.mu.Lock()
+			rsp := tpm.randomResponse
+			tpm.mu.Unlock()
+			if len(rsp) < tpmHeaderSize || binary.BigEndian.Uint16(rsp[:2]) != uint16(tt.wantTag) {
+				t.Fatalf("expected GetRandom response with tag %#x", tt.wantTag)
+			}
+			if bytes.Contains(rsp, seed) != (tt.wantTag == tpm2.TagNoSessions) {
+				t.Fatal("unexpected plaintext status of the GetRandom response")
+			}
+		})
+	}
+}
+
+func TestGetRandomMultipleResponses(t *testing.T) {
+	// A single TPM2_GetRandom response is limited to the largest TPM digest.
+	const size = 100
+	got, err := GetRandom(size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != size {
+		t.Fatalf("GetRandom returned %d bytes, want %d", len(got), size)
+	}
+}
+
+func TestGetRandomFailsWithoutPlaintextRetry(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		cmd    tpmutil.Command
+		faults int
+	}{
+		{"probe failure", cmdTestParms, tpmProbeAttempts},
+		{"session failure", tpm2.CmdStartAuthSession, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tpm := startFaultyTPM(t, tt.cmd, tpmRCFailure, tt.faults)
+			useTPMPath(t, tpm.path)
+			if seed, err := GetRandom(vaultKeyLength); err == nil || len(seed) != 0 {
+				t.Fatal("expected GetRandom to fail without returning a seed")
+			}
+			if n := tpm.Injected(); n != tt.faults {
+				t.Fatalf("injected %d faults, want %d", n, tt.faults)
+			}
+			tpm.mu.Lock()
+			defer tpm.mu.Unlock()
+			if tpm.randomResponse != nil {
+				t.Fatal("unexpected GetRandom command after failure")
+			}
+		})
+	}
 }
 
 func TestFetchSealedVaultKeyRetriesTPMError(t *testing.T) {
@@ -368,12 +451,12 @@ func TestSealDiskKeyFailsWhenAESProbeFails(t *testing.T) {
 	}
 	want := sealTestDiskKey(t)
 
-	tpm := startFaultyTPM(t, cmdTestParms, tpmRCNVUnavailable, math.MaxInt)
-	useTPMPath(t, tpm.path)
 	key, err := GetRandom(vaultKeyLength)
 	if err != nil {
 		t.Fatalf("GetRandom failed: %v", err)
 	}
+	tpm := startFaultyTPM(t, cmdTestParms, tpmRCNVUnavailable, math.MaxInt)
+	useTPMPath(t, tpm.path)
 	if err := SealDiskKey(logger, key, DefaultDiskKeySealingPCRs); err == nil {
 		t.Fatalf("SealDiskKey succeeded although the TPM never answered TestParms")
 	}

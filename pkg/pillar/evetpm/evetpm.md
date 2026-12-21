@@ -159,7 +159,7 @@ similar tools use to reach the log paths without hard-coding them.
 | `GetSpecVersion() (string, error)` | TPM family indicator (e.g. `"2.0"`). |
 | `GetTpmProperty(tpm2.TPMProp) (uint32, error)` | Raw `GetCapability` wrapper used by the helpers above. |
 | `GetModelName(v1, v2 uint32) string` / `GetFirmwareVersion(v1, v2 uint32) string` | Decode the four-byte ASCII vendor strings and packed firmware-version words returned by the TPM. |
-| `GetRandom(uint16) ([]byte, error)` | `tpm2.GetRandom` wrapper. Used as the entropy source for vault-key seed generation (`FetchVaultKey`, `FetchSealedVaultKey`) — TPM RNG is preferred over `/dev/urandom` to match the recommendation in the TPM 2.0 architecture spec. |
+| `GetRandom(uint16) ([]byte, error)` | Generates vault-key seeds for `FetchVaultKey` and `FetchSealedVaultKey` with EK-salted AES-128-CFB response encryption. Only an unsupported result from `tpmSupportsAES128CFB` permits plaintext. Probe and session errors stop generation. |
 
 ### Key + cert primitives
 

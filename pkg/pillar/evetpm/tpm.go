@@ -772,16 +772,6 @@ func IsTpmEnabled() bool {
 		!fileutils.FileExists(nil, types.DeviceKeyName)
 }
 
-// GetRandom returns a random []byte of requested length
-func GetRandom(numBytes uint16) ([]byte, error) {
-	rw, err := tpm2.OpenTPM(TpmDevicePath)
-	if err != nil {
-		return nil, err
-	}
-	defer rw.Close()
-	return tpm2.GetRandom(rw, numBytes)
-}
-
 // GetModelName combines vendor1 and vendor2 values into a string
 func GetModelName(vendorValue1 uint32, vendorValue2 uint32) string {
 	uintToByteArr := func(value uint32) []byte {

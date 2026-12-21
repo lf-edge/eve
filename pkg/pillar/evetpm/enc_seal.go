@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Zededa, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// enc_seal.go contains modernized seal/unseal operations using the go-tpm v2 API
+// enc_seal.go contains vault key generation and seal/unseal operations using the go-tpm v2 API
 // with salted HMAC sessions and AES-128-CFB parameter encryption to protect
 // sensitive data on the CPU-TPM bus.
 
@@ -15,6 +15,7 @@ import (
 	"github.com/google/go-tpm/tpm2"
 	"github.com/google/go-tpm/tpm2/transport"
 	"github.com/lf-edge/eve/pkg/pillar/base"
+	"github.com/sirupsen/logrus"
 )
 
 func openTPM2() (transport.TPMCloser, error) {
@@ -33,6 +34,54 @@ func readEKPublic(t transport.TPM) (*tpm2.TPMTPublic, error) {
 		return nil, fmt.Errorf("EK public contents: %w", err)
 	}
 	return pub, nil
+}
+
+// GetRandom returns numBytes from the TPM. Like SealDiskKey, it uses plaintext
+// only when the capability probe reports AES-128-CFB is unsupported.
+func GetRandom(numBytes uint16) ([]byte, error) {
+	aesCFB, err := tpmSupportsAES128CFB(nil)
+	if err != nil {
+		return nil, err
+	}
+	t, err := openTPM2()
+	if err != nil {
+		return nil, err
+	}
+	defer t.Close()
+
+	var sessions []tpm2.Session
+	if aesCFB {
+		ekPub, err := readEKPublic(t)
+		if err != nil {
+			return nil, err
+		}
+		sess, closeSession, err := tpm2.HMACSession(t, tpm2.TPMAlgSHA256, 16,
+			tpm2.Salted(tpm2.TPMHandle(TpmEKHdl), *ekPub),
+			tpm2.AESEncryption(128, tpm2.EncryptOut),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("creating encrypted GetRandom session: %w", err)
+		}
+		defer closeSession()
+		sessions = []tpm2.Session{sess}
+	} else {
+		logrus.Warn("TPM does not support AES-128-CFB, using GetRandom without parameter encryption")
+	}
+
+	// A TPM may return fewer bytes than requested in one response.
+	out := make([]byte, 0, numBytes)
+	for len(out) < int(numBytes) {
+		remaining := int(numBytes) - len(out)
+		rsp, err := (tpm2.GetRandom{BytesRequested: uint16(remaining)}).Execute(t, sessions...)
+		if err != nil {
+			return nil, fmt.Errorf("TPM2_GetRandom: %w", err)
+		}
+		if n := len(rsp.RandomBytes.Buffer); n == 0 || n > remaining {
+			return nil, fmt.Errorf("TPM2_GetRandom returned %d bytes for a request of %d", n, remaining)
+		}
+		out = append(out, rsp.RandomBytes.Buffer...)
+	}
+	return out, nil
 }
 
 func readSRKName(t transport.TPM) (tpm2.TPM2BName, error) {
@@ -63,7 +112,7 @@ func toTPMLPCRSelection(pcrSel legacytpm2.PCRSelection) tpm2.TPMLPCRSelection {
 }
 
 // tpmSupportsAES128CFB reports whether the TPM supports AES-128-CFB as a
-// symmetric cipher, which decides whether sealing operations use encrypted
+// symmetric cipher, which decides whether vault key operations use encrypted
 // sessions. It retries a failed probe and returns an error when the TPM cannot
 // be asked. A nil log logs through the standard logger.
 func tpmSupportsAES128CFB(log *base.LogObject) (bool, error) {
