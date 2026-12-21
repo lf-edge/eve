@@ -2,6 +2,277 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-21 -- 0.0.0-master-60518f95 (run #174)](https://github.com/lf-edge/eve/actions/runs/50685585992)
+
+[Full report](https://lf-edge.github.io/eve/test/master/runs/174/)
+
+### TestAppRoutingSuite: failure analysis
+
+#### TestApplicationGateway
+
+##### Failure
+
+```
+
+Timed out after 180.001s.
+Expected to satisfy: ni-eth0 is ONLINE
+networkID:"46f243ae-4790-4e96-aadb-44c27e424c3b" networkVersion:"1" instType:2 displayname:"ni-eth0" state:ZNETINST_STATE_INIT
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence confirms a `zedbox` crash: at 23:02:12.054 the device panicked with `panic: send on closed channel` in goroutine 11993, created by `downloader.objectMetadata` at `pkg/pillar/cmd/downloader/download.go:469` (write to `receiveChan` raced against the channel being closed by `delete()` in `handlers.go`). This immediately killed the zedbox monolith — every other agent's pubsub socket (zedagent, zedrouter, domainmgr, tpmmgr, etc.) saw `connection reset by peer`/EOF right after, matching the "Activated network instance ... (ni-eth0)" log at 23:02:11.619 being the last real progress zedrouter made before the crash. The hardware watchdog is now mid-recovery: logs end at 23:04:41 with `watchdog: child timed out ... shutting down the system`, and SSH to the device currently fails with "no reachable endpoint," consistent with it rebooting — which blew through the test's 180s wait for `ni-eth0` to reach `ONLINE` (still `ZNETINST_STATE_INIT` when checked).
+
+This is a known, recurring issue: `live-ledger.md` records the identical panic signature (`panic: send on closed channel` at the exact same `download.go:469` line, same `objectMetadata` goroutine) hitting this exact test, `TestApplicationGateway`, in run #82 on 2026-12-01, with the bug itself first seen 2026-11-05 and recurring on 2026-11-08, 2026-11-20, and 2026-12-01 against other tests (`TestManyAppInterfaces`, `TestFirstBootEVEKAppVolume`, `TestKvmToKZFSVaultMigration`). Tonight's failure is the same long-standing downloader close-vs-send race, not a new regression, and shares no connection to other in-progress investigations in this run (none noted yet for this suite). No PR diff was supplied, so no relatedness assessment is given.
+
+### TestControllerFaultsSuite: failure analysis
+
+#### TestDeferredQueueDropsReported
+
+##### Failure
+
+```
+
+Timed out after 480.001s.
+When passed a matcher, ReceiveMatcher's channel *must* receive something.
+```
+
+##### Claude's conclusion
+
+I have enough evidence to conclude. The live device log confirms the exact same signature as the four prior ledger occurrences, so I don't need to dig further.
+
+###### Root cause
+
+**Known, recurring test-harness timing race — not a new regression.** Live evidence on `edge-dev` confirms the identical mechanism documented in `live-ledger.md`: `zedmanager` transitioned app `05d24381-12c4-4bf6-9238-ae4732a2b071` ("reported-app") to HALTED, and zedagent's `controllerconn.(*DeferredQueue).sendItem` logged `"for 05d24381-12c4-4bf6-9238-ae4732a2b071 dropping message, controller responded 404 Not Found"` at `2026-12-20T22:56:09.706Z` — the fault proxy was still armed at the exact instant the terminal HALTED `ZInfoApp` report was attempted. Since 404 is treated as non-retriable, that report was permanently discarded from the deferred queue, and since there's no periodic full-info resync for the normal cloud destination, the test's 8-minute `Eventually(Receive(HALTED))` on `appUpdates` could structurally never succeed, timing out at 480s exactly as observed. Adam's logs confirm the controller never received a further `/info` POST for this app.
+
+This is a known, recurring issue dating back to at least **2026-11-06 (run #9, first occurrence)**, and has recurred repeatedly since — 2026-11-22 (run #36), 2026-11-24 (run #46), and 2026-12-15 (run #144) all show the identical "deactivate-while-404-faulted, fault cleared a moment too late, terminal HALTED report dropped non-retriably" signature. It's attributed to a race in the test harness's own fault-clear timing relative to the device's single terminal-state report, not a pillar/EVE regression, and it doesn't share a root cause with other `ReceiveMatcher`-signature failures elsewhere in the ledger (those stem from an unrelated `WatchLogs` subscription bug). No PR diff was supplied for this investigation, so no relatedness assessment is given.
+
+### TestNativeKubeSuite: failure analysis
+
+#### TestKubeServiceNetworkingWithFlowLogging
+
+##### Failure
+
+```
+
+Told to stop trying after 26.406s.
+kubectl apply manifest:
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: svc-test
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: np-server
+  namespace: svc-test
+  labels:
+    app: np-server
+spec:
+  containers:
+  - name: np-server
+    image: lfedge/evetest-ubuntu-ctr:1.2
+    command: ["perl", "-e", "use IO::Socket::INET;\n$s = IO::Socket::INET->new(Listen=>20, LocalPort=>$ARGV[0], ReuseAddr=>1) or die $!;\nwhile ($c = $s->accept) {\n  while (defined($l = <$c>) && $l =~ /\\S/) {}\n  print $c \"HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n$ARGV[1]\\n\";\n  close $c;\n}", "8080", "nodeport-ok"]
+    ports:
+    - containerPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: np-server
+  namespace: svc-test
+spec:
+  type: NodePort
+  selector:
+    app: np-server
+  ports:
+  - port: 8080
+    targetPort: 8080
+    nodePort: 30080
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ing-server
+  namespace: svc-test
+  labels:
+    app: ing-server
+spec:
+  containers:
+  - name: ing-server
+    image: lfedge/evetest-ubuntu-ctr:1.2
+    command: ["perl", "-e", "use IO::Socket::INET;\n$s = IO::Socket::INET->new(Listen=>20, LocalPort=>$ARGV[0], ReuseAddr=>1) or die $!;\nwhile ($c = $s->accept) {\n  while (defined($l = <$c>) && $l =~ /\\S/) {}\n  print $c \"HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n$ARGV[1]\\n\";\n  close $c;\n}", "80", "ingress-ok"]
+    ports:
+    - containerPort: 80
+      hostPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ing-server
+  namespace: svc-test
+spec:
+  type: ClusterIP
+  selector:
+    app: ing-server
+  ports:
+  - port: 80
+    targetPort: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ing-server
+  namespace: svc-test
+spec:
+  rules:
+  - host: ingress.test
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: ing-server
+            port:
+              number: 80
+
+kubectl apply failed: failed to execute script over SSH for EVE device edge-dev: Process exited with status 1 (stderr: Error from server (Forbidden): error when creating "STDIN": pods "np-server" is forbidden: error looking up service account svc-test/default: serviceaccount "default" not found
+Error from server (Forbidden): error when creating "STDIN": pods "ing-server" is forbidden: error looking up service account svc-test/default: serviceaccount "default" not found
+)
+At one point, however, the function did return successfully.
+Yet, Eventually failed because the matcher was not satisfied:
+Expected success, but got an error:
+    <*fmt.wrapError | 0x1d26724a8840>: 
+    failed to execute script over SSH for EVE device edge-dev: Process exited with status 1 (stderr: error: error validating "STDIN": error validating data: failed to download openapi: the server is currently unable to handle the request; if you choose to ignore these errors, turn validation off with --validate=false
+    )
+    {
+        msg: "failed to execute script over SSH for EVE device edge-dev: Process exited with status 1 (stderr: error: error validating \"STDIN\": error validating data: failed to download openapi: the server is currently unable to handle the request; if you choose to ignore these errors, turn validation off with --validate=false\n)",
+        err: <*ssh.ExitError | 0x1d267235e940>{
+            Waitmsg: {status: 1, signal: "", msg: "", lang: ""},
+        },
+    }
+```
+
+##### Claude's conclusion
+
+Host is healthy (26% CPU, no swap, 79% RAM assigned but within capacity) — not an infra overload issue. This matches the known pattern.
+
+**Root cause:** This is the well-known cluster-readiness race in `TestNativeKubeSuite` — the test's "cluster ready" checkpoint only waits for node-Ready, not for the apiserver/SA-controller/webhooks to fully converge. Live evidence on `edge-dev` confirms it: the node is only 5m9s old, and in the `svc-test` namespace the `default` ServiceAccount (21s old) trails the namespace itself (33s old), meaning `kubectl apply` raced SA-controller provisioning (`serviceaccount "default" not found`). `kubectl get events -A` right now still shows heavy concurrent convergence churn — repeated multus `no routing classification marker yet for pod` sandbox failures and CDI/virt-operator/coredns readiness-probe connection-refused/reset errors — which is consistent with the retry's `failed to download openapi: the server is currently unable to handle the request` error (apiserver briefly unable to serve discovery while under this load). The broker host is healthy (26% CPU, no swap, 79% of RAM assigned but within budget), ruling out infra overload.
+
+This exact test/failure is already documented in tonight's own ledger (run #169) with an identical signature, and the ledger traces this same checkpoint-readiness gap back to 2026-11-01 (run #4), with the specific `svc-test`/SA-not-found variant recurring on 2026-12-18 (run #159) and 2026-12-17 (run #154). This is a known, long-recurring test-harness timing gap, not a new regression.
+
+No PR diff was supplied for this investigation, so no RELATED line.
+#### TestNativeKubeAppNetworking
+
+##### Failure
+
+```
+timed out after 10m0.001476788s (excluding download) waiting for app "e9abb97f-d912-4e88-8d75-e14c35760352" (eve-app) on device "edge-dev" to reach RUNNING state (last state: HALTING)
+```
+
+##### Claude's conclusion
+
+Broker host is healthy (28% CPU, no swap, 74% RAM assigned, plenty of storage) — ruling out infra overload as the cause.
+
+**Root cause:** Live evidence on `edge-dev` shows pod `eve-app-e9abb-0-4sqkj` in `eve-kube-app` stuck `0/1 ErrImageNeverPull`, with kubelet repeatedly reporting (25 times over 8m20s) that image digest `sha256:4454efff...` "is not present with pull policy of Never" — yet `ctr --address /run/containerd-user/containerd.sock -n k8s.io images ls` on the device shows that exact digest present and `managed` in containerd's content store. This is the same CRI image-visibility gap already catalogued: pillar provisions the image directly into containerd's content/image store rather than via the CRI `PullImage` API, so kubelet's own image cache never learns the image exists, and under `imagePullPolicy: Never` the pod (and thus the domain) never starts, leaving it `HALTING` until the harness's 10-minute RUNNING-wait times out. This is a known/recurring issue per the ledger, first documented 2026-12-18 (run #159) and already reproduced multiple times in tonight's own run (run #164, twice under `TestNativeKubeAppNetworking` and once under `TestMgmtProxy`), as well as in this run's own `live-investigation.md`; this is the same root cause, not a new bug.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.000s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+Broker is healthy (25% CPU, no swap, 73% RAM committed) — infra isn't the cause. This is one of two PR-based runs tonight (job `50685585992`, PR commit `60518f95`, same as master's HEAD per git status — likely a PR run against current master). I have enough evidence to conclude.
+
+**Root cause:** This is the well-known `TestVMAppPurgeDuringFailover` designated-node/backup-DNID activation-gate deadlock in `zedkube`/`zedmanager`. Live evidence on `edge-dev2` confirms it: `edge-dev1` (the originally designated node) is `EVE_DEVICE_STATE_SUSPECT` with its pods stuck `Terminating` for 28+ minutes, `kubectl get vmirs,vmi,vm,pod -A` shows zero VMIRS/VMI/VM anywhere in the cluster (only infra pods), `/run/zedkube/ENClusterAppStatus/214033fe-....json` shows `IsDNidNode:false, ScheduledOnThisNode:false, AppKubeStatus:2 (NotInCluster)`, and `zedmanager` is still live-logging `getKubeAppActivateStatus(...): not designated, ... onTheDevice false, statusRunning false` as of 00:43:13Z — well past the 900s timeout. Once the purge tore down the old VMIRS, no surviving node is ever considered "designated," so activation of a new VMIRS is never authorized. The broker is healthy (25% CPU, no swap, 73% RAM committed), ruling out infra contention.
+
+This is a known, long-recurring issue dating back to commit `98acf1411` on 2026-10-29, and per the ledger it's the single most common failure signature for this test, reproducing in the large majority of nightly runs over 7+ weeks — most recently on 2026-12-19 (run #164) with the identical error signature and timeout. Notably, earlier tonight's own run (#169) saw this *same* test pass once (23:53:14) before this later invocation hit the deadlock again, so it's intermittent within a run as well as across nights — not a new regression.
+#### TestClusterPVCRedownload
+
+##### Failure
+
+```
+
+vm1's content tree is in state LOADED, not REMOTELOADED -- it was re-downloaded despite the PVC already being complete
+Expected
+    <types.SwState>: 108
+to equal
+    <types.SwState>: 125
+```
+
+##### Claude's conclusion
+
+Broker is healthy (48% CPU, no swap, 84% RAM committed to VMs, ample storage) — nothing pointing at infra contention.
+
+**Root cause:** Live evidence on `edge-dev1` confirms the exact same signature already catalogued dozens of times in `live-ledger.md`. The volumemgr logs show `doUpdateContentTree(b600c280-...)` for `vm1-image` at 01:24:56.928 logging `contentTreeSatisfiedByPVCs(b600c280-...): no local volumes reference this content tree` (the matching `vm1-root` PVC/VolumeConfig hadn't been republished to volumemgr yet), so the content tree falls through the ordinary non-PVC path, finds all three blobs already verified in CAS, and self-completes `INITIAL → VERIFIED → LOADING → LOADED` by 01:24:59.092 ("image ...-pvc-redownload-alpine.qcow2 exists in CAS, Content Tree load is completely LOADED") instead of taking the `REMOTELOADED` (125) path. The live on-disk `ContentTreeStatus` confirms `State:108`, `IsLocal:true`, exactly matching the failing assertion. This is the `contentTreeSatisfiedByPVCs`/`doUpdateContentTree` PVC-adoption-timing race in `pkg/pillar/cmd/volumemgr` — per `live-ledger.md`, it is an extremely well-known, long-recurring issue specific to `TestClusterPVCRedownload`, first seen 2026-10-30 (run #2) and reproducing in the large majority of nightly runs since (dozens of occurrences spanning essentially the entire 7+ week history). It does not share a root cause with this same run's earlier `TestVMAppPurgeDuringFailover` failure, which is an unrelated `zedkube`/`zedmanager` designated-node activation-gate deadlock — this is purely the separate, long-standing `volumemgr` PVC-adoption race, not a new regression.
+
+### TestNodeClusterSuite: failure analysis
+
+#### TestMgmtProxy
+
+##### Failure
+
+```
+timed out after 5m34.714720633s (excluding download) waiting for app "5097265a-ee62-42b7-b17d-4566482de4aa" (mgmtproxy-test-app) on device "edge-dev1" to reach RUNNING state (last state: HALTING)
+```
+
+##### Claude's conclusion
+
+This confirms the exact same live evidence pattern as the ledger's prior occurrences.
+
+###### Root cause
+
+This is the same known containerd/CRI image-visibility bug previously documented in the ledger. Live evidence on `edge-dev1`: pod `eve-kube-app/mgmtproxy-test-app-50972-0-59ppp` is stuck `0/1 ErrImageNeverPull`, with kubelet repeatedly reporting `Container image "docker.io/...-lfedge/evetest-ubuntu-ctr@sha256:4454efff..." is not present with pull policy of Never`, while `ctr --address /run/containerd-user/containerd.sock -n k8s.io images ls` shows that exact digest present and fully managed (`eve-downloaded=true,io.cri-containerd.image=managed`). This matches the established mechanism: EVE's image-provisioning pipeline writes blobs directly into containerd's content/image store, bypassing the CRI `PullImage` path, so kubelet's own image index never learns about it, which flips the domain to `HALTING` until the RUNNING-wait times out. Broker host is healthy (18% CPU, no swap, 74% RAM assigned), ruling out infra overload.
+
+Per the ledger, this is a known/recurring issue first documented **2026-12-18 (run #159)**, which recurred the following night (2026-12-19) under this same `TestMgmtProxy` test as well as `TestNativeKubeAppNetworking`. Tonight's occurrence is a third consecutive night of the same unfixed CRI/kubelet image-visibility gap on EVE-k's shared containerd — not a new or independent bug. No PR diff was supplied for this investigation, so no RELATED line.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestEVEUpgradeKVMtoKVMWithOCIDatastore
+
+##### Failure
+
+```
+Timed out waiting for device "edge-dev" to upgrade to 0.0.0-pr50685585992-60518f95-kvm-amd64
+```
+
+##### Claude's conclusion
+
+Broker host is healthy (24% CPU, no swap, 74% RAM assigned) — rules out infra overload as a contributing factor here.
+
+I have enough evidence to conclude.
+
+**Root cause:** `BaseOsStatus` for `edge-dev` is permanently stuck at `State:107` (LOADING). Live `baseosmgr` logs show `installWorker to install ... to IMGB` → `WriteToPartition IMGB, /dev/vda3` → `installDownloadedObjects(...) done false` → `Waiting for image to be mounted` at 22:59:42.506 — and that is the last line `baseosmgr` has ever produced, still true now (23:19, ~20 minutes later, well past the harness's timeout). `zedbox` (pid 2899) is alive and healthy; all 16 of its threads are idle on `futex_wait`/`epoll_wait`/`accept`, none burning CPU or blocked on disk I/O, and no `installWorker DONE install ... err ...` completion was ever logged — a genuine in-process hang in the install-worker's write/mount path (inside `zboot.WriteToPartition`) that never reports its result back to `baseosmgr`, so the state machine froze at LOADING forever. The broker host is lightly loaded (24% CPU, no swap), ruling out infra overload.
+
+This is a **known, recurring issue** with this exact signature (`WriteToPartition`/"Waiting for image to be mounted" dead-end, stuck LOADING, zedbox otherwise healthy): first recorded in `live-ledger.md` on 2026-11-25 (run #51), recurring on 2026-11-26 (run #56), 2026-12-12 (run #133), and again later that same night (run #133 second instance) — tonight's is at least the fifth occurrence of this identical unfixed in-process hang, not a new regression. It does not appear to share a root cause with any other failure logged earlier in tonight's run.
+#### TestTwoNodeHAUpgrade
+
+##### Failure
+
+```
+Timed out waiting for app "c55dd1ff-bbcb-4517-bc2e-dffae8f0f3c2" to be scheduled in cluster "test-two-node-ha-cluster"
+```
+
+##### Claude's conclusion
+
+**Root cause:** This is the same long-known "slow-but-alive `copy-image-to-qcow.sh`/rsync stalls `CREATING_VOLUME` past the fixed scheduling timeout" mechanism documented repeatedly in `live-ledger.md`. Live evidence on `edge-dev2` (the designated node, `IsDesignatedNodeID:true`): app `c55dd1ff`'s `VolumeStatus` is stuck at `State:109` (CREATING_VOLUME) with `Progress:100`/download fully fetched, and `copy-image-to-qcow.sh`'s `rsync` (PIDs 1694-1696, one in uninterruptible-`D` state) is still actively converting the container rootfs into a qcow PVC image — the output `.img` grew from 68,485,120 → 70,647,808 bytes in 15s during this investigation, confirming real forward progress, not a hang. `top` on `edge-dev2` shows 34% iowait and a load average of 10.73 on the VM, consistent with host/guest storage-layer contention rather than a code hang; `edge-dev1` (non-designated node) correctly shows `AppKubeStatus=NotInCluster` since no pod/VMI was ever submitted to Kubernetes for this app, matching the "stuck before scheduling" symptom in the failure message. This does **not** share a root cause with the earlier `TestEVEUpgradeKVMtoKVMWithOCIDatastore` failure in this run (that was an unrelated `baseosmgr` install-worker hang). This is a very well-established, long-recurring, unfixed infrastructure/IO-contention issue per `live-ledger.md`: first seen 2026-10-29 (mostly against `TestTwoNodeHACluster`), hitting `TestTwoNodeHAUpgrade` specifically since 2026-12-12 (run #133), and recorded at least 25 times in this run's ledger alone — tonight's is simply the latest recurrence, and the volume would likely have scheduled successfully shortly after the harness's timeout fired, as in essentially every prior occurrence.
+
 ## [2026-12-20 -- 0.0.0-master-60518f95 (run #169)](https://github.com/lf-edge/eve/actions/runs/50545041558)
 
 [Full report](https://lf-edge.github.io/eve/test/master/runs/169/)
