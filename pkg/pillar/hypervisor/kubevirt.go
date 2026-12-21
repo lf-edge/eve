@@ -1,4 +1,4 @@
-// Copyright (c) 2024 Zededa, Inc.
+// Copyright (c) 2024-2026 Zededa, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 //go:build k
@@ -3042,15 +3042,15 @@ func (ctx kubevirtContext) PCISameController(id1 string, id2 string) bool {
 }
 
 func (ctx kubevirtContext) VirtualTPMSetup(domainName string, wp *types.WatchdogParam) error {
-	return fmt.Errorf("not implemented")
+	return ErrVirtualTPMUnsupported
 }
 
 func (ctx kubevirtContext) VirtualTPMTerminate(domainName string, wp *types.WatchdogParam) error {
-	return fmt.Errorf("not implemented")
+	return ErrVirtualTPMUnsupported
 }
 
 func (ctx kubevirtContext) VirtualTPMTeardown(domainName string, wp *types.WatchdogParam) error {
-	return fmt.Errorf("not implemented")
+	return ErrVirtualTPMUnsupported
 }
 
 func (ctx kubevirtContext) OemWindowsLicenseKeySetup(wlk *types.OemWindowsLicenseKeyInfo) error {
