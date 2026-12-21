@@ -171,6 +171,22 @@ Includes the raw EFI status code in the GRUB error message when a TPM operation 
 
 **Task:** Submit to GRUB upstream — strictly a diagnostic improvement with no functional change.
 
+##### 0017 — squash4: digest the whole filesystem, not its low 32 bits
+
+Author: eriknordmark
+
+Reads the 64-bit squashfs `total_size` as 64 bits when `measurefs` digests a squashfs. A squashfs of 2 GiB or more was hashed over a truncated length, or over nothing when the low 32 bits were negative. Carried in EVE as lf-edge/eve#7391, where it is patch 0015.
+
+**Task:** Submit to GRUB upstream — a plain integer-width bug fix. Drop from this series once lf-edge/eve#7391 merges.
+
+##### 0018 — measurefs: measure the verity descriptor of a squash4 root
+
+Author: eriknordmark
+
+For a squashfs root that carries an EVE verity descriptor, `measurefs` extends the PCR with the 4 KiB descriptor block (event description `verity <root_hash> sig_len=<n>`) instead of hashing the whole image. A root without a descriptor is hashed as before, and `--whole` forces that.
+
+**Task:** Keep in EVE. The descriptor layout is EVE-specific, so this is not a candidate for GRUB upstream.
+
 ### devices-trees
 
 [devices-trees](pkg/devices-trees/) adds specific device tree source files and compiles them. This is unlikely to be upstreamed anywhere, but may be extractable. This is likely to be a primary place for extensibility for ARM.
