@@ -1,11 +1,10 @@
 # Cost-Aware Kubernetes / containerd Downloads
 
 When EVE is built for Kubernetes (`HV=k`), several downloads happen outside
-pillar's own downloader: the kube containerd pulls pod and system images, the
-k3s installer fetches the k3s script and binary, and `kubectl apply -f
-https://...` fetches component manifests. This document describes how EVE makes
-those downloads honor the `network.download.max.cost` configuration through the
-`mgmtproxy` pillar agent.
+pillar's own downloader: the kube containerd pulls pod and system images, and
+the k3s installer fetches the k3s script and binary. This document describes how
+EVE makes those downloads honor the `network.download.max.cost` configuration
+through the `mgmtproxy` pillar agent.
 
 The `mgmtproxy` agent only exists in `HV=k` builds; on KVM builds it is a
 no-op stub. Everything described here applies to Kubernetes-driven downloads
@@ -45,16 +44,16 @@ their HTTPS connections tunnel through it.
 └──────────────────────────────┬───────────────────────────────────────┘
                                │ CONNECT registry:443
                                │
-      ┌────────────────────────┼──────────────────────────────────────┐
-      │ HTTPS_PROXY injected   │                                      │
-      │ at four places:        │                                      │
-      │                        │                                      │
-      ▼                        ▼                                      ▼
-kube containerd       k3s installer + curl                  kubectl subprocess
-(check_start_         (cluster-update.sh)                   (shell mgmtproxy_run
- containerd)                                                 + Go cmd.Env)
-      │                        │                                      │
-      └────────────────────────┴──────────────────────┬───────────────┘
+      ┌────────────────────────┤
+      │ HTTPS_PROXY injected   │
+      │ at three places:       │
+      │                        │
+      ▼                        ▼
+kube containerd       k3s installer + curl
+(check_start_         (cluster-update.sh)
+ containerd)
+      │                        │
+      └────────────────────────┴──────────────────────┐
                                                       │
                                             mgmtproxy dials outbound:
                                                       │
@@ -68,8 +67,7 @@ kube containerd       k3s installer + curl                  kubectl subprocess
                                                                  │ TCP tunnel
                                                                  ▼
                                                        registry-1.docker.io:443
-                                                       (or github.com:443,
-                                                        raw.githubusercontent.com:443)
+                                                       (or github.com:443)
 ```
 
 Binding the outbound socket to a port's source IP sends the packet through that
@@ -147,10 +145,7 @@ in-cluster HTTPS through the proxy and break the cluster.
 | k3s installer script + binary download | curl + spawned installer in `cluster-update.sh` | Yes — `HTTPS_PROXY` exported on both |
 | Pod / system images (pause, CoreDNS, Longhorn, KubeVirt, Multus, app images) | kube containerd CRI | Yes — `HTTPS_PROXY` on containerd |
 | External boot image import | `k3s ctr image import` → containerd socket | Yes — covered by containerd's env |
-| KubeVirt CR install | `kubectl apply -f https://...` via `mgmtproxy_run` | Yes |
-| CDI install / uninstall | `kubectl create/delete -f https://...` via `mgmtproxy_run` | Yes |
-| Longhorn uninstall | `kubectl create/delete -f https://...` via `mgmtproxy_run` | Yes |
-| Dynamic component upgrade | Go `KubectlApply` in `update-component`, injects `cmd.Env` for HTTPS paths | Yes |
+| Component manifests (install, upgrade, uninstall) | shipped in the kube container, applied from `/etc` | n/a — never downloaded |
 | CDI importer pods (`source.http.url` DataVolumes) | CDI CR `importProxy.HTTPSProxy` → cni0 listener | Yes |
 | KubeVirt launcher image | bundled in kube package, `PullNever` | n/a — never pulled at runtime |
 | VM disk images | pillar downloader → PVC | already cost-aware |
@@ -178,17 +173,12 @@ load-bearing for cluster correctness:
 | `curl --proxy http://127.0.0.1:5443 https://registry-1.docker.io/v2/` | Yes |
 | `crictl pull <image>` | Yes — real containerd path |
 | `kubectl apply -f https://.../foo.yaml` (bare from shell) | No — direct via `table main` |
-| `mgmtproxy_run kubectl apply -f https://...` (after sourcing `cluster-utils.sh`) | Yes |
 
 - `cluster-init.sh:check_start_containerd` prepends `HTTPS_PROXY=...` inline on
   the `nohup containerd ...` command, so only the standalone containerd process
   gets it. The k3s server process does not.
 - `cluster-update.sh` prepends it on the `curl https://get.k3s.io` and the
   spawned installer subprocess.
-- `cluster-utils.sh:mgmtproxy_run` prepends it on whichever command is passed to
-  it. Local-file kubectl calls are not wrapped.
-- `update-component/upgrades.go:KubectlApply` sets `cmd.Env` on the kubectl
-  subprocess only when the path is an HTTPS URL and the off-switch is absent.
 
 `NO_PROXY` assembled at injection time covers loopback, the k3s pod and service
 CIDRs, link-local (including the metadata server at `169.254.169.254`), the k8s
@@ -197,10 +187,10 @@ goes through the proxy.
 
 ## Off-switch
 
-Creating `/run/kube/mgmtproxy-disable` makes both the shell `mgmtproxy_run`
-helper and the Go `KubectlApply` run wrapped commands directly, without
-`HTTPS_PROXY`. For containerd, `killall containerd` causes `cluster-init.sh` to
-relaunch it without the proxy env. Useful for isolating whether mgmtproxy is the
+Creating `/run/kube/mgmtproxy-disable` makes kube-init start the kube
+containerd and download k3s without `HTTPS_PROXY`. For containerd,
+`killall containerd` causes `cluster-init.sh` to relaunch it without the proxy
+env. Useful for isolating whether mgmtproxy is the
 cause of a download failure. Remove the flag (and restart containerd if killed)
 to re-enable.
 
@@ -210,9 +200,6 @@ to re-enable.
   `mgmtproxy: CONNECT registry-1.docker.io:443 via eth0 src 192.0.2.5 cost 0 (dial 12ms, 0 fallback(s))`.
   `N fallback(s)` reports how many ports were tried and failed before the
   winning one — automatic recovery without operator action.
-- **Caller-side audit trail.** Each wrapped fetch logs a `mgmtproxy_run: ...` or
-  `KubectlApply: ...` line in the kube install / upgrade logs that pairs with the
-  pillar-side CONNECT entry.
 - **`edgeview url`.** Shows a `mgmtproxy stats` block with per-target Recv/Sent
   bytes, connection counts, and total time.
 - **`/healthz`.** `curl -s http://127.0.0.1:5443/healthz | jq` returns listening
@@ -243,7 +230,7 @@ full debugging workflow and developer-facing implementation detail.
 EVE already selects, per connection, the cheapest interface with working
 connectivity to a given destination — pillar's downloader and `mgmtproxy` both
 work this way. The gap that `mgmtproxy` addresses is narrower: host-namespace
-traffic that uses `table main` (the kube containerd and kubectl URL fetches)
+traffic that uses `table main` (the kube containerd and the k3s download)
 does not participate in that per-destination selection, because `table main`
 carries a single default route the kernel follows regardless of whether the
 destination is actually reachable through it.

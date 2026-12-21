@@ -97,19 +97,6 @@ the first port whose dial succeeds.
 - The k3s installer download (`curl https://get.k3s.io`) in `update_k3s`
   (`pkg/kube/cluster-update.sh`), via the same `HTTPS_PROXY` exported into
   the curl environment.
-- **`kubectl apply -f https://...` manifest fetches** — KubeVirt CR, CDI
-  operator/CR install + uninstall, and Longhorn uninstall use the
-  `mgmtproxy_run` helper in `pkg/kube/cluster-utils.sh`. These calls
-  bypass containerd entirely (kubectl does its own HTTP fetch) and would
-  otherwise route through `table main` on every install/uninstall. Each call
-  writes a `mgmtproxy_run: routing through proxy ...` line to the kube install
-  log so it pairs 1:1 with the pillar-side `mgmtproxy: CONNECT ...` entry.
-- **Dynamic component upgrades** — the Go `KubectlApply` in
-  `pkg/kube/update-component/upgrades.go` injects `HTTPS_PROXY`/`NO_PROXY`
-  into the `kubectl apply -f https://...` subprocess when the path is an
-  HTTPS URL and the operator off-switch is not set. This covers
-  arbitrary-version YAML pulls at upgrade time over expensive/slow links.
-
 - **CDI importer pods** — when a Rancher/Helm chart deploys a VMIRS with a
   `DataVolumeTemplate` that uses `source.http.url` or `source.registry.url`,
   CDI creates an importer pod that fetches the VM disk image from the external
@@ -427,15 +414,6 @@ The proxy env is **per-command, not per-shell**. Specifically:
   intra-cluster HTTPS through the proxy and break the cluster.
 - `cluster-update.sh:update_k3s` prepends `HTTPS_PROXY=...` inline on the
   `curl https://get.k3s.io` and the spawned installer subprocess.
-- `cluster-utils.sh:mgmtproxy_run` (helper) prepends `HTTPS_PROXY=...` on
-  whichever command is passed to it — used by `kubevirt-utils.sh` and
-  `longhorn-utils.sh` to wrap `kubectl apply/create/delete -f https://...`
-  manifest fetches. Local-file `kubectl` calls in those scripts are NOT
-  wrapped — they don't make external HTTP calls.
-- `update-component/upgrades.go:KubectlApply` (Go) sets `cmd.Env` on the
-  `kubectl` subprocess when the path is an HTTPS URL and the off-switch
-  flag is absent. Same scoping principle: only the kubectl subprocess gets
-  the env, never the parent update-component or k3s server.
 
 Practical consequence: when you `eve enter kube` and get an interactive
 shell, you do **not** inherit `HTTPS_PROXY`. A bare `curl https://<host>`
@@ -451,7 +429,6 @@ This matters for diagnosis. These three commands answer different questions:
 | `curl --proxy http://127.0.0.1:5443 https://registry-1.docker.io/v2/` | matches containerd's path | **Yes** |
 | `crictl pull <image>` | real containerd pull | **Yes** |
 | `kubectl apply -f https://github.com/.../foo.yaml` (bare from shell) | direct via `table main` | **No** |
-| `mgmtproxy_run kubectl apply -f https://...` (after `. /usr/bin/cluster-utils.sh`) | matches install/uninstall scripts | **Yes** |
 
 If a bare `curl` from `eve enter kube` succeeds but `crictl pull` fails,
 **don't conclude the network is fine** — the bare `curl` does not exercise
@@ -529,30 +506,6 @@ per-target row for the registry should be growing.
 If no `CONNECT` line appears and `edgeview url` shows no mgmtproxy entry for
 that target, the pull traffic is bypassing the proxy — likely a `NO_PROXY`
 match (cluster CIDR, etc.) or `HTTPS_PROXY` not set in containerd's env.
-
-**3b. For kubectl URL-fetch failures (KubeVirt/CDI/Longhorn install/upgrade):**
-
-The kubectl path leaves an audit trail in two places that should pair 1:1:
-
-```sh
-# Caller-side: did mgmtproxy_run fire at all?
-grep "mgmtproxy_run:" /persist/kubelog/k3s-install.log
-
-# Pillar-side: did the request reach mgmtproxy?
-# (search via edgeview log search or local pillar log)
-# look for: mgmtproxy: CONNECT github.com:443 ...
-#                    or: raw.githubusercontent.com:443 ...
-```
-
-Equal counts within the same time window → wrapper wired correctly.
-Caller log present but no CONNECT → the wrapper fired but the spawned
-kubectl somehow didn't honor `HTTPS_PROXY` (would be a real bug; file).
-Caller log absent → the call site is missing the `mgmtproxy_run` prefix
-(grep `kubevirt-utils.sh longhorn-utils.sh` for raw `kubectl ... -f https://`).
-
-For the Go upgrade path (`update-component/upgrades.go:KubectlApply`),
-the equivalent caller log is in `/persist/kubelog/upgrade-component.log`:
-`KubectlApply: routing through mgmtproxy: https://...`.
 
 **4. Is the proxy succeeding but pulls still failing?**
 

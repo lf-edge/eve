@@ -59,7 +59,10 @@ var (
 const (
 	debugRoleBinding  = "/etc/debuguser-role-binding.yaml"
 	kubevirtOperator  = "/etc/kubevirt-operator.yaml"
+	kubevirtCR        = "/etc/kubevirt-cr.yaml"
 	kubevirtFeatures  = "/etc/kubevirt-features.yaml"
+	cdiOperator       = "/etc/cdi-operator-" + versions.CDI + ".yaml"
+	cdiCR             = "/etc/cdi-cr-" + versions.CDI + ".yaml"
 	longhornCfg       = "/etc/lh-cfg-" + versions.Longhorn + ".yaml"
 	deschedulerRBAC   = "/etc/descheduler_rbac.yaml"
 	deschedulerPolicy = "/etc/descheduler-policy-configmap.yaml"
@@ -75,10 +78,6 @@ const (
 
 	caCertPath = "/var/lib/rancher/k3s/server/tls/client-ca.crt"
 	caKeyPath  = "/var/lib/rancher/k3s/server/tls/client-ca.key"
-
-	kubevirtCRURL = "https://github.com/kubevirt/kubevirt/releases/download/" +
-		versions.KubeVirt + "/kubevirt-cr.yaml"
-	cdiVersion = versions.CDI
 
 	// longhornWaitTimeout is a NO-PROGRESS window, not a wall clock:
 	// the component sets Progress, so the budget restarts whenever
@@ -600,7 +599,7 @@ func InstallKubeVirt(ctx context.Context) error {
 	}
 
 	log.Printf("applying KubeVirt CR")
-	if err := kubectlx.ApplyURL(ctx, kc, kubevirtCRURL, kubectlx.ApplyOptions{}); err != nil {
+	if err := kubectlx.ApplyFile(ctx, kc, kubevirtCR, kubectlx.ApplyOptions{}); err != nil {
 		return fmt.Errorf("apply kubevirt CR: %w", err)
 	}
 
@@ -629,13 +628,6 @@ func WaitKubeVirtReady(ctx context.Context) error {
 // CDI
 // ---------------------------------------------------------------------------
 
-// cdiReleaseURL builds the URL of a manifest in the pinned CDI release.
-func cdiReleaseURL(manifest string) string {
-	return fmt.Sprintf(
-		"https://github.com/kubevirt/containerized-data-importer/releases/download/%s/%s",
-		cdiVersion, manifest)
-}
-
 // InstallCDIOperator applies the CDI operator manifest.
 //
 // The operator and its CR are separate graph components rather than one
@@ -647,9 +639,9 @@ func cdiReleaseURL(manifest string) string {
 // a wait that timed out skipped the CR entirely, leaving CDI installed
 // but never reconciling.
 func InstallCDIOperator(ctx context.Context) error {
-	log.Printf("installing CDI operator %s", cdiVersion)
-	if err := kubectlx.ApplyURL(ctx, kubeclient.Default(),
-		cdiReleaseURL("cdi-operator.yaml"), kubectlx.ApplyOptions{}); err != nil {
+	log.Printf("installing CDI operator %s", versions.CDI)
+	if err := kubectlx.ApplyFile(ctx, kubeclient.Default(),
+		cdiOperator, kubectlx.ApplyOptions{}); err != nil {
 		return fmt.Errorf("apply CDI operator: %w", err)
 	}
 	return nil
@@ -662,13 +654,13 @@ func WaitCDIOperatorReady(ctx context.Context) error {
 }
 
 // InstallCDICR applies the CDI CR. Gated on CDIOperatorReady, so the
-// admission webhook is normally serving by the time this runs; ApplyURL's
+// admission webhook is normally serving by the time this runs; Apply's
 // own backoff covers the case where the operator was only reported ready
 // moments earlier.
 func InstallCDICR(ctx context.Context) error {
 	log.Printf("applying CDI CR")
-	if err := kubectlx.ApplyURL(ctx, kubeclient.Default(),
-		cdiReleaseURL("cdi-cr.yaml"), kubectlx.ApplyOptions{}); err != nil {
+	if err := kubectlx.ApplyFile(ctx, kubeclient.Default(),
+		cdiCR, kubectlx.ApplyOptions{}); err != nil {
 		return fmt.Errorf("apply CDI CR: %w", err)
 	}
 	return nil

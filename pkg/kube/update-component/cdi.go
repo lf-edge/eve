@@ -17,6 +17,9 @@ import (
 const (
 	cdiNamespace              = "cdi"
 	compCdiDeploymentOperator = "cdi-operator"
+	// cdiOperatorPathFmt is where the kube container ships the CDI
+	// operator manifest of the version it targets.
+	cdiOperatorPathFmt = "/etc/cdi-operator-%s.yaml"
 )
 
 type cdiComponent struct {
@@ -87,6 +90,5 @@ func (ctx *cdiComponent) Ready(version string) error {
 }
 
 func (ctx *cdiComponent) UpgradeStart(version string) error {
-	yamlPath := "https://github.com/kubevirt/containerized-data-importer/releases/download/" + version + "/cdi-operator.yaml"
-	return ctx.KubectlApply(yamlPath)
+	return ctx.KubectlApply(fmt.Sprintf(cdiOperatorPathFmt, version))
 }

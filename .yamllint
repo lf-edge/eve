@@ -11,5 +11,9 @@ ignore:
   - pkg/kube/descheduler_rbac.yaml
   - pkg/kube/lh-cfg-v1.12.2.yaml
   - pkg/kube/kubevirt-operator.yaml
+  - pkg/kube/kubevirt-cr.yaml
+  - pkg/kube/cdi-operator-v1.66.1.yaml
+  - pkg/kube/cdi-cr-v1.66.1.yaml
+  - pkg/kube/lh-uninstall-v1.12.2.yaml
   - pkg/kube/sriov/sriov-device-plugin.yaml
   - evetest/deploy/proxmox/broker-cloudinit.yaml
