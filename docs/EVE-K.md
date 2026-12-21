@@ -237,7 +237,9 @@ higher kube version number.
 
 The k3s binary is not part of the pass: kube-init compares it with the
 image's on every boot, before `RUNNING`, so each node moves to the new k3s
-version when it boots the new image, under test.
+version when it boots the new image, under test. The image ships the k3s
+binary of its version, so installing it needs no download; only another
+version, set with `k3s.version`, is downloaded from k3s's GitHub releases.
 
 The pass used to run on the first node to boot the new image, during its test
 window. A fallback could not undo it, and the nodes not upgraded yet ran the

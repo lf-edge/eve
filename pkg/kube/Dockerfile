@@ -1,5 +1,9 @@
 # syntax=docker/dockerfile-upstream:1.5.0-rc2-labs
 
+# The k3s version this build runs: versions.K3s in kube-init
+# (TestShippedK3sVersion checks the two match).
+ARG K3S_VERSION=v1.35.11+k3s1
+
 # sriov-cni upstream image is used only as a source of the prebuilt sriov
 # binary; we copy it into our final image at build time so we don't need a
 # DaemonSet at runtime just to stage the binary on each node.  Pinned by
@@ -18,6 +22,19 @@
 # to amd64, which is what we actually need.
 # hadolint ignore=DL3029
 FROM --platform=linux/amd64 ghcr.io/k8snetworkplumbingwg/sriov-cni@sha256:fce504e683275ab59215065ddf6433ca80d1b4b53f0d4b0cdf037da6701c7cb4 AS sriov-cni-bin
+
+# The k3s binary of K3S_VERSION, the version this build runs, ships in
+# the image so a node installs k3s without a download. Its release names
+# the arm64 binary k3s-arm64, hence a stage per architecture; the build
+# stage checks the binary against the release's SHA-256.
+FROM scratch AS k3s-amd64
+ARG K3S_VERSION
+ADD https://github.com/k3s-io/k3s/releases/download/${K3S_VERSION}/k3s /k3s
+FROM scratch AS k3s-arm64
+ARG K3S_VERSION
+ADD https://github.com/k3s-io/k3s/releases/download/${K3S_VERSION}/k3s-arm64 /k3s
+# hadolint ignore=DL3006
+FROM k3s-${TARGETARCH} AS k3s
 
 FROM lfedge/eve-alpine:baaf760745e9195ab7785673983a7d9d51586166 AS build
 
@@ -38,6 +55,18 @@ COPY --from=sriov-cni-bin /usr/bin/sriov /out/usr/bin/sriov
 
 # Register etcdctl in the APK DB, mandatory for it to be included in the SBOM.
 RUN register-sbom-pkg.sh -n etcdctl -v "${ETCDCTL_VERSION}" -l Apache-2.0 -u https://github.com/etcd-io/etcd
+
+ARG K3S_VERSION
+COPY --from=k3s /k3s /tmp/k3s
+RUN case "${TARGETARCH}" in \
+      amd64) sum=d8f79c8c5773ba5ac5709f20e2ad79019f2e61c9674a3a5d60b366f597cb5e97 ;; \
+      arm64) sum=089e966dccae8165de3903b19e794b6fa64e5a23a8d9c891d2ad871c7d0daf09 ;; \
+    esac && \
+    echo "${sum}  /tmp/k3s" > /tmp/k3s.sha256 && \
+    sha256sum -c /tmp/k3s.sha256 && \
+    install -D -m 0755 /tmp/k3s /out/usr/share/k3s/k3s && \
+    rm /tmp/k3s /tmp/k3s.sha256
+RUN register-sbom-pkg.sh -n k3s -v "${K3S_VERSION}" -l Apache-2.0 -u https://github.com/k3s-io/k3s
 
 # Note: virtctl itself is downloaded and installed in the final scratch stage below;
 # the APK DB entry is added here in the build stage so it propagates via COPY /out/.

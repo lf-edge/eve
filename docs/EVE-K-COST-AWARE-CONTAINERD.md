@@ -1,8 +1,8 @@
 # Cost-Aware Kubernetes / containerd Downloads
 
 When EVE is built for Kubernetes (`HV=k`), several downloads happen outside
-pillar's own downloader: the kube containerd pulls pod and system images, the
-k3s installer fetches the k3s script and binary, and `kubectl apply -f
+pillar's own downloader: the kube containerd pulls pod and system images,
+kube-init downloads a k3s binary set with `k3s.version`, and `kubectl apply -f
 https://...` fetches component manifests. This document describes how EVE makes
 those downloads honor the `network.download.max.cost` configuration through the
 `mgmtproxy` pillar agent.
@@ -144,7 +144,7 @@ in-cluster HTTPS through the proxy and break the cluster.
 
 | Egress path | Mechanism | Cost-aware? |
 | --- | --- | --- |
-| k3s installer script + binary download | curl + spawned installer in `cluster-update.sh` | Yes — `HTTPS_PROXY` exported on both |
+| k3s binary download, only for a `k3s.version` override (the image ships its own version) | `curl` in kube-init's `downloadK3s` | Yes — `HTTPS_PROXY` on curl |
 | Pod / system images (pause, CoreDNS, Longhorn, KubeVirt, Multus, app images) | kube containerd CRI | Yes — `HTTPS_PROXY` on containerd |
 | External boot image import | `k3s ctr image import` → containerd socket | Yes — covered by containerd's env |
 | KubeVirt CR install | `kubectl apply -f https://...` via `mgmtproxy_run` | Yes |
@@ -183,8 +183,7 @@ load-bearing for cluster correctness:
 - `cluster-init.sh:check_start_containerd` prepends `HTTPS_PROXY=...` inline on
   the `nohup containerd ...` command, so only the standalone containerd process
   gets it. The k3s server process does not.
-- `cluster-update.sh` prepends it on the `curl https://get.k3s.io` and the
-  spawned installer subprocess.
+- kube-init sets it on the `curl` that downloads a k3s binary.
 - `cluster-utils.sh:mgmtproxy_run` prepends it on whichever command is passed to
   it. Local-file kubectl calls are not wrapped.
 - `update-component/upgrades.go:KubectlApply` sets `cmd.Env` on the kubectl

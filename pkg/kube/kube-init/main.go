@@ -241,7 +241,7 @@ type State int
 // every value in the same order.
 const (
 	StateInit              State = iota // run system prerequisites
-	StateInstalling                     // download / unpack k3s
+	StateInstalling                     // install / unpack k3s
 	StateStartingCtrd                   // start user containerd, wait for socket
 	StateConfiguring                    // write k3s config drop-ins
 	StateStartingK3s                    // launch k3s, wait for kubeconfig
@@ -2236,7 +2236,7 @@ func (d *daemon) workInstall(workCtx context.Context) error {
 		log.Printf("WARNING: k3s version check failed: %v (continuing with whatever is on disk)",
 			err)
 	} else if updated {
-		log.Printf("k3s downloaded/updated — proceeding with install")
+		log.Printf("k3s binary updated — proceeding with install")
 	}
 	if err := k3s.EnsureInstalled(workCtx); err != nil {
 		return err
