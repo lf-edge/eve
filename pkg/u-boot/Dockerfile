@@ -4,7 +4,8 @@
 
 FROM lfedge/eve-alpine:313e46f544cbd964fe6f01fb297ec340023ea3ad AS build-base
 ENV BUILD_PKGS bash binutils-dev build-base bc bison flex gnutls gnutls-dev openssl-dev python3 swig dtc git
-ENV BUILD_PKGS_amd64 linux-headers python3-dev py-pip
+# The pylibfdt of the U-Boot tree needs setuptools, which py-pip no longer brings.
+ENV BUILD_PKGS_amd64 linux-headers python3-dev py-pip py3-setuptools
 RUN eve-alpine-deploy.sh
 
 SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
