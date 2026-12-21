@@ -1047,8 +1047,13 @@ func TestTwoNodeHACluster(test *testing.T) {
 		// latency of roughly a minute, since the status is stamped on a
 		// 15s health tick and collected on zedkube's 30s one.
 		//
+		// The cluster status is only published by the holder of the 5 minute
+		// stats lease. The old seed held it, and the survivor cannot take it
+		// until a full lease duration after its API server answers again, so
+		// that wait comes on top of the reset itself.
+		//
 		// An estimate rather than a measurement, pending a hardware run.
-		recoveryTimeout := 10 * time.Minute
+		recoveryTimeout := 15 * time.Minute
 		cluster.WaitUntilClusterInfoSatisfies(recoveryTimeout, false,
 			fmt.Sprintf("quorum recovery (generation %d) to complete on new seed %q",
 				recoveryGeneration, curNonSeed),
