@@ -2,6 +2,57 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-21 -- 0.0.0-13.4-stable-70280308 (run #178)](https://github.com/lf-edge/eve/actions/runs/50731925094)
+
+[Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/178/)
+
+### TestSecuritySuite: failure analysis
+
+#### TestAppVTPM
+
+##### Failure
+
+```
+
+Timed out after 120.000s.
+The function passed to Eventually failed at /evetest/tests/security/vtpm_test.go:187 with:
+no SWTPM process for app 5e1fb445-a979-44bd-9928-8f54de357617 found on the host: SWTPM_OWNER=none
+STATE_ENCRYPTED=false
+
+Expected
+    <string>: SWTPM_OWNER=none
+    STATE_ENCRYPTED=false
+    
+not to contain substring
+    <string>: SWTPM_OWNER=none
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is the same known issue first seen on 2026-12-19 (run #168) and repeated on 2026-12-20 (run #173), now recurring a third consecutive day. Live device logs show `vtpm` logged a single probe at `05:08:55`: `"TPM is available, starting SWTPM with state encryption"` immediately followed by `"SHA-256 PCR bank supported: false (TPM enabled: false)"`, which made `domainmgr` refuse the legacy sealed disk key (`refusing the legacy disk key: the TPM reports no SHA-256 PCR bank but holds a sealed disk key`) and never start an SWTPM instance for app `5e1fb445-a979-44bd-9928-8f54de357617` — exactly what the test observes as `SWTPM_OWNER=none`.
+
+I went a step further than the prior two writeups and confirmed the actual mechanism directly on the live vtpm container: `ctr -n services.linuxkit task exec ... vtpm` shows `/config/device.cert.pem` does not exist inside that container, and its `mountinfo` has no `/config` bind mount at all (only an overlay root plus dev/proc/sys). Since `evetpm.IsTpmEnabled()` is a pure file-existence check on `/config/device.cert.pem`/`device.key.pem`, it can never return `true` inside the vtpm container — so `pcrBankSHA256Probe` always short-circuits to "no SHA-256 bank" without ever querying the actual TPM, and the new serialized-probe caching logic (vendored in `cf0d045c1`/`702803088`) locks that wrong answer in for the life of the vtpm process, permanently poisoning every subsequent vTPM launch.
+
+This traces directly to the `vtpm`/`evetpm` commits vendored into `13.4-stable` on 2026-12-18 (`cfc606693`, `6fa27fa9d`, `2375faaca`, `cf0d045c1`, `702803088`) — these are also the HEAD of this branch today, so the regression they introduced hasn't been fixed yet. It's a known, recurring issue dating from 2026-12-19, and this is its third consecutive occurrence with an identical signature and mechanism.
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.00104567s (excluding download) waiting for app "26ef1f90-f5a8-4310-a432-168c422e936a" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+**Root cause:** `acl-app-1` (`26ef1f90-f5a8-4310-a432-168c422e936a`) never advanced past `RESOLVING_TAG`. Live device logs show `downloader` issued its last `oci syncOp`/`manifestsDescImg(192.168.170.2:5000/lfedge/evetest-ubuntu-ctr:1.0)` resolve call at 05:26:50.998–05:26:51.002, and zedagent published the app into `RESOLVING_TAG` at 05:26:51.304 — no further log activity for that resolve request through the 5-minute timeout and up to my live check (~05:35). The device itself is healthy and idle (`uptime` load average 0.36/0.32/0.34), and a live `curl` from the device to the same registry endpoint returns promptly (0.29s), confirming the registry is reachable — the resolve goroutine itself simply stalled and never returned, retried, or logged again.
+
+This is a known, long-standing recurring issue per `live-ledger.md`: the identical `RESOLVING_TAG` hang against the same registry for the `TestFlowLog`/`TestSwitchNetInstanceACLsWithFlowLog` family has been recorded repeatedly since 2026-11-20 (run #30), each time attributed to `downloader`'s stall-detector (`maxStalledTime`, default 600s) being structurally unable to fire before the test's fixed 5-minute timeout — this is at least the sixth recorded occurrence of this exact pattern (and specifically for this test, a repeat of the identical failure seen earlier in this same run/suite, per lines 874-888 of the ledger). The broker shows a moderately loaded but not oversubscribed host (10% CPU, 65/70 VMs, 70% memory), so environment contention doesn't appear to be the trigger here. No PR diff was provided for this investigation, so no RELATED verdict applies.
+
 ## [2026-12-20 -- 0.0.0-13.4-stable-70280308 (run #173)](https://github.com/lf-edge/eve/actions/runs/50583570589)
 
 [Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/173/)
