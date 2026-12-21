@@ -104,6 +104,11 @@ sign_root() {
    grep -q "^sig_len=$SIG_LEN$" $W/desc
    head -c 4096 /dev/zero | dd of="$OUT" bs=4096 seek=$((DOFF / 4096)) conv=notrunc status=none
    dd if=$W/desc of="$OUT" bs=4096 seek=$((DOFF / 4096)) conv=notrunc status=none
+   # the block is measured: the text, then zeros to the end of the block
+   DESC_LEN=$(stat -c %s $W/desc)
+   dd if="$OUT" bs=4096 skip=$((DOFF / 4096)) count=1 status=none > $W/block
+   cmp -n "$DESC_LEN" $W/desc $W/block
+   [ "$(tail -c +$((DESC_LEN + 1)) $W/block | tr -d '\0' | wc -c)" -eq 0 ]
    dd if=$W/roothash.p7s of="$OUT" bs=4096 seek=$((DOFF / 4096 + 1)) conv=notrunc status=none
    echo "signed $(basename "$OUT"): root_hash=$ROOT_HASH sig_len=$SIG_LEN"
 }

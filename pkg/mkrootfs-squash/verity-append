@@ -26,7 +26,9 @@
 #   end
 #
 # The salt is the SHA-256 of the squashfs and there is no verity superblock,
-# so the output is a function of the squashfs alone.
+# so the output is a function of the squashfs alone. The first block is the
+# text followed by zeros to the end of the block; its bytes are a measured
+# boot input, so nothing else may be in it.
 
 set -e
 
@@ -48,8 +50,13 @@ OUT=$(veritysetup format "$IMG" "$IMG" --no-superblock --hash=sha256 \
 ROOT_HASH=$(echo "$OUT" | awk -F: '/^Root hash/ {gsub(/[ \t]/, "", $2); print $2}')
 [ -n "$ROOT_HASH" ] || { echo "verity-append: no root hash from veritysetup" >&2; exit 1; }
 
+TXT=$(mktemp)
+trap 'rm -f "$TXT"' EXIT
 printf 'EVE-VERITY-1\nroot_hash=%s\nsalt=%s\nhash_offset=%d\ndata_blocks=%d\nsig_len=0\nend\n' \
-    "$ROOT_HASH" "$SALT" "$HOFF" "$NB" |
+    "$ROOT_HASH" "$SALT" "$HOFF" "$NB" > "$TXT"
+{ cat "$TXT"; head -c "$BLK" /dev/zero; } | head -c "$BLK" |
     dd of="$IMG" bs=$BLK seek=$(( DOFF / BLK )) conv=notrunc status=none
+TXT_LEN=$(wc -c < "$TXT")
+[ "$(dd if="$IMG" bs=$BLK skip=$(( DOFF / BLK )) count=1 status=none | tail -c +$(( TXT_LEN + 1 )) | tr -d '\0' | wc -c)" -eq 0 ]
 
 echo "verity: data_blocks=$NB descriptor at $DOFF hash tree at $HOFF root_hash=$ROOT_HASH" >&2
