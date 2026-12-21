@@ -120,7 +120,6 @@ PARTS=${*:-"efi efi_b imga imgb conf persist"}
 # only one rootfs is populated at build time; wipe the IMGB image
 ROOTFS_IMG_B=
 
-
 # conf partition size in bytes
 CONF_PART_SIZE=$((5 * 1024 * 1024))
 # installer inventory partition size in bytes
@@ -171,9 +170,32 @@ imx8_exists() {
   [ -f "$IMX8_BLOB" ] && [ -f "$IMX8_CONF" ]
 }
 
+# calc_installer_efi_size() - size of the single ESP of the installer image: the
+#                             payload copied by do_efi plus slack for the FAT
+#                             metadata and cluster rounding, but never below
+#                             34 MiB, so the filesystem stays FAT32.
+calc_installer_efi_size() {
+  local MB=$((1<<20))
+  local SIZE=$((4 * MB))
+
+  SIZE=$((SIZE + $(du -sbL "$EFI_DIR" | cut -f1)))
+  [ -d "$BOOT_DIR" ] && SIZE=$((SIZE + $(du -sbL "$BOOT_DIR" | cut -f1)))
+  if imx8_exists; then
+    SIZE=$((SIZE + $(file_size "$IMX8_BLOB") + $(file_size "$IMX8_CONF")))
+  fi
+  SIZE=$(((SIZE + MB - 1) / MB * MB))
+  [ "$SIZE" -lt $((34 * MB)) ] && SIZE=$((34 * MB))
+  echo "$SIZE"
+}
+
 file_size() {
   stat -L -c %s "$1" 2>/dev/null || echo "0"
 }
+
+# The installer image has a single ESP, sized from what it holds.
+if echo "$PARTS" | grep -q "installer"; then
+  EFI_PART_SIZE=$(calc_installer_efi_size)
+fi
 
 calc_rootfs_part_size() {
   local SIZE
