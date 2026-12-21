@@ -31,7 +31,7 @@ import (
 // DefaultFieldManager is the SSA field-manager used when opts.FieldManager is empty; keep stable across releases.
 const DefaultFieldManager = "kube-init"
 
-// ApplyOptions tunes Apply / ApplyFile / ApplyURL. Zero values give
+// ApplyOptions tunes Apply / ApplyFile / ApplyURL / ApplyFileOrURL. Zero values give
 // sane defaults suitable for kube-init's boot path.
 type ApplyOptions struct {
 	// FieldManager identifies the caller for server-side apply. Empty
@@ -163,6 +163,33 @@ func ApplyURL(ctx context.Context, kc *kubeclient.Client, url string, opts Apply
 		return fmt.Errorf("kubectlx apply: fetch %s: %w", url, err)
 	}
 	return Apply(ctx, kc, data, opts)
+}
+
+// ApplyFileOrURL applies the manifest at path when the kube container
+// ships it, and otherwise the one downloaded from url. The container
+// ships the component manifests of the versions this build runs; only a
+// version installed apart from an EVE update comes from its release.
+func ApplyFileOrURL(ctx context.Context, kc *kubeclient.Client, path, url string, opts ApplyOptions) error {
+	if shipped(path) {
+		return ApplyFile(ctx, kc, path, opts)
+	}
+	return ApplyURL(ctx, kc, url, opts)
+}
+
+// DeleteFileOrURL deletes the objects of the manifest at path when the
+// kube container ships it, and otherwise of the one downloaded from url.
+func DeleteFileOrURL(ctx context.Context, kc *kubeclient.Client, path, url string) error {
+	if shipped(path) {
+		return DeleteFile(ctx, kc, path)
+	}
+	return DeleteURL(ctx, kc, url)
+}
+
+// shipped reports whether the file at path exists. Any stat error other
+// than "does not exist" counts as shipped, so reading the file reports it.
+func shipped(path string) bool {
+	_, err := os.Stat(path)
+	return !errors.Is(err, os.ErrNotExist)
 }
 
 // DeleteFile reads a manifest from disk and deletes each object it

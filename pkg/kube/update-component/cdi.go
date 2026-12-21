@@ -5,7 +5,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -17,7 +19,26 @@ import (
 const (
 	cdiNamespace              = "cdi"
 	compCdiDeploymentOperator = "cdi-operator"
+	// cdiOperatorReleaseURLFmt is the release copy of a CDI version's
+	// operator manifest, used only when the kube container does not
+	// ship that version.
+	cdiOperatorReleaseURLFmt = "https://github.com/kubevirt/containerized-data-importer/releases/download/%s/cdi-operator.yaml"
 )
+
+// cdiOperatorPathFmt is where the kube container ships the CDI operator
+// manifest of the version it targets.
+var cdiOperatorPathFmt = "/etc/cdi-operator-%s.yaml"
+
+// cdiOperatorManifest returns the CDI operator manifest of version: the
+// copy the kube container ships, or the release's for a version it does
+// not ship, such as one installed apart from an EVE update.
+func cdiOperatorManifest(version string) string {
+	path := fmt.Sprintf(cdiOperatorPathFmt, version)
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return fmt.Sprintf(cdiOperatorReleaseURLFmt, version)
+	}
+	return path
+}
 
 type cdiComponent struct {
 	commonComponent
@@ -87,6 +108,5 @@ func (ctx *cdiComponent) Ready(version string) error {
 }
 
 func (ctx *cdiComponent) UpgradeStart(version string) error {
-	yamlPath := "https://github.com/kubevirt/containerized-data-importer/releases/download/" + version + "/cdi-operator.yaml"
-	return ctx.KubectlApply(yamlPath)
+	return ctx.KubectlApply(cdiOperatorManifest(version))
 }

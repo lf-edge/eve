@@ -7,6 +7,10 @@
 ^pkg/debug/abuild/
 ^pkg/pillar/zedpac/
 ^pkg/kube/kubevirt-operator.yaml
+^pkg/kube/kubevirt-cr-v.+\.yaml
+^pkg/kube/cdi-operator-v.+\.yaml
+^pkg/kube/cdi-cr-v.+\.yaml
+^pkg/kube/lh-uninstall-v.+\.yaml
 ^pkg/kube/nvidia-container-runtime/nvidia-device-plugin.yml
 ^api/python/
 ^api/go/

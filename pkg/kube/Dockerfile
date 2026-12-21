@@ -136,10 +136,14 @@ COPY cfg-manifests/04-multinode-watch-cache.yaml /etc/kube/
 # Go components/ package reads them by path.
 COPY multus-daemonset.yaml /etc
 COPY kubevirt-operator.yaml /etc
+COPY kubevirt-cr-v1.8.4.yaml /etc/
 COPY kubevirt-features.yaml /etc
+COPY cdi-operator-v1.66.1.yaml /etc/
+COPY cdi-cr-v1.66.1.yaml /etc/
 
 # Longhorn config
 COPY lh-cfg-v1.12.2.yaml /etc/
+COPY lh-uninstall-v1.12.2.yaml /etc/
 COPY iscsid.conf /etc/iscsi/
 COPY longhorn-generate-support-bundle.sh /usr/bin/
 COPY longhorn-snapshot-overhead.sh /usr/bin/

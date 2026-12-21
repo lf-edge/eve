@@ -57,7 +57,7 @@ Sources of truth per family:
       pkg/kube/kubevip-ds.yaml, pkg/kube/kubevip-sa.yaml.
 
   * CDI operator + subordinates (7) — one const drives all
-      the `cdiVersion` const in components.go, expanded to
+      the `CDI` const in pkg/kube/kube-init/versions/versions.go, expanded to
       cdi-{operator,apiserver,controller,importer,cloner,
       uploadproxy,uploadserver} at that tag (CDI convention).
 
@@ -249,7 +249,7 @@ def catalog_refs() -> tuple:
     kubevip_ds = REPO / "pkg/kube/kubevip-ds.yaml"
     kubevip_sa = REPO / "pkg/kube/kubevip-sa.yaml"
 
-    cdi_version = read_go_const("cdiVersion")
+    cdi_version = read_version("CDI")
 
     kubevirt_version = one_ref(
         kubevirt_yaml,

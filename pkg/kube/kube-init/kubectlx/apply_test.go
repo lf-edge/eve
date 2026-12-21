@@ -4,10 +4,14 @@
 package kubectlx
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/lf-edge/eve/pkg/kube/kube-init/mgmtproxy"
@@ -220,5 +224,60 @@ func TestFetchClientRoutesThroughMgmtproxy(t *testing.T) {
 	}
 	if got != nil {
 		t.Errorf("Proxy() with off-switch set = %v, want nil", got)
+	}
+}
+
+// TestApplyFileOrURL: a manifest the kube container ships is used as is,
+// and only a missing one is downloaded. The manifests are invalid, so
+// each call stops at the step that shows which source it took.
+func TestApplyFileOrURL(t *testing.T) {
+	dir := t.TempDir()
+	oldFlag := mgmtproxy.DisableFlag
+	mgmtproxy.DisableFlag = filepath.Join(dir, "disable")
+	t.Cleanup(func() { mgmtproxy.DisableFlag = oldFlag })
+	if err := os.WriteFile(mgmtproxy.DisableFlag, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var fetched atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetched.Add(1)
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	shippedFile := filepath.Join(dir, "shipped.yaml")
+	if err := os.WriteFile(shippedFile, []byte("kind: [\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "missing.yaml")
+	ctx := context.Background()
+
+	for _, c := range []struct {
+		name, path, want string
+		wantFetch        int32
+		call             func(path string) error
+	}{
+		{"apply shipped", shippedFile, "parse manifest", 0, func(p string) error {
+			return ApplyFileOrURL(ctx, nil, p, srv.URL, ApplyOptions{})
+		}},
+		{"apply missing", missing, "fetch", 1, func(p string) error {
+			return ApplyFileOrURL(ctx, nil, p, srv.URL, ApplyOptions{})
+		}},
+		{"delete shipped", shippedFile, "parse manifest", 0, func(p string) error {
+			return DeleteFileOrURL(ctx, nil, p, srv.URL)
+		}},
+		{"delete missing", missing, "fetch", 1, func(p string) error {
+			return DeleteFileOrURL(ctx, nil, p, srv.URL)
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fetched.Store(0)
+			err := c.call(c.path)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("err = %v, want one mentioning %q", err, c.want)
+			}
+			if got := fetched.Load(); got != c.wantFetch {
+				t.Errorf("downloads = %d, want %d", got, c.wantFetch)
+			}
+		})
 	}
 }
