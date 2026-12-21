@@ -1,4 +1,4 @@
-// Copyright (c) 2024 Zededa, Inc.
+// Copyright (c) 2024-2026 Zededa, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 // This is a simple service that listens on a unix domain socket for a SWTPM ID
@@ -175,8 +175,8 @@ func nvIndexWritten(rw io.ReadWriter, index tpmutil.Handle) (bool, error) {
 // writing to the TPM. Only a TPM with the SHA-256 bank can hold a sealed disk
 // key, so a sealed key settles the question: the state is PCR-protected and
 // takes it. Otherwise the state takes the legacy key if the TPM holds one. A
-// failed TPM read is retried, since domainmgr boots the app without a vTPM when
-// the launch fails; a TPM without the legacy key is not.
+// failed TPM read is retried to recover transient failures during launch;
+// a TPM without the legacy key is not.
 func keyWithoutBankAnswer() (protected bool, key []byte, err error) {
 	for attempt := 1; attempt <= tpmReadAttempts; attempt++ {
 		if attempt > 1 {
@@ -1077,6 +1077,11 @@ func handleLaunch(w http.ResponseWriter, r *http.Request) {
 	// interleave, while other VMs run in parallel.
 	unlock := lockID(id)
 	defer unlock()
+	// A launch retry may time out while waiting for the previous request.
+	// Do not start work for a caller that has already stopped waiting.
+	if r.Context().Err() != nil {
+		return
+	}
 	if err := recoverMigrationStage(id); err != nil {
 		http.Error(w, fmt.Sprintf("failed to clear stale SWTPM migration state: %v", err), http.StatusFailedDependency)
 		return
@@ -1180,6 +1185,9 @@ func handleLaunch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("vTPM health-check process did not stop: %v", stopErr), http.StatusFailedDependency)
 		return
 	}
+	if r.Context().Err() != nil {
+		return
+	}
 
 	switch {
 	case checkErr != nil:
@@ -1232,6 +1240,10 @@ func handleLaunch(w http.ResponseWriter, r *http.Request) {
 		log.Noticef("SWTPM instance state with id %s is healthy", id)
 	}
 
+	if r.Context().Err() != nil {
+		return
+	}
+
 	// Run SWTPM again, since we run SWTPM with the "terminate" flag, it will
 	// terminate itself when the control socket is closed in checkSwtpmState.
 	// in any case, this should work.
@@ -1257,6 +1269,15 @@ func handleLaunch(w http.ResponseWriter, r *http.Request) {
 	instances[id] = &swtpmInstance{pid: pid, lf: lf}
 	m.Unlock()
 	launched = true
+	// Keep the per-id lock until a late completion has been cleaned up, so
+	// this request cannot terminate an instance started by a newer retry.
+	defer func() {
+		if r.Context().Err() != nil {
+			if err := terminateInstance(id); err != nil {
+				log.Errorf("Failed to clean up expired vTPM launch for %s: %v", id, err)
+			}
+		}
+	}()
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -1280,21 +1301,31 @@ func handleTerminate(w http.ResponseWriter, r *http.Request) {
 
 	unlock := lockID(id)
 	defer unlock()
+	if r.Context().Err() != nil {
+		return
+	}
 
+	if err := terminateInstance(id); err != nil {
+		http.Error(w, fmt.Sprintf("vTPM failed to terminate SWTPM instance: %v", err), http.StatusFailedDependency)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+// terminateInstance requires the per-id lock. Missing instances are already
+// stopped; retain the record on failure so a subsequent request can retry.
+func terminateInstance(id uuid.UUID) error {
 	m.Lock()
 	inst, ok := instances[id]
 	m.Unlock()
 	if !ok {
-		err := fmt.Sprintf("vTPM terminate request failed, SWTPM instance with id %s not found", id)
-		http.Error(w, err, http.StatusNotFound)
-		return
+		return nil
 	}
-
-	if _, err := signalSwtpm(inst.pid, id); err != nil {
-		http.Error(w, fmt.Sprintf("vTPM failed to signal SWTPM instance: %v", err), http.StatusFailedDependency)
-		return
+	if err := stopSwtpmAndWait(inst.pid, id); err != nil {
+		if forceErr := forceStopSwtpmAt(inst.pid, fmt.Sprintf(workDir, id.String())); forceErr != nil {
+			return errors.Join(err, forceErr)
+		}
 	}
-	go reapSwtpm(inst.pid)
 	m.Lock()
 	delete(instances, id)
 	liveInstances--
@@ -1302,11 +1333,8 @@ func handleTerminate(w http.ResponseWriter, r *http.Request) {
 	if inst.lf != nil {
 		inst.lf.stop()
 	}
-
 	log.Noticef("vTPM terminated SWTPM instance with id: %s, pid: %d", id, inst.pid)
-
-	// send a success response.
-	w.WriteHeader(http.StatusOK)
+	return nil
 }
 
 // VM/App is being deleted, domain manager is sending a purge request,
@@ -1328,20 +1356,13 @@ func handlePurge(w http.ResponseWriter, r *http.Request) {
 
 	unlock := lockID(id)
 	defer unlock()
+	if r.Context().Err() != nil {
+		return
+	}
 
-	// we actually expect the SWTPM to be terminated at this point, because qemu
-	// either sends CMD_SHUTDOWN through the control socket or in case of qemu
-	// crashing, SWTPM terminates itself when the control socket is closed since
-	// we run it with the "terminate" flag. but just in case send a term signal
-	m.Lock()
-	inst, ok := instances[id]
-	m.Unlock()
-	if ok {
-		if err := stopSwtpmAndWait(inst.pid, id); err != nil {
-			http.Error(w, fmt.Sprintf("failed to stop SWTPM before purge: %v", err), http.StatusFailedDependency)
-			return
-		}
-		log.Noticef("vTPM purged SWTPM instance with id: %s, pid: %d", id, inst.pid)
+	if err := terminateInstance(id); err != nil {
+		http.Error(w, fmt.Sprintf("failed to stop SWTPM before purge: %v", err), http.StatusFailedDependency)
+		return
 	}
 
 	// clean up the files and send a success response.

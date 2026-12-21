@@ -1,4 +1,4 @@
-// Copyright (c) 2017-2020 Zededa, Inc.
+// Copyright (c) 2017-2026 Zededa, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 package hypervisor
@@ -375,15 +375,15 @@ func domainMetric(m *v2stats.Metrics) types.DomainMetric {
 }
 
 func (ctx ctrdContext) VirtualTPMSetup(domainName string, wp *types.WatchdogParam) error {
-	return fmt.Errorf("not implemented")
+	return ErrVirtualTPMUnsupported
 }
 
 func (ctx ctrdContext) VirtualTPMTerminate(domainName string, wp *types.WatchdogParam) error {
-	return fmt.Errorf("not implemented")
+	return ErrVirtualTPMUnsupported
 }
 
 func (ctx ctrdContext) VirtualTPMTeardown(domainName string, wp *types.WatchdogParam) error {
-	return fmt.Errorf("not implemented")
+	return ErrVirtualTPMUnsupported
 }
 
 func (ctx ctrdContext) OemWindowsLicenseKeySetup(wlk *types.OemWindowsLicenseKeyInfo) error {

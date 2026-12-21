@@ -1,4 +1,4 @@
-// Copyright (c) 2024 Zededa, Inc.
+// Copyright (c) 2024-2026 Zededa, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 package main
@@ -710,7 +710,7 @@ func TestPurgeWaitsForSwtpmExit(t *testing.T) {
 	}
 }
 
-func TestPurgePreservesStateWhenSwtpmCannotStop(t *testing.T) {
+func TestPurgeForceStopsUnresponsiveSwtpm(t *testing.T) {
 	id := generateUUID()
 	oldTPM, oldWait := isTPMAvailable, maxPidWaitTime
 	t.Cleanup(func() { isTPMAvailable, maxPidWaitTime = oldTPM, oldWait; _ = cleanupFiles(id) })
@@ -727,18 +727,14 @@ func TestPurgePreservesStateWhenSwtpmCannotStop(t *testing.T) {
 	}
 	defer func() { _ = syscall.Kill(pid, syscall.SIGCONT) }()
 	maxPidWaitTime = 1
-	if body, status, err := sendPurgeRequest(id); err == nil || status != http.StatusFailedDependency {
+	if body, status, err := sendPurgeRequest(id); err != nil || status != http.StatusOK {
 		t.Fatalf("purge of stopped swtpm: status=%d err=%v body=%s", status, err, body)
 	}
-	if _, err := os.Stat(fmt.Sprintf(workDir, id.String())); err != nil {
-		t.Fatalf("state removed while swtpm was still alive: %v", err)
+	if isSwtpm(pid, id) {
+		t.Fatal("purge returned while unresponsive swtpm was still running")
 	}
-	if err := syscall.Kill(pid, syscall.SIGCONT); err != nil {
-		t.Fatal(err)
-	}
-	maxPidWaitTime = oldWait
-	if body, _, err := sendPurgeRequest(id); err != nil {
-		t.Fatalf("retry purge: %v: %s", err, body)
+	if _, err := os.Stat(fmt.Sprintf(workDir, id.String())); !os.IsNotExist(err) {
+		t.Fatalf("state was not removed after swtpm exited: %v", err)
 	}
 }
 
@@ -1960,16 +1956,14 @@ func TestSelectStateKeyProbeFailsSealedKeyReadGivesUp(t *testing.T) {
 	}
 }
 
-// domainmgr gives a vTPM launch request 5 s (vTPMClient in hypervisor/kvm.go)
-// and boots the app without a vTPM when it expires. On a TPM that fails every
-// read, key selection with the real retry delays must leave room for starting
-// swtpm. The stubbed bank probe sleeps the budget of evetpm's probe, whose
+// Keep failed key selection within its original four-second budget so that
+// a failing TPM does not consume the extended launch timeout. The stubbed
+// bank probe sleeps the budget of evetpm's probe, whose
 // tpmProbeAttempts (3) and tpmProbeRetryDelay (1 s) are unexported.
-func TestSelectStateKeyFailingTPMWithinLaunchTimeout(t *testing.T) {
+func TestSelectStateKeyFailingTPMBounded(t *testing.T) {
 	const (
-		clientTimeout = 5 * time.Second
-		swtpmStartMin = time.Second
-		probeBudget   = 2 * time.Second
+		keyBudget   = 4 * time.Second
+		probeBudget = 2 * time.Second
 	)
 	stubStateKeys(t, nil, nil)
 	oldBank := pcrBankSupported
@@ -1992,7 +1986,7 @@ func TestSelectStateKeyFailingTPMWithinLaunchTimeout(t *testing.T) {
 		if err == nil {
 			t.Fatalf("protectedBefore=%t: selectStateKey succeeded on a TPM that fails every read", protectedBefore)
 		}
-		if limit := clientTimeout - swtpmStartMin; elapsed > limit {
+		if limit := keyBudget; elapsed > limit {
 			t.Errorf("protectedBefore=%t: key selection took %v, want at most %v", protectedBefore, elapsed, limit)
 		}
 		t.Logf("protectedBefore=%t: key selection took %v", protectedBefore, elapsed.Round(10*time.Millisecond))

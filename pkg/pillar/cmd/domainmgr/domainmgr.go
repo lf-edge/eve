@@ -1576,7 +1576,7 @@ func maybeRetryBoot(ctx *domainContext, status *types.DomainStatus) {
 		status.VirtualTPM = false
 	} else {
 		wp := &types.WatchdogParam{Ps: ctx.ps, AgentName: agentName, WarnTime: warningTime, ErrTime: errorTime}
-		err = hyper.Task(status).VirtualTPMSetup(status.DomainName, wp)
+		err = setupVirtualTPM(hyper.Task(status), status.DomainName, wp, vtpmRetryDelay)
 		if err == nil {
 			status.VirtualTPM = true
 			defer func(status *types.DomainStatus, wp *types.WatchdogParam) {
@@ -1591,7 +1591,13 @@ func maybeRetryBoot(ctx *domainContext, status *types.DomainStatus) {
 			}(status, wp)
 		} else {
 			status.VirtualTPM = false
-			log.Errorf("Failed to setup vTPM for %s: %s", status.DomainName, err)
+			if !errors.Is(err, hypervisor.ErrVirtualTPMUnsupported) {
+				log.Errorf("Failed to setup vTPM for %s: %s", status.DomainName, err)
+				status.BootFailed = true
+				status.SetErrorNow(err.Error())
+				publishDomainStatus(ctx, status)
+				return
+			}
 		}
 	}
 
@@ -2208,7 +2214,7 @@ func doActivate(ctx *domainContext, config types.DomainConfig,
 		status.VirtualTPM = false
 	} else {
 		wp := &types.WatchdogParam{Ps: ctx.ps, AgentName: agentName, WarnTime: warningTime, ErrTime: errorTime}
-		err = hyper.Task(status).VirtualTPMSetup(status.DomainName, wp)
+		err = setupVirtualTPM(hyper.Task(status), status.DomainName, wp, vtpmRetryDelay)
 		if err == nil {
 			status.VirtualTPM = true
 			defer func(status *types.DomainStatus, wp *types.WatchdogParam) {
@@ -2223,7 +2229,14 @@ func doActivate(ctx *domainContext, config types.DomainConfig,
 			}(status, wp)
 		} else {
 			status.VirtualTPM = false
-			log.Errorf("Failed to setup vTPM for %s: %s", status.DomainName, err)
+			if !errors.Is(err, hypervisor.ErrVirtualTPMUnsupported) {
+				log.Errorf("Failed to setup vTPM for %s: %s", status.DomainName, err)
+				// Keep the reserved resources for the existing boot-retry path.
+				status.BootFailed = true
+				status.SetErrorNow(err.Error())
+				publishDomainStatus(ctx, status)
+				return
+			}
 		}
 	}
 

@@ -37,13 +37,16 @@ import (
 
 const (
 	// KVMHypervisorName is a name of kvm hypervisor
-	KVMHypervisorName  = "kvm"
-	minUringKernelTag  = uint64((5 << 16) | (4 << 8) | (72 << 0))
-	swtpmTimeout       = 10 // seconds
-	qemuTimeout        = 3  // seconds
-	vtpmPurgeEndpoint  = "purge"
-	vtpmTermEndpoint   = "terminate"
-	vtpmLaunchEndpoint = "launch"
+	KVMHypervisorName          = "kvm"
+	minUringKernelTag          = uint64((5 << 16) | (4 << 8) | (72 << 0))
+	swtpmPIDWaitTimeoutSeconds = 10 // seconds
+	vtpmLaunchRequestTimeout   = 15 * time.Second
+	// Control requests can wait behind a launch, then stop the instance.
+	vtpmControlRequestTimeout = 45 * time.Second
+	qemuTimeout               = 3 // seconds
+	vtpmPurgeEndpoint         = "purge"
+	vtpmTermEndpoint          = "terminate"
+	vtpmLaunchEndpoint        = "launch"
 
 	// gopRomDir is where a proprietary Intel GOP option-ROM can be placed
 	// for pre-OS UEFI framebuffer output.  Lives under /persist/vault so
@@ -78,7 +81,7 @@ var (
 	clientCid  = uint32(unix.VMADDR_CID_HOST + 1)
 	vTPMClient = &http.Client{
 		Transport: vtpmClientUDSTransport(),
-		Timeout:   5 * time.Second,
+		Timeout:   vtpmControlRequestTimeout,
 	}
 )
 
@@ -2353,7 +2356,7 @@ func (ctx KvmContext) VirtualTPMSetup(domainName string, wp *types.WatchdogParam
 	if err != nil {
 		return fmt.Errorf("failed to extract UUID from domain name: %v", err)
 	}
-	return requestvTPMLaunch(domainUUID, wp, swtpmTimeout)
+	return requestvTPMLaunch(domainUUID, wp, swtpmPIDWaitTimeoutSeconds)
 
 }
 
@@ -2393,15 +2396,15 @@ func (ctx KvmContext) VirtualTPMTeardown(domainName string, wp *types.WatchdogPa
 // This is the Unix Domain Socket (UDS) transport for vTPM requests.
 func vtpmClientUDSTransport() *http.Transport {
 	return &http.Transport{
-		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
-			return net.Dial("unix", types.VtpmdCtrlSocket)
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", types.VtpmdCtrlSocket)
 		},
 	}
 }
 
-func makeRequestAsync(client *http.Client, endpoint, id string, rChan chan<- vtpmRequestResult) {
+func makeRequestAsync(ctx context.Context, client *http.Client, endpoint, id string, rChan chan<- vtpmRequestResult) {
 	url := fmt.Sprintf("http://unix/%s?id=%s", endpoint, id)
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		rChan <- vtpmRequestResult{Error: fmt.Errorf("error when creating request to %s endpoint: %v", url, err)}
 		return
@@ -2427,29 +2430,38 @@ func makeRequestAsync(client *http.Client, endpoint, id string, rChan chan<- vtp
 }
 
 func makeRequest(client *http.Client, wk *procutils.WatchdogKicker, endpoint, id string) (body string, err error) {
-	// Buffered so makeRequestAsync can always deliver its result and exit,
-	// even after this function returns via the timeout branch below.
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if client.Timeout > 0 {
+		ctx, cancel = context.WithTimeout(context.Background(), client.Timeout)
+	} else {
+		ctx, cancel = context.WithCancel(context.Background())
+	}
+	defer cancel()
+	// Let the worker exit even if the caller reaches its deadline first.
 	rChan := make(chan vtpmRequestResult, 1)
-	go makeRequestAsync(client, endpoint, id, rChan)
-
-	startTime := time.Now()
+	go makeRequestAsync(ctx, client, endpoint, id, rChan)
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	wk.Kick()
 	for {
 		select {
 		case res := <-rChan:
 			return res.Body, res.Error
-		default:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-ticker.C:
 			wk.Kick()
-			if time.Since(startTime).Seconds() >= float64(client.Timeout.Seconds()) {
-				return "", fmt.Errorf("timeout")
-			}
-			time.Sleep(100 * time.Millisecond)
 		}
 	}
 }
 
 func requestvTPMLaunch(id uuid.UUID, wp *types.WatchdogParam, timeoutSeconds uint) error {
 	wk := procutils.NewWatchdogKicker(wp.Ps, wp.AgentName, wp.WarnTime, wp.ErrTime)
-	body, err := makeRequest(vTPMClient, wk, vtpmLaunchEndpoint, id.String())
+	// Only give launch requests a longer timeout budget.
+	client := *vTPMClient
+	client.Timeout = vtpmLaunchRequestTimeout
+	body, err := makeRequest(&client, wk, vtpmLaunchEndpoint, id.String())
 	if err != nil {
 		return fmt.Errorf("failed to launch vTPM instance: %w (%s)", err, body)
 	}
