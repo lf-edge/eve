@@ -82,6 +82,15 @@ inputs:
     description: Anthropic API key. Required when analyze-failures is 'true'.
     required: false
     default: ''
+  cli-source-dir:
+    description: >-
+      Directory holding a trusted checkout of the repository (with evetest/) to
+      build the evetest CLI from. Set it whenever the workspace is a pull
+      request's code and analyze-failures is 'true': the CLI then runs with the
+      Anthropic key in its environment, which code from the PR must not. When
+      empty, the CLI is built from the workspace.
+    required: false
+    default: ''
   pr-number:
     description: >-
       PR number this suite ran against, if any. When set (and
@@ -173,8 +182,17 @@ runs:
 
     - name: Install evetest CLI
       shell: bash
+      env:
+        CLI_SOURCE_DIR: ${{ inputs.cli-source-dir }}
       run: |
-        "${GITHUB_ACTION_PATH}/retry.sh" make -C evetest install-cli
+        if [ -z "$CLI_SOURCE_DIR" ]; then
+          "${GITHUB_ACTION_PATH}/retry.sh" make -C evetest install-cli
+          exit 0
+        fi
+        # Built from a trusted checkout, never from the PR whose code runs next
+        # to the secrets.
+        GOWORK=off GOFLAGS= "${GITHUB_ACTION_PATH}/retry.sh" \
+          make -C "${CLI_SOURCE_DIR}/evetest" install-cli
 
     - name: Point evetest at the EVE images
       if: inputs.eve-version != ''
