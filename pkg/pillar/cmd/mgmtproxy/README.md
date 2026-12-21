@@ -152,9 +152,9 @@ pulls hit `ECONNREFUSED` while listen is blocked; kubelet's
 (`/run/kube/mgmtproxy-disable`) lets an operator bypass mgmtproxy entirely
 if the conflict is permanent — see the Debugging section.
 
-To change the port: edit `ListenAddr` and `CNI0ListenAddr` in `mgmtproxy.go`,
-`MGMTPROXY_URL` and `MGMTPROXY_CNI0_URL` in `pkg/kube/cluster-utils.sh`, and
-`mgmtproxyURL` in `pkg/kube/update-component/upgrades.go` together.
+To change the port: edit `ListenAddr` and `CNI0ListenAddr` in `mgmtproxy.go`
+and `URL` and `CNI0URL` in `pkg/kube/kube-init/mgmtproxy/mgmtproxy.go`
+together.
 
 ## Network exposure and firewall
 

@@ -19,10 +19,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log"
-	"net/http"
-	neturl "net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -60,12 +57,6 @@ const (
 	logMaxSize    = 10  // 10 Mbytes in size
 	logMaxBackups = 3   // old log files to retain
 	logMaxAge     = 365 // days to retain old log files
-
-	// Keep in sync with kube-init's mgmtproxy.URL and DisableFlag.
-	// KubectlApply downloads upgrade YAMLs from HTTPS URLs through pillar's
-	// mgmtproxy so the upgrade path honors network.download.max.cost.
-	mgmtproxyURL         = "http://127.0.0.1:5443"
-	mgmtproxyDisableFlag = "/run/kube/mgmtproxy-disable"
 )
 
 var (
@@ -136,20 +127,6 @@ type commonComponent struct {
 	cs *kubernetes.Clientset
 }
 
-// isHTTPSURL reports whether path is an https URL. Only https goes through
-// mgmtproxy, which is CONNECT-only.
-func isHTTPSURL(path string) bool {
-	return strings.HasPrefix(path, "https://")
-}
-
-// mgmtproxyEnabled mirrors cluster-utils.sh:mgmtproxy_enabled — the operator
-// off-switch is the presence of /run/kube/mgmtproxy-disable. Absent file means
-// proxy injection is enabled; presence means bypass.
-func mgmtproxyEnabled() bool {
-	_, err := os.Stat(mgmtproxyDisableFlag)
-	return os.IsNotExist(err)
-}
-
 // kubectlApplyArgs applies server-side under kube-init's field manager, as
 // kube-init installs the components.
 func kubectlApplyArgs(src string) []string {
@@ -157,86 +134,8 @@ func kubectlApplyArgs(src string) []string {
 		"--field-manager=" + fieldManager, "-f", src}
 }
 
-// manifestFetchTimeout bounds the download of an upgrade manifest.
-const manifestFetchTimeout = 5 * time.Minute
-
-// manifestMaxBytes bounds the size of a downloaded upgrade manifest.
-const manifestMaxBytes = 64 << 20
-
-// maxManifestRedirects matches the limit of http.Client's default policy.
-const maxManifestRedirects = 10
-
-// noHTTPSDowngrade is the redirect policy of fetchManifest: an https
-// download is never followed to plain http. Through mgmtproxy such a
-// request fails at the CONNECT-only proxy; without it, it would fetch the
-// manifest unencrypted.
-func noHTTPSDowngrade(req *http.Request, via []*http.Request) error {
-	if len(via) >= maxManifestRedirects {
-		return fmt.Errorf("stopped after %d redirects", maxManifestRedirects)
-	}
-	if len(via) > 0 && via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
-		return fmt.Errorf("refusing redirect from https to %s: %s", req.URL.Scheme, req.URL.Redacted())
-	}
-	return nil
-}
-
-// fetchManifest downloads an http(s) manifest to a temp file, so the
-// ownership step and the apply read one copy. The caller removes the file.
-func fetchManifest(url string) (string, error) {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	switch {
-	case isHTTPSURL(url) && mgmtproxyEnabled():
-		proxyURL, err := neturl.Parse(mgmtproxyURL)
-		if err != nil {
-			return "", err
-		}
-		transport.Proxy = http.ProxyURL(proxyURL)
-		log.Printf("KubectlApply: routing through mgmtproxy (%s): %s", mgmtproxyURL, url)
-	case isHTTPSURL(url):
-		log.Printf("KubectlApply: mgmtproxy disabled (%s present), fetching direct: %s",
-			mgmtproxyDisableFlag, url)
-	default:
-		log.Printf("KubectlApply: plain-HTTP URL not routed through mgmtproxy, fetching direct: %s", url)
-	}
-	client := &http.Client{Transport: transport, Timeout: manifestFetchTimeout,
-		CheckRedirect: noHTTPSDowngrade}
-	resp, err := client.Get(url)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("status %s", resp.Status)
-	}
-	f, err := os.CreateTemp("", "manifest-*.yaml")
-	if err != nil {
-		return "", err
-	}
-	n, err := io.Copy(f, io.LimitReader(resp.Body, manifestMaxBytes+1))
-	if err == nil && n > manifestMaxBytes {
-		err = fmt.Errorf("larger than %d bytes", manifestMaxBytes)
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		_ = os.Remove(f.Name())
-		return "", err
-	}
-	return f.Name(), nil
-}
-
 func (ctx *commonComponent) KubectlApply(path string) error {
-	src := path
-	if isHTTPSURL(path) || strings.HasPrefix(path, "http://") {
-		file, err := fetchManifest(path)
-		if err != nil {
-			return fmt.Errorf("fetch %s: %w", path, err)
-		}
-		defer func() { _ = os.Remove(file) }()
-		src = file
-	}
-	return applyManifest(src, path)
+	return applyManifest(path, path)
 }
 
 // applyManifest applies the manifest file src, named name in messages,

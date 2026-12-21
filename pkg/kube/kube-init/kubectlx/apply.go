@@ -10,14 +10,11 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net/http"
-	"net/url"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/lf-edge/eve/pkg/kube/kube-init/kubeclient"
-	"github.com/lf-edge/eve/pkg/kube/kube-init/mgmtproxy"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -31,7 +28,7 @@ import (
 // DefaultFieldManager is the SSA field-manager used when opts.FieldManager is empty; keep stable across releases.
 const DefaultFieldManager = "kube-init"
 
-// ApplyOptions tunes Apply / ApplyFile / ApplyURL. Zero values give
+// ApplyOptions tunes Apply / ApplyFile. Zero values give
 // sane defaults suitable for kube-init's boot path.
 type ApplyOptions struct {
 	// FieldManager identifies the caller for server-side apply. Empty
@@ -153,18 +150,6 @@ func ApplyFile(ctx context.Context, kc *kubeclient.Client, path string, opts App
 	return Apply(ctx, kc, data, opts)
 }
 
-// ApplyURL fetches a manifest via HTTP(S) under ctx and applies it.
-// The fetch itself is subject to opts.PerAttemptTimeout on each retry.
-// Non-2xx status is a fatal (non-retryable) error.
-func ApplyURL(ctx context.Context, kc *kubeclient.Client, url string, opts ApplyOptions) error {
-	opts.withDefaults()
-	data, err := fetchURL(ctx, url, opts.PerAttemptTimeout)
-	if err != nil {
-		return fmt.Errorf("kubectlx apply: fetch %s: %w", url, err)
-	}
-	return Apply(ctx, kc, data, opts)
-}
-
 // DeleteFile reads a manifest from disk and deletes each object it
 // contains. Missing objects (NotFound) are folded into nil — the
 // caller's intent (absent) is already satisfied. Errors on individual
@@ -173,15 +158,6 @@ func DeleteFile(ctx context.Context, kc *kubeclient.Client, path string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("kubectlx delete: read %s: %w", path, err)
-	}
-	return DeleteBytes(ctx, kc, data)
-}
-
-// DeleteURL fetches a manifest and deletes each object it contains.
-func DeleteURL(ctx context.Context, kc *kubeclient.Client, url string) error {
-	data, err := fetchURL(ctx, url, 60*time.Second)
-	if err != nil {
-		return fmt.Errorf("kubectlx delete: fetch %s: %w", url, err)
 	}
 	return DeleteBytes(ctx, kc, data)
 }
@@ -469,44 +445,6 @@ func parseManifest(data []byte) ([]*unstructured.Unstructured, error) {
 		out = append(out, obj)
 	}
 	return out, nil
-}
-
-// fetchClient routes manifest fetches through pillar's cost-aware
-// mgmtproxy. A dedicated client with an explicit Proxy func is used
-// instead of http.DefaultClient + HTTPS_PROXY: net/http caches the
-// env-var proxy decision process-wide behind a sync.Once on first use,
-// so setting the env var per-call would silently do nothing once any
-// earlier request in this long-running process had already resolved it.
-var fetchClient = &http.Client{
-	Transport: &http.Transport{
-		Proxy: func(*http.Request) (*url.URL, error) {
-			if !mgmtproxy.Enabled() {
-				return nil, nil
-			}
-			return url.Parse(mgmtproxy.URL)
-		},
-	},
-}
-
-// fetchURL is a thin http.Get with a deadline. Any non-2xx status is a
-// fatal error (returned as-is) so the retry classifier doesn't loop on
-// a 404 forever.
-func fetchURL(ctx context.Context, url string, timeout time.Duration) ([]byte, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := fetchClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("http %d %s", resp.StatusCode, resp.Status)
-	}
-	return io.ReadAll(resp.Body)
 }
 
 // describeObj formats an object for error messages: "Kind ns/name" for
