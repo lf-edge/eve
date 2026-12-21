@@ -75,6 +75,9 @@ COPY test /test
 RUN make -C /test/eve_overrides clean check SANITIZE= \
       SRC=/grub/grub-core/commands/eve_overrides.c
 
+# The measurefs verity descriptor helpers against the patched tree.
+RUN make -C /test/measurefs_verity clean check SANITIZE= HDR=/grub/include
+
 RUN ./bootstrap --gnulib-srcdir=/gnulib || ./autogen.sh
 
 # hadolint ignore=SC2046

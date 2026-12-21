@@ -35,8 +35,9 @@ its own keys.
   the hardware's option ROMs.
 - The PCRs are those of today's EVE, and none is added. Signing changes some PCR
   values once; the controller accepts them as for any base image update.
-- The root filesystem is checked as it is read (dm-verity) and measured as
-  before (PCR 13).
+- The root filesystem is checked as it is read (dm-verity), and GRUB measures
+  the verity descriptor, which holds the root hash the initrd enforces, into
+  PCR 13 (`measurefs`, below).
 - Base image updates and fallback between the A and B partitions keep working
   between images signed with the same keys.
 - Per-device boot options in `/config/grub.cfg` keep working without a
@@ -322,11 +323,34 @@ Moving a device from the upstream image to the signed one changes PCR 4, 7, 8,
 microcode and initrd in its memdisk. PCR 9 holds the hash of that image, which
 stage-1 reads before it chainloads it, and the kernel's own events for its
 command line and initrd; GRUB does not measure the memdisk files separately.
-PCR 13 (`measurefs` over the rootfs) differs per signer, because the signed
-objects sit inside the squashfs. The operator accepts the new values,
+PCR 13 (the verity descriptor of the rootfs) differs per signer, because the
+signed objects sit inside the squashfs. The operator accepts the new values,
 and the controller then releases the backup vault key, as for any base image
 update. A controller that checks PCRs against reference values needs them from
 the signer, for each signed release.
+
+## Measuring the rootfs into PCR 13
+
+`measurefs $root --pcr 13` in `rootfs.cfg` extends PCR 13 with the 4 KiB verity
+descriptor block that follows the squashfs, not with a hash of the squashfs.
+The block is the text `verity-append` writes (`EVE-VERITY-1`, `root_hash`,
+`salt`, `hash_offset`, `data_blocks`, `sig_len`, `end`) followed by zeros, so
+its bytes are a function of the squashfs and of `sig_len`. The initrd opens
+`/dev/mapper/eve-root` with that root hash and panics on a block that fails
+verification, so a different rootfs gives a different root hash, and with it a
+different PCR 13.
+
+- The TPM event log carries one event for it, described as
+  `verity <root_hash> sig_len=<n>`, so a verifier reads the root hash from the
+  log.
+- A modified data block does not move PCR 13: the boot panics on the first read
+  of that block and the data is never used. A consistently rewritten squashfs,
+  tree and descriptor does move PCR 13.
+- The signature in the second block is not measured. It is checked by the
+  kernel when GRUB sets `dm_verity.require_signatures=1`.
+- A root without a descriptor, or with `measurefs --whole`, is measured as a
+  SHA-256 of the whole squashfs.
+- No TPM: nothing is measured.
 
 ## Not covered yet
 
