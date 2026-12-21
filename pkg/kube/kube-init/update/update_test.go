@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lf-edge/eve/pkg/kube/kube-init/k3s"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/kcus"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/state"
 	"github.com/lf-edge/eve/pkg/pillar/types"
@@ -904,5 +905,45 @@ func TestAppliedVersionCmp(t *testing.T) {
 		if got := AppliedVersionCmp(); got != tt.want {
 			t.Errorf("applied %q: %d, want %d", tt.applied, got, tt.want)
 		}
+	}
+}
+
+// TestUpdateK3sInstallsShippedBinary: the version this build runs is
+// installed from the binary the kube container ships, never downloaded.
+func TestUpdateK3sInstallsShippedBinary(t *testing.T) {
+	dir := t.TempDir()
+	called := filepath.Join(dir, "curl-called")
+	if err := os.WriteFile(filepath.Join(dir, "curl"),
+		[]byte("#!/bin/sh\ntouch "+called+"\nexit 22\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	origBinDir, origMarker, origShipped := k3sBinDir, k3sInstalledMarker, k3s.ShippedBinaryPath
+	k3sBinDir = filepath.Join(dir, "bin")
+	k3sInstalledMarker = state.Marker(filepath.Join(dir, "k3s_installed_unpacked"))
+	k3s.ShippedBinaryPath = filepath.Join(dir, "shipped-k3s")
+	t.Cleanup(func() {
+		k3sBinDir, k3sInstalledMarker, k3s.ShippedBinaryPath = origBinDir, origMarker, origShipped
+	})
+	if err := os.WriteFile(k3s.ShippedBinaryPath, []byte("shipped-k3s"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	stopped := false
+	if err := updateK3s(context.Background(), k3s.K3sVersion, func() error {
+		stopped = true
+		return nil
+	}); err != nil {
+		t.Fatalf("updateK3s: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(k3sBinDir, "k3s")); err != nil || string(got) != "shipped-k3s" {
+		t.Errorf("installed k3s = %q, %v; want the shipped binary", got, err)
+	}
+	if !stopped {
+		t.Error("k3s was not stopped before the swap")
+	}
+	if _, err := os.Stat(called); err == nil {
+		t.Error("the shipped version was downloaded")
 	}
 }

@@ -30,9 +30,9 @@ var k3sGitHubReleasesURL = "https://github.com/k3s-io/k3s/releases/download"
 // final binary is dropped here atomically by updateK3s.
 var k3sBinDir = "/var/lib/k3s/bin"
 
-// k3sNewBin is where updateK3s downloads a new k3s binary in k3sBinDir.
-// A fixed name: a download cut short by a reboot is overwritten by the
-// next one.
+// k3sNewBin is where updateK3s puts a new k3s binary in k3sBinDir. A
+// fixed name: a copy or download cut short by a reboot is overwritten by
+// the next one.
 const k3sNewBin = ".k3s.new"
 
 // k3sZeroVersion is the sentinel "no binary installed yet" version
@@ -142,7 +142,6 @@ func CheckNodeComponents(ctx context.Context, sup Stopper) (bool, error) {
 
 	log.Printf("update: k3s upgrade required %s -> %s",
 		currentVersion, desiredVersion)
-	PublishUpdateStatus("k3s", StatusDownload, "")
 
 	stopK3s := func() error { return nil }
 	if currentVersion != k3sZeroVersion {
@@ -178,10 +177,12 @@ func CheckNodeComponents(ctx context.Context, sup Stopper) (bool, error) {
 	return true, nil
 }
 
-// updateK3s downloads the k3s binary from GitHub releases into
-// k3sNewBin, beside the old binary, verifies its SHA-256 hash, and
-// only then calls stopK3s and renames it into place. k3s keeps running
-// through a failed download or a bad hash. The caller restarts the
+// updateK3s puts the k3s binary of dstVersion in k3sNewBin, beside the
+// old binary, and only then calls stopK3s and renames it into place.
+// The version this build runs is copied from the kube container, any
+// other version (a k3s.version override) is downloaded from GitHub
+// releases and checked against its SHA-256. k3s keeps running through a
+// failed copy, a failed download or a bad hash. The caller restarts the
 // supervisor after this returns.
 func updateK3s(ctx context.Context, dstVersion string, stopK3s func() error) error {
 	if err := os.MkdirAll(k3sBinDir, 0755); err != nil {
@@ -191,8 +192,44 @@ func updateK3s(ctx context.Context, dstVersion string, stopK3s func() error) err
 	// Gone after the rename; otherwise removed here, stale or not.
 	defer func() { _ = os.Remove(newBin) }()
 
+	if dstVersion == k3s.K3sVersion {
+		PublishUpdateStatus("k3s", StatusInProgress, "")
+		log.Printf("update: installing the k3s %s this build ships", dstVersion)
+		if err := k3s.CopyShippedBinary(newBin); err != nil {
+			return fmt.Errorf("copy the shipped k3s: %w", err)
+		}
+	} else {
+		PublishUpdateStatus("k3s", StatusDownload, "")
+		if err := downloadK3s(ctx, dstVersion, newBin); err != nil {
+			return err
+		}
+	}
+
+	dstPath := filepath.Join(k3sBinDir, "k3s")
+	if err := installBinaryDurable(newBin, dstPath, 0755, func() error {
+		if err := stopK3s(); err != nil {
+			return err
+		}
+		// A new binary unpacks to a new k3s data dir, so the next
+		// k3s.EnsureInstalled must extract it and relink multus there.
+		// Unmarked before the rename: a crash in between costs one
+		// extra extract instead of leaving the new binary marked.
+		if err := state.Unmark(k3sInstalledMarker); err != nil {
+			return fmt.Errorf("clear k3s install marker: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("install k3s binary: %w", err)
+	}
+	log.Printf("update: installed k3s %s to %s", dstVersion, dstPath)
+	return nil
+}
+
+// downloadK3s downloads the k3s binary of version from GitHub releases
+// into dst and checks it against the release's SHA-256 file.
+func downloadK3s(ctx context.Context, version, dst string) error {
 	// Release URLs URL-encode the '+' in versions like v1.34.2+k3s1.
-	versionURLSafe := strings.ReplaceAll(dstVersion, "+", "%2B")
+	versionURLSafe := strings.ReplaceAll(version, "+", "%2B")
 	arch, err := k3sArchSuffix()
 	if err != nil {
 		return err
@@ -216,12 +253,12 @@ func updateK3s(ctx context.Context, dstVersion string, stopK3s func() error) err
 	binURL := fmt.Sprintf("%s/%s/k3s%s",
 		k3sGitHubReleasesURL, versionURLSafe, binSuffix)
 	log.Printf("update: downloading k3s binary from %s", binURL)
-	if err := curlDownload(ctx, binURL, newBin); err != nil {
+	if err := curlDownload(ctx, binURL, dst); err != nil {
 		return fmt.Errorf("download k3s binary: %w", err)
 	}
 
 	log.Printf("update: verifying binary hash")
-	actualHash, err := sha256File(newBin)
+	actualHash, err := sha256File(dst)
 	if err != nil {
 		return fmt.Errorf("hash downloaded k3s: %w", err)
 	}
@@ -229,24 +266,6 @@ func updateK3s(ctx context.Context, dstVersion string, stopK3s func() error) err
 		return fmt.Errorf("k3s hash mismatch: expected %s, got %s",
 			expectedHash, actualHash)
 	}
-
-	dstPath := filepath.Join(k3sBinDir, "k3s")
-	if err := installBinaryDurable(newBin, dstPath, 0755, func() error {
-		if err := stopK3s(); err != nil {
-			return err
-		}
-		// A new binary unpacks to a new k3s data dir, so the next
-		// k3s.EnsureInstalled must extract it and relink multus there.
-		// Unmarked before the rename: a crash in between costs one
-		// extra extract instead of leaving the new binary marked.
-		if err := state.Unmark(k3sInstalledMarker); err != nil {
-			return fmt.Errorf("clear k3s install marker: %w", err)
-		}
-		return nil
-	}); err != nil {
-		return fmt.Errorf("install k3s binary: %w", err)
-	}
-	log.Printf("update: installed k3s %s to %s", dstVersion, dstPath)
 	return nil
 }
 

@@ -14,8 +14,9 @@ import (
 
 // varLibResetKeep are the /var/lib entries ResetVarLib leaves in place:
 //
-//	k3s/              the k3s binary. The install path downloads it, so
-//	                  removing it would strand a node without network.
+//	k3s/              the k3s binary. A version set with k3s.version is
+//	                  downloaded, so removing it would strand such a node
+//	                  without network.
 //	                  The containerd, shim and runc it unpacks under
 //	                  rancher/k3s/data go; the install step unpacks
 //	                  them again from this binary before containerd

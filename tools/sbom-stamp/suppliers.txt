@@ -1080,6 +1080,7 @@ pkg:golang/github.com/josharian	Person: Josh Bleecher Snyder
 pkg:golang/github.com/jpillora	Person: Jaime Pillora
 pkg:golang/github.com/jsimonetti	Person: Jeroen Simonetti
 pkg:golang/github.com/json-iterator	Organization: Jsoniter
+pkg:golang/github.com/k3s-io	Organization: k3s-io
 pkg:golang/github.com/k8snetworkplumbingwg	Organization: k8snetworkplumbingwg
 pkg:golang/github.com/klauspost	Person: Klaus Post
 pkg:golang/github.com/knqyf263	Person: Teppei Fukuda
@@ -1120,6 +1121,7 @@ pkg:golang/github.com/pmezard	Person: Patrick Mézard
 pkg:golang/github.com/prometheus	Organization: Prometheus
 pkg:golang/github.com/prometheus-community	Organization: Prometheus Monitoring Community
 pkg:golang/github.com/prometheus-operator	Organization: prometheus-operator
+pkg:golang/github.com/rancher	Organization: Rancher
 pkg:golang/github.com/rivo	Person: rivo
 pkg:golang/github.com/robertkrimen	Person: Robert Krimen
 pkg:golang/github.com/russross	Person: Russ Ross

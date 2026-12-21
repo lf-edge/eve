@@ -90,7 +90,7 @@ func PublishSharedBinary() error {
 // of the install path proceeds unchanged.
 //
 // Called by the witness role only. The wait is expected on a first
-// boot: the kube role downloads k3s before publishing it.
+// boot: the kube role installs k3s before publishing it.
 func WaitSharedBinary(ctx context.Context) error {
 	logged := false
 	for {
