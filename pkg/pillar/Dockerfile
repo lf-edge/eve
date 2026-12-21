@@ -8,10 +8,10 @@ ARG BUILD_PKGS_BASE="git gcc linux-headers libc-dev make linux-pam-dev m4 findut
                      libintl libuuid libtirpc libblkid libcrypto3 zlib tar"
 
 # we use the same image in several places
-ARG EVE_ALPINE_IMAGE=lfedge/eve-alpine:313e46f544cbd964fe6f01fb297ec340023ea3ad
+ARG EVE_ALPINE_IMAGE=lfedge/eve-alpine:3f2b73223e840d8cbc284082318016d969235d5a
 
-FROM lfedge/eve-uefi:02ebd6982ceef88a2fc550e65582a5a1c5c0658f AS uefi-build
-FROM lfedge/eve-dom0-ztools:87a20aa582b5ca751e71c8b9c5c875a34efba8ce AS zfs
+FROM lfedge/eve-uefi:52b35ed14962deac9a70ac705337069f9ad126be AS uefi-build
+FROM lfedge/eve-dom0-ztools:2654548bace5430682af695e5664575b9b13026b AS zfs
 RUN mkdir /out
 # copy zfs-related files from dom0-ztools using prepared list of files
 RUN while read -r x; do \
@@ -34,7 +34,7 @@ ARG BUILD_PKGS_BASE
 RUN BUILD_PKGS="${BUILD_PKGS_BASE}" eve-alpine-deploy.sh
 
 # hadolint ignore=DL3029
-FROM --platform=${BUILDPLATFORM} lfedge/eve-cross-compilers:2dad5fbfc353fe528452e3c9e9a3fe77248c6063 AS cross-compilers
+FROM --platform=${BUILDPLATFORM} lfedge/eve-cross-compilers:907021db8aee85cb33ca91375195863504b796cf AS cross-compilers
 
 # will use several packages from target arch and copy them to sysroot
 # hadolint ignore=DL3006
@@ -135,8 +135,8 @@ RUN --mount=type=cache,target=/root/.cache/go-build if [ "${TEST_TOOLS}" = "y" ]
     GOBIN=/final/opt/ GOFLAGS="" go install gotest.tools/gotestsum@v1.7.0; \
 fi
 
-FROM lfedge/eve-fscrypt:9b8158cb4322f8f891b889695684b00be3b4b4b8 AS fscrypt
-FROM lfedge/eve-gpt-tools:625bcfc0e1bae94db6f3ee1e60741762b3a14e02 AS gpttools
+FROM lfedge/eve-fscrypt:763ef92f455195c4e6ca32c5ad25ab3409134548 AS fscrypt
+FROM lfedge/eve-gpt-tools:ace54f3276a0975b6e5a7231c76a4d6f5edcb4f6 AS gpttools
 
 # dhcpcd: Alpine 3.21+ ships a sufficiently up-to-date version (10.x with required IPv6 fixes).
 # No --platform means Docker BuildKit uses the target platform, giving us the correct binary arch.

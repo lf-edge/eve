@@ -2,7 +2,7 @@
 
 # Copyright (c) 2024 Zededa, Inc.
 # SPDX-License-Identifier: Apache-2.0
-FROM lfedge/eve-alpine:313e46f544cbd964fe6f01fb297ec340023ea3ad AS build
+FROM lfedge/eve-alpine:3f2b73223e840d8cbc284082318016d969235d5a AS build
 
 ENV BUILD_PKGS libbpf-dev make gcc g++ git perl linux-headers musl-dev cmake elfutils-dev llvm18-libs llvm18-dev llvm18-gtest llvm18-static cereal flex bison clang18-extra-tools clang18-dev clang18-static pahole gtest-dev bash py3-setuptools zip zlib-dev
 
