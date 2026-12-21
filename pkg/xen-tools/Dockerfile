@@ -27,7 +27,7 @@ ENV BUILD_PKGS="\
     pixman-dev libaio-dev yajl-dev argp-standalone \
     linux-headers git patch texinfo tar libcap-ng-dev \
     attr-dev flex bison cmake libusb-dev zstd-dev \
-    python3 build-base ninja gnutls-dev agetty py3-setuptools"
+    python3 build-base ninja gnutls-dev agetty py3-setuptools py3-distlib"
 
 ENV BUILD_PKGS_arm64=dtc-dev
 
@@ -169,7 +169,9 @@ WORKDIR /xen
 # ENV EXTRA_QEMUU_CONFIGURE_ARGS="${EXTRA_QEMUU_CONFIGURE_ARGS} --extra-cflags=-DCONFIG_EVE_CRASH_INJECTOR"
 
 # disable golang as it does not play well together with musl (stderr is defined as FILE* const and fails to compile)
-RUN ./configure --prefix=/usr --disable-xen --disable-golang --disable-qemu-traditional --disable-docs --enable-9pfs \
+# GCC 15 finds a call of bzero() with a null pointer in tools/xentrace/xenalyze.c
+# of Xen 4.21.1 (-Wnonnull), which the -Werror of the tools build turns into an error.
+RUN ./configure --prefix=/usr --disable-werror --disable-xen --disable-golang --disable-qemu-traditional --disable-docs --enable-9pfs \
     --with-system-ovmf=/usr/lib/xen/boot/ovmf.bin --disable-stubdom --disable-openbios \
     --enable-vhost-vsock --enable-vhost-scsi \
     --disable-microblaze --disable-mips --disable-ppc \
