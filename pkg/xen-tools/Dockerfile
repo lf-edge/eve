@@ -98,7 +98,7 @@ COPY gmp.patch /xen/stubdom
 WORKDIR /xen
 
 # disable golang as it does not play well together with musl (stderr is defined as FILE* const and fails to compile)
-RUN ./configure --prefix=/usr --disable-xen --disable-golang --disable-qemu-traditional --disable-docs --enable-9pfs \
+RUN ./configure --prefix=/usr --disable-werror --disable-xen --disable-golang --disable-qemu-traditional --disable-docs --enable-9pfs \
  --with-system-ovmf=/usr/lib/xen/boot/ovmf.bin --disable-stubdom --disable-openbios \
  --enable-vhost-vsock --enable-vhost-scsi \
  --disable-microblaze --disable-mips --disable-ppc \
