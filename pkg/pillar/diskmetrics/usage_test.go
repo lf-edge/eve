@@ -365,3 +365,45 @@ func TestSizeFromDirStaysOnOneFilesystem(t *testing.T) {
 		t.Fatalf("SizeFromDir = %d, want 300: files under a mount point must not count", size)
 	}
 }
+
+// Under EVE-K a file with several hard links counts once, as kube-init's
+// copy hard-links each snapshot's layer.erofs to its content-store blob;
+// separate files still add up. Under kvm every link counts, as always.
+func TestSizeFromDirCountsHardLinksOnceUnderKube(t *testing.T) {
+	for _, tt := range []struct {
+		kube bool
+		want uint64
+	}{
+		{kube: true, want: 110},
+		{kube: false, want: 210},
+	} {
+		t.Run(fmt.Sprintf("kube=%v", tt.kube), func(t *testing.T) {
+			log := base.NewSourceLogObject(logrus.StandardLogger(), t.Name(), 0) //nolint:staticcheck
+			tmpdir := t.TempDir()
+			if err := os.Mkdir(tmpdir+"/sub", 0755); err != nil {
+				t.Fatalf("os.Mkdir failed: %v", err)
+			}
+			if err := os.WriteFile(tmpdir+"/blob", make([]byte, 100), 0644); err != nil {
+				t.Fatalf("os.WriteFile failed: %v", err)
+			}
+			if err := os.Link(tmpdir+"/blob", tmpdir+"/sub/layer"); err != nil {
+				t.Fatalf("os.Link failed: %v", err)
+			}
+			if err := os.WriteFile(tmpdir+"/sub/other", make([]byte, 10), 0644); err != nil {
+				t.Fatalf("os.WriteFile failed: %v", err)
+			}
+
+			origKube := isKube
+			defer func() { isKube = origKube }()
+			isKube = func() bool { return tt.kube }
+
+			size, err := SizeFromDir(log, tmpdir, nil)
+			if err != nil {
+				t.Fatalf("SizeFromDir failed: %v", err)
+			}
+			if size != tt.want {
+				t.Fatalf("SizeFromDir = %d, want %d", size, tt.want)
+			}
+		})
+	}
+}
