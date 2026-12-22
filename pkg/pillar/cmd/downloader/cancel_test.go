@@ -103,21 +103,30 @@ func startWatch(t *testing.T, h *handlerChannels, receiveChan chan CancelChannel
 	return watchCancel(receiveChan, cancelReq, "test"), reqCtx
 }
 
-// awaitCancelChannel waits until the handler holds a cancel channel.
-func awaitCancelChannel(t *testing.T, h *handlerChannels) {
-	t.Helper()
+// waitForCancelChannel waits for the handler to hold a request's cancel
+// channel and reports whether it got one.
+func waitForCancelChannel(h *handlerChannels) bool {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		h.mu.Lock()
 		held := h.currentCancelChan != nil
 		h.mu.Unlock()
 		if held {
-			return
+			return true
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("the handler never received the request's cancel channel")
+			return false
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+// awaitCancelChannel fails the test if the handler gets no cancel channel. Call
+// it from the test goroutine only.
+func awaitCancelChannel(t *testing.T, h *handlerChannels) {
+	t.Helper()
+	if !waitForCancelChannel(h) {
+		t.Fatal("the handler never received the request's cancel channel")
 	}
 }
 
