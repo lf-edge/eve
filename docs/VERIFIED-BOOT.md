@@ -257,6 +257,11 @@ EVETEST_EVE_LIVE_IMAGE=true EVETEST_EVE_DIST_DIR=<dist> EVETEST_EVE_VERSION=<ver
     make evetest NAME=TestSecureBootOnboarded
 ```
 
+`TestSecureBootRootfsMeasured` takes the same image and checks that PCR 13 equals
+the digest of the rootfs's 4 KiB verity descriptor, that the event log holds one
+`verity <root_hash> sig_len=<n>` event and no whole-image `squash4` event, and
+that both survive a reboot.
+
 `TestSecureBootSignedUpgrade` and `TestSecureBootSignedFallback` take two such
 builds signed with the same keys: `EVETEST_EVE_VERSION` names the initial one and
 `EVETEST_SIGNED_UPGRADE_VERSION` the one the controller upgrades it to. The first
