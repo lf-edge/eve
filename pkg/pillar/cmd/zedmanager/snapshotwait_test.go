@@ -61,12 +61,27 @@ func newSnapshotWaitTestContext(t *testing.T, configs []types.VolumesSnapshotCon
 	assert.NoError(t, err)
 	assert.NoError(t, subDomainStatus.Activate())
 
-	return &zedmanagerContext{
+	ctx := &zedmanagerContext{
+		globalConfig:         types.DefaultConfigItemValueMap(),
 		snapshotsRestored:    true,
 		pubVolumesSnapConfig: pubSnapConfig,
 		subVolumesSnapStatus: subSnapStatus,
 		subDomainStatus:      subDomainStatus,
 	}
+	ctx.globalConfig.SetGlobalValueBool(types.IgnoreMemoryCheckForApps, true)
+	ctx.pubAppInstancePendingConfig, err = ps.NewPublication(pubsub.PublicationOptions{
+		AgentName: agentName,
+		TopicType: types.AppInstancePendingConfig{},
+	})
+	assert.NoError(t, err)
+	ctx.pubDomainConfig, err = ps.NewPublication(pubsub.PublicationOptions{
+		AgentName: agentName,
+		TopicType: types.DomainConfig{},
+	})
+	assert.NoError(t, err)
+	ctx.holderDir = t.TempDir()
+	ctx.pubCPUDemandSet = demandSetPub(t)
+	return ctx
 }
 
 // kept returns the configs with which zedmanager keeps the given snapshots.
@@ -257,7 +272,7 @@ func TestSnapshotAnswerResumesTheApp(t *testing.T) {
 			if tt.removed {
 				handleVolumesSnapshotStatusDelete(ctx, tt.answer.Key(), tt.answer)
 			} else {
-				handleVolumesSnapshotStatusImpl(ctx, tt.answer, tt.answer.HasError())
+				handleVolumesSnapshotStatusImpl(ctx, tt.answer)
 			}
 			assert.Equal(t, types.BringUp, lookupAppInstanceStatus(ctx, appConfig.Key()).PurgeInprogress)
 		})

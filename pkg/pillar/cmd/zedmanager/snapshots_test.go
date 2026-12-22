@@ -14,6 +14,11 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+const (
+	appA = "6ba7b810-9dad-11d1-80b4-00c04fd430a1"
+	appB = "6ba7b810-9dad-11d1-80b4-00c04fd430a2"
+)
+
 var snapshotTestApp = uuid.Must(uuid.FromString(appA))
 
 func snapshotDesc(id string, snapshotType types.SnapshotType) types.SnapshotDesc {
@@ -252,17 +257,17 @@ func TestSnapshotRecordIsKeptOnceCreated(t *testing.T) {
 	created := createdAt("s2", 5)
 	created.AppUUID = app
 	// As after a reboot, for a snapshot that zedmanager has no record of.
-	handleVolumesSnapshotStatusImpl(ctx, created, false)
+	handleVolumesSnapshotStatusImpl(ctx, created)
 	assert.Empty(t, saved, "there is nothing to tell of the snapshot")
 
 	config.ConfigVersion = types.UUIDandVersion{UUID: snapshotTestApp, Version: "7"}
 	useSnapshotState(t, ctx, []types.VolumesSnapshotConfig{config}, nil)
 	failed := failedSnapshot("s2", types.VolumesSnapshotStateCreating)
 	failed.AppUUID = app
-	handleVolumesSnapshotStatusImpl(ctx, failed, true)
+	handleVolumesSnapshotStatusImpl(ctx, failed)
 	assert.Empty(t, saved)
 
-	handleVolumesSnapshotStatusImpl(ctx, created, false)
+	handleVolumesSnapshotStatusImpl(ctx, created)
 	if assert.Len(t, saved, 1) {
 		assert.Equal(t, snapshotDesc("s2", types.SnapshotTypeImmediate), saved[0].Snapshot)
 		assert.Equal(t, "7", saved[0].ConfigVersion.Version)
@@ -272,7 +277,7 @@ func TestSnapshotRecordIsKeptOnceCreated(t *testing.T) {
 	}
 
 	// What volumemgr says of the snapshot later, as after a rollback.
-	handleVolumesSnapshotStatusImpl(ctx, created, false)
+	handleVolumesSnapshotStatusImpl(ctx, created)
 	assert.Len(t, saved, 1, "the record is written once")
 }
 

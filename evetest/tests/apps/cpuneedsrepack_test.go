@@ -578,9 +578,10 @@ func setPlacementAppsActivated(t *GomegaWithT, device *evetest.EdgeDevice,
 	}
 }
 
-// restartPlacementApps restarts the given applications as a repack does, by
-// their restart counters, and waits until each runs again: one that ran before
-// with a later boot time, one that had not started (refused) at all.
+// restartPlacementApps restarts the given applications by raising their
+// restart counters, together, as a repack or a user's restart does, and waits
+// until each runs again (runsSince): one that ran before with a later boot
+// time, one that had not started (refused) at all with any.
 func restartPlacementApps(t *GomegaWithT, device *evetest.EdgeDevice, apps []*placedApp) {
 	booted := make(map[uuid.UUID]time.Time, len(apps))
 	for _, app := range apps {
@@ -592,15 +593,10 @@ func restartPlacementApps(t *GomegaWithT, device *evetest.EdgeDevice, apps []*pl
 		device.RebootApplication(app.uuid, false, 0)
 	}
 	for _, app := range apps {
-		prev, ran := booted[app.uuid]
 		t.Eventually(func() bool {
-			info := device.GetAppInfo(app.uuid)
-			if info.GetState() != eveinfo.ZSwState_RUNNING {
-				return false
-			}
-			return !ran || (info.GetBootTime() != nil && info.GetBootTime().AsTime().After(prev))
+			return runsSince(device.GetAppInfo(app.uuid), booted[app.uuid])
 		}, placementRunningTimeout, placementPolling).Should(BeTrue(),
-			"%q did not run again after the repack restarted it", app.spec.appName)
+			"%q did not run again after its restart counter was raised", app.spec.appName)
 	}
 }
 

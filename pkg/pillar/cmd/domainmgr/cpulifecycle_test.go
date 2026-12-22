@@ -157,7 +157,6 @@ func newLifecycle(t *testing.T, demands ...types.AppCPUDemand) *lifecycle {
 		subGlobalConfig: &mapSubscription{items: map[string]interface{}{
 			"global": *types.DefaultConfigItemValueMap(),
 		}},
-		subNodeAgentStatus:  &mapSubscription{},
 		createSema:          createSema,
 		domainBootRetryTime: 600,
 		usbAccess:           true,

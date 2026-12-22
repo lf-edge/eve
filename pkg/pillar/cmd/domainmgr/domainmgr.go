@@ -30,7 +30,6 @@ import (
 	"github.com/google/go-cmp/cmp"
 	envp "github.com/hashicorp/go-envparse"
 	zconfig "github.com/lf-edge/eve-api/go/config"
-	"github.com/lf-edge/eve/pkg/pillar/activeapp"
 	"github.com/lf-edge/eve/pkg/pillar/agentbase"
 	"github.com/lf-edge/eve/pkg/pillar/agentlog"
 	"github.com/lf-edge/eve/pkg/pillar/base"
@@ -132,7 +131,6 @@ type domainContext struct {
 	pubProcessMetric       pubsub.Publication
 	pubCipherBlockStatus   pubsub.Publication
 	pubCapabilities        pubsub.Publication
-	subNodeAgentStatus     pubsub.Subscription
 	cipherMetrics          *cipher.AgentMetrics
 	createSema             *sema.Semaphore
 	GCComplete             bool
@@ -372,23 +370,6 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 		log.Fatal(err)
 	}
 	domainCtx.pubCPUPoolStatus = cpuPoolStatusPub
-
-	// Look for nodeagent status
-	subNodeAgentStatus, err := ps.NewSubscription(pubsub.SubscriptionOptions{
-		AgentName:   "nodeagent",
-		MyAgentName: agentName,
-		TopicImpl:   types.NodeAgentStatus{},
-		Activate:    false,
-		Persistent:  false,
-		Ctx:         &domainCtx,
-		WarningTime: warningTime,
-		ErrorTime:   errorTime,
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	domainCtx.subNodeAgentStatus = subNodeAgentStatus
-	subNodeAgentStatus.Activate()
 
 	// Look for controller certs which will be used for decryption
 	subControllerCert, err := ps.NewSubscription(pubsub.SubscriptionOptions{
@@ -861,9 +842,6 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 
 	for {
 		select {
-		case change := <-subNodeAgentStatus.MsgChan():
-			subNodeAgentStatus.ProcessChange(change)
-
 		case change := <-subControllerCert.MsgChan():
 			subControllerCert.ProcessChange(change)
 
@@ -1484,10 +1462,7 @@ func maybeRetryConfig(ctx *domainContext, status *types.DomainStatus) {
 	if err := configToStatus(ctx, *config, status); err != nil {
 		log.Errorf("Failed to update DomainStatus from %v: %s",
 			config, err)
-		// will retry again later
-		status.ConfigFailed = true
-		status.PendingModify = false
-		status.SetErrorDescription(types.ErrorDescription{Error: err.Error()})
+		configToStatusFailed(status, err)
 		publishDomainStatus(ctx, status)
 		return
 	}
@@ -1504,6 +1479,19 @@ func maybeRetryConfig(ctx *domainContext, status *types.DomainStatus) {
 	}
 	status.PendingModify = false
 	publishDomainStatus(ctx, status)
+}
+
+// configToStatusFailed records that the domain's status could not be built
+// from its config, such as its disks or its cloud-init data: maybeRetryConfig
+// tries again on the domain's timer, so it is a Warning.
+func configToStatusFailed(status *types.DomainStatus, err error) {
+	status.ConfigFailed = true
+	status.PendingModify = false
+	status.SetErrorDescription(types.ErrorDescription{
+		Error:               err.Error(),
+		ErrorSeverity:       types.ErrorSeverityWarning,
+		ErrorRetryCondition: "Will retry on the domain's timer",
+	})
 }
 
 // Retry a boot after a failure.
@@ -1803,9 +1791,7 @@ func handleCreate(ctx *domainContext, key string, config *types.DomainConfig) {
 		log.Errorf("Failed to create DomainStatus from %+v: %s",
 			config, err)
 		status.PendingAdd = false
-		// will retry in maybeRetryConfig
-		status.ConfigFailed = true
-		status.SetErrorNow(err.Error())
+		configToStatusFailed(&status, err)
 		publishDomainStatus(ctx, &status)
 		return
 	}
@@ -2063,7 +2049,11 @@ func doActivate(ctx *domainContext, config types.DomainConfig,
 		// after the format is right.
 		status.Placement.Wait = types.CPUWait{}
 		status.ConfigFailed = true
-		status.SetErrorNow(err.Error())
+		status.SetErrorDescription(types.ErrorDescription{
+			Error:               err.Error(),
+			ErrorSeverity:       types.ErrorSeverityWarning,
+			ErrorRetryCondition: "Will retry when the format of the disks is known",
+		})
 		return
 	}
 
@@ -2436,8 +2426,6 @@ func doActivateTail(ctx *domainContext, status *types.DomainStatus,
 
 	status.Activated = true
 	status.KubeTrustLoggedState = 0
-	// create a new json file in the filesystem for the specific VM.
-	activeapp.CreateLocalAppActiveFile(log, status.UUIDandVersion.UUID.String())
 
 	log.Functionf("doActivateTail(%v) done for %s",
 		status.UUIDandVersion, status.DisplayName)
@@ -2635,16 +2623,6 @@ func doCleanup(ctx *domainContext, status *types.DomainStatus) {
 	// console back instead of waiting for the app config to be deleted.
 	if vgaSwitch && ctx.vgaAccess {
 		updateVgaAccess(ctx)
-	}
-
-	// Remove the boot file for the app instance unless the device is currently rebooting/shutting down.
-	items := ctx.subNodeAgentStatus.GetAll()
-	for _, st := range items {
-		if agentStatus, ok := st.(types.NodeAgentStatus); ok {
-			if !agentStatus.DeviceReboot && !agentStatus.DevicePoweroff && !agentStatus.DeviceShutdown {
-				activeapp.DelLocalAppActiveFile(log, status.UUIDandVersion.UUID.String())
-			}
-		}
 	}
 
 	log.Functionf("doCleanup(%v) done for %s",
@@ -2914,14 +2892,22 @@ func checkAdapters(ctx *domainContext, config types.DomainConfig) *types.ErrorDe
 		hasIOVirtualization = capabilities.IOVirtualization
 	}
 
+	demand, _ := demandOf(ctx, config.UUIDandVersion.UUID)
+	if len(config.IoAdapterList) > 0 && !demand.Holder && !demandSetComplete(ctx) {
+		return waitingForTheDemandSet()
+	}
 	for _, adapter := range config.IoAdapterList {
 		log.Functionf("checkAdapters processing adapter %d %s",
 			adapter.Type, adapter.Name)
 		// Lookup to make sure adapter exists on this device
 		list := ctx.assignableAdapters.LookupIoBundleAny(adapter.Name)
 		if len(list) == 0 {
+			// An adapter can show up late at boot, such as a USB device;
+			// maybeRetryAdapters tries again on the domain's timer.
 			description.Error = fmt.Sprintf("unknown adapter %d %s",
 				adapter.Type, adapter.Name)
+			description.ErrorSeverity = types.ErrorSeverityWarning
+			description.ErrorRetryCondition = "Will retry when the adapter is found"
 			return &description
 		}
 
@@ -2931,6 +2917,11 @@ func checkAdapters(ctx *domainContext, config types.DomainConfig) *types.ErrorDe
 			}
 			log.Functionf("checkAdapters processing adapter %d %s phylabel %s",
 				adapter.Type, adapter.Name, ibp.Phylabel)
+			if ibp.UsedByUUID == nilUUID && !demand.Holder {
+				if holder, kept := keptFor(ctx, config.UUIDandVersion.UUID, ibp); kept {
+					return adapterKeptFor(adapter, holder)
+				}
+			}
 			if config.VirtualizationMode == types.NOHYPER && ibp.Type == types.IoNetEth {
 				// For NOHYPE containers we do not need IO virtualization
 				// for ethernet adapters — we move the kernel interface
@@ -3065,10 +3056,7 @@ func handleModify(ctx *domainContext, key string,
 		if err := configToStatus(ctx, *config, status); err != nil {
 			log.Errorf("Failed to update DomainStatus from %v: %s",
 				config, err)
-			// will retry in maybeRetryConfig
-			status.ConfigFailed = true
-			status.PendingModify = false
-			status.SetErrorNow(err.Error())
+			configToStatusFailed(status, err)
 			publishDomainStatus(ctx, status)
 			return
 		}
@@ -3152,10 +3140,7 @@ func handleModify(ctx *domainContext, key string,
 		if err := configToStatus(ctx, *config, status); err != nil {
 			log.Errorf("Failed to update DomainStatus from %v: %s",
 				config, err)
-			// will retry in maybeRetryConfig
-			status.ConfigFailed = true
-			status.PendingModify = false
-			status.SetErrorNow(err.Error())
+			configToStatusFailed(status, err)
 			publishDomainStatus(ctx, status)
 			return
 		}

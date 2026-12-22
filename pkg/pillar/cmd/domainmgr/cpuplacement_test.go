@@ -202,7 +202,7 @@ func TestRepack_AnyArrivalOrderReachesThePlan(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			x := newRepackFixture(t)
 			run(x)
-			plan := planFor(x.ctx.cpuPlacement.placer, plannedIntents(x.ctx))
+			plan := planFor(x.ctx.cpuPlacement.placer, plannedIntents(x.ctx, x.ctx.cpuPlacement.heldAtBoot))
 			holders := x.ctx.cpuPlacement.placer.Holders()
 			for _, config := range []types.DomainConfig{x.wholeCore, x.fragmenter} {
 				id := config.UUIDandVersion.UUID
@@ -251,7 +251,7 @@ func TestAssign_FallbackLeavesPlannedCPUsToWorkloadsNotStarted(t *testing.T) {
 		subDomainConfig:             configs,
 		cpuTopologyPinningSupported: true,
 	})
-	plan := planFor(ctx.cpuPlacement.placer, plannedIntents(ctx))
+	plan := planFor(ctx.cpuPlacement.placer, plannedIntents(ctx, ctx.cpuPlacement.heldAtBoot))
 	// By planned core: b lowest, then x, then a. x runs on a's planned core
 	// and a workload nobody plans for holds the fourth, so a falls back to the
 	// free cores, b's and x's, and the lower of them is b's.
@@ -484,16 +484,16 @@ func TestAssign_PlacedWorseThanPlannedWantsARepack(t *testing.T) {
 	for name, tc := range map[string]struct {
 		demands []types.AppCPUDemand
 		// running maps a workload to the core it runs on.
-		running     map[types.AppCPUDemand]uint32
+		running     map[uuid.UUID]uint32
 		wantVerdict types.CPUPlacementVerdict
 	}{
 		// small and other hold a core on each node, so big is split.
 		"split across nodes": {[]types.AppCPUDemand{big, small, other},
-			map[types.AppCPUDemand]uint32{small: 1, other: 3},
+			map[uuid.UUID]uint32{small.UUID: 1, other.UUID: 3},
 			types.CPUPlacementPlacedSuboptimal},
 		// Node 1 is free: big lands there, as good as its plan.
 		"on the other node": {[]types.AppCPUDemand{big, small},
-			map[types.AppCPUDemand]uint32{small: 1},
+			map[uuid.UUID]uint32{small.UUID: 1},
 			types.CPUPlacementPlaced},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -511,11 +511,11 @@ func TestAssign_PlacedWorseThanPlannedWantsARepack(t *testing.T) {
 				subDomainConfig:             configs,
 				cpuTopologyPinningSupported: true,
 			})
-			for demand, core := range tc.running {
-				holdCPUs(t, placer, demand.UUID, core, core+4)
+			for app, core := range tc.running {
+				holdCPUs(t, placer, app, core, core+4)
 			}
 			ctx.cpuPlacement.inputsChanged(ctx)
-			planned := planFor(placer, plannedIntents(ctx))[big.UUID].Assignment.CPUs()
+			planned := planFor(placer, plannedIntents(ctx, ctx.cpuPlacement.heldAtBoot))[big.UUID].Assignment.CPUs()
 			if !slices.Equal(planned, []cputopology.LCPU{0, 4, 1, 5}) {
 				t.Fatalf("precondition: big must be planned onto node 0, got %v", planned)
 			}

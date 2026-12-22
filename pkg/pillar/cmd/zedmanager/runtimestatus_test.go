@@ -38,7 +38,7 @@ func TestSyncRuntimeErr(t *testing.T) {
 	status := &types.AppInstanceStatus{
 		UUIDandVersion: types.UUIDandVersion{UUID: appUUID},
 	}
-	status.SetErrorWithSource("lifecycle error", types.AppInstanceStatus{}, time.Now())
+	status.Conditions.Domain = types.ErrorDescription{Error: "lifecycle error", ErrorTime: time.Now()}
 	// A non-persistent subscription sees a change only once it is processed.
 	publish := func(desc types.ErrorDescription) {
 		rs := types.AppRuntimeStatus{UUID: appUUID.String()}
@@ -55,7 +55,7 @@ func TestSyncRuntimeErr(t *testing.T) {
 	assert.True(t, syncRuntimeErr(ctx, status))
 	assert.Equal(t, "cloud-init failed", status.RuntimeErr.Error)
 	assert.Equal(t, types.ErrorSeverityWarning, status.RuntimeErr.ErrorSeverity)
-	assert.Equal(t, "lifecycle error", status.Error, "lifecycle error is kept")
+	assert.Equal(t, "lifecycle error", status.Conditions.Domain.Error, "lifecycle error is kept")
 
 	assert.False(t, syncRuntimeErr(ctx, status), "unchanged")
 
@@ -67,5 +67,5 @@ func TestSyncRuntimeErr(t *testing.T) {
 	sub.ProcessChange(<-sub.MsgChan())
 	assert.True(t, syncRuntimeErr(ctx, status))
 	assert.Empty(t, status.RuntimeErr.Error)
-	assert.Equal(t, "lifecycle error", status.Error)
+	assert.Equal(t, "lifecycle error", status.Conditions.Domain.Error)
 }

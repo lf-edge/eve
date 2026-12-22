@@ -123,9 +123,10 @@ func isolatedWholeCoreApp(appName string, vCPUs int, sshFwdPort uint16) cpuPlace
 //
 // Suite placement
 // ---------------
-//   - TestAppsSuite, last of the CPU placement tests: it is the only one that
-//     needs a device with a different kernel command line, so it does not
-//     disturb the device the others share.
+//   - TestAppsSuite, after the CPU placement tests on the warm device: it needs
+//     a device with a different kernel command line, so it does not disturb
+//     the device the others share. TestCPUPlacementRebootPrecedence follows it
+//     on the same device.
 func TestCPUIsolatedPool(test *testing.T) {
 	evetestT := evetest.Init(test)
 	t := NewGomegaWithT(evetestT)

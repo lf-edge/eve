@@ -12,11 +12,10 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"reflect"
+	"slices"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
-	zcommon "github.com/lf-edge/eve-api/go/evecommon"
-	"github.com/lf-edge/eve/pkg/pillar/activeapp"
 	"github.com/lf-edge/eve/pkg/pillar/agentbase"
 	"github.com/lf-edge/eve/pkg/pillar/agentlog"
 	"github.com/lf-edge/eve/pkg/pillar/base"
@@ -35,9 +34,8 @@ import (
 const (
 	agentName = "zedmanager"
 	// Time limits for event loop handlers
-	errorTime                 = 3 * time.Minute
-	warningTime               = 40 * time.Second
-	waitForAppsToStartTimeout = 5 * time.Minute
+	errorTime   = 3 * time.Minute
+	warningTime = 40 * time.Second
 )
 
 // State used by handlers
@@ -74,15 +72,16 @@ type zedmanagerContext struct {
 	globalConfig          *types.ConfigItemValueMap
 	appToPurgeCounterMap  objtonum.Map
 	GCInitialized         bool
-	checkFreedResources   bool // Set when app instance has !Activated
-	currentProfile        string
-	currentTotalMemoryMB  uint64
+	// checkFreedResources: apps waiting to start try again (checkRetry);
+	// set whenever memory may have come free or what an app needs changed.
+	checkFreedResources bool
+	// holdersOutOfStep: a holder record could not be written or read; the
+	// holders are worked out again on the next freeResourceChecker tick.
+	holdersOutOfStep     bool
+	currentProfile       string
+	currentTotalMemoryMB uint64
 	// The time from which the configured applications delays should be counted
 	delayBaseTime time.Time
-	// priorityStartTimer fires once, waitForAppsToStartTimeout after
-	// delayBaseTime, to release low-priority apps even if the high-priority
-	// apps never reach a running state (e.g. they failed to start).
-	priorityStartTimer *time.Timer
 	// cli options
 	// hypervisorPtr is the name of the hypervisor to use
 	hypervisorPtr      *string
@@ -102,6 +101,11 @@ type zedmanagerContext struct {
 	// app's downed designated node. A field so the decision can be stubbed
 	// in a test; production wires kubeapi.IsCurrentlyBackupDNID.
 	isCurrentlyBackupDNIDFunc backupDNIDFunc
+	// pubAppInstancePendingConfig is for debugging only: nothing subscribes.
+	pubAppInstancePendingConfig pubsub.Publication
+	// holderDir keeps the record of the apps that hold their resources
+	// across a reboot (holders.go).
+	holderDir string
 }
 
 // AddAgentSpecificCLIFlags adds CLI options
@@ -125,6 +129,7 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 		// Outside EVE-k this resolves to kubeapi's stub, which always
 		// answers false: no node ever stands in for another.
 		isCurrentlyBackupDNIDFunc: kubeapi.IsCurrentlyBackupDNID,
+		holderDir:                 types.LocalActiveAppConfigDir,
 	}
 	agentbase.Init(&ctx, logger, log, agentName,
 		agentbase.WithPidFile(),
@@ -174,6 +179,15 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 	}
 	ctx.pubAppInstanceSummary = pubAppInstanceSummary
 	pubAppInstanceSummary.ClearRestarted()
+
+	pubAppInstancePendingConfig, err := ps.NewPublication(pubsub.PublicationOptions{
+		AgentName: agentName,
+		TopicType: types.AppInstancePendingConfig{},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	ctx.pubAppInstancePendingConfig = pubAppInstancePendingConfig
 
 	pubVolumeRefConfig, err := ps.NewPublication(pubsub.PublicationOptions{
 		AgentName: agentName,
@@ -550,15 +564,6 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 	// The ticker that triggers a check for the applications in the START_DELAYED state
 	delayedStartTicker := time.NewTicker(1 * time.Second)
 
-	// Low-priority apps are released by an event: either a high-priority app
-	// reaching a running state (observed via subAppInstanceStatus below) or the
-	// priorityStartTimer expiring. Create it stopped; it is armed when
-	// delayBaseTime is first set, see ensureDelayBaseTime.
-	ctx.priorityStartTimer = time.NewTimer(waitForAppsToStartTimeout)
-	if !ctx.priorityStartTimer.Stop() {
-		<-ctx.priorityStartTimer.C
-	}
-
 	log.Functionf("Handling all inputs")
 	for {
 		select {
@@ -591,10 +596,6 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 
 		case change := <-subAppInstanceStatus.MsgChan():
 			subAppInstanceStatus.ProcessChange(change)
-			// A high-priority app may have just reached a running state; this
-			// is the point where subAppInstanceStatus reflects it, so re-check
-			// whether low-priority apps can now be released.
-			checkLowPriorityApps(&ctx)
 
 		case change := <-subVolumesSnapshotStatus.MsgChan():
 			subVolumesSnapshotStatus.ProcessChange(change)
@@ -621,12 +622,16 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 		case <-freeResourceChecker.C:
 			// Did any update above make more resources available for
 			// other app instances?
+			// Cleared first: what the retries free wakes the apps again.
 			if ctx.checkFreedResources {
+				ctx.checkFreedResources = false
 				start := time.Now()
 				checkRetry(&ctx)
 				ps.CheckMaxTimeTopic(agentName, "checkRetry", start,
 					warningTime, errorTime)
-				ctx.checkFreedResources = false
+			}
+			if ctx.holdersOutOfStep {
+				syncHolders(&ctx)
 			}
 
 		case change := <-subEdgeNodeInfo.MsgChan():
@@ -634,9 +639,6 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 
 		case <-delayedStartTicker.C:
 			checkDelayedStartApps(&ctx)
-
-		case <-ctx.priorityStartTimer.C:
-			checkLowPriorityApps(&ctx)
 		case <-stillRunning.C:
 		}
 		ps.StillRunning(agentName, warningTime, errorTime)
@@ -659,24 +661,16 @@ func checkRetry(ctxPtr *zedmanagerContext) {
 	items := ctxPtr.pubAppInstanceStatus.GetAll()
 	for _, st := range items {
 		status := st.(types.AppInstanceStatus)
-		if !status.MissingMemory {
+		if status.Conditions.Memory.Error == "" {
 			continue
 		}
 		config := lookupAppInstanceConfig(ctxPtr, status.Key(), true)
 		if config == nil {
-			log.Noticef("checkRetry: %s waiting for memory but no config",
+			log.Noticef("checkRetry: %s waits to start but has no config",
 				status.Key())
 			continue
 		}
-		if !status.IsErrorSource(types.AppInstanceConfig{}) {
-			log.Noticef("checkRetry: %s waiting for memory but no error",
-				status.Key())
-			continue
-		}
-		status.ClearErrorWithSource()
-		status.MissingMemory = false
-
-		log.Noticef("checkRetry: %s waiting for memory", status.Key())
+		log.Noticef("checkRetry: %s waits to start", status.Key())
 		handleModify(ctxPtr, status.Key(), *config, *config)
 	}
 }
@@ -700,75 +694,6 @@ func checkDelayedStartApps(ctx *zedmanagerContext) {
 	}
 }
 
-// highPriorityAppsPending reports whether any high-priority app instance (one
-// that was active before the last reboot, listed in activeMap) has yet to reach
-// a running state while the post-boot startup window is still open. Low-priority
-// apps are held back only while this holds, so that high-priority apps get
-// resources first; once it returns false there is nothing left to wait for.
-func highPriorityAppsPending(ctx *zedmanagerContext, activeMap map[string]struct{}) bool {
-	if len(activeMap) == 0 {
-		return false
-	}
-	if time.Now().After(ctx.delayBaseTime.Add(waitForAppsToStartTimeout)) {
-		return false
-	}
-	return countRunningAppsForUUIDs(ctx, activeMap) < uint(len(activeMap))
-}
-
-// hasPendingLowPriorityApps reports whether any app instance is currently held
-// back waiting for high-priority apps. It is a cheap guard so the release check
-// can be driven by status-change events without doing real work on every one.
-func hasPendingLowPriorityApps(ctx *zedmanagerContext) bool {
-	for _, s := range ctx.subAppInstanceStatus.GetAll() {
-		if s.(types.AppInstanceStatus).NoBootPriority {
-			return true
-		}
-	}
-	return false
-}
-
-// loadActiveAppInstanceMap returns the set of app instance UUIDs that were
-// active before the last reboot. A load failure is treated as an empty set.
-func loadActiveAppInstanceMap() map[string]struct{} {
-	activeAppsUUIDs, err := activeapp.LoadActiveAppInstanceUUIDs(log)
-	if err != nil {
-		log.Warningf("loadActiveAppInstanceMap: failed to load active app instance UUIDs: %v", err)
-	}
-	activeMap := make(map[string]struct{}, len(activeAppsUUIDs))
-	for _, uuid := range activeAppsUUIDs {
-		activeMap[uuid] = struct{}{}
-	}
-	return activeMap
-}
-
-// Handle the applications in Low Priority state ready to be started.
-// Get the list of the Apps in High priority state and check if they are running.
-// If all the High priority apps are running or the timeout has expired, then
-// we can start the Low priority apps.
-func checkLowPriorityApps(ctx *zedmanagerContext) {
-	if !hasPendingLowPriorityApps(ctx) {
-		return
-	}
-	activeMap := loadActiveAppInstanceMap()
-	log.Functionf("check low priority apps: %v", activeMap)
-	if highPriorityAppsPending(ctx, activeMap) {
-		return
-	}
-	configs := ctx.subAppInstanceConfig.GetAll()
-	for _, c := range configs {
-		config := c.(types.AppInstanceConfig)
-		if localConfig := lookupLocalAppInstanceConfig(ctx, config.Key()); localConfig != nil {
-			config = *localConfig
-		}
-		status := lookupAppInstanceStatus(ctx, config.Key())
-		if status != nil && status.NoBootPriority {
-			doUpdate(ctx, config, status)
-			status.NoBootPriority = false
-			publishAppInstanceStatus(ctx, status)
-		}
-	}
-}
-
 func handleAA(ctx *zedmanagerContext, status types.AssignableAdapters, key string) {
 	log.Functionf("handleAA(%s)", status.Key())
 	if key != "global" {
@@ -777,6 +702,9 @@ func handleAA(ctx *zedmanagerContext, status types.AssignableAdapters, key strin
 	}
 	log.Functionf("handleAA() %+v", status)
 	*ctx.assignableAdapters = status
+	// The memory overhead of an app depends on its adapters, so an app that
+	// could not work it out tries again.
+	ctx.checkFreedResources = true
 	log.Functionf("handleAA() done")
 }
 
@@ -813,8 +741,10 @@ func handleConfigRestart(ctxArg interface{}, restartCounter int) {
 	ctx := ctxArg.(*zedmanagerContext)
 	log.Functionf("handleConfigRestart(%d)", restartCounter)
 	// The initial config has been delivered, so the demand set is complete,
-	// possibly empty.
+	// possibly empty, and the apps that waited for it to start try again.
 	publishCPUDemandSet(ctx)
+	forgetUnconfiguredHolders(ctx)
+	ctx.checkFreedResources = true
 	if restartCounter != 0 {
 		ctx.pubAppNetworkConfig.SignalRestarted()
 	}
@@ -866,6 +796,7 @@ func publishAppInstanceSummary(ctxPtr *zedmanagerContext) {
 		TotalRunning:  0,
 		TotalStopping: 0,
 		TotalError:    0,
+		TotalWarning:  0,
 	}
 	items := ctxPtr.pubAppInstanceStatus.GetAll()
 	for _, st := range items {
@@ -877,9 +808,16 @@ func publishAppInstanceSummary(ctxPtr *zedmanagerContext) {
 		}
 		// Only condition we did not count is EffectiveActive = true and Activated = false.
 		// That means customer either halted his app or did not activate it yet.
-		if len(status.Error) > 0 {
+		// An app that waits or retries by itself has a warning, not an error,
+		// and is counted by its state as well.
+		switch status.Conditions.Severity() {
+		case types.ErrorSeverityError:
 			summary.TotalError++
-		} else if effectiveActivate && status.Activated {
+			continue
+		case types.ErrorSeverityWarning:
+			summary.TotalWarning++
+		}
+		if effectiveActivate && status.Activated {
 			summary.TotalRunning++
 		} else if status.Activated {
 			summary.TotalStopping++
@@ -889,8 +827,9 @@ func publishAppInstanceSummary(ctxPtr *zedmanagerContext) {
 
 	}
 
-	log.Functionf("publishAppInstanceSummary TotalStarting: %d TotalRunning: %d TotalStopping: %d TotalError: %d",
-		summary.TotalStarting, summary.TotalRunning, summary.TotalStopping, summary.TotalError)
+	log.Functionf("publishAppInstanceSummary TotalStarting: %d TotalRunning: %d TotalStopping: %d TotalError: %d TotalWarning: %d",
+		summary.TotalStarting, summary.TotalRunning, summary.TotalStopping, summary.TotalError,
+		summary.TotalWarning)
 
 	pub := ctxPtr.pubAppInstanceSummary
 
@@ -902,6 +841,8 @@ func publishAppInstanceStatus(ctx *zedmanagerContext,
 
 	key := status.Key()
 	log.Tracef("publishAppInstanceStatus(%s)", key)
+	holderChanged := updateHolder(ctx, lookupAppInstanceConfig(ctx, key, true), status)
+	showTopCondition(status)
 	pub := ctx.pubAppInstanceStatus
 	if ctx.hvTypeKube {
 		sub := ctx.subENClusterAppStatus
@@ -946,15 +887,22 @@ func publishAppInstanceStatus(ctx *zedmanagerContext,
 				key)
 		}
 	}
+	published := *status
 	if status.HasError() || status.RuntimeErr.Error != "" {
-		if err := pub.CheckMaxSize(key, *status); err != nil {
+		if err := pub.CheckMaxSize(key, published); err != nil {
 			log.Errorf("publishAppInstanceStatus(%s): status does not fit a pubsub "+
 				"message (%v): cutting its errors to %d bytes",
 				key, err, types.OversizedStatusErrorLen)
-			status.TruncateErrors(types.OversizedStatusErrorLen)
+			// Only the published copy is cut; setCondition takes a cut
+			// text read back from it for the same text.
+			published.VolumeRefStatusList = slices.Clone(status.VolumeRefStatusList)
+			published.TruncateErrors(types.OversizedStatusErrorLen)
 		}
 	}
-	pub.Publish(key, *status)
+	pub.Publish(key, published)
+	if holderChanged {
+		publishCPUDemandSet(ctx)
+	}
 }
 
 func clusterStatusAllowsDNIDUpload(clusterStatus types.ENClusterAppStatus) bool {
@@ -970,13 +918,19 @@ func unpublishAppInstanceStatus(ctx *zedmanagerContext,
 
 	key := status.Key()
 	log.Tracef("unpublishAppInstanceStatus(%s)", key)
-	pub := ctx.pubAppInstanceStatus
-	st, _ := pub.Get(key)
-	if st == nil {
-		log.Errorf("unpublishAppInstanceStatus(%s) not found", key)
-		return
+	holderChanged := dropHolder(ctx, status)
+	if _, err := ctx.pubAppInstancePendingConfig.Get(key); err == nil {
+		ctx.pubAppInstancePendingConfig.Unpublish(key)
 	}
-	pub.Unpublish(key)
+	pub := ctx.pubAppInstanceStatus
+	if st, _ := pub.Get(key); st != nil {
+		pub.Unpublish(key)
+	} else {
+		log.Errorf("unpublishAppInstanceStatus(%s) not found", key)
+	}
+	if holderChanged {
+		publishCPUDemandSet(ctx)
+	}
 }
 
 func handleAppInstanceConfigDelete(ctxArg interface{}, key string,
@@ -1078,14 +1032,6 @@ func ensureDelayBaseTime(ctx *zedmanagerContext) {
 		return
 	}
 	ctx.delayBaseTime = time.Now()
-	// Arm the fallback that releases low-priority apps once the startup
-	// window closes. The extra margin keeps the timer from firing a hair
-	// before highPriorityAppsPending sees the deadline as passed, which
-	// would leave apps held with no further wakeup. Guarded because
-	// subAppInstanceConfig is activated before the timer is created.
-	if ctx.priorityStartTimer != nil {
-		ctx.priorityStartTimer.Reset(waitForAppsToStartTimeout + time.Second)
-	}
 }
 
 // appStartTime returns the moment at which the application is allowed to start,
@@ -1122,12 +1068,13 @@ func handleCreateAppInstanceStatus(ctx *zedmanagerContext, config types.AppInsta
 	status := types.AppInstanceStatus{
 		UUIDandVersion:     config.UUIDandVersion,
 		DisplayName:        config.DisplayName,
-		FixedResources:     config.FixedResources,
 		State:              types.INITIAL,
 		IsDesignatedNodeID: config.IsDesignatedNodeID,
+		Holder:             isHolderOnDisk(ctx, config.UUIDandVersion.UUID.String()),
 	}
 
 	status.StartTime = appStartTime(ctx, config)
+	installVolumes(config, &status)
 
 	updateSnapshotsInAIStatus(ctx, &status, config)
 
@@ -1178,35 +1125,12 @@ func handleCreateAppInstanceStatus(ctx *zedmanagerContext, config types.AppInsta
 		vrs.VerifyOnly = true
 	}
 
-	allErrors := ""
-	if len(config.Errors) > 0 {
-		// Combine all errors from Config parsing state and send them in Status
-		for i, errStr := range config.Errors {
-			allErrors += errStr + "\n"
-			log.Errorf("App Instance %s-%s: Error(%d): %s",
-				config.DisplayName, config.UUIDandVersion.UUID, i, errStr)
-		}
-		log.Errorf("App Instance %s-%s: Errors in App Instance Create.",
-			config.DisplayName, config.UUIDandVersion.UUID)
-	}
-
-	// Do some basic sanity checks.
-	if config.FixedResources.Memory == 0 {
-		errStr := "Invalid Memory Size - 0\n"
-		allErrors += errStr
-	}
-	if config.FixedResources.VCpus == 0 {
-		errStr := "Invalid Cpu count - 0\n"
-		allErrors += errStr
-	}
-
 	// if some error, return
-	if allErrors != "" {
+	updateConfigCondition(&status, config)
+	if status.Conditions.Config.ErrorSeverity == types.ErrorSeverityError {
 		log.Errorf("AppInstance(Name:%s, UUID:%s): Errors in App Instance "+
 			"Create. Error: %s",
-			config.DisplayName, config.UUIDandVersion.UUID, allErrors)
-		status.SetErrorWithSource(allErrors, types.AppInstanceStatus{},
-			time.Now())
+			config.DisplayName, config.UUIDandVersion.UUID, status.Conditions.Config.Error)
 		publishAppInstanceStatus(ctx, &status)
 		return
 	}
@@ -1239,6 +1163,18 @@ func handleModify(ctxArg interface{}, key string,
 	// activated at all -- all of which move the demand set.
 	publishCPUDemandSet(ctx)
 
+	// A rollback that could not be started is reported until the config
+	// changes, which answers it, or the next rollback reports its own.
+	// checkRetry calls this with the config unchanged.
+	if !reflect.DeepEqual(configArg, oldConfigArg) {
+		clearCondition(&status.Conditions.Rollback)
+		// The memory a holder that has not started keeps for itself
+		// follows its config, so the apps waiting for it try again.
+		if status.Holder && !status.Activated {
+			ctx.checkFreedResources = true
+		}
+	}
+
 	// Check if we need to roll back to a snapshot
 	if config.Snapshot.RollbackCmd.Counter > oldConfig.Snapshot.RollbackCmd.Counter {
 		startRollback(ctx, config, status)
@@ -1248,32 +1184,17 @@ func handleModify(ctxArg interface{}, key string,
 	status.StartTime = appStartTime(ctx, config)
 
 	updateSnapshotsInAIStatus(ctx, status, config)
+	updateConfigCondition(status, config)
 
 	effectiveActivate := effectiveActivateCombined(config, ctx)
 
 	publishAppInstanceStatus(ctx, status)
 
-	// We handle at least ACL and activate changes. XXX What else?
-	// Not checking the version here; assume the microservices can handle
-	// some updates.
-
-	// We detect significant changes which require a reboot and/or
-	// purge of disk changes, so we can generate errors if it is
-	// not a PurgeCmd and RestartCmd, respectively
-	// If we are purging then restart is redundant.
-	needPurge, needRestart, purgeReason, restartReason := quantifyChanges(config, oldConfig, *status)
-	if needPurge {
-		needRestart = false
-	}
-
-	// Check if ONLY BootOrder changed (special case)
-	usbBootOnlyChange := false
-	if needRestart && isOnlyBootOrderChanged(config, oldConfig) {
-		usbBootOnlyChange = true
-		log.Functionf("handleModify(%v) for %s: Only BootOrder changed from %s to %s",
-			config.UUIDandVersion, config.DisplayName,
-			oldConfig.FixedResources.BootOrder, config.FixedResources.BootOrder)
-	}
+	// What this modify changes that applies only with a restart or a purge.
+	// A change waiting for either is reported by updatePendingCondition.
+	changes, needPurge := pendingChanges(types.AppInstanceRunningConfig(pendingConfig(oldConfig)),
+		pendingConfig(config))
+	needRestart := len(changes) > 0 && !needPurge
 
 	// A snapshot is deemed necessary whenever the application requires a restart, as this typically
 	// indicates a significant change in the application, such as an upgrade.
@@ -1292,14 +1213,10 @@ func handleModify(ctxArg interface{}, key string,
 	}
 
 	if status.SnapStatus.SnapshotTakenType == types.SnapshotImmediate {
-		// this is okay as a clash with updated volumes is prevented later by
-		// "Need purge due to %s but not a purgeCmd", so if the user
-		// updates the volumes but does not set the purgeCmd but does
-		// an immediate snapshot, the immediate snapshot will not trigger
-		// an update of the volumes as the purgeCmd is missing
+		// The snapshot is taken while the app is down for a purge, which
+		// also installs any volume change waiting for a purge.
 		status.PurgeInprogress = types.DownloadAndVerify
 		status.PurgeStartedAt = time.Now()
-		restartReason = "Restart to create immediate snapshot"
 	}
 
 	// Check if we need to roll back to a snapshot, and if so, mark the application
@@ -1307,7 +1224,6 @@ func handleModify(ctxArg interface{}, key string,
 	if status.SnapStatus.HasRollbackRequest {
 		status.PurgeInprogress = types.DownloadAndVerify
 		status.PurgeStartedAt = time.Now()
-		restartReason = "Restart to rollback snapshot"
 	}
 
 	if config.RestartCmd.Counter != oldConfig.RestartCmd.Counter ||
@@ -1331,30 +1247,6 @@ func handleModify(ctxArg interface{}, key string,
 			oldConfig.RestartCmd.Counter = config.RestartCmd.Counter
 			oldConfig.LocalRestartCmd.Counter = config.LocalRestartCmd.Counter
 		}
-	} else if needRestart {
-		// Different handling for BootOrder only changes vs other FixedResources changes
-		if usbBootOnlyChange {
-			// Boot order changed - use Warning severity and more specific message
-			errStr := fmt.Sprintf("BootOrder changed from %s to %s - restart required to apply",
-				oldConfig.FixedResources.BootOrder, config.FixedResources.BootOrder)
-			log.Noticef("handleModify(%s): %s", status.Key(), errStr)
-			description := types.ErrorDescription{
-				Error:               errStr,
-				ErrorSeverity:       types.ErrorSeverityWarning,
-				ErrorRetryCondition: "Boot order setting will be applied when application is restarted",
-			}
-			status.SetErrorWithSourceAndDescription(description, types.AppInstanceStatus{})
-			publishAppInstanceStatus(ctx, status)
-			// Don't return - let the config be stored for next restart
-		} else {
-			// Other FixedResources changes - require explicit restart command
-			errStr := fmt.Sprintf("Need restart due to %s but not a restartCmd",
-				restartReason)
-			log.Errorf("handleModify(%s) failed: %s", status.Key(), errStr)
-			status.SetError(errStr, time.Now())
-			publishAppInstanceStatus(ctx, status)
-			return
-		}
 	}
 
 	if config.PurgeCmd.Counter != oldConfig.PurgeCmd.Counter ||
@@ -1366,20 +1258,9 @@ func handleModify(ctxArg interface{}, key string,
 			oldConfig.PurgeCmd.Counter, oldConfig.LocalPurgeCmd.Counter,
 			config.PurgeCmd.Counter, config.LocalPurgeCmd.Counter,
 			needPurge)
-		if status.IsErrorSource(types.AppInstanceStatus{}) {
-			log.Functionf("Removing error %s", status.Error)
-			status.ClearErrorWithSource()
-		}
 		status.PurgeInprogress = types.DownloadAndVerify
 		status.PurgeStartedAt = time.Now()
 		// We persist the PurgeCmd Counter when PurgeInprogress is done
-	} else if needPurge {
-		errStr := fmt.Sprintf("Need purge due to %s but not a purgeCmd",
-			purgeReason)
-		log.Errorf("handleModify(%s) failed: %s", status.Key(), errStr)
-		status.SetError(errStr, time.Now())
-		publishAppInstanceStatus(ctx, status)
-		return
 	}
 
 	status.UUIDandVersion = config.UUIDandVersion
@@ -1460,7 +1341,7 @@ func startRollback(ctx *zedmanagerContext, config types.AppInstanceConfig, statu
 		errStr := fmt.Sprintf("Cannot roll back to snapshot %s: it is in the state %s",
 			config.Snapshot.ActiveSnapshot, st.State)
 		log.Errorf("startRollback(%s) failed: %s", status.Key(), errStr)
-		status.SetError(errStr, time.Now())
+		setCondition(&status.Conditions.Rollback, types.ErrorDescription{Error: errStr})
 		publishAppInstanceStatus(ctx, status)
 		return
 	}
@@ -1468,7 +1349,7 @@ func startRollback(ctx *zedmanagerContext, config types.AppInstanceConfig, statu
 	if err != nil {
 		errStr := fmt.Sprintf("Error restoring config from snapshot %s: %s", config.Snapshot.ActiveSnapshot, err)
 		log.Errorf("startRollback(%s) failed: %s", status.Key(), errStr)
-		status.SetError(errStr, time.Now())
+		setCondition(&status.Conditions.Rollback, types.ErrorDescription{Error: errStr})
 		publishAppInstanceStatus(ctx, status)
 		return
 	}
@@ -1497,127 +1378,6 @@ func handleDelete(ctx *zedmanagerContext, key string,
 			status.DisplayName, status.UUIDandVersion.UUID, err)
 	}
 	log.Functionf("handleDelete done for %s", status.DisplayName)
-}
-
-// Returns needPurge, needRestart, plus a reason string for each.
-// needPurge (recreates volumes) is returned for a change to the volumes or the
-// IoAdapterList.
-// needRestart (recreates the domain only) is returned for a change to CPU/memory
-// and other FixedResources.
-// A change to the network adapters - their number, or an existing adapter's
-// network/IP/MAC - returns neither: the new adapter set is staged but only
-// applied when the user restarts the application (we do not auto-restart or
-// hotplug the guest).
-// Changes to ACLs don't result in either being returned (applied live).
-func quantifyChanges(config types.AppInstanceConfig, oldConfig types.AppInstanceConfig,
-	status types.AppInstanceStatus) (bool, bool, string, string) {
-
-	needPurge := false
-	needRestart := false
-	var purgeReason, restartReason string
-	log.Functionf("quantifyChanges for %s %s",
-		config.Key(), config.DisplayName)
-	if len(oldConfig.VolumeRefConfigList) != len(config.VolumeRefConfigList) {
-		str := fmt.Sprintf("number of volume ref changed from %d to %d",
-			len(oldConfig.VolumeRefConfigList),
-			len(config.VolumeRefConfigList))
-		log.Function(str)
-		needPurge = true
-		purgeReason += str + "\n"
-	} else {
-		for _, vrc := range config.VolumeRefConfigList {
-			vrs := getVolumeRefStatusFromAIStatus(&status, vrc)
-			if vrs == nil {
-				str := fmt.Sprintf("Missing VolumeRefStatus for "+
-					"(VolumeID: %s, GenerationCounter: %d, LocalGenerationCounter: %d)",
-					vrc.VolumeID, vrc.GenerationCounter, vrc.LocalGenerationCounter)
-				// It can be a part of rollback
-				log.Warn(str)
-				needPurge = true
-				purgeReason += str + "\n"
-				continue
-			}
-		}
-	}
-	if len(oldConfig.AppNetAdapterList) != len(config.AppNetAdapterList) {
-		str := fmt.Sprintf("number of AppNetAdapter changed from %d to %d",
-			len(oldConfig.AppNetAdapterList),
-			len(config.AppNetAdapterList))
-		// Changing the number of network adapters does not recreate volumes
-		// (so it is not a purge) and is deliberately NOT auto-applied: we set
-		// neither needPurge nor needRestart. The new AppNetworkConfig is not
-		// handed to zedrouter either while the guest runs (see
-		// MaybeAddAppNetworkConfig), so the network is not reconfigured
-		// underneath it; the config is published on the next restart, when the
-		// domain is re-created with the new set of VIFs.
-		log.Functionf("%s - will be applied on next application restart", str)
-	} else {
-		// A change to an existing adapter's network/IP/MAC is staged like a
-		// change to the number of adapters above: it does not recreate volumes
-		// (not a purge), is not auto-applied, and is withheld from zedrouter
-		// until the application is restarted. ACL changes are applied live by
-		// zedrouter and need neither purge nor restart.
-		for i, uc := range config.AppNetAdapterList {
-			old := oldConfig.AppNetAdapterList[i]
-			if old.AppMacAddr.String() != uc.AppMacAddr.String() {
-				log.Functionf("AppMacAddr changed from %v to %v - "+
-					"will be applied on next application restart",
-					old.AppMacAddr, uc.AppMacAddr)
-			}
-			if !old.AppIPAddr.Equal(uc.AppIPAddr) {
-				log.Functionf("AppIPAddr changed from %v to %v - "+
-					"will be applied on next application restart",
-					old.AppIPAddr, uc.AppIPAddr)
-			}
-			if old.Network != uc.Network {
-				log.Functionf("Network changed from %v to %v - "+
-					"will be applied on next application restart",
-					old.Network, uc.Network)
-			}
-			if !cmp.Equal(old.ACLs, uc.ACLs) {
-				log.Functionf("FYI ACLs changed: %v",
-					cmp.Diff(old.ACLs, uc.ACLs))
-			}
-		}
-	}
-	if !cmp.Equal(config.IoAdapterList, oldConfig.IoAdapterList) {
-		str := fmt.Sprintf("IoAdapterList changed: %v",
-			cmp.Diff(oldConfig.IoAdapterList, config.IoAdapterList))
-		log.Functionf("%s - will be applied on next application restart", str)
-	}
-
-	// Check if FixedResources changed
-	if !cmp.Equal(config.FixedResources, oldConfig.FixedResources) {
-		str := fmt.Sprintf("FixedResources changed: %v",
-			cmp.Diff(oldConfig.FixedResources, config.FixedResources))
-		log.Function(str)
-		needRestart = true
-		restartReason += str + "\n"
-	}
-	log.Functionf("quantifyChanges for %s %s returns %v, %v",
-		config.Key(), config.DisplayName, needPurge, needRestart)
-	return needPurge, needRestart, purgeReason, restartReason
-}
-
-// isOnlyBootOrderChanged checks if ONLY BootOrder changed in FixedResources.
-// Returns true if BootOrder changed but everything else in FixedResources stayed the same.
-func isOnlyBootOrderChanged(config types.AppInstanceConfig, oldConfig types.AppInstanceConfig) bool {
-	// First check: Did BootOrder actually change?
-	if config.FixedResources.BootOrder == oldConfig.FixedResources.BootOrder {
-		return false // No change to boot order
-	}
-
-	// Second check: Did anything else change?
-	// Create temporary copies with BootOrder set to the same value
-	newFixed := config.FixedResources
-	oldFixed := oldConfig.FixedResources
-
-	// Normalize BootOrder to the same value so we can compare everything else
-	newFixed.BootOrder = zcommon.BootOrder_BOOT_ORDER_UNSPECIFIED
-	oldFixed.BootOrder = zcommon.BootOrder_BOOT_ORDER_UNSPECIFIED
-
-	// If everything else is equal, then ONLY BootOrder changed
-	return cmp.Equal(newFixed, oldFixed)
 }
 
 func configureGOGC(gcp *types.ConfigItemValueMap) {
@@ -1764,27 +1524,6 @@ func updateBasedOnProfile(ctx *zedmanagerContext, oldProfile string) {
 			}
 		}
 	}
-}
-
-// countRunningAppsForUUIDs returns the number of app instances (from the provided uuidMap)
-// that are in a running state (BOOTING, RUNNING, HALTING, START_DELAYED).
-func countRunningAppsForUUIDs(ctx *zedmanagerContext, uuidMap map[string]struct{}) (runningCount uint) {
-	sub := ctx.subAppInstanceStatus
-	items := sub.GetAll()
-	log.Functionf("countRunningAppsForUUIDs: %d items", len(items))
-	for _, s := range items {
-		status := s.(types.AppInstanceStatus)
-		log.Functionf("countRunningAppsForUUIDs: %s %s", status.UUIDandVersion, status.State)
-		// Check if this status belongs to one of the app UUIDs in our map.
-		if _, exists := uuidMap[status.UUIDandVersion.UUID.String()]; !exists {
-			continue
-		}
-		switch status.State {
-		case types.BOOTING, types.RUNNING, types.HALTING, types.START_DELAYED:
-			runningCount++
-		}
-	}
-	return runningCount
 }
 
 // returns effective Activate status based on Activate from app instance config, current profile

@@ -274,7 +274,7 @@ func TestRelease_LeavesNoCPUState(t *testing.T) {
 
 func claimedPlan(ctx *domainContext) map[uuid.UUID]*cpuallocator.Assignment {
 	out := map[uuid.UUID]*cpuallocator.Assignment{}
-	for id, result := range planFor(ctx.cpuPlacement.placer, plannedIntents(ctx)) {
+	for id, result := range planFor(ctx.cpuPlacement.placer, plannedIntents(ctx, ctx.cpuPlacement.heldAtBoot)) {
 		if result.Status == cpuallocator.Success {
 			out[id] = result.Assignment
 		}

@@ -41,6 +41,13 @@ type cpuPlacement struct {
 	wantsRepack map[uuid.UUID]bool
 	// view is derived from the inputs; nil when one changed since.
 	view *placementView
+	// heldAtBoot are the apps planned ahead of the rest: the holders the
+	// first complete demand set names, which held their resources before
+	// the device booted, as long as they still hold them. An app that
+	// starts in this boot and becomes a holder does not join them, so the
+	// plan it started from, and every other app's, stays as it is. Nil
+	// until the demand set is complete.
+	heldAtBoot map[uuid.UUID]bool
 }
 
 // placementView is what placement derives from its inputs at one moment.
@@ -70,7 +77,7 @@ func (c *cpuPlacement) viewLocked(ctx *domainContext) *placementView {
 	if c.view != nil {
 		return c.view
 	}
-	intents := plannedIntents(ctx)
+	intents := plannedIntents(ctx, c.heldAtBoot)
 	plan := planFor(c.placer, intents)
 	v := &placementView{intents: intents, plan: plan, holders: c.placer.Holders(),
 		beneficiaries: map[uuid.UUID]bool{}, members: map[uuid.UUID][]string{}}
@@ -114,7 +121,34 @@ func (c *cpuPlacement) changedLocked(ctx *domainContext) {
 func (c *cpuPlacement) inputsChanged(ctx *domainContext) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.followHoldersLocked(demandSet(ctx))
 	c.changedLocked(ctx)
+}
+
+// followHoldersLocked takes the holders from before the boot from the first
+// complete demand set, and drops one for good once it no longer holds.
+func (c *cpuPlacement) followHoldersLocked(set types.CPUDemandSet) {
+	if c.heldAtBoot == nil {
+		if !set.Complete {
+			return
+		}
+		c.heldAtBoot = map[uuid.UUID]bool{}
+		for _, app := range set.Apps {
+			if app.Holder {
+				c.heldAtBoot[app.UUID] = true
+			}
+		}
+		return
+	}
+	holds := map[uuid.UUID]bool{}
+	for _, app := range set.Apps {
+		holds[app.UUID] = app.Holder
+	}
+	for id := range c.heldAtBoot {
+		if !holds[id] {
+			delete(c.heldAtBoot, id)
+		}
+	}
 }
 
 // publish republishes everything derived from the placer and the plan.

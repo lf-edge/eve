@@ -13,27 +13,37 @@ import (
 
 func TestAppErrors(t *testing.T) {
 	errTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	lifecycle := types.ErrorDescription{Error: "boot failed", ErrorTime: errTime,
+	boot := types.ErrorDescription{Error: "boot failed", ErrorTime: errTime,
 		ErrorSeverity: types.ErrorSeverityError}
+	pending := types.ErrorDescription{Error: "restart required", ErrorTime: errTime,
+		ErrorSeverity: types.ErrorSeverityWarning}
 	runtime := types.ErrorDescription{Error: "cloud-init failed", ErrorTime: errTime,
 		ErrorSeverity: types.ErrorSeverityWarning}
 
 	tests := []struct {
-		name      string
-		lifecycle types.ErrorDescription
-		runtime   types.ErrorDescription
-		want      []string
+		name       string
+		conditions types.AppInstanceConditions
+		runtime    types.ErrorDescription
+		want       []string
 	}{
 		{name: "no errors"},
 		{name: "runtime only", runtime: runtime, want: []string{"cloud-init failed"}},
-		{name: "lifecycle and runtime", lifecycle: lifecycle, runtime: runtime,
+		{name: "condition and runtime",
+			conditions: types.AppInstanceConditions{Domain: boot}, runtime: runtime,
 			want: []string{"boot failed", "cloud-init failed"}},
+		// Every condition is sent, the most severe first, so a warning
+		// does not hide behind an error or the other way round.
+		{name: "two conditions",
+			conditions: types.AppInstanceConditions{Domain: boot, Pending: pending},
+			want:       []string{"boot failed", "restart required"}},
+		{name: "a warning before an error in field order",
+			conditions: types.AppInstanceConditions{Config: pending, Domain: boot},
+			want:       []string{"boot failed", "restart required"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			g := gomega.NewWithT(t)
-			status := &types.AppInstanceStatus{RuntimeErr: tt.runtime}
-			status.ErrorDescription = tt.lifecycle
+			status := &types.AppInstanceStatus{RuntimeErr: tt.runtime, Conditions: tt.conditions}
 			errs := appErrors(status)
 			g.Expect(errs).To(gomega.HaveLen(len(tt.want)))
 			for i, e := range errs {

@@ -21,6 +21,8 @@ func newActivatableTestContext(t *testing.T) (*zedmanagerContext, types.AppInsta
 	config.Activate = true
 	ctx.globalConfig = types.DefaultConfigItemValueMap()
 	ctx.globalConfig.SetGlobalValueBool(types.IgnoreMemoryCheckForApps, true)
+	// The rollback is over: zedmanager no longer replaces the app's config.
+	ctx.subLocalAppInstanceConfig = configSub(t, agentName)
 	status := lookupAppInstanceStatus(ctx, config.Key())
 	status.SnapStatus.RollbackInProgress = false
 	status.PurgeInprogress = types.NotInprogress
@@ -70,13 +72,13 @@ func TestAppStaysDownOnAVolumeThatCannotBeUsed(t *testing.T) {
 
 	useVolumeRefStatus(t, ctx, unusableVolume(status))
 	doUpdate(ctx, config, status)
-	assert.Contains(t, status.Error, "disk image could not be verified")
+	assert.Contains(t, status.Conditions.Volumes.Error, "disk image could not be verified")
 	assert.False(t, status.ActivateInprogress)
 	assert.Empty(t, ctx.pubAppNetworkConfig.GetAll())
 
 	useVolumeRefStatus(t, ctx, usable)
 	doUpdate(ctx, config, status)
-	assert.Empty(t, status.Error)
+	assert.Empty(t, status.Conditions.Volumes.Error)
 	assert.NotEmpty(t, ctx.pubAppNetworkConfig.GetAll(), "on a volume without an error the app is brought up")
 }
 
@@ -127,7 +129,7 @@ func TestPurgeGetsPastAVolumeThatCannotBeUsed(t *testing.T) {
 	oldVolume := unusableVolume(status)
 	useVolumeRefStatus(t, ctx, oldVolume)
 	doInstall(ctx, config, status)
-	assert.Contains(t, status.Error, "disk image could not be verified")
+	assert.Contains(t, status.Conditions.Volumes.Error, "disk image could not be verified")
 	// The old volume is still that of the domain.
 	domain := types.DomainConfig{UUIDandVersion: status.UUIDandVersion}
 	domain.DiskConfigList = []types.DiskConfig{{VolumeKey: oldVolume.VolumeKey()}}
@@ -141,14 +143,13 @@ func TestPurgeGetsPastAVolumeThatCannotBeUsed(t *testing.T) {
 	status.VolumeRefStatusList = append(status.VolumeRefStatusList, newVolume)
 	status.PurgeInprogress = types.DownloadAndVerify
 
-	status.ClearErrorWithSource()
 	doInstall(ctx, config, status)
-	assert.Empty(t, status.Error)
+	assert.Empty(t, status.Conditions.Volumes.Error)
 
 	status.PurgeInprogress = types.NotInprogress
 	config.VolumeRefConfigList[0].GenerationCounter--
 	status.VolumeRefStatusList = status.VolumeRefStatusList[:1]
 	doInstall(ctx, config, status)
-	assert.Contains(t, status.Error, "disk image could not be verified",
+	assert.Contains(t, status.Conditions.Volumes.Error, "disk image could not be verified",
 		"without a purge the volume stays, and so does its error")
 }

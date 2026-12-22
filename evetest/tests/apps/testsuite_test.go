@@ -16,6 +16,9 @@
 //
 //	appstate_helpers_test.go     pillar's own view of the app - pubsub and
 //	                             persisted state keyed by app UUID
+//	appinfo_helpers_test.go      what the controller hears about the app - its
+//	                             ZInfoApp state, boot time and errors, and the
+//	                             warning a change waiting for a restart carries
 //	appworkload_helpers_test.go  where the app is running as the hypervisor sees
 //	                             it - VMIRS objects, qemu domain state
 //	                             directories, and the kubectl reads the volume
@@ -23,6 +26,11 @@
 //	appvolumes_helpers_test.go   the app's disk in all three forms -
 //	                             VolumeStatus, PVC, file under /persist - and the
 //	                             storage invariants
+//	cpuplacement_helpers_test.go the CPU placement the device decides - which
+//	                             app gets contended CPUs, which is refused, and
+//	                             what a reboot or a pending change leaves alone;
+//	                             the CPU placement tests written before it keep
+//	                             their helpers in their own cpu*_test.go files
 //	pciaccess_helpers_test.go    the PCI devices of host and guest, the driver a
 //	                             device is bound to, and every access to a PCI
 //	                             device by host processes, observed with a
@@ -150,9 +158,16 @@ import (
 //     without kernel isolation, invalid policy) is refused with its own
 //     cpu_placement_error and an ERROR, never boots, and leaves the node's
 //     dedicated CPU pool unchanged.
+//   - TestCPUPlacementChangeWaitsForRestart -- a change to the CPU placement of
+//     a running app waits for its restart: the app keeps running as it
+//     started and reports a WARNING naming the change, kept through other
+//     config updates; the restart applies it, and undoing it first clears it.
 //   - TestCPUIsolatedPool -- on a node booted with isolcpus, the isolated cores
 //     go to the app that asks for hard isolation and to nothing else: the other
 //     workloads, and the node's free housekeeping capacity, stay off them.
+//   - TestCPUPlacementRebootPrecedence -- after a reboot, the app that ran on a
+//     contended isolated core before the reboot gets it back, whatever the
+//     UUID order; an app refused it before the reboot stays refused.
 //   - TestVMAppPurgeReplacesVMIRS -- a plain purge of a healthy app leaves
 //     exactly one VMIRS, named for the new generation. Kubevirt only; skips
 //     on any other hypervisor.
@@ -280,11 +295,21 @@ func TestAppsSuite(test *testing.T) {
 		evetest.TestCase{
 			Test: TestCPUPlacementFailsClosed,
 		},
-		// Last of the CPU placement tests: it is the only one needing a device
-		// booted with a different kernel command line (isolcpus), so it comes
-		// after everything that shares the warm 8-CPU device.
+		// Same device again: one app moved between the shared pool and a
+		// dedicated whole core.
+		evetest.TestCase{
+			Test: TestCPUPlacementChangeWaitsForRestart,
+		},
+		// The last two CPU placement tests need a device booted with a
+		// different kernel command line (isolcpus), so they come after
+		// everything that shares the warm 8-CPU device.
 		evetest.TestCase{
 			Test: TestCPUIsolatedPool,
+		},
+		// Right after TestCPUIsolatedPool: same device name and grub options,
+		// so the framework reuses its VM.
+		evetest.TestCase{
+			Test: TestCPUPlacementRebootPrecedence,
 		},
 		evetest.TestCase{
 			Test: TestVMAppPurgeReplacesVMIRS,

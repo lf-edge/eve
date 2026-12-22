@@ -1168,12 +1168,15 @@ func encodeProxyStatus(proxyConfig *types.ProxyConfig) *info.ProxyStatus {
 	return status
 }
 
-// appErrors returns the lifecycle and runtime errors of aiStatus, skipping unset
-// ones so that no empty entry is reported.
+// appErrors returns every active condition of aiStatus, the one that matters
+// most first, and then its runtime error, skipping unset ones so that no empty
+// entry is reported.
 func appErrors(aiStatus *types.AppInstanceStatus) []*info.ErrorInfo {
 	var errs []*info.ErrorInfo
-	if !aiStatus.ErrorTime.IsZero() {
-		errs = append(errs, aiStatus.ErrorAndTimeWithSource.ErrorDescription.ToProto())
+	for _, cond := range aiStatus.Conditions.Active() {
+		if e := cond.ToProto(); e != nil {
+			errs = append(errs, e)
+		}
 	}
 	if !aiStatus.RuntimeErr.ErrorTime.IsZero() {
 		errs = append(errs, aiStatus.RuntimeErr.ToProto())
@@ -1748,7 +1751,7 @@ func orderedAppNetworkEntries(aiStatus *types.AppInstanceStatus) []appNetworkEnt
 			intfOrder: ia.IntfOrder,
 		})
 	}
-	if aiStatus.FixedResources.EnforceNetworkInterfaceOrder {
+	if aiStatus.RunningConfig.FixedResources.EnforceNetworkInterfaceOrder {
 		sort.SliceStable(entries, func(i, j int) bool {
 			return entries[i].intfOrder < entries[j].intfOrder
 		})

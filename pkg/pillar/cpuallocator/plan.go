@@ -20,9 +20,11 @@ import (
 // incrementally meant whichever workload activated first won the scarce cores:
 // a flexible workload could take the only SMT-capable core, leaving a workload
 // that *needs* one unplaceable, and the same set of apps could land differently
-// on each boot. Here the requests are ordered by how constrained they are --
-// the workloads with the fewest possible placements first -- so the outcome
-// depends only on the set itself.
+// on each boot. Here the workloads that held their CPUs when the device booted
+// come first (Request.HeldAtBoot), so after a reboot a workload that was running
+// keeps its CPUs over one that was refused them; then the requests are ordered
+// by how constrained they are -- the workloads with the fewest possible
+// placements first -- so the outcome depends only on the set itself.
 //
 // Plan does not mutate the placer: it neither reserves nor frees anything. The
 // caller applies a planned assignment with Claim when the workload actually
@@ -32,6 +34,9 @@ func (p *Placer) Plan(requests []Request) map[uuid.UUID]Result {
 	ordered := make([]Request, len(requests))
 	copy(ordered, requests)
 	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].HeldAtBoot != ordered[j].HeldAtBoot {
+			return ordered[i].HeldAtBoot
+		}
 		if a, b := constraintRank(ordered[i]), constraintRank(ordered[j]); a != b {
 			return a < b
 		}

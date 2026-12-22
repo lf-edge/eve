@@ -526,12 +526,8 @@ data integrity and operational consistency.
    start of the rollback request handling will be false due to the fixups, and
    the process continues.
 7. **Marking the Application for Purge**: Later in the same `handleModify`
-   function, EVE checks the `needPurge` flag and the `HasRollbackRequest` flag.
-   The `needPurge` flag is returned as true after the `quantifyChanges` function
-   due to the fact that the list of volumes has been previously changed (either
-   by an explicit purge command or by replacing a volume with a new version as a
-   result of an app upgrade). And the `hasRollbackRequst` is set to true on step
-   one. So, both flags are true, and EVE marks the application for purge. This is
+   function, EVE checks the `HasRollbackRequest` flag, set on step one, and
+   marks the application for purge. This is
    necessary because the application needs to be inactive in order to replace
    the volumes, and such volume replacement is technically equivalent to an
    application purge.
@@ -599,9 +595,10 @@ A config with a higher count for a snapshot in the state `Creating` or
    the status of the snapshot, which is done in the next step.
 3. **Handling Errors**: If the `volumesSnapshotStatus` object has an error (as
    indicated by the `HasError` function), the function logs the error.
-   `refreshSnapshots` puts it on the snapshot in the `Snapshots` list. The
-   application itself gets no error. A successful rollback leaves a status
-   without an error, so the error of the snapshot is gone as well.
+   `refreshSnapshots` puts it on the snapshot in the `Snapshots` list, and the
+   newest error among the snapshots shows on the application's `Snapshot`
+   condition. A successful rollback leaves a status without an error, so the
+   error of the snapshot is gone as well.
 4. **Rollback Completion**: Whether the rollback worked or failed, the function
    sets the `RollbackInProgress` field of the `SnapStatus` field of
    the `AppInstanceStatus` object to false and unpublishes the local app

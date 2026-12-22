@@ -58,12 +58,16 @@ func newCPUPlacementTestContext(t *testing.T, ds *types.DomainStatus,
 		assert.NoError(t, zedrouterPub.Publish(ns.Key(), *ns))
 	}
 
-	return &zedmanagerContext{
+	ctx := &zedmanagerContext{
 		pubDomainConfig:     newPub(agentName, types.DomainConfig{}),
 		pubAppNetworkConfig: newPub(agentName, types.AppNetworkConfig{}),
 		subDomainStatus:     newSub("domainmgr", types.DomainStatus{}),
 		subAppNetworkStatus: newSub("zedrouter", types.AppNetworkStatus{}),
 	}
+	ctx.pubAppInstancePendingConfig = newPub(agentName, types.AppInstancePendingConfig{})
+	ctx.holderDir = t.TempDir()
+	ctx.pubCPUDemandSet = demandSetPub(t)
+	return ctx
 }
 
 // cpuPlacementFixture returns a running app and the domainmgr/zedrouter

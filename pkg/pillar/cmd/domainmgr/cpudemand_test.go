@@ -21,6 +21,13 @@ import (
 func testCPUDemandSub(t *testing.T, ps *pubsub.PubSub,
 	apps ...types.AppCPUDemand) pubsub.Subscription {
 	t.Helper()
+	return testDemandSetSub(t, ps, types.CPUDemandSet{Apps: apps, Complete: true})
+}
+
+// testDemandSetSub publishes the given demand set and returns a subscription
+// over it.
+func testDemandSetSub(t *testing.T, ps *pubsub.PubSub, set types.CPUDemandSet) pubsub.Subscription {
+	t.Helper()
 	// Persistent on both ends so the subscription populates from what is
 	// already published, the way a real subscriber picks up existing state.
 	pub, err := ps.NewPublication(pubsub.PublicationOptions{
@@ -31,7 +38,6 @@ func testCPUDemandSub(t *testing.T, ps *pubsub.PubSub,
 	if err != nil {
 		t.Fatalf("NewPublication(CPUDemandSet): %v", err)
 	}
-	set := types.CPUDemandSet{Apps: apps, Complete: true}
 	if err := pub.Publish(set.Key(), set); err != nil {
 		t.Fatalf("Publish(CPUDemandSet): %v", err)
 	}
@@ -108,7 +114,7 @@ func TestPlanPinnedPlacement_IndependentOfArrivalOrder(t *testing.T) {
 		subCPUDemandSet: testCPUDemandSub(t, ps, smt, core),
 		subDomainConfig: testDomainConfigSub(t, ps),
 	})
-	want := assignedCPUs(planFor(ctx.cpuPlacement.placer, plannedIntents(ctx)))
+	want := assignedCPUs(planFor(ctx.cpuPlacement.placer, plannedIntents(ctx, ctx.cpuPlacement.heldAtBoot)))
 	if len(want) != 2 {
 		t.Fatalf("both apps must be planned, got %v", want)
 	}
@@ -135,7 +141,7 @@ func TestPlanPinnedPlacement_IndependentOfArrivalOrder(t *testing.T) {
 				subCPUDemandSet: testCPUDemandSub(t, ps, tt.apps...),
 				subDomainConfig: testDomainConfigSub(t, ps, tt.configs...),
 			})
-			if got := assignedCPUs(planFor(ctx.cpuPlacement.placer, plannedIntents(ctx))); !reflect.DeepEqual(got, want) {
+			if got := assignedCPUs(planFor(ctx.cpuPlacement.placer, plannedIntents(ctx, ctx.cpuPlacement.heldAtBoot))); !reflect.DeepEqual(got, want) {
 				t.Errorf("placement = %v, want %v -- the plan must depend on the "+
 					"demand set alone", got, want)
 			}
@@ -169,7 +175,7 @@ func TestPlannedIntents_DemandSetOrActivatedConfig(t *testing.T) {
 			if demand != nil {
 				ctx.subCPUDemandSet = testCPUDemandSub(t, ps, demand...)
 			}
-			intents := plannedIntents(ctx)
+			intents := plannedIntents(ctx, ctx.cpuPlacement.heldAtBoot)
 			if _, ok := intents[stopped.UUIDandVersion.UUID]; ok {
 				t.Error("a stopped app the demand set does not name must not be planned")
 			}
@@ -195,7 +201,7 @@ func TestPlannedIntents_ConfigIntentWins(t *testing.T) {
 		subCPUDemandSet: testCPUDemandSub(t, ps, demand),
 		subDomainConfig: testDomainConfigSub(t, ps, config),
 	})
-	if got := plannedIntents(ctx)[demand.UUID].vcpus; got != 4 {
+	if got := plannedIntents(ctx, ctx.cpuPlacement.heldAtBoot)[demand.UUID].vcpus; got != 4 {
 		t.Errorf("planned for %d vCPUs, want the DomainConfig's 4", got)
 	}
 }
@@ -215,7 +221,7 @@ func TestAssign_WaitsForTheCompleteDemandSet(t *testing.T) {
 		subCPUDemandSet:             demands,
 		cpuTopologyPinningSupported: true,
 	})
-	alone := planFor(ctx.cpuPlacement.placer, plannedIntents(ctx))[small.UUID]
+	alone := planFor(ctx.cpuPlacement.placer, plannedIntents(ctx, ctx.cpuPlacement.heldAtBoot))[small.UUID]
 
 	config := pinnedConfigForTest("n6", small.CPUPlacement)
 	var status types.DomainStatus
@@ -231,7 +237,7 @@ func TestAssign_WaitsForTheCompleteDemandSet(t *testing.T) {
 	demands.items["global"] = types.CPUDemandSet{
 		Apps: []types.AppCPUDemand{small, big}, Complete: true}
 	ctx.cpuPlacement.inputsChanged(ctx)
-	full := planFor(ctx.cpuPlacement.placer, plannedIntents(ctx))[small.UUID]
+	full := planFor(ctx.cpuPlacement.placer, plannedIntents(ctx, ctx.cpuPlacement.heldAtBoot))[small.UUID]
 	if slices.Equal(alone.Assignment.OrderedHostCPUs, full.Assignment.OrderedHostCPUs) {
 		t.Fatalf("the test needs n6 planned differently alone (%v) and with n8 (%v)",
 			alone.Assignment.OrderedHostCPUs, full.Assignment.OrderedHostCPUs)

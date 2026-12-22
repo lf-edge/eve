@@ -5,11 +5,9 @@ package zedmanager
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
-	"time"
 
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	"github.com/lf-edge/eve/pkg/pillar/utils"
@@ -224,13 +222,8 @@ func updateSnapshotsInAIStatus(ctx *zedmanagerContext, status *types.AppInstance
 	snapState.PreparedVolumesSnapshotConfigs = prepared
 	snapState.SnapshotTakenType = snapshotRequestedType(ctx, config)
 	if tooManySnapshots(config) {
-		errDesc := types.ErrorDescription{}
-		errDesc.Error = fmt.Sprintf("Too many snapshots requested, none is created or deleted. Max allowed: %d",
-			snapState.MaxSnapshots)
-		log.Warnf("updateSnapshotsInAIStatus: %s", errDesc.Error)
-		errDesc.ErrorTime = time.Now()
-		errDesc.ErrorSeverity = types.ErrorSeverityWarning
-		status.ErrorDescription = errDesc
+		log.Warnf("updateSnapshotsInAIStatus(%s): %d snapshots requested, max allowed %d",
+			status.Key(), len(config.Snapshot.Snapshots), snapState.MaxSnapshots)
 	}
 	refreshSnapshots(ctx, status)
 }
@@ -243,6 +236,7 @@ func updateSnapshotsInAIStatus(ctx *zedmanagerContext, status *types.AppInstance
 // volumemgr has told which snapshots exist, the list comes from the records
 // on disk.
 func refreshSnapshots(ctx *zedmanagerContext, status *types.AppInstanceStatus) {
+	defer updateSnapshotCondition(status)
 	if !ctx.snapshotsRestored {
 		status.SnapStatus.Snapshots = snapshotsFromRecords(status.UUIDandVersion.UUID)
 		return

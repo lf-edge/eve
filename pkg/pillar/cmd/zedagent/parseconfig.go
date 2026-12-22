@@ -23,7 +23,6 @@ import (
 	zconfig "github.com/lf-edge/eve-api/go/config"
 	zevecommon "github.com/lf-edge/eve-api/go/evecommon"
 	"github.com/lf-edge/eve-api/go/profile"
-	"github.com/lf-edge/eve/pkg/pillar/activeapp"
 	"github.com/lf-edge/eve/pkg/pillar/objtonum"
 	"github.com/lf-edge/eve/pkg/pillar/pubsub"
 	"github.com/lf-edge/eve/pkg/pillar/sriov"
@@ -225,9 +224,11 @@ func parseConfig(getconfigCtx *getconfigContext, config *zconfig.EdgeDevConfig,
 	return configOK
 }
 
-// Walk published AppInstanceConfig's and set Activate=false
+// Walk published AppInstanceConfig's and set Activate=false, marking each
+// app as stopped for a device operation so that it keeps its resources
+// across the reboot.
 // Note that we don't currently wait for the shutdown to complete.
-// If withLocalServer is set we skip the app instances which are running
+// Unless withLps is set we skip the app instances which are running
 // a Local Profile Server, and return the number of Local Profile Server apps
 func shutdownApps(getconfigCtx *getconfigContext, withLps bool) (lpsCount uint) {
 	pub := getconfigCtx.pubAppInstanceConfig
@@ -246,6 +247,7 @@ func shutdownApps(getconfigCtx *getconfigContext, withLps bool) (lpsCount uint) 
 			log.Functionf("shutdownApps: clearing Activate for %s uuid %s",
 				config.DisplayName, config.Key())
 			config.Activate = false
+			config.StopForDeviceOperation = true
 			pub.Publish(config.Key(), config)
 		}
 	}
@@ -695,7 +697,6 @@ func parseAppInstanceConfig(getconfigCtx *getconfigContext,
 			log.Functionf("Remove app config %s", uuidStr)
 			getconfigCtx.pubAppInstanceConfig.Unpublish(uuidStr)
 			getconfigCtx.localCmdAgent.DelLocalAppCmds(uuidStr)
-			activeapp.DelLocalAppActiveFile(log, uuidStr)
 		}
 	}
 

@@ -102,6 +102,7 @@ func TestMaybeAddDomainConfigTakesCurrentImageName(t *testing.T) {
 		UUIDandVersion:      config.UUIDandVersion,
 		State:               types.START_DELAYED,
 		VolumeRefStatusList: []types.VolumeRefStatus{copied},
+		RunningConfig:       types.AppInstanceRunningConfig(pendingConfig(config)),
 	}
 
 	dc, err := MaybeAddDomainConfig(ctx, config, status, nil)
