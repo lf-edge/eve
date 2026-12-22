@@ -44,6 +44,11 @@ var (
 	podReadyPollInterval   = 10 * time.Second
 )
 
+// bootIDPath holds the kernel's ID of the current boot, which kubelet
+// reports as the node's status.nodeInfo.bootID. A var so tests can
+// replace it.
+var bootIDPath = "/proc/sys/kernel/random/boot_id"
+
 // systemPodsStallGrace bounds how long waitSystemPodsReady holds for an
 // unchanging set of not-ready pods. Without it a pod that can never be
 // Ready livelocks the FSM: readinessTimeout expires, StateWaitK3sReady
@@ -53,10 +58,10 @@ var (
 var systemPodsStallGrace = 5 * time.Minute
 
 // WaitReady blocks until k3s is fully operational: kubeconfig
-// appeared + copied, the local node reports Ready, the node-uuid
-// label is applied, and every pod in kube-system is Ready (or a
-// stubborn minority of them has been written off — see
-// systemPodsStallGrace).
+// appeared + copied, the local node reports Ready in a status posted
+// since this boot, the node-uuid label is applied, and every pod in
+// kube-system is Ready (or a stubborn minority of them has been written
+// off — see systemPodsStallGrace).
 //
 // The supplied timeout bounds the whole sequence (a fresh
 // context.WithTimeout is derived from ctx and consumed inside).
@@ -212,14 +217,38 @@ func copyKubeconfig() error {
 	return nil
 }
 
+// currentBootID returns the kernel's ID of the current boot, or "" with a
+// warning when it cannot be read.
+func currentBootID() string {
+	data, err := os.ReadFile(bootIDPath)
+	id := strings.TrimSpace(string(data))
+	if err != nil || id == "" {
+		log.Printf("WARNING: no boot ID from %s (err=%v): cannot tell a "+
+			"node status saved before the reboot from a current one",
+			bootIDPath, err)
+		return ""
+	}
+	return id
+}
+
+// nodeStatusFromBoot reports whether kubelet posted the node's status
+// during the boot bootID. After a reboot the API server serves the status
+// saved before it, Ready=True included, until kubelet posts a new one. An
+// empty bootID is unknown and accepts any status.
+func nodeStatusFromBoot(n *corev1.Node, bootID string) bool {
+	return bootID == "" || n.Status.NodeInfo.BootID == bootID
+}
+
 // waitNodeReady polls the API server until the named node reports
-// Ready=True. API-server dial errors and NotFound (node hasn't
-// registered yet) drive the poll — anything else surfaces.
+// Ready=True in a status posted since this boot. API-server dial errors
+// and NotFound (node hasn't registered yet) drive the poll — anything
+// else surfaces.
 func waitNodeReady(
 	ctx context.Context, kc *kubeclient.Client, cs kubernetes.Interface,
 	nodeName, kubeconfigPath, kubeconfigAt string,
 ) error {
 	log.Printf("waiting for node %s to be Ready", nodeName)
+	bootID := currentBootID()
 
 	ticker := time.NewTicker(nodeReadyPollInterval)
 	defer ticker.Stop()
@@ -261,6 +290,14 @@ func waitNodeReady(
 					nodeName, attempt, errShort(err),
 					probeAPI(ctx, kc, kubeconfigPath, kubeconfigAt))
 			}
+			continue
+		}
+		if !nodeStatusFromBoot(n, bootID) {
+			attempt++
+			logEveryNPolls(attempt,
+				fmt.Sprintf("node %s status is from before this boot, "+
+					"kubelet has not posted yet [%s]", nodeName,
+					describeNodeReady(n)), nil)
 			continue
 		}
 		if kubectlx.IsNodeReady(n) {

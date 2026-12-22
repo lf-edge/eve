@@ -5,6 +5,7 @@ package k3s
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -418,6 +420,75 @@ func TestWaitNodeReadyKeepsPollingWhenKubeconfigIsStable(t *testing.T) {
 	}
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("expected the wait to run to its deadline, got %v", err)
+	}
+}
+
+// TestNodeStatusFromBoot covers the match of the node's boot ID.
+func TestNodeStatusFromBoot(t *testing.T) {
+	for _, tc := range []struct {
+		name, nodeBoot, bootID string
+		want                   bool
+	}{
+		{"same boot", "boot-2", "boot-2", true},
+		{"saved before the reboot", "boot-1", "boot-2", false},
+		{"kubelet never posted", "", "boot-2", false},
+		{"boot ID unknown", "boot-1", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := &corev1.Node{}
+			n.Status.NodeInfo.BootID = tc.nodeBoot
+			if got := nodeStatusFromBoot(n, tc.bootID); got != tc.want {
+				t.Errorf("nodeStatusFromBoot = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestWaitNodeReadyIgnoresStatusFromBeforeReboot has the API server
+// serve a Ready=True saved before a reboot, as it does until kubelet
+// posts: the wait must hold, and end once the status is from this boot.
+func TestWaitNodeReadyIgnoresStatusFromBeforeReboot(t *testing.T) {
+	origInterval, origPath := nodeReadyPollInterval, bootIDPath
+	nodeReadyPollInterval = 10 * time.Millisecond
+	bootIDPath = filepath.Join(t.TempDir(), "boot_id")
+	defer func() { nodeReadyPollInterval, bootIDPath = origInterval, origPath }()
+	if err := os.WriteFile(bootIDPath, []byte("boot-2\n"), 0600); err != nil {
+		t.Fatalf("seed boot ID: %v", err)
+	}
+
+	var kubeletPosted atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, _ *http.Request) {
+			n := corev1.Node{
+				TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Node"},
+				ObjectMeta: metav1.ObjectMeta{Name: "edge-dev1"},
+			}
+			n.Status.Conditions = []corev1.NodeCondition{{
+				Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+			n.Status.NodeInfo.BootID = "boot-1"
+			if kubeletPosted.Load() {
+				n.Status.NodeInfo.BootID = "boot-2"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(n)
+		}))
+	defer srv.Close()
+	cs, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatalf("build clientset: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if err := waitNodeReady(ctx, nil, cs, "edge-dev1", "", ""); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("status from before the reboot: got %v, want the deadline", err)
+	}
+
+	kubeletPosted.Store(true)
+	ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := waitNodeReady(ctx, nil, cs, "edge-dev1", "", ""); err != nil {
+		t.Fatalf("status from this boot: %v", err)
 	}
 }
 
