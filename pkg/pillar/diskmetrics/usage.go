@@ -82,12 +82,40 @@ var fileDevice = func(fi os.FileInfo) (uint64, bool) {
 	return st.Dev, true
 }
 
+// isKube reports whether this is EVE-K; a variable so tests can choose.
+var isKube = base.IsHVTypeKube
+
+// fileID identifies a file by device and inode.
+type fileID struct {
+	dev, ino uint64
+}
+
+// countedBefore reports whether fi is a file with several hard links that
+// seen holds already, and records it otherwise.
+func countedBefore(seen map[fileID]struct{}, fi os.FileInfo) bool {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st.Nlink < 2 {
+		return false
+	}
+	id := fileID{dev: uint64(st.Dev), ino: st.Ino} //nolint:unconvert // Dev is not uint64 on every arch
+	if _, ok := seen[id]; ok {
+		return true
+	}
+	seen[id] = struct{}{}
+	return false
+}
+
 // SizeFromDir performs a du -sx equivalent operation: a sum over the tree
 // under dirname, following no symbolic link and staying on the filesystem
 // dirname is on. A subdirectory with another st_dev is a mount point, such
 // as the rootfs overlay of a running container under its volume directory:
 // its content belongs to the filesystem it is mounted from, and walking it
 // would pin a dentry and an inode of every file in pillar's memory cgroup.
+//
+// Under EVE-K a file with several hard links counts once, as in du: the
+// copy kube-init makes of the system images before a reboot hard-links each
+// snapshot's layer.erofs to its content-store blob. Nothing else under
+// /persist is hard-linked, and the walk of the other flavours is unchanged.
 //
 // The walk is filepath.Walk rather than WalkDir: the sum needs the FileInfo
 // of every entry, so the lstat WalkDir defers would be issued anyway.
@@ -107,6 +135,10 @@ func SizeFromDir(log *base.LogObject, dirname string, tick func()) (uint64, erro
 	}
 	rootDev, _ := fileDevice(root)
 	hb := newWalkHeartbeat(tick)
+	var seen map[fileID]struct{}
+	if isKube() {
+		seen = make(map[fileID]struct{})
+	}
 	var totalUsed uint64
 	walkErr := filepath.Walk(dirname, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -125,6 +157,10 @@ func SizeFromDir(log *base.LogObject, dirname string, tick func()) (uint64, erro
 				log.Tracef("Dir %s is on another filesystem, skipped\n", path)
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if seen != nil && countedBefore(seen, info) {
+			log.Tracef("File %s counted already\n", path)
 			return nil
 		}
 		size := fileSize(path, info)
