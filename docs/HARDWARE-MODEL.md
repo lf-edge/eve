@@ -292,6 +292,43 @@ for VMs. Other devices can be exposed to containers using the ztype 255 (PhyIoOt
 }
 ```
 
+## GPUs for containers and pods: usage Shared
+
+A GPU with a PCI address can either be passed through to a VM or stay on its host driver, where containers and
+Kubernetes pods (on EVE-K, through the NVIDIA device plugin) use it. The adapter's usage decides, with the meaning it
+already has for an Ethernet adapter:
+
+- `ADAPTER_USAGE_APP_SHARED` (EVE's `PhyIoUsageShared`): the GPU, and every other function of its PCI device (its audio
+  function), stays on its host driver. No application can be assigned it for passthrough; such an assignment is refused
+  with an error on the application.
+- `ADAPTER_USAGE_APP_DIRECT` (`PhyIoUsageDedicated`) or no usage: the GPU is reserved to vfio-pci for passthrough, as
+  before. Only the boot VGA stays on the host driver when `debug.enable.vga` is set.
+
+A change of usage applies while EVE runs. A GPU moving to vfio-pci first waits until nothing has it open: until then
+the adapter carries a warning that names the processes (and their pods) that use it, and on EVE-K the device plugin is
+stopped so it lets go; EVE does not stop workloads itself. A move that does not finish within a minute leaves an error
+on the adapter. After every move EVE runs the vendor hooks in `/opt/vendor/*/host-devices-changed.d/`; the NVIDIA
+package regenerates the host CDI spec there.
+
+The model of a box meant for GPU workloads in containers and pods (an AI box) declares its GPUs and their audio
+functions `ADAPTER_USAGE_APP_SHARED`:
+
+```json
+{
+    "ztype": "IO_TYPE_HDMI",
+    "phylabel": "VGA2",
+    "phyaddrs": {
+        "PciLong": "0000:7a:00.0"
+    },
+    "logicallabel": "VGA2",
+    "assigngrp": "group34",
+    "usage": "ADAPTER_USAGE_APP_SHARED",
+    "usagePolicy": {}
+}
+```
+
+A box that mixes the two declares the GPU meant for a VM `ADAPTER_USAGE_APP_DIRECT`.
+
 ## Testing
 
 The model file as well as other hardware functions used by EVE-OS should be tested before submitting a pull request to add the model file.
