@@ -67,9 +67,23 @@ modules) are never loaded.
 * `/opt/vendor/nvidia/init.d/nv-init.sh` - run by pillar at init; loads the
   compute kernel modules and stops if `nvidia` does not load (no NVIDIA GPU),
   stops with an error if the module and this userland are different driver
-  versions, ensures `/dev/nvidia0` exists, and generates (once) the CDI spec
-  at `/run/cdi/nvidia.yaml`. Each NVML call is bounded by `NVML_TIMEOUT`
-  (120s), because pillar's agents start only after it returns.
+  versions, ensures `/dev/nvidia0` exists, and runs `nv-cdi.sh`. Each NVML
+  call is bounded by `NVML_TIMEOUT` (120s), because pillar's agents start
+  only after it returns.
+* `/opt/vendor/nvidia/host-devices-changed.d/nv-cdi.sh` - writes the CDI spec
+  at `/run/cdi/nvidia.yaml` for the GPUs bound to `nvidia` (none: no spec),
+  restoring it from `/persist/nvidia/cdi` while the driver, the kernel and
+  the GPUs and their drivers are unchanged. nv-init.sh runs it at boot, and
+  domainmgr after GPUs move between `nvidia` and vfio-pci.
+
+## GPUs for pods
+
+Which GPUs stay on `nvidia` for pods is the adapter's usage in the hardware
+model or on the node: a GPU with usage `APP_SHARED` stays with the host, one
+with `APP_DIRECT` (or no usage) is reserved to vfio-pci for VM passthrough,
+and a change applies live (see `docs/HARDWARE-MODEL.md`). An AI box model
+declares its GPUs, and their audio functions, `APP_SHARED`; without that,
+only the boot VGA serves pods.
 
 ## SBOM
 
