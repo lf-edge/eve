@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lf-edge/eve/pkg/pillar/types"
 	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/client-go/kubernetes"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
@@ -41,6 +42,18 @@ type nvidiaFixture struct {
 	runCDI   string // fake /run/cdi
 	dst      string // k3s auto-deploy dir
 	node     *fakeNodeLabels
+	pci      string // fake /sys/bus/pci/devices
+	host     *fakeGPUHost
+}
+
+// fakeGPUHost stands in for domainmgr's AssignableAdapters and for the device
+// plugin pods on this node.
+type fakeGPUHost struct {
+	adapters     types.AssignableAdapters
+	haveAdapters bool
+	pods         []nvidiaPluginPod
+	annotated    map[string]string
+	deleted      []string
 }
 
 // redirectNvidiaGPU points the reconcile at a temp tree: the manifest
@@ -58,8 +71,14 @@ func redirectNvidiaGPU(t *testing.T) nvidiaFixture {
 		runCDI:   filepath.Join(root, "run-cdi"),
 		dst:      filepath.Join(root, "manifests-dst"),
 		node:     &fakeNodeLabels{labels: map[string]string{}},
+		pci:      filepath.Join(root, "pci"),
+		host: &fakeGPUHost{
+			adapters:     types.AssignableAdapters{Initialized: true},
+			haveAdapters: true,
+			annotated:    map[string]string{},
+		},
 	}
-	for _, dir := range []string{src, f.etcCDI, f.runCDI, f.dst, filepath.Dir(f.platform), filepath.Dir(f.module)} {
+	for _, dir := range []string{src, f.etcCDI, f.runCDI, f.dst, f.pci, filepath.Dir(f.platform), filepath.Dir(f.module)} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", dir, err)
 		}
@@ -92,11 +111,61 @@ func redirectNvidiaGPU(t *testing.T) nvidiaFixture {
 		return nil
 	}
 	nvidiaLabelCleared = false
+
+	oldAdapters, oldPCI := nvidiaAdapters, nvidiaPCIDevicesDir
+	oldList, oldAnnotate, oldDelete := nvidiaListPluginPods, nvidiaAnnotatePluginPod, nvidiaDeletePluginPod
+	oldSet2, oldChanged := nvidiaLastGPUSet, nvidiaGPUSetChanged
+	h := f.host
+	nvidiaAdapters = func() (types.AssignableAdapters, bool) { return h.adapters, h.haveAdapters }
+	nvidiaPCIDevicesDir = f.pci
+	nvidiaListPluginPods = func(context.Context) ([]nvidiaPluginPod, error) { return h.pods, nil }
+	nvidiaAnnotatePluginPod = func(_ context.Context, name, value string) error {
+		h.annotated[name] = value
+		return nil
+	}
+	nvidiaDeletePluginPod = func(_ context.Context, name string) error {
+		h.deleted = append(h.deleted, name)
+		return nil
+	}
+	nvidiaLastGPUSet, nvidiaGPUSetChanged = "", time.Time{}
 	t.Cleanup(func() {
 		nvidiaManifestsSrc, NvidiaPlatformFile, NvidiaModuleDir, NvidiaCDISpecDirs = oldSrc, oldPlatform, oldModule, oldCDI
 		nvidiaGetNodeLabel, nvidiaSetNodeLabel, nvidiaLabelCleared = oldGet, oldSet, oldCleared
+		nvidiaAdapters, nvidiaPCIDevicesDir = oldAdapters, oldPCI
+		nvidiaListPluginPods, nvidiaAnnotatePluginPod, nvidiaDeletePluginPod = oldList, oldAnnotate, oldDelete
+		nvidiaLastGPUSet, nvidiaGPUSetChanged = oldSet2, oldChanged
 	})
 	return f
+}
+
+// pciDevice makes a PCI device with the given vendor and class, bound to
+// driver ("" for none), in the fake sysfs.
+func (f nvidiaFixture) pciDevice(t *testing.T, pci, vendor, class, driver string) {
+	t.Helper()
+	dir := filepath.Join(f.pci, pci)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "vendor"), vendor+"\n")
+	writeFile(t, filepath.Join(dir, "class"), class+"\n")
+	link := filepath.Join(dir, "driver")
+	_ = os.Remove(link)
+	if driver == "" {
+		return
+	}
+	drv := filepath.Join(filepath.Dir(f.pci), "drivers", driver)
+	if err := os.MkdirAll(drv, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(drv, link); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// gpu makes an NVIDIA GPU bound to driver.
+func (f nvidiaFixture) gpu(t *testing.T, pci, driver string) {
+	t.Helper()
+	f.pciDevice(t, pci, "0x10de", "0x030000", driver)
 }
 
 func writeFile(t *testing.T, path, data string) {
@@ -593,5 +662,160 @@ func TestNvidiaNodeLabelRoundTripsThroughTheAPI(t *testing.T) {
 	}
 	if len(patches) != len(want) || patches[0] != want[0] || patches[1] != want[1] {
 		t.Errorf("patches = %q; want %q", patches, want)
+	}
+}
+
+// leavingGPU is a GPU group domainmgr no longer keeps in the host and has
+// not moved to vfio-pci yet.
+func leavingGPU(pci string) types.IoBundle {
+	return types.IoBundle{Phylabel: "VGA4", Type: types.IoHDMI, PciLong: pci}
+}
+
+func TestLabelNotSetBeforeAdaptersInitialized(t *testing.T) {
+	f := redirectNvidiaGPU(t)
+	f.usable(t, "ai-generic")
+
+	f.host.haveAdapters = false
+	if err := f.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	if f.labelled() {
+		t.Fatal("labelled before domainmgr published its adapters")
+	}
+
+	f.host.haveAdapters = true
+	f.host.adapters.Initialized = false
+	if err := f.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	if f.labelled() {
+		t.Fatal("labelled before domainmgr's first decision")
+	}
+
+	f.host.adapters.Initialized = true
+	if err := f.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	if !f.labelled() {
+		t.Fatal("not labelled once domainmgr decided")
+	}
+}
+
+func TestLabelOffWhileGPULeaving(t *testing.T) {
+	f := redirectNvidiaGPU(t)
+	f.usable(t, "ai-generic")
+	f.gpu(t, "0000:46:00.0", "nvidia")
+	f.gpu(t, "0000:ae:00.0", "nvidia")
+	f.host.adapters.IoBundleList = []types.IoBundle{
+		{Phylabel: "VGA1", Type: types.IoHDMI, PciLong: "0000:46:00.0", KeepInHost: true},
+		leavingGPU("0000:ae:00.0"),
+	}
+	f.node.labels[NvidiaGPUNodeLabel] = "true"
+
+	if err := f.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	if f.labelled() {
+		t.Fatal("still labelled while a GPU is on its way to vfio-pci")
+	}
+
+	f.gpu(t, "0000:ae:00.0", "vfio-pci")
+	f.host.adapters.IoBundleList[1].IsPCIBack = true
+	if err := f.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	if !f.labelled() {
+		t.Fatal("not labelled again after the GPU moved")
+	}
+}
+
+func TestFailedGPUMoveDoesNotHoldLabel(t *testing.T) {
+	f := redirectNvidiaGPU(t)
+	f.usable(t, "ai-generic")
+	f.gpu(t, "0000:ae:00.0", "nvidia")
+	stuck := leavingGPU("0000:ae:00.0")
+	stuck.Error.Append(errors.New("unbinding 0000:ae:00.0 from its host driver did not finish within 1m0s"))
+	f.host.adapters.IoBundleList = []types.IoBundle{stuck}
+
+	if err := f.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	if !f.labelled() {
+		t.Fatal("a GPU whose move failed keeps the other GPUs from pods")
+	}
+}
+
+func TestNvidiaHostGPUSet(t *testing.T) {
+	f := redirectNvidiaGPU(t)
+	f.gpu(t, "0000:46:00.0", "nvidia")
+	f.gpu(t, "0000:7a:00.0", "nvidia")
+	f.gpu(t, "0000:ae:00.0", "vfio-pci")
+	f.pciDevice(t, "0000:46:00.1", "0x10de", "0x040300", "nvidia")
+	f.pciDevice(t, "0000:2c:14.5", "0x8086", "0x030000", "i915")
+
+	set, err := nvidiaHostGPUSet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if set != "0000:46:00.0,0000:7a:00.0" {
+		t.Errorf("set = %q, want the two NVIDIA GPUs on nvidia", set)
+	}
+}
+
+func TestPluginPodRestartedWhenSetChanges(t *testing.T) {
+	f := redirectNvidiaGPU(t)
+	f.usable(t, "ai-generic")
+	f.gpu(t, "0000:46:00.0", "nvidia")
+	f.gpu(t, "0000:7a:00.0", "nvidia")
+	started := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	f.host.pods = []nvidiaPluginPod{{
+		Name: "plugin-1", Started: started,
+		Annotation: nvidiaPluginAnnotation(started, "0000:46:00.0,0000:7a:00.0"),
+	}}
+
+	if err := f.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.host.deleted) != 0 {
+		t.Fatalf("deleted %v while the set is unchanged", f.host.deleted)
+	}
+
+	f.gpu(t, "0000:94:00.0", "nvidia")
+	if err := f.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.host.deleted) != 1 || f.host.deleted[0] != "plugin-1" {
+		t.Fatalf("deleted %v, want the plugin pod restarted for the new GPU", f.host.deleted)
+	}
+}
+
+func TestPluginPodAnnotatedOnFirstSight(t *testing.T) {
+	f := redirectNvidiaGPU(t)
+	f.usable(t, "ai-generic")
+	f.gpu(t, "0000:46:00.0", "nvidia")
+	if err := f.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+
+	fresh := time.Now().Add(time.Second)
+	f.host.pods = []nvidiaPluginPod{{Name: "plugin-new", Started: fresh}}
+	if err := f.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.host.annotated["plugin-new"]; got != nvidiaPluginAnnotation(fresh, "0000:46:00.0") {
+		t.Errorf("annotation %q for a pod that started after the last change", got)
+	}
+	if len(f.host.deleted) != 0 {
+		t.Errorf("deleted %v", f.host.deleted)
+	}
+
+	old := time.Now().Add(-time.Hour)
+	f.host.pods = []nvidiaPluginPod{{Name: "plugin-old", Started: old,
+		Annotation: nvidiaPluginAnnotation(old.Add(-time.Hour), "0000:46:00.0")}}
+	if err := f.reconcile(t); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.host.deleted) != 1 || f.host.deleted[0] != "plugin-old" {
+		t.Errorf("deleted %v, want the plugin that restarted before kube-init saw the set", f.host.deleted)
 	}
 }
