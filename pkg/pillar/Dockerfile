@@ -11,7 +11,7 @@ ARG BUILD_PKGS_BASE="git gcc linux-headers libc-dev make linux-pam-dev m4 findut
 ARG EVE_ALPINE_IMAGE=lfedge/eve-alpine:313e46f544cbd964fe6f01fb297ec340023ea3ad
 
 FROM lfedge/eve-uefi:02ebd6982ceef88a2fc550e65582a5a1c5c0658f AS uefi-build
-FROM lfedge/eve-dom0-ztools:33f5d7433c0150a02838298ec654af65a02bf9ed AS zfs
+FROM lfedge/eve-dom0-ztools:87a20aa582b5ca751e71c8b9c5c875a34efba8ce AS zfs
 RUN mkdir /out
 # copy zfs-related files from dom0-ztools using prepared list of files
 RUN while read -r x; do \

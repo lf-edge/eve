@@ -3,7 +3,7 @@
 # Copyright (c) 2023-2025 Zededa, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-FROM lfedge/eve-dom0-ztools:33f5d7433c0150a02838298ec654af65a02bf9ed AS dom0
+FROM lfedge/eve-dom0-ztools:87a20aa582b5ca751e71c8b9c5c875a34efba8ce AS dom0
 
 # ===========================================================================
 # C builds (libtpms, swtpm, tpm2-tss, tpm2-tools, ptpm)
