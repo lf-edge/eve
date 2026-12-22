@@ -2,6 +2,41 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-22 -- 0.0.0-16.0-stable-e2ab0c19 (run #181)](https://github.com/lf-edge/eve/actions/runs/50959036608)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/181/)
+
+### TestSecuritySuite: failure analysis
+
+#### TestVCom
+
+##### Failure
+
+```
+
+vComLink check script failed: 
+Unexpected error:
+    <*fmt.wrapError | 0x2774a922d840>: 
+    unable to reach app "9e9db7d8-73b0-4daa-a109-2ada2d20c9b2" SSH on device "edge-dev": no reachable endpoint among [172.20.20.123:2222]
+    {
+        msg: "unable to reach app \"9e9db7d8-73b0-4daa-a109-2ada2d20c9b2\" SSH on device \"edge-dev\": no reachable endpoint among [172.20.20.123:2222]",
+        err: <*errors.errorString | 0x2774a9fdd7e0>{
+            s: "no reachable endpoint among [172.20.20.123:2222]",
+        },
+    }
+occurred
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence from `gotest.json` pins down a precise sequence: the VM (`vcom-test-vm`, booted 03:21:05, reached `RUNNING` at 03:21:11) went through ~40s of `i/o timeout` / `no route to host` on `172.20.20.123:2222` — normal early-boot flakiness while the guest's network/DNAT path settles — then briefly succeeded once at 03:21:52.644 (passing the `vm-ssh-ready` checkpoint). But the very next connection attempts, made only ~50ms later for the actual vComLink check, all got an instant TCP `connection refused` (not a timeout), and all three retries failed identically within 7ms of each other — consistent with the guest's SSH service accepting one connection and then dying/restarting right after, rather than a network-path problem. Checking the live system now confirms the path itself is healthy again: `evetest sdn ssh` can open `172.20.20.123:2222` externally just as the harness does, the device's DNAT rule for `9e9db7d8…` → `10.50.0.2:22` is correctly in place, and the guest has a valid ARP/DHCP lease — so whatever broke was transient and guest-side, not a persistent EVE/pillar network defect. The app's own console log stops right at the Alpine Linux boot banner with no further output (no sshd/network log lines), which is inconclusive on its own but doesn't contradict a guest-side SSH service flap.
+
+This is a different symptom/test than the only prior `TestSecuritySuite`-related entries in the ledger: the 2026-12-21 `TestVComContainer` failure (new test, privilege-drop `exit code 120` inside a container) and several `TestSecuritySuite`-level broker-dial-timeout entries (pre-provisioning gRPC `i/o timeout` to `10.208.13.88:50221`, never reaching a device at all). Neither matches this signature — `TestVCom` itself has no prior ledger entry, so this is a new, not-previously-logged failure, though it resembles the general "SSH/guest-boot network stall" theme seen in other suites (e.g. `TestLocalNIUplinkFlap`) rather than being the same bug.
+
+No PR diff was provided for this investigation.
+
 ## [2026-12-21 -- 0.0.0-16.0-stable-e2ab0c19 (run #176)](https://github.com/lf-edge/eve/actions/runs/50718036212)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/176/)
