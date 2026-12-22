@@ -55,7 +55,7 @@ firmware --db--> stage-1 GRUB (ESP)
                            memdisk: grub.cfg, kernel (db-signed), ucode.img,
                                     verity initrd, cmdline, release files
                            /config/grub.cfg overrides
-                           --memdisk--> kernel (lockdown, signed modules and kexec)
+                           --memdisk--> kernel (lockdown, signed modules)
                            --memdisk--> ucode.img + verity initrd
 initrd: dm-verity on IMGx, root hash signature checked against db
         --> root=/dev/mapper/eve-root
