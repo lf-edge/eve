@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -413,5 +414,48 @@ func TestLonghornDaemonSetHasVersionCheck(t *testing.T) {
 	ds.Spec.Template.Spec.Containers[0].Command = []string{"longhorn-manager", "-d", "daemon"}
 	if longhornDaemonSetHasVersionCheck(&ds) {
 		t.Fatal("argument reported although absent")
+	}
+}
+
+func TestApplyLonghornSettings(t *testing.T) {
+	present := filepath.Join(t.TempDir(), "settings_longhorn.yaml")
+	if err := os.WriteFile(present, []byte("kind: Setting\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(t.TempDir(), "settings_longhorn.yaml")
+	webhookDown := errors.New(`failed calling webhook "validator.longhorn.io"`)
+	tests := []struct {
+		name        string
+		path        string
+		applyErr    error
+		wantApplied bool
+		wantErr     bool
+	}{
+		{"file missing", missing, nil, false, false},
+		{"apply succeeds", present, nil, true, false},
+		{"apply fails", present, webhookDown, true, true},
+	}
+	for _, tc := range tests {
+		applied := false
+		err := applyLonghornSettings(tc.path, func(path string) error {
+			applied = true
+			if path != tc.path {
+				t.Errorf("%s: applied %s, want %s", tc.name, path, tc.path)
+			}
+			return tc.applyErr
+		})
+		if applied != tc.wantApplied || (err != nil) != tc.wantErr {
+			t.Errorf("%s: got applied=%v err=%v, want applied=%v err=%v",
+				tc.name, applied, err, tc.wantApplied, tc.wantErr)
+		}
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, errNotStarted) {
+			t.Errorf("%s: %v does not wrap errNotStarted", tc.name, err)
+		}
+		if !strings.Contains(err.Error(), tc.applyErr.Error()) {
+			t.Errorf("%s: %v does not contain the apply error", tc.name, err)
+		}
 	}
 }

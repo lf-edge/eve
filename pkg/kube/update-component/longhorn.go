@@ -260,11 +260,8 @@ func (ctx *longhornComponent) UpgradeStart(version string) error {
 		}
 	}
 
-	if _, err := os.Stat(longhornSettingsYamlPath); err == nil {
-		err := ctx.KubectlApply(longhornSettingsYamlPath)
-		if err != nil {
-			return fmt.Errorf("unable to apply longhorn pre-upgrade settings: %v", err)
-		}
+	if err := applyLonghornSettings(longhornSettingsYamlPath, ctx.KubectlApply); err != nil {
+		return err
 	}
 
 	manifestPath := fmt.Sprintf(longhornManifestPathFmt, version)
@@ -284,6 +281,22 @@ func (ctx *longhornComponent) UpgradeStart(version string) error {
 	log.Printf("longhorn large step %s -> %s: applying %s without %s",
 		sourceVer, version, manifestPath, longhornVersionCheckArg)
 	return ctx.KubectlApplyData(manifestPath, manifest)
+}
+
+// applyLonghornSettings applies the pre-upgrade settings if the file
+// exists. A failure, such as Longhorn's admission webhook not answering,
+// wraps errNotStarted so that a later run tries again. That is safe even
+// after a partial apply or on a resumed run: applying the settings is
+// idempotent, and the manifest after them is applied again.
+func applyLonghornSettings(path string, apply func(string) error) error {
+	if _, err := os.Stat(path); err != nil {
+		return nil
+	}
+	if err := apply(path); err != nil {
+		return fmt.Errorf("%w: unable to apply longhorn pre-upgrade settings: %v",
+			errNotStarted, err)
+	}
+	return nil
 }
 
 // Finalize restores the upgrade version check on longhorn-manager if a
