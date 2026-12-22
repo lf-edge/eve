@@ -74,15 +74,22 @@ RUN git config --global user.email 'builder@projecteve.dev'
 RUN git init . && git add . && git commit -m "init"
 RUN git am /apply/patches/*
 
-RUN ./bootstrap --gnulib-srcdir=/gnulib || ./autogen.sh
+# The GRUB commit of the amd64 build has no bootstrap script and carries its own
+# gettext files. The autoreconf of Autoconf 2.73 would run autopoint for it,
+# which refuses to replace those files. AUTOPOINT=true leaves them alone, as the
+# autoreconf of Autoconf 2.72 did.
+RUN ./bootstrap --gnulib-srcdir=/gnulib || AUTOPOINT=true ./autogen.sh
 
+# GCC 15 compiles C23 by default, where bool, true and false are keywords. GRUB
+# before 2.12 defines them as an enum of its own (grub-core/lib/xzembed/xz.h), so
+# it is built as C17.
 # hadolint ignore=SC2046
 RUN set -e; for p in ${GRUB_PLATFORM}; do \
       platform=${p%%:*}; \
       begin=$(( ${#platform} + 1 )); \
       opt=${p:${begin}}; \
       if [ -f Makefile ]; then make distclean; fi; \
-      ./configure --disable-werror --libdir=/grub-lib --with-platform="${platform}" ${opt} CFLAGS='-Os -Wno-unused-value -Wno-incompatible-pointer-types'; \
+      ./configure --disable-werror --libdir=/grub-lib --with-platform="${platform}" ${opt} CC='gcc -std=gnu17' CFLAGS='-Os -Wno-unused-value -Wno-incompatible-pointer-types'; \
       make -j $(getconf _NPROCESSORS_ONLN); \
       make install; \
     done
@@ -102,7 +109,7 @@ RUN case "$(uname -m)" in \
   aarch64) \
     ./grub-mkimage -O arm64-efi -d /grub-lib/grub/arm64-efi -o /grub-lib/BOOTAA64.EFI -p /EFI/BOOT ${GRUB_MODULES_PORT} ${GRUB_MODULES} ;; \
   riscv64) \
-    grep -q 3.22 /etc/os-release || ./grub-mkimage -O riscv64-efi -d /grub-lib/grub/riscv64-efi -o /grub-lib/BOOTRISCV64.EFI -p /EFI/BOOT ${GRUB_MODULES_PORT} ${GRUB_MODULES} ;;\
+    grep -q 3.24 /etc/os-release || ./grub-mkimage -O riscv64-efi -d /grub-lib/grub/riscv64-efi -o /grub-lib/BOOTRISCV64.EFI -p /EFI/BOOT ${GRUB_MODULES_PORT} ${GRUB_MODULES} ;;\
   esac
 
 
