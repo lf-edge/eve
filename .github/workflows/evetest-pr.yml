@@ -278,7 +278,7 @@ jobs:
         if: steps.dedupe.outputs.skip_run == 'false'
         run: |
           # One suite per line: its name, then its tags in <angle brackets>, if any.
-          LISTING=$(make -C evetest list-test-suites | grep -E '^Test[A-Za-z0-9_]+( +<[a-z,]+>)?$' || :)
+          LISTING=$(make -C evetest list-test-suites | grep -E '^Test[A-Za-z0-9_]+( +<[^>]+>)?$' || :)
           SUITES_JSON=$(echo "$LISTING" | awk '{print $1}' \
               | jq -R -s -c 'split("\n") | map(select(length > 0))')
           if [ "$SUITES_JSON" = "[]" ]; then
@@ -288,7 +288,7 @@ jobs:
           # Suites tagged "heavy" (evetest.WithTags) need a runner labelled
           # evetest-runner; any other suite also runs on evetest-runner-light
           # runners (see runs-on of the evetest job).
-          HEAVY_JSON=$(echo "$LISTING" | grep -E '<([a-z]+,)*heavy(,[a-z]+)*>' | awk '{print $1}' \
+          HEAVY_JSON=$(echo "$LISTING" | grep -E '<([^>]*,)?heavy(,[^>]*)?>' | awk '{print $1}' \
               | jq -R -s -c 'split("\n") | map(select(length > 0))')
           echo "Discovered suites: $SUITES_JSON"
           echo "Heavy suites: $HEAVY_JSON"
