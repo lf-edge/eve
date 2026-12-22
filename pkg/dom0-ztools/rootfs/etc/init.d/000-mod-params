@@ -58,7 +58,7 @@ if ! test -f /proc/vmcore; then
     modprobe hpwdt                2>/dev/null
     modprobe wlcore_sdio          2>/dev/null
     modprobe wl18xx               2>/dev/null
-    modprboe br_netfilter         2>/dev/null
+    modprobe br_netfilter         2>/dev/null
     modprobe dwc3                 2>/dev/null
     modprobe rk808                2>/dev/null
     modprobe rk808-regulator      2>/dev/null
