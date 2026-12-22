@@ -171,13 +171,13 @@ Includes the raw EFI status code in the GRUB error message when a TPM operation 
 
 **Task:** Submit to GRUB upstream — strictly a diagnostic improvement with no functional change.
 
-##### 0017 — squash4: digest the whole filesystem, not its low 32 bits
+##### 0015 — squash4: digest the whole filesystem, not its low 32 bits
 
 Author: eriknordmark
 
 Reads the 64-bit squashfs `total_size` as 64 bits when `measurefs` digests a squashfs. A squashfs of 2 GiB or more was hashed over a truncated length, or over nothing when the low 32 bits were negative. Carried in EVE as lf-edge/eve#7391, where it is patch 0015.
 
-**Task:** Submit to GRUB upstream — a plain integer-width bug fix. Drop from this series once lf-edge/eve#7391 merges.
+**Task:** Submit to GRUB upstream — a plain integer-width bug fix.
 
 ##### 0018 — measurefs: measure the verity descriptor of a squash4 root
 

@@ -8,7 +8,7 @@
 # By default the source is extracted from the GRUB patch, so the test always
 # runs the patch in this tree.
 
-PATCH ?= ../../patches-2.12/0015-commands-Add-eve_overrides-command.patch
+PATCH ?= ../../patches-2.12/0016-commands-Add-eve_overrides-command.patch
 SRC ?= build/eve_overrides.c
 CC ?= gcc
 SANITIZE ?= -fsanitize=address,undefined -fno-sanitize-recover=all

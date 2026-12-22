@@ -88,7 +88,7 @@ its verifiers for memdisk files.
 
 Stage-1 chainloads stage-2 from the rootfs. GRUB's lockdown refuses a file
 unless a verifier accepts it, and a device without a TPM has none, so
-`pkg/grub/patches-2.12/0016-efi-accept-a-chainloaded-image-without-shim_lock.patch`
+`pkg/grub/patches-2.12/0017-efi-accept-a-chainloaded-image-without-shim_lock.patch`
 adds one. It accepts only a chainloaded EFI image, and only under firmware
 Secure Boot, because the chainloader hands the image to firmware, which checks
 it against db. Every other file type GRUB opens under lockdown stays refused.
