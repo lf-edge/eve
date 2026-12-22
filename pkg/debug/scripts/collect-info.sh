@@ -6,7 +6,7 @@
 
 # Script version, don't forget to bump up once something is changed
 
-VERSION=44
+VERSION=45
 # Add required packages here, it will be passed to "apk add".
 # Once something added here don't forget to add the same package
 # to the Dockerfile ('ENV PKGS' line) of the debug container,
@@ -529,6 +529,14 @@ collect_kube_info()
            echo "kubectl describe rs -A"
            echo "============"
            eve exec kube kubectl describe rs -A
+           echo "============"
+           echo "kubectl get svc -A -o wide"
+           echo "============"
+           eve exec kube kubectl get svc -A -o wide
+           echo "============"
+           echo "kubectl get endpointslices -A"
+           echo "============"
+           eve exec kube kubectl get endpointslices -A
            echo "============"
            echo "kubectl get pvc -A"
            echo "============"
