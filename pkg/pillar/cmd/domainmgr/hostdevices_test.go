@@ -781,3 +781,69 @@ func TestHostDeviceHooksRun(t *testing.T) {
 		t.Errorf("hooks wrote %q (%v), want both, in order", out, err)
 	}
 }
+
+func TestCheckAdaptersRefusesSharedGPU(t *testing.T) {
+	for _, tc := range []struct {
+		usage   zcommon.PhyIoMemberUsage
+		refused bool
+	}{
+		{zcommon.PhyIoMemberUsage_PhyIoUsageShared, true},
+		{zcommon.PhyIoMemberUsage_PhyIoUsageDedicated, false},
+	} {
+		ctx, _ := gpuGroupCtx(t, tc.usage)
+		setPCIBack(ctx, tc.usage != zcommon.PhyIoMemberUsage_PhyIoUsageShared)
+		ps := pubsub.New(pubsub.NewMemoryDriver(), logger, log)
+		ctx.pubCapabilities = testPublication(t, ps, types.Capabilities{})
+		config := types.DomainConfig{
+			IoAdapterList: []types.IoAdapter{{Type: types.IoHDMI, Name: "VGA2"}},
+		}
+
+		d := checkAdapters(ctx, config)
+
+		switch {
+		case tc.refused && d == nil:
+			t.Errorf("usage %v: a Shared GPU was accepted for passthrough", tc.usage)
+		case tc.refused && !strings.Contains(d.Error, "VGA2 is shared with the host"):
+			t.Errorf("usage %v: refusal %q does not say why", tc.usage, d.Error)
+		case !tc.refused && d != nil:
+			t.Errorf("usage %v: refused: %s", tc.usage, d.Error)
+		}
+	}
+}
+
+func withCapabilities(t *testing.T, ctx *domainContext) {
+	t.Helper()
+	ps := pubsub.New(pubsub.NewMemoryDriver(), logger, log)
+	ctx.pubCapabilities = testPublication(t, ps, types.Capabilities{})
+}
+
+// A VM is not given a GPU that is still waiting to leave the host: its start
+// would unbind the GPU itself, with no time limit, while something holds it.
+func TestCheckAdaptersWaitsForGPUMove(t *testing.T) {
+	installPCIRecorder(t)
+	stubBootVga(t, "")
+	ctx, h := gpuGroupCtx(t, zcommon.PhyIoMemberUsage_PhyIoUsageDedicated)
+	withCapabilities(t, ctx)
+	h.nvidiaGPU(t, testGPUPci, 1)
+	fd := h.openDevice(t, 4242, "vllm", "0::/\n", 9, 195, 1)
+	updatePortAndPciBackIoBundle(ctx, &ctx.assignableAdapters.IoBundleList[0])
+	runHostMove(t, ctx)
+	config := types.DomainConfig{IoAdapterList: []types.IoAdapter{{Type: types.IoHDMI, Name: "VGA2"}}}
+
+	d := checkAdapters(ctx, config)
+	if d == nil {
+		t.Fatal("a VM was given a GPU still on its way out of the host")
+	}
+	if d.ErrorSeverity != types.ErrorSeverityWarning || d.ErrorRetryCondition == "" {
+		t.Errorf("want a warning that is retried, got severity %v retry %q", d.ErrorSeverity, d.ErrorRetryCondition)
+	}
+
+	if err := os.Remove(fd); err != nil {
+		t.Fatal(err)
+	}
+	retryUntilScheduled(t, ctx)
+	runHostMove(t, ctx)
+	if d := checkAdapters(ctx, config); d != nil {
+		t.Errorf("refused after the GPU moved: %s", d.Error)
+	}
+}

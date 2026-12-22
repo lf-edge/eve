@@ -3004,6 +3004,19 @@ func checkAdapters(ctx *domainContext, config types.DomainConfig) *types.ErrorDe
 					adapter.Type, adapter.Name, ibp.Phylabel)
 				return &description
 			}
+			if types.IsSharedHostDevice(ibp) {
+				description.Error = fmt.Sprintf("adapter %d %s phylabel %s is shared with the host (usage Shared); only a Dedicated GPU can be assigned to an application",
+					adapter.Type, adapter.Name, ibp.Phylabel)
+				return &description
+			}
+			if types.IsHostSharable(ibp) && !ibp.KeepInHost && !ibp.IsPCIBack &&
+				ibp.UsedByUUID == nilUUID {
+				description.Error = fmt.Sprintf("adapter %d %s phylabel %s is still leaving the host driver",
+					adapter.Type, adapter.Name, ibp.Phylabel)
+				description.ErrorSeverity = types.ErrorSeverityWarning
+				description.ErrorRetryCondition = "Will wait for the GPU to be moved to passthrough"
+				return &description
+			}
 			if errStr := ibp.Error.HardErrorString(); errStr != "" {
 				description.Error = fmt.Sprintf("adapter %d %s phylabel %s has error: %s",
 					adapter.Type, adapter.Name, ibp.Phylabel, errStr)
