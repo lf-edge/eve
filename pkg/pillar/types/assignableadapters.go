@@ -403,6 +403,21 @@ func (ib IoBundle) IsUSBController() bool {
 	return false
 }
 
+// IsHostSharable reports whether ib is of a kind that EVE can leave on its
+// host driver for containers and pods instead of reserving it for passthrough:
+// a GPU with a PCI address. Widening the rule to other adapters changes only
+// this function.
+func IsHostSharable(ib *IoBundle) bool {
+	return ib.Type == IoHDMI && ib.PciLong != ""
+}
+
+// IsSharedHostDevice reports whether ib stays on its host driver: a host
+// sharable adapter whose usage is Shared. Its whole assignment group stays
+// with it, and no application can be assigned it.
+func IsSharedHostDevice(ib *IoBundle) bool {
+	return IsHostSharable(ib) && ib.Usage == zcommon.PhyIoMemberUsage_PhyIoUsageShared
+}
+
 // HasAdapterChanged - We store each Physical Adapter using the IoBundle object.
 // Compares IoBundle with Physical adapter and returns if they are the Same
 // or the Physical Adapter has changed.

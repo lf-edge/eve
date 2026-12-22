@@ -14,6 +14,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	zcommon "github.com/lf-edge/eve-api/go/evecommon"
 	"github.com/lf-edge/eve/pkg/pillar/base"
+	"github.com/lf-edge/eve/pkg/pillar/sriov"
 	uuid "github.com/satori/go.uuid"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
@@ -1638,4 +1639,47 @@ func TestAssignableAdaptersLogCreateModifyDelete(t *testing.T) {
 	assert.NotEmpty(t, buf.String())
 	aa.LogModify(log, aa)
 	aa.LogDelete(log)
+}
+
+func TestIsSharedHostDevice(t *testing.T) {
+	shared := zcommon.PhyIoMemberUsage_PhyIoUsageShared
+	tests := []struct {
+		name string
+		ib   IoBundle
+		want bool
+	}{
+		{"shared GPU", IoBundle{Type: IoHDMI, PciLong: "0000:7a:00.0", Usage: shared}, true},
+		{"dedicated GPU", IoBundle{Type: IoHDMI, PciLong: "0000:7a:00.0",
+			Usage: zcommon.PhyIoMemberUsage_PhyIoUsageDedicated}, false},
+		{"GPU without usage", IoBundle{Type: IoHDMI, PciLong: "0000:7a:00.0",
+			Usage: zcommon.PhyIoMemberUsage_PhyIoUsageNone}, false},
+		{"shared GPU without PCI address", IoBundle{Type: IoHDMI, Usage: shared}, false},
+		{"shared GPU audio function", IoBundle{Type: IoAudio, PciLong: "0000:7a:00.1", Usage: shared}, false},
+		{"shared NIC", IoBundle{Type: IoNetEth, PciLong: "0000:e3:00.0", Usage: shared}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ib := tt.ib
+			assert.Equal(t, tt.want, IsSharedHostDevice(&ib))
+		})
+	}
+}
+
+// TestHasAdapterChangedUsage pins what Shared GPUs rely on: a usage change
+// alone makes domainmgr re-evaluate the adapter's group.
+func TestHasAdapterChangedUsage(t *testing.T) {
+	log := base.NewSourceLogObject(logrus.StandardLogger(), "test", 1234)
+	gpu := PhysicalIOAdapter{
+		Ptype:     zcommon.PhyIoType_PhyIoHDMI,
+		Phylabel:  "VGA4",
+		Assigngrp: "group22",
+		Phyaddr:   PhysicalAddress{PciLong: "0000:ae:00.0"},
+		Usage:     zcommon.PhyIoMemberUsage_PhyIoUsageNone,
+		Vfs:       sriov.VFList{Data: []sriov.EthVF{}},
+	}
+	ib := IoBundleFromPhyAdapter(log, gpu)
+	assert.False(t, ib.HasAdapterChanged(log, gpu))
+
+	gpu.Usage = zcommon.PhyIoMemberUsage_PhyIoUsageShared
+	assert.True(t, ib.HasAdapterChanged(log, gpu))
 }
