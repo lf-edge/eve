@@ -270,6 +270,14 @@ boot on and is left unchanged. The second cuts power while the new image is on
 trial and checks that stage-1 falls back to the signed image on IMGA, which
 reports the new one as failed.
 
+The refused-upgrade tests (`TestSecureBootUnsignedStage2Refused`,
+`TestSecureBootVerityBadSignature`, `TestSecureBootVerityUnsigned`,
+`TestSecureBootInitrdRejected` and `TestSecureBootKernelWithoutInitrd`) upgrade
+to a target that a Secure Boot device must refuse, and check that it falls back
+to the initial image. They take the same two signed builds.
+`tools/secureboot/mk-refused-targets.sh` lays out one dist root per target from
+build B, and `run-refused-tests.sh` runs the five tests against them.
+
 ## Network boot
 
 The unsigned net installer loads `installer.iso` over HTTP and mounts it, but
