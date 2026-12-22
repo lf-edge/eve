@@ -6,6 +6,7 @@ package zedagent
 import (
 	"testing"
 
+	// revive:disable:dot-imports
 	. "github.com/onsi/gomega"
 	uuid "github.com/satori/go.uuid"
 
