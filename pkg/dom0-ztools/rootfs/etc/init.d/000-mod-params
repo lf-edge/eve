@@ -77,4 +77,8 @@ if ! test -f /proc/vmcore; then
     modprobe pinctrl-upboard      2>/dev/null
     modprobe leds-upboard         2>/dev/null
     modprobe xhci_tegra           2>/dev/null
+    # PCI passthrough: PCIReserveGeneric binds devices to vfio-pci, which
+    # is a loadable module on the hwe kernel (built in on the core kernel).
+    modprobe vfio-pci             2>/dev/null
+    modprobe vfio_iommu_type1     2>/dev/null
 fi
