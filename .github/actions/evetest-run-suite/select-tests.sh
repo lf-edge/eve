@@ -34,6 +34,7 @@ done || !in_suites { next }
     indent = RLENGTH
     text = substr($0, indent + 1)
     sub(/  +\[.*$/, "", text)
+    sub(/  +<[^>]*>$/, "", text)
     if (indent == 2) {
         s++; suite[s] = text; nc[s] = 0
     } else if (indent == 4 && text ~ /^- /) {
