@@ -4292,6 +4292,12 @@ func updatePortAndPciBackIoBundle(ctx *domainContext, ib *types.IoBundle) (chang
 			keepInHost = true
 		}
 	}
+	// After the per-member rules, so the boot-VGA rule cannot undo it.
+	for _, ib := range list {
+		if types.IsSharedHostDevice(ib) {
+			keepInHost = true
+		}
+	}
 
 	log.Functionf("updatePortAndPciBackIoBundle(%d %s %s) isPort %t keepInHost %t members %d",
 		ib.Type, ib.Phylabel, ib.AssignmentGroup, isPort, keepInHost, len(list))
