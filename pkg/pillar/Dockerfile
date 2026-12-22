@@ -8,10 +8,10 @@ ARG BUILD_PKGS_BASE="git gcc linux-headers libc-dev make linux-pam-dev m4 findut
                      libintl libuuid libtirpc libblkid libcrypto3 zlib tar"
 
 # we use the same image in several places
-ARG EVE_ALPINE_IMAGE=lfedge/eve-alpine:cda433a7600c2486a9011c2de8b7e676483e25ac
+ARG EVE_ALPINE_IMAGE=lfedge/eve-alpine:19b00d64718a631807e72925c722db3333c0ed7c
 
-FROM lfedge/eve-uefi:f83932c7628721f45925b891869e33a985da78d6 AS uefi-build
-FROM lfedge/eve-dom0-ztools:0d0bd5c89757d7fce680a60b9c26c806b488c5a1 AS zfs
+FROM lfedge/eve-uefi:3aafe0ee41c2f8333fed721e83ef110a02c092bb AS uefi-build
+FROM lfedge/eve-dom0-ztools:f97f46ed87ad0086b5a43ada879d04c02592af8d AS zfs
 RUN mkdir /out
 # copy zfs-related files from dom0-ztools using prepared list of files
 RUN while read -r x; do \
@@ -33,7 +33,7 @@ ARG BUILD_PKGS_BASE
 RUN BUILD_PKGS="${BUILD_PKGS_BASE}" eve-alpine-deploy.sh
 
 # hadolint ignore=DL3029
-FROM --platform=${BUILDPLATFORM} lfedge/eve-cross-compilers:65d07c4c006c9e78b4351cc8dcab20bfffc085f8 AS cross-compilers
+FROM --platform=${BUILDPLATFORM} lfedge/eve-cross-compilers:907021db8aee85cb33ca91375195863504b796cf AS cross-compilers
 
 # will use several packages from target arch and copy them to sysroot
 # hadolint ignore=DL3006
@@ -139,9 +139,9 @@ RUN --mount=type=cache,target=/root/.cache/go-build if [ "${TEST_TOOLS}" = "y" ]
     GOBIN=/final/opt/ GOFLAGS="" go install gotest.tools/gotestsum@v1.7.0; \
 fi
 
-FROM lfedge/eve-fscrypt:440ed346da1a33986f06000a6df2d631dd03903a AS fscrypt
-FROM lfedge/eve-dnsmasq:c5ea732433b2abf99d0a99dca932623bbd559dd6 AS dnsmasq
-FROM lfedge/eve-gpt-tools:6eb404e9700d32bee284875a3d92078ad162df14 AS gpttools
+FROM lfedge/eve-fscrypt:2a96179b601210ffde5af79a56d6970bc3ef7a28 AS fscrypt
+FROM lfedge/eve-dnsmasq:bcb78bad17cb57b93fe9ddab4cfdb0b3a5a346ae AS dnsmasq
+FROM lfedge/eve-gpt-tools:93ab16f36853c5bd69deab35b0b74c8415ef812c AS gpttools
 
 # collector collects everything together and then does any processing like stripping binaries.
 # We use this interim "collector" so that we can do processing.
