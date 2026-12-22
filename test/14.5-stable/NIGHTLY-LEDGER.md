@@ -2,6 +2,37 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-22 -- 0.0.0-14.5-stable-47164c8a (run #182)](https://github.com/lf-edge/eve/actions/runs/50968022065)
+
+[Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/182/)
+
+### TestSecuritySuite: failure analysis
+
+#### TestAppVTPM
+
+##### Failure
+
+```
+
+Timed out after 120.001s.
+The function passed to Eventually failed at /evetest/tests/security/vtpm_test.go:187 with:
+no SWTPM process for app d9f2ce0c-7fe4-4fbb-885b-add7e1322c92 found on the host: SWTPM_OWNER=none
+STATE_ENCRYPTED=false
+
+Expected
+    <string>: SWTPM_OWNER=none
+    STATE_ENCRYPTED=false
+    
+not to contain substring
+    <string>: SWTPM_OWNER=none
+```
+
+##### Claude's conclusion
+
+Host is busy (43% CPU, 82% of memory assigned to VMs) but no swap used, so this isn't an environment/contention issue — the live logs give a direct, deterministic root cause.
+
+**Root cause:** This is the same known regression first seen on 2026-12-19 (run #167), recurring on 2026-12-20 (run #172), 2026-12-21 (run #173), and now today — its fourth consecutive nightly occurrence. Live device logs confirm the identical mechanism: `vaultmgr` reported `"SHA-256 PCR bank supported: true"` and unsealed the vault's disk key via the TPM at 04:21:16, but moments later when `vtpm` launched SWTPM for the test app (`d9f2ce0c-...`) at 04:23:15 it logged `"SHA-256 PCR bank supported: false (TPM enabled: false)"` — an inconsistent/transient read of the same TPM — and `domainmgr` fatally logged `"Failed to setup vTPM ... failed to get SWTPM state encryption key: refusing the legacy disk key: the TPM reports no SHA-256 PCR bank but holds a sealed disk key"`, the intentional refusal path added in `3f1d28aad` ("vtpm: fail a launch when the PCR bank probe fails"). No SWTPM process was ever started for the app, matching the test's assertion failure exactly. The vTPM commits at HEAD (`d57503677`..`47164c8a7`) are unchanged since the prior three occurrences, so this remains a persistent environment/TPM-probe-reliability issue rather than a new regression — not a host-contention artifact (no swap despite the busy broker).
+
 ## [2026-12-21 -- 0.0.0-14.5-stable-47164c8a (run #177)](https://github.com/lf-edge/eve/actions/runs/50724920763)
 
 [Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/177/)
