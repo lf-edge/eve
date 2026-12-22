@@ -4,9 +4,11 @@
 # SPDX-License-Identifier: Apache-2.0
 FROM lfedge/eve-alpine:cda433a7600c2486a9011c2de8b7e676483e25ac AS build
 
-ENV BUILD_PKGS make gcc g++ git perl linux-headers musl-dev cmake zlib-dev bcc-dev libbpf-dev cereal flex bison llvm20-libs llvm20-dev llvm20-static llvm20-gtest clang-dev clang-static pahole gtest-dev bash libxml2-dev curl-dev binutils-dev libpcap-dev
+ENV BUILD_PKGS make gcc g++ git perl linux-headers musl-dev cmake zlib-dev bcc-dev libbpf-dev cereal flex bison llvm20-libs llvm20-dev llvm20-static llvm20-gtest clang20-extra-tools clang20-dev clang20-static pahole gtest-dev bash libxml2-dev curl-dev binutils-dev libpcap-dev
 
 RUN eve-alpine-deploy.sh
+
+RUN ln -s /usr/lib/cmake/clang20 /usr/lib/cmake/clang
 
 RUN mkdir -p /usr/src
 ADD https://github.com/bpftrace/bpftrace.git#v0.23.3 /usr/src/bpftrace
@@ -16,7 +18,10 @@ RUN for i in patches/*.patch; do git apply "$i"; done
 RUN mkdir build
 WORKDIR /usr/src/bpftrace/build
 
-RUN cmake -DCMAKE_INSTALL_PREFIX:PATH=/usr -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_C_COMPILER=clang ..
+# The build is not optimized, and for such a build the libstdc++ of GCC 15 turns
+# its assertions on. bpftrace 0.23.3 reads the terminating NUL of a cstring_view
+# with operator[], one past the size of the view, and would abort there.
+RUN cmake -DCMAKE_INSTALL_PREFIX:PATH=/usr -DCMAKE_CXX_COMPILER=clang++-20 -DCMAKE_C_COMPILER=clang-20 -DCMAKE_CXX_FLAGS=-D_GLIBCXX_NO_ASSERTIONS ..
 RUN make -j "$(getconf _NPROCESSORS_ONLN)"
 RUN make install
 # portability analyser is disabled, therefore skip those tests
@@ -40,7 +45,7 @@ FROM scratch AS bin
 COPY --from=build /usr/bin/bpftrace /bpftrace/usr/bin/bpftrace
 
 COPY --from=build /usr/bin/bpftrace-aotrt /bpftrace-aotrt/usr/bin/bpftrace-aotrt
-COPY --from=build /usr/lib/libbpf.so.1.5.1 /bpftrace-aotrt/usr/lib/libbpf.so.1.5.1
+COPY --from=build /usr/lib/libbpf.so.1.7.0 /bpftrace-aotrt/usr/lib/libbpf.so.1.7.0
 COPY --from=build /usr/lib/libbpf.so.1 /bpftrace-aotrt/usr/lib/libbpf.so.1
 COPY --from=build /usr/lib/libbpf.so /bpftrace-aotrt/usr/lib/libbpf.so
 COPY --from=build /usr/lib/libelf.so.1 /bpftrace-aotrt/usr/lib/libelf.so.1
@@ -53,9 +58,14 @@ COPY --from=build /usr/lib/libgcc_s.so.1 /bpftrace-aotrt/usr/lib/libgcc_s.so.1
 # libraries by their exact version, hence the wildcards.
 COPY --from=build /usr/lib/libbfd-*.so /bpftrace-aotrt/usr/lib/
 COPY --from=build /usr/lib/libopcodes-*.so /bpftrace-aotrt/usr/lib/
-COPY --from=build /usr/lib/libsframe.so.1 /bpftrace-aotrt/usr/lib/libsframe.so.1
+COPY --from=build /usr/lib/libsframe.so.2 /bpftrace-aotrt/usr/lib/libsframe.so.2
 COPY --from=build /usr/lib/libzstd.so.1 /bpftrace-aotrt/usr/lib/libzstd.so.1
 COPY --from=build /usr/lib/libpcap.so.1 /bpftrace-aotrt/usr/lib/libpcap.so.1
+# The bcc of Alpine 3.24 links libdebuginfod into libbcc_bpf, and libdebuginfod
+# needs json-c. The other libraries it loads (libcurl, libfts) come with the
+# packages of the debug container, as liblzma does for libbcc_bpf.
+COPY --from=build /usr/lib/libdebuginfod.so.1 /bpftrace-aotrt/usr/lib/libdebuginfod.so.1
+COPY --from=build /usr/lib/libjson-c.so.5 /bpftrace-aotrt/usr/lib/libjson-c.so.5
 
 FROM bin AS bin-amd64
 FROM bin AS bin-arm64
