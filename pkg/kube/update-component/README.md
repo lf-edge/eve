@@ -87,15 +87,17 @@ $ echo $?
 An upgrade that stops before changing anything, for a reason that can clear
 up on its own, exits 2 and can be run again later: the component is not ready
 at its current version within 10 minutes, the cluster cannot be read, or, for
-Longhorn, a volume is faulted or an engine upgrade is still under way. An
-upgrade the component's version constraints deny, or that fails once it has
-started changing the cluster, exits 1. The reason is on stderr.
+Longhorn, a volume is faulted, an engine upgrade is still under way, or the
+pre-upgrade settings cannot be applied. An upgrade the component's version
+constraints deny, or that fails once it has started changing the cluster,
+exits 1. The reason is on stderr.
 
 Once the manifest is applied, the run waits up to 20 minutes for the component
 to report the new version, then exits 0 either way: images are pulled at this
 point, and the caller's `--check-comp-ready` decides. If an earlier run was
 interrupted after applying Longhorn's manifest, the next run applies it again
-instead of waiting for the old version to be ready.
+instead of waiting for the old version to be ready; if the pre-upgrade settings
+cannot be applied on such a run, it still exits 2.
 
 Longhorn is upgraded from the manifest the kube container ships for the
 expected version, `/etc/lh-cfg-<version>.yaml`. It may move up by one minor
