@@ -819,6 +819,18 @@ type ErrIoBundlePcibackOp struct{}
 
 func (ErrIoBundlePcibackOp) Error() string { return "pciback operation failed" }
 
+// ErrIoBundleHostMoveWaiting owns the warning on a host sharable device that
+// waits to leave its host driver because processes still have it open.
+type ErrIoBundleHostMoveWaiting struct{}
+
+func (ErrIoBundleHostMoveWaiting) Error() string { return "waiting to leave the host" }
+
+// ErrIoBundleHostMoveFailed owns the error of a host sharable device whose
+// move between its host driver and passthrough failed or did not finish.
+type ErrIoBundleHostMoveFailed struct{}
+
+func (ErrIoBundleHostMoveFailed) Error() string { return "move between host and passthrough failed" }
+
 // ErrIoBundleMissingDevice means the device backing an IoBundle was not found.
 // Typed so callers can clear it (RemoveByType) once resolvable, keeping warnings.
 type ErrIoBundleMissingDevice struct {

@@ -55,6 +55,7 @@ import (
 	fileutils "github.com/lf-edge/eve/pkg/pillar/utils/file"
 	"github.com/lf-edge/eve/pkg/pillar/utils/wait"
 	zfsutil "github.com/lf-edge/eve/pkg/pillar/utils/zfs"
+	"github.com/lf-edge/eve/pkg/pillar/worker"
 	uuid "github.com/satori/go.uuid"
 	"github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink"
@@ -143,6 +144,12 @@ type domainContext struct {
 	setInitialVgaAccess     bool
 	consoleAccess           bool
 	setInitialConsoleAccess bool
+
+	// hostMoves moves host sharable devices (GPUs) between their host
+	// driver and vfio-pci; hostMoveFailed holds, per group, the direction
+	// of a move that failed, so it is not retried until the usage changes.
+	hostMoves      worker.Worker
+	hostMoveFailed map[string]hostMoveFailure
 
 	GCInitialized       bool
 	domainBootRetryTime uint32 // In seconds
@@ -280,6 +287,8 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 
 	aa := types.AssignableAdapters{}
 	domainCtx.assignableAdapters = &aa
+	domainCtx.hostMoves = newHostMoveWorker(&domainCtx)
+	hostMoveTicker := time.NewTicker(hostMoveRetryInterval)
 
 	// Allow only one concurrent domain create
 	domainCtx.createSema = sema.New(log, 1)
@@ -660,6 +669,9 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 		case change := <-subPhysicalIOAdapter.MsgChan():
 			subPhysicalIOAdapter.ProcessChange(change)
 
+		case res := <-domainCtx.hostMoves.MsgChan():
+			res.Process(&domainCtx, false)
+
 		case change := <-subZFSPoolStatus.MsgChan():
 			subZFSPoolStatus.ProcessChange(change)
 
@@ -888,6 +900,12 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 
 		case change := <-subPhysicalIOAdapter.MsgChan():
 			subPhysicalIOAdapter.ProcessChange(change)
+
+		case res := <-domainCtx.hostMoves.MsgChan():
+			res.Process(&domainCtx, false)
+
+		case <-hostMoveTicker.C:
+			retryHostMoves(&domainCtx)
 
 		case <-domainCtx.publishTicker.C:
 			start := time.Now()
@@ -2679,6 +2697,7 @@ func releaseAdapters(ctx *domainContext, ioAdapterList []types.IoAdapter,
 	log.Functionf("releaseAdapters(%s)", myUUID)
 	ignoreErrors := (status == nil)
 	var assignments []string
+	var toWorker []*types.IoBundle
 	for _, adapter := range ioAdapterList {
 		log.Tracef("releaseAdapters processing adapter %d %s",
 			adapter.Type, adapter.Name)
@@ -2726,14 +2745,23 @@ func releaseAdapters(ctx *domainContext, ioAdapterList []types.IoAdapter,
 				continue
 			}
 			if ib.PciLong != "" && ib.KeepInHost && ib.IsPCIBack {
-				log.Functionf("releaseAdapters removing %s (%s) from %s",
-					ib.Phylabel, ib.PciLong, myUUID)
-				assignments = addNoDuplicate(assignments, ib.PciLong)
-				ib.IsPCIBack = false
+				if sharedHostGroup(aa, ib) {
+					// The move worker returns it, with its time limit
+					// and the vendor hooks.
+					toWorker = append(toWorker, ib)
+				} else {
+					log.Functionf("releaseAdapters removing %s (%s) from %s",
+						ib.Phylabel, ib.PciLong, myUUID)
+					assignments = addNoDuplicate(assignments, ib.PciLong)
+					ib.IsPCIBack = false
+				}
 			}
 			ib.UsedByUUID = nilUUID
 		}
 		checkIoBundleAll(ctx)
+	}
+	for _, ib := range toWorker {
+		updatePortAndPciBackIoBundle(ctx, ib)
 	}
 	for _, long := range assignments {
 		err := hyper.PCIRelease(long)
@@ -4293,21 +4321,35 @@ func updatePortAndPciBackIoBundle(ctx *domainContext, ib *types.IoBundle) (chang
 		}
 	}
 	// After the per-member rules, so the boot-VGA rule cannot undo it.
-	for _, ib := range list {
-		if types.IsSharedHostDevice(ib) {
-			keepInHost = true
-		}
+	shared := slices.ContainsFunc(list, types.IsSharedHostDevice)
+	if shared {
+		keepInHost = true
 	}
 
 	log.Functionf("updatePortAndPciBackIoBundle(%d %s %s) isPort %t keepInHost %t members %d",
 		ib.Type, ib.Phylabel, ib.AssignmentGroup, isPort, keepInHost, len(list))
+	// The move worker takes GPU groups out of the host, and back when they
+	// are Shared. A group kept for other reasons (the boot VGA for the
+	// console) goes back at once as before, so the console can use it right
+	// after; one backing a network port keeps the path below, which also
+	// renames the interface.
+	hostSharable := !isPort && slices.ContainsFunc(list, types.IsHostSharable) &&
+		(shared || !keepInHost)
 	anyChanged := false
 	for _, ib := range list {
 		if ib.UsbAddr != "" || ib.UsbProduct != "" {
 			// this is usb device forwarding, so usbmanager cares for not passing through network devices
 			continue
 		}
-		changed, err := updatePortAndPciBackIoMember(ctx, ib, isPort, keepInHost)
+		var changed bool
+		var err error
+		if hostSharable {
+			// The move itself is reconcileHostMove's, done in a worker.
+			changed = ib.KeepInHost != keepInHost || ib.IsPort != isPort
+			ib.KeepInHost, ib.IsPort = keepInHost, isPort
+		} else {
+			changed, err = updatePortAndPciBackIoMember(ctx, ib, isPort, keepInHost)
+		}
 		anyChanged = anyChanged || changed
 		// Reconcile only this loop's own error sources; leave others
 		// (collision, assignment-group, missing-device, rename) to their owners.
@@ -4321,6 +4363,11 @@ func updatePortAndPciBackIoBundle(ctx *domainContext, ib *types.IoBundle) (chang
 		for _, w := range modelWarnings[ib] {
 			log.Warn(w)
 		}
+	}
+	if hostSharable {
+		anyChanged = reconcileHostMove(ctx, hostMoveKey(ib), list, keepInHost) || anyChanged
+	} else {
+		anyChanged = forgetHostMove(ctx, hostMoveKey(ib), list) || anyChanged
 	}
 	return anyChanged
 }
