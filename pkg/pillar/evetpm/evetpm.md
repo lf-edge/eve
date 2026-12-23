@@ -159,7 +159,8 @@ similar tools use to reach the log paths without hard-coding them.
 | `GetSpecVersion() (string, error)` | TPM family indicator (e.g. `"2.0"`). |
 | `GetTpmProperty(tpm2.TPMProp) (uint32, error)` | Raw `GetCapability` wrapper used by the helpers above. |
 | `GetModelName(v1, v2 uint32) string` / `GetFirmwareVersion(v1, v2 uint32) string` | Decode the four-byte ASCII vendor strings and packed firmware-version words returned by the TPM. |
-| `GetRandom(uint16) ([]byte, error)` | Generates vault-key seeds for `FetchVaultKey` and `FetchSealedVaultKey` with EK-salted AES-128-CFB response encryption. Only an unsupported result from `tpmSupportsAES128CFB` permits plaintext. Probe and session errors stop generation. |
+| `GetRandomPlaintext(uint16) ([]byte, error)` | Reads random bytes without a session. The response is visible on the TPM bus. |
+| `GetRandomEncrypted(uint16) ([]byte, error)` | Encrypts the response using an EK-salted AES-128-CFB session. Returns an error on failure and never retries in plaintext. |
 
 ### Key + cert primitives
 
@@ -202,6 +203,13 @@ and the scalar multiplication happens in Go rather than in hardware.
 
 ### Disk-key seal / unseal
 
+For a fresh sealed vault key, `newSealedVaultSeed` checks AES-128-CFB
+support before choosing a TPM command session. It calls `GetRandomEncrypted`
+when supported and `GetRandomPlaintext` only when the probe reports the
+cipher is unsupported. Probe or encryption errors stop key generation.
+Legacy vaults can need a seed before EK provisioning, so they call
+`GetRandomPlaintext` directly.
+
 `SealDiskKey` and `UnsealDiskKey` are the public entry points. Both
 branch on `tpmSupportsAES128CFB()`:
 
@@ -242,7 +250,7 @@ Migrating the rest of the package to v2 is tracked separately — see
 
 | Function | What it does |
 |---|---|
-| `FetchVaultKey(log)` | Legacy (un-sealed) path. Reads `TpmDiskKeyHdl` from NV; on miss generates 32 random bytes via `GetRandom` and writes them. Used on TPMs without a usable SHA256 PCR bank. |
+| `FetchVaultKey(log)` | Legacy (un-sealed) path. Reads `TpmDiskKeyHdl` from NV; on miss generates 32 random bytes via `GetRandomPlaintext` and writes them. Used on TPMs without a usable SHA256 PCR bank. |
 | `FetchSealedVaultKey(log)` | Modern path. Branches on `(sealedKeyPresent, legacyKeyPresent)`: fresh install → generate + seal; legacy only → "clone-then-seal" migration so a failed upgrade can still fall back; sealed present → unseal. Falls back to `FetchVaultKey` if the SHA256 PCR bank is absent, or if no key is sealed yet and firmware left PCR 0 or 4 all-zero (a seal against them would not be tamper-protected). |
 | `DiskKeySealingSupported(log)` | True when the TPM is in use, has a SHA-256 PCR bank and firmware extended PCRs 0 and 4 in it, i.e. when a new disk key can be sealed. Retries a failed read and returns an error rather than "unsupported"; a definite answer is cached. Used by the ext4 vault handler and by `vaultmgr` before re-sealing the controller's key. |
 | `SealDiskKey(log, key, pcrSel)` | Seal + write success-side measurement log + boot variables + sealing-PCR snapshot. |

@@ -84,7 +84,7 @@ const (
 
 	//EmptyPassword is an empty string
 	EmptyPassword  = ""
-	vaultKeyLength = 32 //Bytes
+	vaultKeyLength = 32 // fscrypt uses a 32-byte random seed for the raw key protector.
 
 	// PCRIndexMaxCount is the maximum number of PCR indexes allowed for Policy PCR
 	PCRIndexMaxCount = 15
@@ -944,25 +944,10 @@ func FetchVaultKey(log *base.LogObject) ([]byte, error) {
 		log.Noticef("successfully read the legacy disk key from TPM")
 	} else {
 		log.Noticef("no legacy disk key in the TPM, generating a new one")
-		//
-		//Note on why we are using GetRandom here:
-		//We are using raw_key option to protect the encryption/decryption protector:
-		//https://github.com/google/fscrypt#using-a-raw-key-protector
-		//
-		//fscrypt wants a random 32-byte binary value as the raw key value. It uses
-		//it as a seed to further derive an AES key which will then protect the actual
-		//key used in encryption and decryption of the data on disk.
-		//
-		//To satisfy randomness, we are using TPM's native RNG component (preferred
-		//over /dev/urandom):
-		//https://trustedcomputinggroup.org/wp-content/uploads/TCG_TPM2_r1p59_Part1_Architecture_pub.pdf
-		//
-		//The name "key" may be confusing here, as in it is not a key per se. It is a seed value AFAIK.
-		//But that is what fscrypt uses, so I borrowed the same term for uniformity.
-		//
-		key, err = GetRandom(vaultKeyLength)
+		// Legacy vaults can need a seed before the EK has been provisioned.
+		key, err = GetRandomPlaintext(vaultKeyLength)
 		if err != nil {
-			return nil, fmt.Errorf("GetRandom failed: %w", err)
+			return nil, fmt.Errorf("generating legacy vault seed: %w", err)
 		}
 		err = writeDiskKey(key)
 		if err != nil {
@@ -1035,6 +1020,19 @@ func readDiskKey() ([]byte, error) {
 	return keyBytes, nil
 }
 
+// newSealedVaultSeed selects the same encryption policy as SealDiskKey.
+func newSealedVaultSeed(log *base.LogObject) ([]byte, error) {
+	aesCFB, err := tpmSupportsAES128CFB(log)
+	if err != nil {
+		return nil, err
+	}
+	if aesCFB {
+		return GetRandomEncrypted(vaultKeyLength)
+	}
+	log.Warnf("TPM does not support AES-128-CFB, using GetRandom without parameter encryption")
+	return GetRandomPlaintext(vaultKeyLength)
+}
+
 // FetchSealedVaultKey fetches Vault key sealed into TPM2.0,
 // and unseals it. If the key is not present, it generates
 // a new key and seals it into TPM2.0.
@@ -1085,26 +1083,9 @@ func FetchSealedVaultKey(log *base.LogObject) ([]byte, error) {
 
 	if !sealedKeyPresent && !legacyKeyPresent {
 		log.Noticef("neither legacy nor sealed disk key present, generating a fresh key")
-		//Fresh install, generate a new key
-		//
-		//Note on why we are using GetRandom here:
-		//We are using raw_key option to protect the encryption/decryption protector:
-		//https://github.com/google/fscrypt#using-a-raw-key-protector
-		//
-		//fscrypt wants a random 32-byte binary value as the raw key value. It uses
-		//it as a seed to further derive an AES key which will then protect the actual
-		//key used in encryption and decryption of the data on disk.
-		//
-		//To satisfy randomness, we are using TPM's native RNG component (preferred
-		//over /dev/urandom):
-		//https://trustedcomputinggroup.org/wp-content/uploads/TCG_TPM2_r1p59_Part1_Architecture_pub.pdf
-		//
-		//The name "key" may be confusing here, as in it is not a key per se. It is a seed value AFAIK.
-		//But that is what fscrypt uses, so I borrowed the same term for uniformity.
-		//
-		key, err := GetRandom(vaultKeyLength)
+		key, err := newSealedVaultSeed(log)
 		if err != nil {
-			return nil, fmt.Errorf("GetRandom failed: %w", err)
+			return nil, fmt.Errorf("generating sealed vault seed: %w", err)
 		}
 		err = SealDiskKey(log, key, pcrSelection)
 		if err != nil {
