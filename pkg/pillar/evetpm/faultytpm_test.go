@@ -169,9 +169,9 @@ func sealTestDiskKey(t *testing.T) []byte {
 	pcrBank256Status = PCRBank256StatusSupported
 	t.Cleanup(func() { pcrBank256Status = savedBankStatus })
 	extendFirmwareAnchorPCRs(t)
-	key, err := GetRandom(vaultKeyLength)
+	key, err := GetRandomEncrypted(vaultKeyLength)
 	if err != nil {
-		t.Fatalf("GetRandom failed: %v", err)
+		t.Fatalf("GetRandomEncrypted failed: %v", err)
 	}
 	if err := SealDiskKey(logger, key, DefaultDiskKeySealingPCRs); err != nil {
 		t.Fatalf("SealDiskKey failed: %v", err)
@@ -184,6 +184,54 @@ func useTPMPath(t *testing.T, path string) {
 	saved := TpmDevicePath
 	TpmDevicePath = path
 	t.Cleanup(func() { TpmDevicePath = saved })
+}
+
+// A fresh vault must generate a seed even when a previous test left keys in NV.
+func clearTestVaultKeys(t *testing.T) {
+	t.Helper()
+	if err := WipeOutStaleSealedKeyIfAny(); err != nil {
+		t.Fatal(err)
+	}
+	rw, err := tpm2.OpenTPM(SimTpmPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rw.Close()
+	// The legacy index may already be absent.
+	tpm2.NVUndefineSpace(rw, EmptyPassword, tpm2.HandleOwner, TpmDiskKeyHdl)
+}
+
+// A legacy vault can be created before tpmmgr has provisioned an EK.
+func TestGetRandomLegacyVaultWithoutEK(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		bank PCRBank256Status
+		cmd  tpmutil.Command
+	}{
+		{"no SHA-256 bank", PCRBank256StatusNotSupported, cmdTestParms},
+		{"unmeasured firmware", PCRBank256StatusSupported, tpm2.CmdReadPublic},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			clearTestVaultKeys(t)
+			useUnmeasuredFirmware(t)
+			pcrBank256Status = tt.bank
+			tpm := startFaultyTPM(t, tt.cmd, tpmRCFailure, tpmProbeAttempts)
+			useTPMPath(t, tpm.path)
+			key, err := FetchSealedVaultKey(logger)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tpm.Injected() != 0 {
+				t.Fatalf("legacy key generation issued command %#x", tt.cmd)
+			}
+			tpm.mu.Lock()
+			rsp := tpm.randomResponse
+			tpm.mu.Unlock()
+			if len(key) != vaultKeyLength || !bytes.Contains(rsp, key) {
+				t.Fatal("expected a full legacy seed from plain GetRandom")
+			}
+		})
+	}
 }
 
 func TestGetRandomResponseEncryption(t *testing.T) {
@@ -200,7 +248,7 @@ func TestGetRandomResponseEncryption(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tpm := startFaultyTPM(t, cmdTestParms, tt.rc, tt.faults)
 			useTPMPath(t, tpm.path)
-			seed, err := GetRandom(vaultKeyLength)
+			seed, err := newSealedVaultSeed(logger)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -223,10 +271,29 @@ func TestGetRandomResponseEncryption(t *testing.T) {
 	}
 }
 
+// The encrypted API must never downgrade, even if the TPM rejects the
+// session's symmetric algorithm.
+func TestGetRandomEncryptedRejectsUnsupportedCipher(t *testing.T) {
+	const tpmRCSymmetricParam4 = 0x4d6 // StartAuthSession.Symmetric
+	tpm := startFaultyTPM(t, tpm2.CmdStartAuthSession, tpmRCSymmetricParam4, 1)
+	useTPMPath(t, tpm.path)
+	if seed, err := GetRandomEncrypted(vaultKeyLength); err == nil || len(seed) != 0 {
+		t.Fatal("expected an error and no seed after session rejection")
+	}
+	if tpm.Injected() != 1 {
+		t.Fatal("expected an encrypted session attempt")
+	}
+	tpm.mu.Lock()
+	defer tpm.mu.Unlock()
+	if tpm.randomResponse != nil {
+		t.Fatal("GetRandom issued after session rejection")
+	}
+}
+
 func TestGetRandomMultipleResponses(t *testing.T) {
 	// A single TPM2_GetRandom response is limited to the largest TPM digest.
 	const size = 100
-	got, err := GetRandom(size)
+	got, err := GetRandomEncrypted(size)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,18 +303,23 @@ func TestGetRandomMultipleResponses(t *testing.T) {
 }
 
 func TestGetRandomFailsWithoutPlaintextRetry(t *testing.T) {
+	clearTestVaultKeys(t)
+	// Use a resettable PCR to exercise the fresh sealed vault path.
+	useUnmeasuredFirmware(t)
+	extendFirmwareAnchorPCRs(t)
 	for _, tt := range []struct {
 		name   string
 		cmd    tpmutil.Command
 		faults int
 	}{
 		{"probe failure", cmdTestParms, tpmProbeAttempts},
+		{"EK read failure", tpm2.CmdReadPublic, 1},
 		{"session failure", tpm2.CmdStartAuthSession, 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			tpm := startFaultyTPM(t, tt.cmd, tpmRCFailure, tt.faults)
 			useTPMPath(t, tpm.path)
-			if seed, err := GetRandom(vaultKeyLength); err == nil || len(seed) != 0 {
+			if seed, err := FetchSealedVaultKey(logger); err == nil || len(seed) != 0 {
 				t.Fatal("expected GetRandom to fail without returning a seed")
 			}
 			if n := tpm.Injected(); n != tt.faults {
@@ -334,9 +406,9 @@ func TestFetchSealedVaultKeyRefusesLegacyKeyOnSealedTPM(t *testing.T) {
 // and returns it.
 func writeTestLegacyDiskKey(t *testing.T) []byte {
 	t.Helper()
-	key, err := GetRandom(vaultKeyLength)
+	key, err := GetRandomPlaintext(vaultKeyLength)
 	if err != nil {
-		t.Fatalf("GetRandom failed: %v", err)
+		t.Fatalf("GetRandomPlaintext failed: %v", err)
 	}
 	if err := writeDiskKey(key); err != nil {
 		t.Fatalf("writeDiskKey failed: %v", err)
@@ -451,9 +523,9 @@ func TestSealDiskKeyFailsWhenAESProbeFails(t *testing.T) {
 	}
 	want := sealTestDiskKey(t)
 
-	key, err := GetRandom(vaultKeyLength)
+	key, err := GetRandomEncrypted(vaultKeyLength)
 	if err != nil {
-		t.Fatalf("GetRandom failed: %v", err)
+		t.Fatalf("GetRandomEncrypted failed: %v", err)
 	}
 	tpm := startFaultyTPM(t, cmdTestParms, tpmRCNVUnavailable, math.MaxInt)
 	useTPMPath(t, tpm.path)

@@ -15,7 +15,6 @@ import (
 	"github.com/google/go-tpm/tpm2"
 	"github.com/google/go-tpm/tpm2/transport"
 	"github.com/lf-edge/eve/pkg/pillar/base"
-	"github.com/sirupsen/logrus"
 )
 
 func openTPM2() (transport.TPMCloser, error) {
@@ -36,38 +35,41 @@ func readEKPublic(t transport.TPM) (*tpm2.TPMTPublic, error) {
 	return pub, nil
 }
 
-// GetRandom returns numBytes from the TPM. Like SealDiskKey, it uses plaintext
-// only when the capability probe reports AES-128-CFB is unsupported.
-func GetRandom(numBytes uint16) ([]byte, error) {
-	aesCFB, err := tpmSupportsAES128CFB(nil)
-	if err != nil {
-		return nil, err
-	}
+// GetRandomPlaintext returns numBytes from the TPM without a session.
+// The response is visible on the TPM bus.
+func GetRandomPlaintext(numBytes uint16) ([]byte, error) {
 	t, err := openTPM2()
 	if err != nil {
 		return nil, err
 	}
 	defer t.Close()
+	return readRandom(t, numBytes)
+}
 
-	var sessions []tpm2.Session
-	if aesCFB {
-		ekPub, err := readEKPublic(t)
-		if err != nil {
-			return nil, err
-		}
-		sess, closeSession, err := tpm2.HMACSession(t, tpm2.TPMAlgSHA256, 16,
-			tpm2.Salted(tpm2.TPMHandle(TpmEKHdl), *ekPub),
-			tpm2.AESEncryption(128, tpm2.EncryptOut),
-		)
-		if err != nil {
-			return nil, fmt.Errorf("creating encrypted GetRandom session: %w", err)
-		}
-		defer closeSession()
-		sessions = []tpm2.Session{sess}
-	} else {
-		logrus.Warn("TPM does not support AES-128-CFB, using GetRandom without parameter encryption")
+// GetRandomEncrypted returns numBytes using an EK-salted AES-128-CFB
+// session. Any failure returns an error without a plaintext retry.
+func GetRandomEncrypted(numBytes uint16) ([]byte, error) {
+	t, err := openTPM2()
+	if err != nil {
+		return nil, err
 	}
+	defer t.Close()
+	ekPub, err := readEKPublic(t)
+	if err != nil {
+		return nil, err
+	}
+	sess, closeSession, err := tpm2.HMACSession(t, tpm2.TPMAlgSHA256, 16,
+		tpm2.Salted(tpm2.TPMHandle(TpmEKHdl), *ekPub),
+		tpm2.AESEncryption(128, tpm2.EncryptOut),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("creating encrypted GetRandom session: %w", err)
+	}
+	defer closeSession()
+	return readRandom(t, numBytes, sess)
+}
 
+func readRandom(t transport.TPM, numBytes uint16, sessions ...tpm2.Session) ([]byte, error) {
 	// A TPM may return fewer bytes than requested in one response.
 	out := make([]byte, 0, numBytes)
 	for len(out) < int(numBytes) {
