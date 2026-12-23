@@ -2,6 +2,67 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-23 -- 17.0.2-rc3 (run #185)](https://github.com/lf-edge/eve/actions/runs/51213890537)
+
+[Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/185/)
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestLocalNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+app "72ec6c3b-2fdb-4965-bf94-18a71a0bd5c2" (acl-app-1) on device "edge-dev" download stalled at 0% for more than 5m0s
+```
+
+##### Claude's conclusion
+
+No reboot, OOM, or crash — device stayed healthy throughout. I have enough evidence now.
+
+**Root cause:** Live evidence on the paused device confirms both `acl-app-1` and `acl-app-2` resolved their shared image digest (`333e5cba92...`) normally and reached `DOWNLOADING`/`DOWNLOAD_STARTED`, but the download never made any progress — `volumemgr`/`downloader` logs show `PullBlob(...): trying to fetch manifest` logged once at `01:42:52.264` and then *nothing* for the shown 5-minute window (no error, no further `PullBlob` log, `DownloaderStatus` pinned at `Progress:0/TotalSize:0` the whole time), which is exactly the 5-minute stall evetest's status checker caught. Reading the vendored `ociutil`/`zedUpload` code confirms the manifest-fetch path has no deadline anywhere: `ociutil.options()` builds `remote.Option`s with no `remote.WithContext`, and the underlying `http.Client` in `commonutils.go` sets `TLSHandshakeTimeout`/`ExpectContinueTimeout` but no `ResponseHeaderTimeout` or overall `Client.Timeout` — so a registry response that never arrives hangs the fetch forever. Probing the registry (`192.168.170.2:5000`) directly from the device right now returns instantly (`200`, `~8ms`) with the correct manifest/tags, so the registry itself is healthy now and the broker host is not overloaded (28% CPU, load 26–31/96 cores) — consistent with a transient server-side stall (plausibly from two apps requesting the same digest concurrently) that a client-side timeout would have recovered from, rather than a persistent outage.
+
+This is the same long-standing, extensively documented bug class in `live-ledger.md` — missing timeout/context on the registry HTTP calls used by the downloader for this exact test/app pair (`TestLocalNetInstanceACLsWithFlowLog`/`acl-app-1`/`acl-app-2`), first seen 2026-11-15 and recurring on at least 7 prior nights (most recently as the `RESOLVING_TAG` stuck state). Tonight's manifestation differs only in *where* the hang occurred — the `PullBlob` manifest-fetch inside `DOWNLOADING` rather than the tag-resolve step, and "stalled at 0%" rather than `RESOLVING_TAG` — so it is the same unfixed root cause showing up in a new code path, not a new regression.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestDNIDandBackupDNID
+
+##### Failure
+
+```
+timed out after 30m0.019820192s (excluding download) waiting for app "82b6baf2-acd4-40ff-9b3f-901af4ead2fa" (vm1) on device "edge-dev1" to reach RUNNING state (last state: BOOTING)
+```
+
+##### Claude's conclusion
+
+That test passed — it's unrelated. I now have enough evidence for the root cause of the current `TestDNIDandBackupDNID` failure.
+
+###### Root cause
+
+vm1's app never leaves `BOOTING` because its root-volume PersistentVolumeClaim (`pvc-528b8b9d-edf4-4bc3-aae3-1abc5ec34a18`) is stuck exclusively attached to `edge-dev2` — the tie-breaker node, which never runs cluster workloads — left over from the `cdi-upload-cea8fbb1…` pod that imported the disk image there and completed successfully 30 minutes ago (`UploadSucceeded`, pod `Completed`). Kubernetes never detached that `VolumeAttachment` afterward, so when `virt-launcher-vm1-82b6b-079t5s` was correctly scheduled to the designated node `edge-dev1`, it has sat `Init:0/1` for 19+ minutes with a live `FailedAttachVolume: Multi-Attach error ... Volume is already exclusively attached to one node and can't be attached to another` event. `kubectl get volumeattachments` confirms both of vm1's Longhorn volumes are still `ATTACHED=true` on `edge-dev2`, and the csi-attacher log shows the original attach at 01:35:38 with no subsequent detach ever logged — this is a straightforward stuck CSI volume handoff, not resource contention (the broker host is healthy: 30% CPU, no swap, 77% memory committed).
+
+This failure occurred during the test's very first step (vm1's initial boot), before any of the deliberate power-off/failover steps the test name refers to, so it's unrelated to the `zedkube`/`zedmanager` DNID-failover deadlock that dominates most prior `TestDNIDandBackupDNID` ledger entries. I searched the ledger for "Multi-Attach", "FailedAttachVolume", and "cdi-upload" together and found no prior occurrence of this specific signature (a CDI-upload pod's leftover attachment on the tie-breaker node blocking the real workload's attach) — while the ledger has many other Longhorn/CSI/CDI convergence-stall variants (stuck engine CRs, uploadproxy 503s, provisioner cache desync), this exact mechanism appears to be new. It doesn't share a root cause with the other failure already recorded in this run's `live-ledger.md`/artifacts (`TestVMIRSStrandedReplicasRecovery`, which actually passed in this run), and no PR diff was supplied for this investigation.
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.001s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+Broker is healthy (35% CPU, no swap), so this isn't infra contention.
+
+**Root cause:** This is the identical, known/recurring `zedkube`/`zedmanager` failover-designation deadlock documented repeatedly in the ledger for `TestVMAppPurgeDuringFailover`, first seen 2026-11-15/19 and recurring on nearly every nightly run since (most recently run #170 on 2026-12-20). Tonight's app `d0b5d959-ea7b-4f7f-9293-e10b6093e5cc` (failover-purge-app) was running on `edge-dev1`, which was powered off at 02:31:10 and went `SUSPECT` at 02:36:37; the purge was issued at 02:51:03 while `edge-dev1` was still down, but no surviving node ever took over ownership. Live logs on `edge-dev2` right now confirm the exact deadlock signature: `zedkube.checkAppsStatus` reports `IsDNidNode:false ScheduledOnThisNode:false AppKubeStatus:NotInCluster`, and `zedmanager.getKubeAppActivateStatus`/`publishAppInstanceStatus` log "not designated" and "suppressed: IsDNidNode=false ScheduledOnThisNode=false AppKubeStatus=NotInCluster" continuously through the timeout — meaning no node is ever designated to own the app, so no replacement VMIRS is ever created, matching `found []` at `purge_during_failover_test.go:169`. The broker host is healthy (35% CPU, no swap), ruling out infra contention. This does not share a root cause with the other failure already investigated in this run (`TestDNIDandBackupDNID`, a stuck CSI/Longhorn volume-attachment issue on the tie-breaker node) — they are independent, unrelated bugs.
+
 ## [2026-12-22 -- 17.0.2-rc3 (run #180)](https://github.com/lf-edge/eve/actions/runs/50940400795)
 
 [Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/180/)
