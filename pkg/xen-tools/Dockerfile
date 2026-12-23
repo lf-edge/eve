@@ -3,8 +3,8 @@
 # Copyright (c) 2023 Zededa, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-FROM lfedge/eve-uefi:f83932c7628721f45925b891869e33a985da78d6 AS uefi-build
-FROM lfedge/eve-alpine:cda433a7600c2486a9011c2de8b7e676483e25ac AS runx-build
+FROM lfedge/eve-uefi:3aafe0ee41c2f8333fed721e83ef110a02c092bb AS uefi-build
+FROM lfedge/eve-alpine:19b00d64718a631807e72925c722db3333c0ed7c AS runx-build
 ENV BUILD_PKGS mkinitfs gcc musl-dev e2fsprogs chrony agetty
 RUN eve-alpine-deploy.sh
 
@@ -20,7 +20,7 @@ RUN gcc -s -o /chroot2 /tmp/chroot2.c -Wall -Werror
 RUN gcc -s -o /hacf /tmp/hacf.c -Wall -Werror
 RUN mkinitfs -n -F base -i /init-initrd -o /runx-initrd
 
-FROM lfedge/eve-alpine:cda433a7600c2486a9011c2de8b7e676483e25ac AS build
+FROM lfedge/eve-alpine:19b00d64718a631807e72925c722db3333c0ed7c AS build
 ENV BUILD_PKGS \
     gcc make libc-dev dev86 xz-dev perl bash python3-dev \
     gettext iasl util-linux-dev ncurses-dev glib-dev \
@@ -43,11 +43,14 @@ COPY alpine.patch /
 RUN patch -p1 < alpine.patch
 
 ENV LIBURING_VERSION 0.7
-ENV LIBURING_SOURCE=https://git.kernel.org/pub/scm/linux/kernel/git/axboe/liburing.git/snapshot/liburing-${LIBURING_VERSION}.tar.gz
+# Static release tarball on the liburing maintainer's snapshot server.
+# When changing the version, also update LIBURING_SHA256.
+ENV LIBURING_SOURCE=https://brick.kernel.dk/snaps/liburing-${LIBURING_VERSION}.tar.gz
+ENV LIBURING_SHA256=2018f9c1f2850d1a46fc2b6c018abeed54f6f820868ea5cc2afb46d83f687e30
 
 # Download and verify liburing
 # hadolint ignore=DL3020
-ADD ${LIBURING_SOURCE} /liburing.tar.gz
+ADD --checksum=sha256:${LIBURING_SHA256} ${LIBURING_SOURCE} /liburing.tar.gz
 RUN tar --absolute-names -xz < /liburing.tar.gz && mv "/liburing-${LIBURING_VERSION}" /liburing
 
 WORKDIR /liburing
@@ -95,7 +98,7 @@ COPY gmp.patch /xen/stubdom
 WORKDIR /xen
 
 # disable golang as it does not play well together with musl (stderr is defined as FILE* const and fails to compile)
-RUN ./configure --prefix=/usr --disable-xen --disable-golang --disable-qemu-traditional --disable-docs --enable-9pfs \
+RUN ./configure --prefix=/usr --disable-werror --disable-xen --disable-golang --disable-qemu-traditional --disable-docs --enable-9pfs \
  --with-system-ovmf=/usr/lib/xen/boot/ovmf.bin --disable-stubdom --disable-openbios \
  --enable-vhost-vsock --enable-vhost-scsi \
  --disable-microblaze --disable-mips --disable-ppc \
