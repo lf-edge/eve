@@ -47,22 +47,8 @@ func isNodeCordoned(nodeuuid string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("isNodeCordoned getLocalNode err:%v", err)
 	}
-	// Competing docs on how to check if a node is cordoned
-
-	// Check the spec for the taint first
-	for _, taint := range node.Spec.Taints {
-		if taint.Key == "node.kubernetes.io/unschedulable" && taint.Effect == "NoSchedule" {
-			log.Noticef("isNodeCordoned nodeuuid:%s unschedulable via taint:%v", nodeuuid, taint)
-			return true, nil
-		}
-	}
-
-	// Then check the spec for the unschedulable flag
-	if node.Spec.Unschedulable {
-		return true, nil
-	}
-
-	return false, nil
+	cordoned, _ := nodeCordon(node)
+	return cordoned, nil
 }
 
 func cordonNode(nodeuuid string, cordon bool) error {
@@ -144,44 +130,71 @@ func isExtendedKubeAPIUnreachable(duration time.Duration) (bool, error) {
 	return true, nil
 }
 
-// hasSchedulableNodes returns true if at least one cluster node other than
-// localNodeUUID is currently schedulable. Returns true on API errors so that
-// the caller falls back to the normal drain path.
-func hasSchedulableNodes(localNodeUUID string) bool {
-	config, err := kubeapi.GetKubeConfig()
+// listClusterNodes returns every Kubernetes node of the cluster.
+func listClusterNodes() ([]v1.Node, error) {
+	clientset, err := getKubeClientSet()
 	if err != nil {
-		log.Warnf("hasSchedulableNodes: can't get kubeconfig: %v", err)
-		return true
+		return nil, err
 	}
-	clientset, err := kubernetes.NewForConfig(config)
+	ctx, cancel := context.WithTimeout(context.Background(), kubeapi.KubeAPITimeout())
+	defer cancel()
+	nodes, err := clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
-		log.Warnf("hasSchedulableNodes: can't get clientset: %v", err)
-		return true
+		return nil, fmt.Errorf("list nodes: %w", err)
 	}
-	nodes, err := clientset.CoreV1().Nodes().List(context.Background(), metav1.ListOptions{})
-	if err != nil {
-		log.Warnf("hasSchedulableNodes: can't list nodes: %v", err)
-		return true
-	}
-	for _, node := range nodes.Items {
-		if node.Labels["node-uuid"] == localNodeUUID {
-			continue // skip self
-		}
-		if node.Spec.Unschedulable {
+	return nodes.Items, nil
+}
+
+// nodeCordon reports whether the node is cordoned and since when. The time is
+// zero when unknown: kube-controller-manager stamps it on the taint it adds
+// shortly after spec.unschedulable is set.
+func nodeCordon(node *v1.Node) (cordoned bool, since time.Time) {
+	for _, taint := range node.Spec.Taints {
+		if taint.Key != v1.TaintNodeUnschedulable ||
+			taint.Effect != v1.TaintEffectNoSchedule {
 			continue
 		}
-		cordoned := false
-		for _, t := range node.Spec.Taints {
-			if t.Key == "node.kubernetes.io/unschedulable" && t.Effect == "NoSchedule" {
-				cordoned = true
-				break
-			}
+		if taint.TimeAdded != nil {
+			since = taint.TimeAdded.Time
 		}
+		return true, since
+	}
+	return node.Spec.Unschedulable, time.Time{}
+}
+
+// peersCordonedSince reports whether every peer was cordoned at or after since,
+// i.e. the whole cluster is being drained at once. The tie-breaker is always
+// cordoned, so its time is ignored.
+func peersCordonedSince(nodes []v1.Node, localNodeUUID string, since time.Time) bool {
+	for i := range nodes {
+		node := &nodes[i]
+		if node.Labels[nodeUUIDLabel] == localNodeUUID {
+			continue
+		}
+		cordoned, cordonTime := nodeCordon(node)
 		if !cordoned {
-			return true // found a schedulable peer
+			return false
+		}
+		if node.Labels[kubeapi.TieBreakerNodeLbl] == kubeapi.TieBreakerNodeSet {
+			continue
+		}
+		if cordonTime.IsZero() || cordonTime.Before(since) {
+			return false
 		}
 	}
-	return false
+	return true
+}
+
+// isClusterWideDrain reports whether all peers were cordoned around the time of
+// this node's drain request. Returns false on API errors so that the caller
+// falls back to the normal drain path.
+func isClusterWideDrain(ctx *zedkube, cordonedSince time.Time) bool {
+	nodes, err := listClusterNodes()
+	if err != nil {
+		log.Warnf("isClusterWideDrain: %v", err)
+		return false
+	}
+	return peersCordonedSince(nodes, ctx.nodeuuid, cordonedSince)
 }
 
 // cordonAndDrainNode manages the multis-step process to
@@ -244,11 +257,13 @@ func cordonAndDrainNode(ctx *zedkube) {
 	// 4. Detect cluster-wide simultaneous drain.
 	//    After cordoning this node, poll briefly to let concurrent drain
 	//    requests on other nodes cordon themselves.  If all peer nodes
-	//    become unschedulable within the window, pod eviction is futile:
+	//    were cordoned around the time of this request, pod eviction is futile:
 	//    evicted pods have no schedulable target node, and distributed
 	//    storage services (e.g. Longhorn instance-managers) will be
 	//    evicted from every node simultaneously, deadlocking volume
 	//    detachment.  Skip pod drain and go directly to COMPLETE.
+	//    A peer cordoned earlier than that is not part of such a drain: it
+	//    is still busy with its own reboot or update.
 	//
 	// NOTE: this window only catches the cluster-wide drain scenario when
 	// all nodes receive the drain-triggering config within
@@ -261,9 +276,10 @@ func cordonAndDrainNode(ctx *zedkube) {
 	//
 	clusterWideDetectWindow := time.Duration(ctx.clusterWideDetectWindowMultiple) * ctx.configInterval
 	const clusterWideDetectInterval = 5 * time.Second
+	cordonedSince := getNodeDrainRequestTime(ctx).Add(-clusterWideDetectWindow)
 	detectEnd := time.Now().Add(clusterWideDetectWindow)
 	for time.Now().Before(detectEnd) {
-		if !hasSchedulableNodes(ctx.nodeuuid) {
+		if isClusterWideDrain(ctx, cordonedSince) {
 			log.Noticef("cordonAndDrainNode nodedrain-step:drain-skip-no-schedulable-nodes -> COMPLETE")
 			publishNodeDrainStatus(ctx, kubeapi.COMPLETE)
 			return
@@ -284,11 +300,11 @@ func cordonAndDrainNode(ctx *zedkube) {
 		}
 		log.Errorf("cordonAndDrainNode nodedrain-step:drain-failure try:%d err:%v", drainRetry, err)
 
-		// After a drain failure, re-check schedulability: if all peer
-		// nodes are now cordoned the failure was caused by the
+		// After a drain failure, re-check the peers: if all of them
+		// are now cordoned the failure was caused by the
 		// concurrent cluster-wide drain scenario rather than a
 		// transient error.  Declare COMPLETE instead of retrying.
-		if !hasSchedulableNodes(ctx.nodeuuid) {
+		if isClusterWideDrain(ctx, cordonedSince) {
 			log.Noticef("cordonAndDrainNode nodedrain-step:drain-skip-no-schedulable-nodes after failure try:%d -> COMPLETE", drainRetry)
 			break
 		}
