@@ -486,8 +486,12 @@ type daemon struct {
 	witnessIP string
 
 	// FSM state.
-	state          State
-	phase          Phase
+	state State
+	phase Phase
+	// deployPending is set on a first boot until SNAPSHOT is done. It
+	// routes a ready k3s to DEPLOYING, whatever restarts have changed
+	// phase to in between.
+	deployPending  bool
 	pendingRestart *restartReason // queued restart reason, or nil
 	lastError      error          // last error, surfaced via status socket
 	restartReason  restartReason  // reason for current stop cycle
@@ -1089,6 +1093,7 @@ func (d *daemon) handleInit(ctx context.Context, ev Event) {
 			d.installKubevirt = d.initRes.installKubevirt
 			d.installCDI = d.initRes.installCDI
 			d.phase = d.initRes.phase
+			d.deployPending = d.phase == PhaseFirstBoot
 			d.initRes = nil
 		}
 		d.transition(ctx, StateInstalling, "prereqs-done")
@@ -1294,7 +1299,7 @@ func (d *daemon) handleWaitK3sReady(ctx context.Context, ev Event) {
 			witnessstatus.SetState(types.WitnessEtcdStateJoined, d.witnessIP)
 		}
 		switch {
-		case d.phase == PhaseFirstBoot:
+		case d.deployPending:
 			d.transition(ctx, StateDeploying, "k3s-ready/first-boot")
 		case d.componentPassPending():
 			d.transition(ctx, StateWaitUpgrade, "k3s-ready/update-pending")
@@ -1642,6 +1647,7 @@ func (d *daemon) handleSnapshot(ctx context.Context, ev Event) {
 		// and routes to RUNNING instead of back into DEPLOYING; against
 		// a healthy k3s that check returns nearly instantly.
 		d.lastError = nil
+		d.deployPending = false
 		d.phase = PhaseSteady
 		d.transition(ctx, StateWaitK3sReady, "snapshot-done")
 
