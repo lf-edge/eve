@@ -278,6 +278,18 @@ to the initial image. They take the same two signed builds.
 `tools/secureboot/mk-refused-targets.sh` lays out one dist root per target from
 build B, and `run-refused-tests.sh` runs the five tests against them.
 
+The rootfs corruption tests take the single signed build.
+`TestSecureBootRootfsRootHashCorrupted`, `TestSecureBootRootfsDataCorrupted` and
+`TestSecureBootRootfsDescriptorBlanked` change the root hash, a data block and
+the descriptor magic, and check the console message of the failed boot, with
+Secure Boot on or off. `TestSecureBootRootfsMeasuredNoTPM` boots a device
+without a TPM through dm-verity, and `TestSecureBootRootfsBigDigest` checks
+that a squashfs larger than 2 GiB is measured as one whole-image digest.
+`TestSecureBootDirectKernelBoot` and `TestSecureBootOffDirectKernelBoot` write a
+bare kernel and a `Boot####` entry to the ESP. Firmware refuses it under Secure
+Boot; with Secure Boot off it runs without dm-verity and the local TPM seal no
+longer opens the vault.
+
 ## Network boot
 
 The unsigned net installer loads `installer.iso` over HTTP and mounts it, but
