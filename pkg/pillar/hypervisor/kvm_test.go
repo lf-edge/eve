@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	zconfig "github.com/lf-edge/eve-api/go/config"
 	zcommon "github.com/lf-edge/eve-api/go/evecommon"
+	"github.com/lf-edge/eve/pkg/pillar/layers"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	. "github.com/onsi/gomega"
 	uuid "github.com/satori/go.uuid"
@@ -894,6 +896,42 @@ func TestCreateDomConfigAmd64(t *testing.T) {
 	result = setStaticVsockCid(result)
 	if string(result) != domConfigAmd64() {
 		t.Errorf("got an unexpected resulting config %s", string(result))
+	}
+}
+
+func TestCreateDomConfigStartsQEMUOnTheLayerDirName(t *testing.T) {
+	t.Parallel()
+
+	volume := filepath.Join(t.TempDir(), "volumes", "v#0.qcow2")
+	if err := os.MkdirAll(filepath.Dir(volume), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(volume, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := layers.Ensure(volume); err != nil {
+		t.Fatal(err)
+	}
+	conf, err := os.CreateTemp(t.TempDir(), "config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	disks := []types.DiskStatus{{Format: zconfig.Format_QCOW2, FileLocation: volume, Devtype: "hdd"}}
+	config, aa := domainConfigAndAssignableAdapters(nil)
+	if err := kvmIntel.CreateDomConfig(DefaultDomainName, config, types.DomainStatus{},
+		disks, &aa, nil, swtpmCtrlSock, conf); err != nil {
+		t.Fatalf("CreateDomConfig failed %v", err)
+	}
+	result, err := os.ReadFile(conf.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("file = %q", filepath.Join(layers.Dir(volume), "base.qcow2"))
+	if !strings.Contains(string(result), want) {
+		t.Errorf("the config has no %s", want)
+	}
+	if strings.Contains(string(result), fmt.Sprintf("file = %q", volume)) {
+		t.Errorf("the config starts QEMU on the volume path %s", volume)
 	}
 }
 

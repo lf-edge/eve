@@ -26,6 +26,7 @@ import (
 	zcommon "github.com/lf-edge/eve-api/go/evecommon"
 	"github.com/lf-edge/eve/pkg/pillar/agentlog"
 	"github.com/lf-edge/eve/pkg/pillar/containerd"
+	"github.com/lf-edge/eve/pkg/pillar/layers"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	"github.com/lf-edge/eve/pkg/pillar/utils/cgroup"
 	fileutils "github.com/lf-edge/eve/pkg/pillar/utils/file"
@@ -1890,6 +1891,9 @@ func (ctx KvmContext) CreateDomConfig(domainName string,
 			// differently - as a download url in zedrouter
 			continue
 		}
+		// QEMU opens an image again by this name, so it has to be one that
+		// stays when a snapshot moves the volume path to another file.
+		ds.FileLocation = layers.Top(ds.FileLocation)
 		diskContext.DiskStatus = ds
 		if err := tQemuDisk.Execute(file, diskContext); err != nil {
 			return logError("can't write to config file %s (%v)", file.Name(), err)

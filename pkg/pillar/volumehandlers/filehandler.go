@@ -14,6 +14,7 @@ import (
 	"github.com/lf-edge/edge-containers/pkg/registry"
 	zconfig "github.com/lf-edge/eve-api/go/config"
 	"github.com/lf-edge/eve/pkg/pillar/diskmetrics"
+	"github.com/lf-edge/eve/pkg/pillar/layers"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 )
 
@@ -152,12 +153,28 @@ func (handler *volumeHandlerFile) CreateVolume() (string, error) {
 
 	handler.log.Functionf("Extract DONE from %s to %s", handler.status.ReferenceName, fileLocation)
 
+	handler.ensureLayerDir()
 	handler.log.Functionf("CreateVolume(%s) DONE", handler.status.Key())
 	return fileLocation, nil
 }
 
+// ensureLayerDir gives a raw or qcow2 volume its layer directory. A volume
+// works without one, so a failure is only logged.
+func (handler *volumeHandlerFile) ensureLayerDir() {
+	switch handler.status.ContentFormat {
+	case zconfig.Format_RAW, zconfig.Format_QCOW2:
+		if err := layers.Ensure(handler.status.PathName()); err != nil {
+			handler.log.Errorf("no layer directory for volume %s: %v", handler.status.Key(), err)
+		}
+	}
+}
+
 func (handler *volumeHandlerFile) DestroyVolume() (string, error) {
 	if err := os.RemoveAll(handler.status.FileLocation); err != nil {
+		handler.log.Error(err)
+		return "", err
+	}
+	if err := layers.Remove(handler.status.FileLocation); err != nil {
 		handler.log.Error(err)
 		return "", err
 	}
@@ -168,6 +185,7 @@ func (handler *volumeHandlerFile) DestroyVolume() (string, error) {
 func (handler *volumeHandlerFile) Populate() (bool, error) {
 	if _, err := os.Stat(handler.status.PathName()); err == nil {
 		handler.status.FileLocation = handler.status.PathName()
+		handler.ensureLayerDir()
 		return true, nil
 	}
 	return false, nil
