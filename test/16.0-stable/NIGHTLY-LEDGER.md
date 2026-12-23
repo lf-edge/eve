@@ -2,6 +2,51 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-23 -- 0.0.0-16.0-stable-e2ab0c19 (run #186)](https://github.com/lf-edge/eve/actions/runs/51233371477)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/186/)
+
+### TestDatastoreSuite: failure analysis
+
+#### TestDownloadBurstWithDeadMgmtPorts
+
+##### Failure
+
+```
+
+Timed out after 300.000s.
+the downloader did not report a transport with 1 worker(s) after the reboot, so the downloader.transport.handlers property did not take effect
+Expected
+    <[]evetest.LogMsg | len:0, cap:0>: nil
+not to be empty
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The device rebooted as part of the test (reboot issued 03:31:56, back ONLINE by 03:33:55, boot time 03:33:11), and the test then waited 300s (03:33:55–03:38:55) for a device log message confirming the downloader picked up `transport.handlers: 1 worker`. That message never arrived because, live right now, the post-reboot log pipeline is stuck: `newlogd`'s `dev.log.keep.*` collect file is frozen at 10481 bytes since 03:33:53.9 (5+ minutes with zero growth), and `/proc/net/unix` shows its `/run/devUpload_sink.sock` and `/run/devKeep_sink.sock` listening sockets with **zero connected peers** even though `vector` is running — i.e. nothing is draining newlogd into vector's upload path, so no device logs (including the one the test polls for) ever reach the controller.
+
+This is identical to the signature in `live-ledger.md`: the same test, same error message (`"the downloader did not report a transport with 1 worker(s) after the reboot"`), previously logged on 2026-12-06, 2026-12-08, 2026-12-12, 2026-12-14, and 2026-12-19, always traced to this exact post-reboot `newlogd`→`vector` pipeline-connection stall. This is a **known, recurring issue going back at least to 2026-12-06**, recurring again tonight with the same mechanism, not a new or environment-specific problem (the broker host shows no signs of overcommit affecting this).
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000297998s (excluding download) waiting for app "92af69f3-ba7d-454d-a7a3-5dd6c8fc6cf8" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+This confirms it: the last resolve-related progress for this app was at 03:29:02 (`updating file location to .../downloader/pending/...`), and nothing since — the OCI tag-resolve TCP connection stalled right after and has produced zero further log lines, consistent with the stuck `ESTABLISHED` connections found in `/proc/net/tcp` now.
+
+**Root cause:** `acl-app-1` is stuck in `RESOLVING_TAG` because its OCI registry resolve connection to `192.168.170.2:5000` silently black-holed. Live `/proc/net/tcp` on `edge-dev` shows two `ESTABLISHED` connections to the registry with unacknowledged data sitting in `tx_queue` (0x228 bytes) and 11 retransmits each, while a brand-new `curl` to the same registry from the same device succeeds instantly (HTTP 200 in 5ms) — proving the registry itself is healthy and reachable, only the pre-existing connection is dead. Device logs show no resolve progress for this app since 03:29:02, consistent with the pillar OCI resolve path having no end-to-end timeout and hanging forever on a stalled connection. The broker host is healthy (14% CPU, no swap, 72% memory committed), ruling out environment overcommit.
+
+This is a **known, long-recurring issue** — the exact same signature (ESTABLISHED-but-black-holed connection to this same test registry, tag-resolve hang, no end-to-end timeout in the resolve path) is logged repeatedly in the ledger for this same test (`TestSwitchNetInstanceACLsWithFlowLog`/`TestSwitchNetworkInstanceSuite`), first seen 2026-11-23, recurring 2026-11-26, 2026-11-29, 2026-11-30, and 2026-12-04. It's an infrastructure/network flake against the test registry, not a product or test-logic bug, and does not appear tied to this run's commit (e2ab0c19, vTPM PCR-bank-probe changes — unrelated code path).
+
 ## [2026-12-22 -- 0.0.0-16.0-stable-e2ab0c19 (run #181)](https://github.com/lf-edge/eve/actions/runs/50959036608)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/181/)
