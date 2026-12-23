@@ -45,6 +45,11 @@ const (
 	// asserts before the commit ends it.
 	commitWindow = 2 * time.Minute
 
+	// revertWindow is commitWindow for REVERT_BEFORE_COMMIT, long enough that
+	// the window cannot end between the new release reaching the controller
+	// and the test cutting the controller off.
+	revertWindow = 10 * time.Minute
+
 	// appStartBudget covers image download, the qcow2 conversion and the
 	// CDI upload into a PVC, which every eve-k container app pays for --
 	// pod-backed ones included.
@@ -119,9 +124,10 @@ const (
 //     initial version and assert the app heartbeats there (default false).
 //   - UPGRADE_AGAIN: with VERIFY_ROLLBACK, upgrade to the target a second time
 //     and assert the node holds exactly the payload's images (default false).
-//   - REVERT_BEFORE_COMMIT: cut the device off from the controller once it
-//     holds the update, so that the new release cannot pass its update test
-//     and EVE falls back to the initial release before committing it. Assert
+//   - REVERT_BEFORE_COMMIT: cut the device off from the controller once the
+//     new release has booted and kube-init holds it in WAITING_COMMIT, so that
+//     the new release cannot pass its update test and EVE falls back to the
+//     initial release before committing it. Assert
 //     that kube-init held the new release in WAITING_COMMIT and migrated
 //     nothing, and that the initial release finds everything as it left it
 //     (default false). Excludes the three flags above, which need a
@@ -151,9 +157,9 @@ const (
 //  6. rebooted: after one more reboot the overlayfs store is still empty.
 //  7. (VERIFY_ROLLBACK / UPGRADE_AGAIN) rolled-back, then re-upgraded.
 //
-// With REVERT_BEFORE_COMMIT, phases 4-7 give way to: controller-cut-off once
-// the device holds the update, new-release-booted with kube-init holding,
-// fell-back to the initial release, and revert-verified: the device runs the
+// With REVERT_BEFORE_COMMIT, phases 4-7 give way to: new-release-booted,
+// controller-cut-off once kube-init holds the new release, fell-back to the
+// initial release, and revert-verified: the device runs the
 // initial version and reports the update failed, every system pod is Ready,
 // the app heartbeats again, the overlayfs store holds the same image layers
 // as before the upgrade, the erofs store holds no snapshot more, and the new
@@ -311,8 +317,12 @@ func TestSnapshotterUpgrade(test *testing.T) {
 	// but with room for kube-init to reach the hold first. The framework only
 	// applies its default when a test has not set the key itself.
 	cfgProps := pillartypes.NewConfigItemValueMap()
+	testWindow := commitWindow
+	if revertBeforeCommit {
+		testWindow = revertWindow
+	}
 	cfgProps.SetGlobalValueInt(pillartypes.MintimeUpdateSuccess,
-		uint32(commitWindow/time.Second))
+		uint32(testWindow/time.Second))
 	devConfig.SetConfigProperties(cfgProps)
 
 	networkUUID := devConfig.AddNetwork(evetest.DHCPNetworkConfig{
@@ -613,14 +623,13 @@ func TestSnapshotterUpgrade(test *testing.T) {
 //
 // The failure is a lost controller, the commonest one and what nodeagent
 // tests for: a firewall rule in the SDN drops the device's traffic to the
-// controller once the device holds the update, so the initial release still
-// downloads it (from evetest's image server, not the controller), installs
-// it and reboots into it, and the new release never reaches the controller.
-// It never starts its update test window then, and after
-// timer.update.fallback.no.network (5 minutes by default) nodeagent reboots
-// it, which falls back. Cut off at that point, the new release cannot have
-// passed a test window before the cut, whatever commitWindow is. Nothing
-// has to be broken in the image under test.
+// controller once kube-init holds the new release. The new release has to
+// reach the controller before that, because its vault unlocks only with the
+// controller's key and kube-init holds only after the unlock. The cut comes
+// within seconds of the hold, well inside revertWindow, so the update test
+// window cannot end before it. After timer.update.fallback.no.network
+// (5 minutes by default) without the controller nodeagent reboots the device,
+// which falls back. Nothing has to be broken in the image under test.
 //
 // While the device is cut off the harness sees it only over SSH.
 func revertBeforeCommitAndVerify(t *WithT, device *evetest.EdgeDevice,
@@ -649,14 +658,6 @@ func revertBeforeCommitAndVerify(t *WithT, device *evetest.EdgeDevice,
 		evetest.BaseOSDatastoreHTTP, false, true)
 	waitForDeviceInfo(t, device, 10*time.Minute, "the device holds the update",
 		func(info *eveinfo.ZInfoDevice) bool { return updateEntry(info, initialVersion) != nil })
-	cutOffController()
-	cutOff := true
-	defer func() {
-		if cutOff {
-			restoreController(t, device)
-		}
-	}()
-	evetest.Checkpoint("controller-cut-off")
 
 	var newRelease string
 	t.Eventually(func() string {
@@ -664,17 +665,29 @@ func revertBeforeCommitAndVerify(t *WithT, device *evetest.EdgeDevice,
 		return newRelease
 	}, 20*time.Minute, 15*time.Second).ShouldNot(Or(BeEmpty(), Equal(initialRelease)),
 		"the device must boot the new release")
-	log.Infof("the device runs %s, cut off from its controller", newRelease)
+	log.Infof("the device runs %s", newRelease)
 	evetest.Checkpoint("new-release-booted")
 
+	// kube-init reaches the hold only after the vault is unlocked, which on
+	// a new rootfs needs the controller; so the controller is cut off once
+	// the hold is logged.
 	t.Eventually(func() error {
 		lines, err := commitWaitLines(device)
 		if err != nil {
 			return err
 		}
 		return checkHeldWithoutCommit(lines)
-	}, 10*time.Minute, 15*time.Second).Should(Succeed(),
+	}, 10*time.Minute, 5*time.Second).Should(Succeed(),
 		"kube-init must hold the new release in WAITING_COMMIT")
+	cutOffController()
+	cutOff := true
+	defer func() {
+		if cutOff {
+			restoreController(t, device)
+		}
+	}()
+	log.Infof("the new release is held in WAITING_COMMIT, cut off from its controller")
+	evetest.Checkpoint("controller-cut-off")
 
 	t.Eventually(func() string {
 		release, _ := eveRelease(device)
