@@ -7,9 +7,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/lf-edge/eve/pkg/kube/kube-init/k3s"
+	"github.com/lf-edge/eve/pkg/kube/kube-init/nodeagentstatus"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/update"
 )
 
@@ -339,5 +343,49 @@ func TestPassRetryDue(t *testing.T) {
 	d.lastPassTry = time.Time{}
 	if d.passRetryDue() {
 		t.Error("due with no pass pending")
+	}
+}
+
+// TestK3sSwapDueAfterCommit: a k3s version change deferred while the EVE
+// image was under test brings RUNNING back to WAIT_UPGRADE once the image
+// is committed, also with no component pass to run.
+func TestK3sSwapDueAfterCommit(t *testing.T) {
+	ctx := context.Background()
+	origBin := k3s.K3sBinaryPath
+	k3s.K3sBinaryPath = filepath.Join(t.TempDir(), "k3s")
+	installed := func(version string) {
+		t.Helper()
+		script := "#!/bin/sh\necho 'k3s version " + version + " (abc)'\n"
+		if err := os.WriteFile(k3s.K3sBinaryPath, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func() {
+		t.Helper()
+		if _, err := update.CheckNodeComponents(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		// A matching version clears the deferred swap.
+		installed(k3s.K3sVersion)
+		check()
+		k3s.K3sBinaryPath = origBin
+		nodeagentstatus.ResetForTest()
+	})
+
+	installed("v1.0.0+k3s1")
+	nodeagentstatus.SetForTest(nodeagentstatus.NodeAgentStatus{UpdateInprogress: true})
+	check()
+
+	d := newTestDaemon()
+	if d.componentPassPending() {
+		t.Error("k3s swap pending while the image is under test")
+	}
+	nodeagentstatus.SetForTest(nodeagentstatus.NodeAgentStatus{})
+	d.state = StateRunning
+	d.handleEvent(ctx, Event{Type: EvUpdateRetry})
+	if d.state != StateWaitUpgrade {
+		t.Errorf("after the commit: state = %v, want %v", d.state, StateWaitUpgrade)
 	}
 }
