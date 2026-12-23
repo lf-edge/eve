@@ -388,6 +388,61 @@ type longhornVolume struct {
 	} `json:"status"`
 }
 
+// checkKubeComponentsInstalled asserts, through g, that every node runs the
+// k3s version the device's EVE image targets, that every component the
+// upgrade pass covers is at its target version, and that the device reports
+// no failed or unfinished kube component update. It returns the target
+// versions. It stops the enclosing Eventually when a component update has
+// failed, since kube-init does not retry it.
+func checkKubeComponentsInstalled(g Gomega,
+	device *evetest.EdgeDevice) map[string]string {
+	// kube-init does not retry a failed component update, so there is
+	// nothing left to wait for.
+	info := device.GetClusterUpdateInfo()
+	switch info.GetStatus() {
+	case eveinfo.KubeCompUpdateStatus_KUBE_COMP_UPDATE_STATUS_FAILED,
+		eveinfo.KubeCompUpdateStatus_KUBE_COMP_UPDATE_STATUS_DOWNLOAD_FAILED:
+		StopTrying(fmt.Sprintf("kube component %s update failed: %s",
+			info.GetComponent(), info.GetError().GetDescription())).Now()
+	}
+
+	target, err := expectedKubeVersions(device)
+	g.Expect(err).ToNot(HaveOccurred())
+	installed, err := installedKubeVersions(device)
+	g.Expect(err).ToNot(HaveOccurred())
+	for _, comp := range kubeComponents {
+		g.Expect(installed[comp]).To(Equal(target[comp]),
+			"%s runs %s, EVE targets %s", comp, installed[comp], target[comp])
+	}
+	g.Expect(target["k3s"]).ToNot(BeEmpty(), "no k3s entry in %s",
+		expectedVersionsFile)
+	nodeK3s, err := nodeK3sVersions(device)
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(nodeK3s).ToNot(BeEmpty())
+	for node, version := range nodeK3s {
+		g.Expect(version).To(Equal(target["k3s"]),
+			"node %s runs k3s %s, EVE targets %s", node, version, target["k3s"])
+	}
+
+	// A nil report means no component needed an update.
+	g.Expect(info.GetStatus()).To(BeElementOf(
+		eveinfo.KubeCompUpdateStatus_KUBE_COMP_UPDATE_STATUS_UNSPECIFIED,
+		eveinfo.KubeCompUpdateStatus_KUBE_COMP_UPDATE_STATUS_COMPLETED),
+		"kube component %s update still in progress", info.GetComponent())
+	return target
+}
+
+// expectKubeComponentsInstalled waits until checkKubeComponentsInstalled
+// holds. Unlike expectKubeComponentsConverged it does not need the applied
+// kube version to rise or a Longhorn volume to exist, so it also serves an
+// upgrade whose target carries the same kube version.
+func expectKubeComponentsInstalled(t *WithT, device *evetest.EdgeDevice,
+	timeout time.Duration) {
+	t.Eventually(func(g Gomega) {
+		checkKubeComponentsInstalled(g, device)
+	}, timeout, 30*time.Second).Should(Succeed())
+}
+
 // expectKubeComponentsConverged waits until the cluster the device belongs
 // to runs the component versions the device's EVE image targets: every
 // node runs the target k3s, every component the upgrade pass covers is at
@@ -407,33 +462,8 @@ func expectKubeComponentsConverged(t *WithT, device *evetest.EdgeDevice,
 	log := evetest.Logger()
 	var applied int
 	t.Eventually(func(g Gomega) {
-		// kube-init does not retry a failed component update, so there is
-		// nothing left to wait for.
-		info := device.GetClusterUpdateInfo()
-		switch info.GetStatus() {
-		case eveinfo.KubeCompUpdateStatus_KUBE_COMP_UPDATE_STATUS_FAILED,
-			eveinfo.KubeCompUpdateStatus_KUBE_COMP_UPDATE_STATUS_DOWNLOAD_FAILED:
-			StopTrying(fmt.Sprintf("kube component %s update failed: %s",
-				info.GetComponent(), info.GetError().GetDescription())).Now()
-		}
-
-		target, err := expectedKubeVersions(device)
-		g.Expect(err).ToNot(HaveOccurred())
-		installed, err := installedKubeVersions(device)
-		g.Expect(err).ToNot(HaveOccurred())
-		for _, comp := range kubeComponents {
-			g.Expect(installed[comp]).To(Equal(target[comp]),
-				"%s runs %s, EVE targets %s", comp, installed[comp], target[comp])
-		}
-		g.Expect(target["k3s"]).ToNot(BeEmpty(), "no k3s entry in %s",
-			expectedVersionsFile)
-		nodeK3s, err := nodeK3sVersions(device)
-		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(nodeK3s).ToNot(BeEmpty())
-		for node, version := range nodeK3s {
-			g.Expect(version).To(Equal(target["k3s"]),
-				"node %s runs k3s %s, EVE targets %s", node, version, target["k3s"])
-		}
+		var err error
+		target := checkKubeComponentsInstalled(g, device)
 
 		var volumes struct {
 			Items []longhornVolume `json:"items"`
@@ -449,12 +479,6 @@ func expectKubeComponentsConverged(t *WithT, device *evetest.EdgeDevice,
 			g.Expect(vol.Metadata.Annotations).ToNot(HaveKey(replicasSavedAnnotation),
 				"volume %s replica count not restored", vol.Metadata.Name)
 		}
-
-		// A nil report means no component needed an update.
-		g.Expect(info.GetStatus()).To(BeElementOf(
-			eveinfo.KubeCompUpdateStatus_KUBE_COMP_UPDATE_STATUS_UNSPECIFIED,
-			eveinfo.KubeCompUpdateStatus_KUBE_COMP_UPDATE_STATUS_COMPLETED),
-			"kube component %s update still in progress", info.GetComponent())
 
 		applied, err = appliedKubeVersion(device)
 		g.Expect(err).ToNot(HaveOccurred())
