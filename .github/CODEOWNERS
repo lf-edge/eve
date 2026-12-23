@@ -32,7 +32,6 @@
 /pkg/bsp-imx/                         @rene
 /pkg/cross-compilers/                 @rene
 /pkg/debug/                           @christoph-zededa @eriknordmark
-/pkg/debug/lshw/                      @rene
 /pkg/dom0-ztools/                     @rucoder @christoph-zededa @rene
 /pkg/edgeview/                        @naiming-zededa @christoph-zededa
 /pkg/eve/                             @rene

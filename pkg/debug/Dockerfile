@@ -17,11 +17,9 @@ ENV BUILD_PKGS="abuild curl tar make linux-headers patch g++ git gcc gpg gettext
 # forget to check on all supported architectures: e.g. arm64
 # binaries are typically larger than amd64 ones).
 # RUN apk add --no-cache gdb valgrind
-ENV PKGS="openssl openssh-client openssh-server tini util-linux ca-certificates pciutils usbutils tcpdump strace iproute2-minimal curl zlib procps-ng tar dmidecode iptables dhcpcd tio socat"
+ENV PKGS="openssl openssh-client openssh-server tini util-linux ca-certificates pciutils usbutils tcpdump strace iproute2-minimal curl zlib procps-ng tar dmidecode iptables dhcpcd tio socat lshw"
 
 RUN eve-alpine-deploy.sh
-
-ENV LSHW_VERSION="02.20"
 
 # setting up building account
 RUN adduser -G abuild -D builder || :
@@ -40,26 +38,6 @@ WORKDIR /
 # now install it locally so we can pick it up later on below
 # hadolint ignore=DL3019,DL3018
 RUN apk add -p /out --allow-untrusted /root/packages/*/musl-1.2*.apk
-
-# hadolint ignore=DL4006
-ADD https://www.ezix.org/software/files/lshw-B.${LSHW_VERSION}.tar.gz lshw.tar.gz
-RUN tar -xzvf lshw.tar.gz
-
-WORKDIR /
-COPY lshw/ lshw-B.${LSHW_VERSION}/
-
-WORKDIR /lshw-B.${LSHW_VERSION}
-
-# hadolint ignore=SC2046
-RUN for patch in *.patch; do \
-    patch -p1 < "$patch"; \
-    done && \
-    make -j$(nproc) -C src VERSION=B.${LSHW_VERSION} NO_VERSION_CHECK=1 RPM_OPT_FLAGS=-DNONLS ZLIB=1 core && \
-    make -j$(nproc) -C src VERSION=B.${LSHW_VERSION} NO_VERSION_CHECK=1 RPM_OPT_FLAGS=-DNONLS ZLIB=1 GZIP="busybox gzip -n9" static && \
-    cp src/lshw-static /out/usr/bin/lshw && strip /out/usr/bin/lshw
-
-# Register lshw in the APK DB, mandatory for it to be included in the SBOM.
-RUN register-sbom-pkg.sh -n lshw -v "B.${LSHW_VERSION}" -l GPL-2.0-only -u https://www.ezix.org/software/files/lshw
 
 # building hexedit
 WORKDIR /tmp/hexedit/hexedit-1.5
