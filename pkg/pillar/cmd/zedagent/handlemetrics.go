@@ -9,7 +9,6 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -971,18 +970,6 @@ func getSecurityInfo(ctx *zedagentContext) *info.SecurityInfo {
 		hasher := sha256.New()
 		hasher.Write(caCert1)
 		si.ShaRootCa = hasher.Sum(nil)
-	}
-	// Add the sha of the root CAs used for TLS, loaded from config directory (integrity protected)
-	f, err := os.Open(types.V2TLSBaseFile)
-	if err != nil {
-		log.Error(err)
-	} else {
-		h := sha256.New()
-		if _, err := io.Copy(h, f); err != nil {
-			log.Errorf("failed to get sha256 of %s: %v", types.V2TLSBaseFile, err)
-		} else {
-			si.ShaTlsRootCa = h.Sum(nil)
-		}
 	}
 	log.Tracef("getSecurityInfo returns %+v", si)
 	return si
