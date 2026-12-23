@@ -106,6 +106,8 @@ func shouldDeferForNodeDrain(ctx *zedagentContext, op types.DeviceOperation) boo
 		fallthrough
 	case kubeapi.STARTING:
 		fallthrough
+	case kubeapi.CORDONED:
+		fallthrough
 	case kubeapi.DRAINRETRYING:
 		// Wait until drained
 		log.Function("scheduleDeviceOperation drain in-progress still defer")
