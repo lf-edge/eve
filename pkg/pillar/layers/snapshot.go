@@ -5,6 +5,7 @@ package layers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -202,12 +203,32 @@ func Create(log *base.LogObject, volumePath, snapshotID string) (string, error) 
 
 // Delete merges the layer into the image below it and removes it, which
 // deletes the snapshot that the image below was. A layer that is gone or in
-// no chain was merged before, or never used. The volume must not be in use.
-// Delete can be run again after a crash at any point.
-func Delete(log *base.LogObject, layer string) error {
+// no chain was merged before, or never used. vm is the VM that has the volume
+// in use, if one does. Delete can be run again after a crash at any point.
+func Delete(log *base.LogObject, layer string, vm *VM) error {
+	err := deleteLayer(log, layer, vm)
+	if err != nil && vm != nil && !vm.Runs() {
+		// Nothing starts the VM while the caller holds the lock of the app.
+		log.Warnf("Delete(%s): the VM is gone, going on without it: %s", layer, err)
+		if err := deleteLayer(log, layer, nil); err != nil {
+			return err
+		}
+		if !errors.Is(err, ErrVMEnded) {
+			return nil
+		}
+	}
+	// The layer can be gone and the error still stand: the user has to
+	// learn why the VM of the app was ended.
+	return err
+}
+
+func deleteLayer(log *base.LogObject, layer string, vm *VM) error {
 	if _, err := os.Lstat(layer); os.IsNotExist(err) {
 		return nil
 	}
+	// mergeErr is of a merge that the VM made: it stands also when the files
+	// show that the layer is merged.
+	var mergeErr error
 	volumePath := volumeOfLayer(layer)
 	chain, err := Chain(log, volumePath)
 	if err != nil {
@@ -223,34 +244,80 @@ func Delete(log *base.LogObject, layer string) error {
 			return fmt.Errorf("layer %s holds the snapshot %s, which has to be deleted first",
 				layer, snapshots[0].Name)
 		}
-		if err := qemuImg(log, "commit", "-d", layer); err != nil {
-			return err
+		live, merged := false, false
+		if vm != nil {
+			live, mergeErr = mergeLive(log, *vm, volumePath, layer, below.Filename)
+			// The answers of the VM do not tell if the layer is merged:
+			// the files do.
+			now, err := Chain(log, volumePath)
+			switch {
+			case err != nil && mergeErr != nil:
+				return mergeErr
+			case err != nil:
+				return err
+			case indexOf(now, layer) < 0:
+				// The VM changes the header of the layer above without
+				// a sync of its own.
+				for _, image := range now {
+					if err := fileutils.DirSync(image.Filename); err != nil {
+						return err
+					}
+				}
+				merged = true
+			case mergeErr != nil:
+				return mergeErr
+			case live:
+				return fmt.Errorf("layer %s is still in use after its merge", layer)
+			}
+		}
+		switch {
+		case merged:
+		case vm != nil:
+			// Made for a snapshot that the VM did not switch to, so the
+			// layer is empty. qemu-img cannot open what the VM writes to.
+			_, files, err := vm.drive(below.Filename)
+			if err != nil {
+				return err
+			}
+			if i != 0 || len(files) == 0 || files[0] != below.Filename {
+				return fmt.Errorf("the VM writes neither to %s nor to %s", layer, below.Filename)
+			}
+			if _, err := moveVolumePath(volumePath, below.Filename); err != nil {
+				return err
+			}
+		default:
+			if err := qemuImg(log, "commit", "-d", layer); err != nil {
+				return err
+			}
+			if i == 0 {
+				_, err = moveVolumePath(volumePath, below.Filename)
+			} else {
+				// The header alone: the image below has the data now.
+				// shortcut: qemu-img rewrites the header in place, as QEMU does
+				// in a live merge. A power cut in that write can break it on a
+				// disk with 512 byte sectors; rebase a copy and rename it if
+				// that ever shows.
+				above := chain[i-1].Filename
+				if err = qemuImg(log, "rebase", "-u", "-b", below.Filename, "-F", below.Format, above); err == nil {
+					err = fileutils.DirSync(above)
+				}
+			}
+			if err != nil {
+				return err
+			}
 		}
 		// The layer goes, so its data has to be safe in the image below.
 		if err := fileutils.DirSync(below.Filename); err != nil {
-			return err
-		}
-		if i == 0 {
-			_, err = moveVolumePath(volumePath, below.Filename)
-		} else {
-			// The header alone: the image below has the data now.
-			// shortcut: qemu-img rewrites the header in place, as QEMU does
-			// in a live merge. A power cut in that write can break it on a
-			// disk with 512 byte sectors; rebase a copy and rename it if
-			// that ever shows.
-			above := chain[i-1].Filename
-			if err = qemuImg(log, "rebase", "-u", "-b", below.Filename, "-F", below.Format, above); err == nil {
-				err = fileutils.DirSync(above)
-			}
-		}
-		if err != nil {
 			return err
 		}
 	}
 	if err := os.Remove(layer); err != nil {
 		return err
 	}
-	return fileutils.DirSync(filepath.Dir(layer))
+	if err := fileutils.DirSync(filepath.Dir(layer)); err != nil {
+		return err
+	}
+	return mergeErr
 }
 
 // Rollback puts the volume back to the snapshot of the layer: an empty layer

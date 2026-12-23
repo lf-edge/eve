@@ -321,7 +321,7 @@ func (handler *volumeHandlerFile) DeleteSnapshot(snapshotMeta interface{}) error
 	case internal:
 		err = handler.deleteInternalSnapshot(name)
 	default:
-		err = handler.layerError(layers.Delete(handler.log, name))
+		err = handler.layerError(layers.Delete(handler.log, name, nil))
 	}
 	if err != nil {
 		handler.log.Errorf("DeleteSnapshot: %s", err)

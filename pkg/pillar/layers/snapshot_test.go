@@ -62,7 +62,8 @@ func content(t *testing.T, volume string) string {
 	t.Helper()
 	volume = VolumePath(volume)
 	out := filepath.Join(t.TempDir(), "out.raw")
-	run(t, "/usr/bin/qemu-img", "convert", "-f", format(volume), "-O", "raw", volume, out)
+	// -U: a test can have a VM on the volume.
+	run(t, "/usr/bin/qemu-img", "convert", "-U", "-f", format(volume), "-O", "raw", volume, out)
 	data, err := os.ReadFile(out)
 	if err != nil {
 		t.Fatal(err)
@@ -134,7 +135,7 @@ func TestSnapshotOfRawAndQcow2Volume(t *testing.T) {
 			}
 
 			// A layer below the top one.
-			if err := Delete(testLog, one); err != nil {
+			if err := Delete(testLog, one, nil); err != nil {
 				t.Fatal(err)
 			}
 			if got := content(t, volume); got != "acd." {
@@ -149,7 +150,7 @@ func TestSnapshotOfRawAndQcow2Volume(t *testing.T) {
 			write(t, volume, 3, 'e')
 
 			// The top layer, and with it the last one.
-			if err := Delete(testLog, two); err != nil {
+			if err := Delete(testLog, two, nil); err != nil {
 				t.Fatal(err)
 			}
 			if got := content(t, volume); got != "ac.e" {
@@ -161,7 +162,7 @@ func TestSnapshotOfRawAndQcow2Volume(t *testing.T) {
 			if got := files(t, volume); got != "base."+volumeFormat {
 				t.Errorf("the layer directory has %q", got)
 			}
-			if err := Delete(testLog, two); err != nil {
+			if err := Delete(testLog, two, nil); err != nil {
 				t.Errorf("Delete() of a layer that is gone: %v", err)
 			}
 		})
@@ -231,7 +232,7 @@ func TestDeleteRemovesALayerThatNothingUses(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := Delete(testLog, unused); err != nil {
+	if err := Delete(testLog, unused, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := Top(volume); got != one {
@@ -328,14 +329,14 @@ func TestDeleteKeepsALayerThatHoldsASnapshot(t *testing.T) {
 	one := create(t, volume, "one")
 	run(t, "/usr/bin/qemu-img", "snapshot", "-c", "inside", one)
 
-	if err := Delete(testLog, one); err == nil || !strings.Contains(err.Error(), "inside") {
+	if err := Delete(testLog, one, nil); err == nil || !strings.Contains(err.Error(), "inside") {
 		t.Errorf("Delete() = %v, want an error that names the snapshot", err)
 	}
 	if got := Top(volume); got != one {
 		t.Errorf("Top() = %s, want %s", got, one)
 	}
 	run(t, "/usr/bin/qemu-img", "snapshot", "-d", "inside", one)
-	if err := Delete(testLog, one); err != nil {
+	if err := Delete(testLog, one, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := files(t, volume); got != "base.qcow2" {
