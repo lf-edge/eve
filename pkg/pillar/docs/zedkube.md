@@ -367,6 +367,10 @@ Note: For eve baseos image updates this path waits until a new baseos image is f
    - Retry Cordon up to 10 times (in case k8s api states object changed)
       - when retries exhausted: NodeDrainStatus -> FAILEDCORDON
    - NodeDrainStatus -> CORDONED
+   - If all other nodes were cordoned around the time of the drain request, the whole cluster is being
+     drained at once and evicting pods is futile: NodeDrainStatus -> COMPLETE. A node cordoned earlier is
+     still busy with its own reboot or update and does not count. The tie-breaker node is always cordoned,
+     so its cordon time is ignored.
    - Retry Drain up to 5 times
       - between tries: NodeDrainStatus -> DRAINRETRYING
       - on failure: NodeDrainStatus -> FAILEDDRAIN
