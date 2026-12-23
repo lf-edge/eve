@@ -181,6 +181,7 @@ type zedkube struct {
 	drainSkipK8sAPINotReachableTimeout time.Duration
 	configInterval                     time.Duration
 	clusterWideDetectWindowMultiple    int
+	drainQuorumWaitTimeout             time.Duration
 
 	// Block 'uncordon' after running it once at boot-up
 	onBootUncordonCheckComplete bool
@@ -357,6 +358,7 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 		drainTimeout:                       time.Duration(time.Hour * types.DefaultDrainTimeoutHours),
 		configInterval:                     time.Duration(types.DefaultConfigItemValueMap().GlobalValueInt(types.ConfigInterval)) * time.Second,
 		clusterWideDetectWindowMultiple:    types.DefaultClusterWideDetectWindowMultiple,
+		drainQuorumWaitTimeout:             time.Second * types.DefaultDrainQuorumWaitTimeoutSeconds,
 		vmiPendingSince:                    make(map[string]time.Time),
 		vmiDeleteCount:                     make(map[string]int),
 		vmiDeleteSuppressUntil:             make(map[string]time.Time),
@@ -1211,6 +1213,14 @@ func handleGlobalConfigImpl(ctxArg interface{}, key string,
 			log.Functionf("handleGlobalConfigImpl: Updating clusterWideDetectWindowMultiple from %d to %d",
 				existingMultiple, newMultiple)
 			z.clusterWideDetectWindowMultiple = int(newMultiple)
+		}
+
+		newQuorumWait := newConfigItemValueMap.GlobalValueInt(types.KubernetesDrainQuorumWaitTimeout)
+		existingQuorumWait := currentConfigItemValueMap.GlobalValueInt(types.KubernetesDrainQuorumWaitTimeout)
+		if newQuorumWait != 0 && newQuorumWait != existingQuorumWait {
+			log.Functionf("handleGlobalConfigImpl: Updating drainQuorumWaitTimeout from %d to %d",
+				existingQuorumWait, newQuorumWait)
+			z.drainQuorumWaitTimeout = time.Second * time.Duration(newQuorumWait)
 		}
 
 		handleK3sConfigOverrideChanged(currentConfigItemValueMap, newConfigItemValueMap)

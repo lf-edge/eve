@@ -22,9 +22,14 @@ func publishNodeDrainPs(ctx *zedkube, nds kubeapi.NodeDrainStatus) {
 	}
 }
 func publishNodeDrainStatus(ctx *zedkube, status kubeapi.DrainStatus) {
+	publishNodeDrainStatusReason(ctx, status, "")
+}
+
+func publishNodeDrainStatusReason(ctx *zedkube, status kubeapi.DrainStatus, reason string) {
 	drainStatus := kubeapi.NodeDrainStatus{
 		Status:      status,
 		RequestedBy: getNodeDrainRequester(ctx),
+		Reason:      reason,
 	}
 	publishNodeDrainPs(ctx, drainStatus)
 }

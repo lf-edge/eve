@@ -18,13 +18,14 @@ const drainTestLocalUUID = "uuid-local"
 
 type drainTestNodeOpt func(*v1.Node)
 
-// drainTestNode is a Ready, schedulable node unless opts say otherwise.
+// drainTestNode is a Ready, schedulable etcd member unless opts say otherwise.
 func drainTestNode(name string, opts ...drainTestNodeOpt) v1.Node {
 	node := v1.Node{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name,
 			Labels: map[string]string{
 				nodeUUIDLabel: "uuid-" + name,
+				etcdRoleLabel: "true",
 			},
 		},
 		Status: v1.NodeStatus{Conditions: []v1.NodeCondition{
@@ -55,6 +56,8 @@ func withCordon(since time.Time) drainTestNodeOpt {
 func withLabel(key, value string) drainTestNodeOpt {
 	return func(node *v1.Node) { node.Labels[key] = value }
 }
+
+func withoutEtcd(node *v1.Node) { delete(node.Labels, etcdRoleLabel) }
 
 func TestPeersCordonedSince(t *testing.T) {
 	request := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)

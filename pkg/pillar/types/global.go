@@ -491,6 +491,9 @@ const (
 	// unschedulable before deciding whether to skip pod eviction.  Increase this value if nodes
 	// fetch config at widely staggered intervals.  Min 1, Max 1000, default 2.
 	KubernetesDrainAllNodesConfigMultiple GlobalSettingKey = "kubernetes.drain.allnodes.config.multiple"
+	// KubernetesDrainQuorumWaitTimeout : how long in seconds a node drain waits in total for
+	// another node to take the workloads and for etcd to keep quorum without this node.
+	KubernetesDrainQuorumWaitTimeout GlobalSettingKey = "kubernetes.drain.quorum.wait.timeout"
 
 	// MemoryMonitorEnabled : Enable memory monitor
 	MemoryMonitorEnabled GlobalSettingKey = "memory-monitor.enabled"
@@ -1299,6 +1302,7 @@ func NewConfigItemSpecMap() ConfigItemSpecMap {
 	configItemSpecMap.AddIntItem(KubernetesDrainTimeout, DefaultDrainTimeoutHours, 1, 0xFFFFFFFF)
 	configItemSpecMap.AddIntItem(DrainSkipK8sAPINotReachableTimeout, DefaultDrainSkipK8sAPINotReachableTimeoutSeconds, 1, 0xFFFFFFFF)
 	configItemSpecMap.AddIntItem(KubernetesDrainAllNodesConfigMultiple, DefaultClusterWideDetectWindowMultiple, 1, 1000)
+	configItemSpecMap.AddIntItem(KubernetesDrainQuorumWaitTimeout, DefaultDrainQuorumWaitTimeoutSeconds, 1, 0xFFFFFFFF)
 	// Internal Memory Monitoring section
 	configItemSpecMap.AddBoolItem(InternalMemoryMonitorStoreEnabled, true)
 	configItemSpecMap.AddBoolItem(InternalMemoryMonitorAnalyzeEnabled, true)

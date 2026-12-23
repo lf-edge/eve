@@ -74,8 +74,12 @@ func printNodeDrainStatus(ctx *diagContext) {
 			sev = "INFO"
 		}
 		if sev != "" {
-			ctx.ph.Print("%s: Node Drain -> %s\n",
-				sev, nds.Status.String())
+			reason := ""
+			if nds.Reason != "" {
+				reason = ": " + nds.Reason
+			}
+			ctx.ph.Print("%s: Node Drain -> %s%s\n",
+				sev, nds.Status.String(), reason)
 		}
 	}
 }

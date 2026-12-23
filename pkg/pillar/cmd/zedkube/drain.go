@@ -288,35 +288,27 @@ func cordonAndDrainNode(ctx *zedkube) {
 	}
 
 	//
-	// 5. Drains
+	// 5. Evict once a peer can take the workloads, then wait until etcd keeps
+	//    quorum without this node. Must stay after the cordon: step 4 on the
+	//    peers relies on it.
 	//
-	drainRetry := 1
-	for {
-		log.Noticef("cordonAndDrainNode nodedrain-step:drain-attempt try:%d", drainRetry)
-
-		err := drainNode(ctx)
-		if err == nil {
-			break
-		}
-		log.Errorf("cordonAndDrainNode nodedrain-step:drain-failure try:%d err:%v", drainRetry, err)
-
-		// After a drain failure, re-check the peers: if all of them
-		// are now cordoned the failure was caused by the
-		// concurrent cluster-wide drain scenario rather than a
-		// transient error.  Declare COMPLETE instead of retrying.
-		if isClusterWideDrain(ctx, cordonedSince) {
-			log.Noticef("cordonAndDrainNode nodedrain-step:drain-skip-no-schedulable-nodes after failure try:%d -> COMPLETE", drainRetry)
-			break
-		}
-
-		drainRetry = drainRetry + 1
-		if drainRetry >= drainRetryMax {
-			log.Error("cordonAndDrainNode nodedrain-step:drain-failure-givingup NodeDrainStatus->FAILEDDRAIN")
-			publishNodeDrainStatus(ctx, kubeapi.FAILEDDRAIN)
-			return
-		}
-		publishNodeDrainStatus(ctx, kubeapi.DRAINRETRYING)
-		time.Sleep(time.Second * 300)
+	wait := drainWait{
+		nodeUUID:  ctx.nodeuuid,
+		budget:    ctx.drainQuorumWaitTimeout,
+		listNodes: listClusterNodes,
+		now:       time.Now,
+		sleep:     time.Sleep,
+		setReason: func(reason string) {
+			publishNodeDrainStatusReason(ctx, kubeapi.CORDONED, reason)
+		},
+	}
+	err = wait.drainSafely(func() (bool, error) {
+		return evictWorkloads(ctx, cordonedSince)
+	})
+	if err != nil {
+		log.Errorf("cordonAndDrainNode nodedrain-step:drain-failure-givingup NodeDrainStatus->FAILEDDRAIN err:%v", err)
+		publishNodeDrainStatus(ctx, kubeapi.FAILEDDRAIN)
+		return
 	}
 
 	// Allow fault injection
@@ -336,6 +328,33 @@ func cordonAndDrainNode(ctx *zedkube) {
 	log.Noticef("%s:%f", drainCompletionLogKey, time.Since(requestTime).Seconds())
 	publishNodeDrainStatus(ctx, kubeapi.COMPLETE)
 	return
+}
+
+// evictWorkloads drains the node, with retries. It gives up early, without an
+// error, when the whole cluster turns out to be draining at once.
+func evictWorkloads(ctx *zedkube, cordonedSince time.Time) (clusterWide bool, err error) {
+	for drainRetry := 1; ; {
+		log.Noticef("cordonAndDrainNode nodedrain-step:drain-attempt try:%d", drainRetry)
+		err := drainNode(ctx)
+		if err == nil {
+			return false, nil
+		}
+		log.Errorf("cordonAndDrainNode nodedrain-step:drain-failure try:%d err:%v", drainRetry, err)
+
+		// If all peers are now cordoned the failure was caused by the
+		// cluster-wide drain rather than a transient error.
+		if isClusterWideDrain(ctx, cordonedSince) {
+			log.Noticef("cordonAndDrainNode nodedrain-step:drain-skip-no-schedulable-nodes after failure try:%d -> COMPLETE", drainRetry)
+			return true, nil
+		}
+
+		drainRetry++
+		if drainRetry >= drainRetryMax {
+			return false, err
+		}
+		publishNodeDrainStatus(ctx, kubeapi.DRAINRETRYING)
+		time.Sleep(time.Second * 300)
+	}
 }
 
 func onPodDeletedOrEvicted(pod *v1.Pod, usingEviction bool) {

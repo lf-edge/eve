@@ -233,6 +233,7 @@ func TestNewConfigItemSpecMap(t *testing.T) {
 		KubernetesDrainTimeout,
 		DrainSkipK8sAPINotReachableTimeout,
 		KubernetesDrainAllNodesConfigMultiple,
+		KubernetesDrainQuorumWaitTimeout,
 		// Bool Items
 		UsbAccess,
 		VgaAccess,

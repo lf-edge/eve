@@ -72,4 +72,6 @@ type NodeDrainRequest struct {
 type NodeDrainStatus struct {
 	Status      DrainStatus
 	RequestedBy DrainRequester
+	// Reason tells what the drain is held for, empty when it is not held
+	Reason string
 }
