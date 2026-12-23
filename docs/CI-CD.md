@@ -278,14 +278,23 @@ that someone picks each of them up. Its scripts and Claude's instructions are in
    occurrences of each, and classify each issue as an EVE bug, a test problem (the test expects
    something EVE is not supposed to do, checks it wrongly, or has too short a timeout), an
    infrastructure or evetest harness problem, or unclear,
-3. for each recurring EVE bug and test problem, lets Claude look for an open GitHub issue that already
-   reports it and an open PR that likely fixes it, and pick up to two owners from the team with
-   `git blame`/`git log`,
+3. for each recurring EVE bug and test problem, lets Claude look for a GitHub issue that reports it
+   and a PR that likely fixes it, among the open ones and those closed or merged in the past 7 days,
+   and pick up to two owners from the team with `git blame`/`git log`,
 4. computes occurrence counts, first-seen dates and links from the records themselves rather than from
    Claude's answer, and keeps an EVE bug or test problem only if it failed in the past 7 days and in at
    least 2 nightly runs within 30 days, so a one-off failure is ignored until it happens again,
 5. posts those, grouped into EVE bugs and test problems, to Slack as a single message titled with the
    branch, and lists every issue, filtered ones included with the reason, in the workflow summary.
+
+The title of a posted bug starts with the first of these tags that applies, or with none for a known
+bug that nobody is addressing:
+
+* ✅ `[fixed]`: a PR that very likely fixes it was merged, and no failing run included the merge,
+* 👀 `[in-review]`: a PR that very likely fixes it is open,
+* 🚧 `[in-draft]`: such a PR is open, but still a draft,
+* 🆕 `[new]`: none of its failures belongs to a bug of the last report posted for the branch. That report
+  is read from the artifact of its workflow run, so nothing is tagged 🆕 `[new]` once it has expired.
 
 For master only (it is skipped for other branches), a second job of the workflow reviews the coverage
 of the latest nightly run with coverage collection, which runs on Sunday nights. It:

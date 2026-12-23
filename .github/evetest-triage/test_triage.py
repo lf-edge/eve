@@ -10,6 +10,7 @@ import base64
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import triage
 
@@ -65,7 +66,8 @@ def make_issue(**fields):
 def make_context():
     """A render context for the tests."""
     args = argparse.Namespace(repo="o/r", history_days=30, today="2026-12-08",
-                              pages_url="", ledger_url="", run_url="R", incomplete="")
+                              pages_url="", ledger_url="", run_url="R", incomplete="", src="",
+                              branch="master", min_occurrences=2)
     team = {"alice": {"github": "alice", "slack": "U1"}}
     return triage.Context(args=args, team=team, window_start="2026-12-01", ledger_start_run=1)
 
@@ -156,6 +158,106 @@ class SlackTest(unittest.TestCase):
         issue = make_issue(introduced_by={"commit": "0123456789abcdef", "reason": ""})
         line = triage.bug_line(triage.SlackFormat, issue, make_context())
         self.assertIn("<https://github.com/o/r/commit/0123456789abcdef|012345678>", line)
+
+
+class TagTest(unittest.TestCase):
+    """fix_state and reported_records"""
+
+    PRS = [{"number": 7, "confidence": "high", "reason": ""}]
+
+    def state(self, fix_prs=None, **fields):
+        """The fix state of an issue, in a context with the given fields."""
+        ctx = make_context()
+        for name, value in fields.items():
+            setattr(ctx, name, value)
+        return triage.fix_state(make_issue(fix_prs=fix_prs or []), ctx)
+
+    def test_tags(self):
+        """A merged fix beats one in review, then a draft, then being new."""
+        merged = {7: {"mergeCommit": {"oid": "f" * 40}}}
+        with mock.patch.object(triage, "contains_commit", return_value=False):
+            self.assertEqual(self.state(self.PRS, merged_prs=merged, previous=set()).tag, "fixed")
+        self.assertEqual(self.state(self.PRS, open_prs={7: {}}, previous=set()).tag, "in-review")
+        draft = self.state(self.PRS, open_prs={7: {"isDraft": True}}, previous=set())
+        self.assertEqual((draft.tag, draft.open, draft.draft), ("in-draft", [], [7]))
+        both = self.PRS + [{"number": 8, "confidence": "high", "reason": ""}]
+        self.assertEqual(self.state(both, open_prs={7: {"isDraft": True}, 8: {}}).tag, "in-review")
+        self.assertEqual(self.state(previous={"r1-1"}).tag, "new")
+        self.assertEqual(self.state(previous={"r9-1"}).tag, "")
+        self.assertEqual(self.state().tag, "")
+
+    def test_only_a_likely_fix_counts(self):
+        """A medium confidence or unknown PR gives no tag."""
+        medium = [{"number": 7, "confidence": "medium", "reason": ""}]
+        self.assertEqual(self.state(medium, open_prs={7: {}}).tag, "")
+        unknown = self.state(self.PRS, open_prs={}, merged_prs={})
+        self.assertEqual((unknown.tag, unknown.open, unknown.merged), ("", [], []))
+
+    def test_unlikely_merged_fix_gets_a_softer_label(self):
+        """Only a high confidence PR is said to have fixed the bug."""
+        ctx = make_context()
+        ctx.merged_prs = {7: {"mergeCommit": None}}
+        medium = [{"number": 7, "confidence": "medium", "reason": ""}]
+        with mock.patch.object(triage, "contains_commit", return_value=False):
+            line = triage.bug_line(triage.SlackFormat, make_issue(fix_prs=medium), ctx)
+        self.assertIn("Possible fix merged: <https://github.com/o/r/pull/7|#7>", line)
+        self.assertNotIn("Fixed by", line)
+        self.assertNotIn("[fixed]", line)
+
+    def test_failure_with_the_fix_is_not_fixed(self):
+        """A run that already included the merge means the PR did not help."""
+        merged = {7: {"mergeCommit": {"oid": "f" * 40}}}
+        with mock.patch.object(triage, "contains_commit", return_value=True):
+            state = self.state(self.PRS, merged_prs=merged)
+        self.assertEqual((state.tag, state.ineffective), ("", [7]))
+
+    def test_unchecked_merge_is_not_fixed(self):
+        """Without knowing what the failing runs included, nothing is fixed."""
+        for merge in (None, {"oid": "f" * 40}):
+            state = self.state(self.PRS, merged_prs={7: {"mergeCommit": merge}})
+            self.assertEqual((state.tag, state.merged, state.unchecked), ("", [], [7]))
+
+    def test_contains_commit(self):
+        """Only git's exit status 1 means the commit is not included."""
+        for status, want in ((0, True), (1, False), (128, None)):
+            done = mock.Mock(returncode=status)
+            with mock.patch.object(triage.subprocess, "run", return_value=done):
+                self.assertIs(triage.contains_commit("src", "abc", "def"), want)
+
+    def test_tag_and_closed_issue_in_line(self):
+        """The title carries the tag and a closed tracking issue is marked."""
+        ctx = make_context()
+        ctx.merged_prs = {7: {"mergeCommit": None}}
+        ctx.closed_issues = {5: {}}
+        issue = make_issue(fix_prs=self.PRS, tracking_issues=[{"number": 5, "reason": ""}])
+        with mock.patch.object(triage, "contains_commit", return_value=False):
+            line = triage.bug_line(triage.SlackFormat, issue, ctx)
+        self.assertIn("*\u2705 [fixed] a bug*", line)
+        self.assertIn("|#5> (closed)", line)
+        self.assertIn("Fixed by <https://github.com/o/r/pull/7|#7>", line)
+
+    def test_only_reported_bugs_are_tagged_in_the_summary(self):
+        """A filtered issue keeps its plain title and runs no fix check."""
+        ctx = make_context()
+        ctx.previous = set()
+        filtered = make_issue(verdict="filtered: infra", title="flaky host")
+        report = triage.markdown_report(ctx, [make_issue(), filtered], [], [])
+        self.assertIn("[\U0001f195 [new] a bug]", report)
+        self.assertIn("| [flaky host]", report)
+        self.assertNotIn("fix_state", filtered)
+
+    def test_reported_records_of_a_summary(self):
+        """Only the records of reported bugs are read back from a job summary."""
+        ctx = make_context()
+        other = make_issue(verdict="filtered: infra", title="a | b")
+        other["recs"] = [dict(other["recs"][0], id="r8-1")]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "summary.md")
+            self.assertIsNone(triage.reported_records(path))
+            with open(path, "w", encoding="utf-8") as out:
+                out.write(triage.markdown_report(
+                    ctx, [make_issue(title="a | b"), other], [], []))
+            self.assertEqual(triage.reported_records(path), {"r9-1"})
 
 
 class RedactTest(unittest.TestCase):

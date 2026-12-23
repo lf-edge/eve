@@ -20,6 +20,10 @@ tests (`evetest/tests/`) included.
   author, a truncated body and the paths it changes.
 - `@@DATA@@/open-issues.json`: every open issue of @@REPO@@ with title,
   author, labels and a truncated body.
+- `@@DATA@@/merged-prs.json`: the pull requests merged into @@BRANCH@@ since
+  @@WINDOW_START@@, like `open-prs.json`, with the merge time and commit.
+- `@@DATA@@/closed-issues.json`: the issues closed since @@WINDOW_START@@, like
+  `open-issues.json`, with the time and reason of closing.
 - `@@DATA@@/team.json`: the people who may be named as owners
   (`members[].github`).
 
@@ -75,14 +79,19 @@ Skip this step for every other issue (leave `tracking_issues`, `fix_prs` and
    wrong expectation or timeout first, then the document or EVE code showing
    the intended behaviour. Confirm that they exist in this checkout (the Grep
    and Glob tools, `git log`), since the code may have moved.
-2. **Tracking issues.** Look in `open-issues.json` for issues that already
-   report this bug: same mechanism, test, panic/log text or component and
-   symptom. Confirm with `gh issue view <n>` that it describes this bug and
-   not just a related one. List only those; usually there are none.
-3. **Fix PRs.** Look in `open-prs.json` for PRs that change those files or
-   mention the test, the panic/log text or the mechanism, and confirm with
-   `gh pr view <n>` / `gh pr diff <n>` that the change addresses this
-   mechanism. List only PRs that very likely fix it; usually there are none.
+2. **Tracking issues.** Look in `open-issues.json` and `closed-issues.json`
+   for issues that report this bug: same mechanism, test, panic/log text or
+   component and symptom. Confirm with `gh issue view <n>` that it describes
+   this bug and not just a related one. List only those; usually there are
+   none.
+3. **Fix PRs.** Look in `open-prs.json` and `merged-prs.json` for PRs that
+   change those files or mention the test, the panic/log text, the mechanism
+   or a tracking issue, and confirm with `gh pr view <n>` / `gh pr diff <n>`
+   that the change addresses this mechanism. A closed tracking issue usually
+   has such a PR. A merged PR counts although the failures predate it; the
+   report checks whether a run that included it still failed. List only PRs
+   that very likely fix it, with confidence `high` only if the change clearly
+   removes the mechanism; usually there are none.
 4. **Introducing commit.** Fill `introduced_by` only on concrete evidence: a
    conclusion names the commit and `git show` confirms it touches the
    implicated code, or `git log <older>..<first> -- <files>`, between the

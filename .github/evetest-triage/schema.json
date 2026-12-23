@@ -59,7 +59,7 @@
                 "reason": {"type": "string"}
               }
             },
-            "description": "Open GitHub issues that already report this bug. Often empty."
+            "description": "GitHub issues, open or recently closed, that report this bug. Often empty."
           },
           "fix_prs": {
             "type": "array",
@@ -73,7 +73,7 @@
                 "reason": {"type": "string"}
               }
             },
-            "description": "Open pull requests that very likely fix this issue. Usually empty."
+            "description": "Open or recently merged pull requests that very likely fix this issue. Usually empty."
           },
           "owners": {
             "type": "array",
