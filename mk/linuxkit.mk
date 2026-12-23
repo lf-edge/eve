@@ -25,7 +25,7 @@ LINUXKIT_SOURCE  ?= https://github.com/linuxkit/linuxkit
 # LINUXKIT_GIT_REF must be a commit hash (reproducible, no ls-remote needed).
 # Update by running: git ls-remote https://github.com/linuxkit/linuxkit master
 LINUXKIT_GIT_URL ?= https://github.com/linuxkit/linuxkit
-LINUXKIT_GIT_REF ?= aa1f93d73eef71c0ab690257cda9b0852d2300a8
+LINUXKIT_GIT_REF ?= 74803c10727ae653911c527f73d237965bb61ea3
 # Optional local source tree — takes priority over LINUXKIT_GIT_URL.
 #   make LINUXKIT_SRC=/path/to/linuxkit <target>
 LINUXKIT_SRC ?=
