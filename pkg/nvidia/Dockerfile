@@ -310,6 +310,9 @@ RUN mkdir -p /staging/etc/modprobe.d /staging/opt/vendor/nvidia/etc/udev/rules.d
     cp "$DIST/lib/udev/rules.d/71-nvidia.rules" /staging/opt/vendor/nvidia/etc/udev/rules.d/
 
 COPY --chmod=0755 scripts/ai-generic/nv-init.sh /staging/opt/vendor/nvidia/init.d/nv-init.sh
+# domainmgr runs host-devices-changed.d/* after GPUs move between nvidia and
+# vfio-pci; nv-init.sh runs the same script at boot.
+COPY --chmod=0755 scripts/ai-generic/nv-cdi.sh /staging/opt/vendor/nvidia/host-devices-changed.d/nv-cdi.sh
 
 # kube-init picks the NVIDIA device plugin manifest by it, as for Jetson.
 ARG PLATFORM

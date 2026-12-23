@@ -12,9 +12,14 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
+	"github.com/lf-edge/eve/pkg/kube/kube-init/assignableadapters"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/kubeclient"
+	pillartypes "github.com/lf-edge/eve/pkg/pillar/types"
+	uuid "github.com/satori/go.uuid"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
@@ -66,6 +71,45 @@ var (
 // call, and every later tick behind it. var so tests can shorten it.
 var nvidiaAPICallBudget = 10 * time.Second
 
+// What decides which GPUs serve pods. var so tests can redirect.
+//
+//   - nvidiaAdapters is domainmgr's AssignableAdapters: a GPU domainmgr no
+//     longer keeps in the host but that is still on nvidia is on its way to
+//     vfio-pci, and the device plugin must let go of it first.
+//   - nvidiaPCIDevicesDir is where the GPUs on nvidia are counted.
+//   - the plugin pod calls act on the device plugin pods on this node.
+var (
+	nvidiaAdapters          = assignableadapters.Get
+	nvidiaPCIDevicesDir     = "/sys/bus/pci/devices"
+	nvidiaListPluginPods    = listOwnNvidiaPluginPods
+	nvidiaAnnotatePluginPod = annotateNvidiaPluginPod
+	nvidiaDeletePluginPod   = deleteNvidiaPluginPod
+)
+
+// NvidiaGPUSetAnnotation, on a device plugin pod, records the GPUs on nvidia
+// when its container started ("<start>;<pci>,<pci>..."). The plugin counts
+// the GPUs only when it starts, so the pod is restarted when the set changes.
+const NvidiaGPUSetAnnotation = "eve.lfedge.org/nvidia-gpus"
+
+const (
+	nvidiaPluginNamespace = "kube-system"
+	nvidiaPluginSelector  = "name=nvidia-device-plugin-ds"
+)
+
+// nvidiaPluginPod is a device plugin pod on this node; Started is zero while
+// its container is not running.
+type nvidiaPluginPod struct {
+	Name       string
+	Started    time.Time
+	Annotation string
+}
+
+// The set of GPUs on nvidia kube-init last saw, and when it last changed.
+var (
+	nvidiaLastGPUSet    string
+	nvidiaGPUSetChanged time.Time
+)
+
 // nvidiaLabelCleared latches once an image without an NVIDIA userland has
 // confirmed the label is absent, so the tick costs nothing there afterwards.
 var nvidiaLabelCleared bool
@@ -101,7 +145,188 @@ func reconcileNvidiaGPU(ctx context.Context, manifestsDstDir string) error {
 	if err != nil {
 		return err
 	}
-	return reconcileNvidiaNodeLabel(ctx, usable)
+	if usable {
+		leaving, ready, err := nvidiaGPUsLeaving()
+		if err != nil {
+			return err
+		}
+		if len(leaving) > 0 {
+			log.Printf("nvidia: GPUs %v are leaving the host; device plugin stopped until they have", leaving)
+		}
+		usable = ready && len(leaving) == 0
+	}
+	if err := reconcileNvidiaNodeLabel(ctx, usable); err != nil {
+		return err
+	}
+	if !usable {
+		return nil
+	}
+	return reconcileNvidiaPluginPods(ctx)
+}
+
+// nvidiaGPUsLeaving lists the GPUs domainmgr is moving to vfio-pci that are
+// still on nvidia. ready is false until domainmgr has made its first decision,
+// so the plugin never opens a GPU on its way out at boot. A GPU whose move
+// failed is not waited for: it would keep every other GPU from pods.
+func nvidiaGPUsLeaving() (leaving []string, ready bool, err error) {
+	aa, ok := nvidiaAdapters()
+	if !ok || !aa.Initialized {
+		return nil, false, nil
+	}
+	for _, ib := range aa.IoBundleList {
+		if !nvidiaBundleLeaving(ib) {
+			continue
+		}
+		driver, err := pciDriver(ib.PciLong)
+		if err != nil {
+			return nil, false, err
+		}
+		if driver == "nvidia" {
+			leaving = append(leaving, ib.PciLong)
+		}
+	}
+	return leaving, true, nil
+}
+
+func nvidiaBundleLeaving(ib pillartypes.IoBundle) bool {
+	return ib.PciLong != "" && !ib.KeepInHost && !ib.IsPCIBack &&
+		ib.UsedByUUID == uuid.Nil && ib.Error.HardErrorString() == ""
+}
+
+// pciDriver is the driver a PCI device is bound to, "" for none.
+func pciDriver(pci string) (string, error) {
+	target, err := os.Readlink(filepath.Join(nvidiaPCIDevicesDir, pci, "driver"))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read driver of %s: %w", pci, err)
+	}
+	return filepath.Base(target), nil
+}
+
+// nvidiaHostGPUSet lists, sorted and comma-separated, the NVIDIA display
+// class devices (GPUs, not their audio functions) bound to nvidia.
+func nvidiaHostGPUSet() (string, error) {
+	entries, err := os.ReadDir(nvidiaPCIDevicesDir)
+	if err != nil {
+		return "", fmt.Errorf("list %s: %w", nvidiaPCIDevicesDir, err)
+	}
+	var gpus []string
+	for _, e := range entries {
+		dir := filepath.Join(nvidiaPCIDevicesDir, e.Name())
+		vendor, _ := os.ReadFile(filepath.Join(dir, "vendor"))
+		class, _ := os.ReadFile(filepath.Join(dir, "class"))
+		if strings.TrimSpace(string(vendor)) != "0x10de" ||
+			!strings.HasPrefix(strings.TrimSpace(string(class)), "0x03") {
+			continue
+		}
+		if driver, err := pciDriver(e.Name()); err == nil && driver == "nvidia" {
+			gpus = append(gpus, e.Name())
+		}
+	}
+	sort.Strings(gpus)
+	return strings.Join(gpus, ","), nil
+}
+
+func nvidiaPluginAnnotation(started time.Time, set string) string {
+	return started.UTC().Format(time.RFC3339Nano) + ";" + set
+}
+
+// reconcileNvidiaPluginPods restarts the device plugin when the GPUs on
+// nvidia are not the ones it counted when its container started. A container
+// kube-init has not seen yet is recorded when it started after the last
+// change kube-init saw, and restarted otherwise (it may have counted GPUs
+// that have moved since, e.g. at boot, before domainmgr's first decision).
+func reconcileNvidiaPluginPods(ctx context.Context) error {
+	set, err := nvidiaHostGPUSet()
+	if err != nil {
+		return err
+	}
+	if set != nvidiaLastGPUSet || nvidiaGPUSetChanged.IsZero() {
+		nvidiaLastGPUSet, nvidiaGPUSetChanged = set, time.Now()
+	}
+	pods, err := nvidiaListPluginPods(ctx)
+	if err != nil {
+		return err
+	}
+	for _, pod := range pods {
+		if pod.Started.IsZero() {
+			continue
+		}
+		want := nvidiaPluginAnnotation(pod.Started, set)
+		recordedStart, _, _ := strings.Cut(pod.Annotation, ";")
+		seen := recordedStart == pod.Started.UTC().Format(time.RFC3339Nano)
+		switch {
+		case seen && pod.Annotation == want:
+		case !seen && pod.Started.After(nvidiaGPUSetChanged):
+			if err := nvidiaAnnotatePluginPod(ctx, pod.Name, want); err != nil {
+				return err
+			}
+		default:
+			log.Printf("nvidia: restarting device plugin pod %s: GPUs on nvidia are now %q", pod.Name, set)
+			if err := nvidiaDeletePluginPod(ctx, pod.Name); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func listOwnNvidiaPluginPods(ctx context.Context) ([]nvidiaPluginPod, error) {
+	if !kubeclient.HasDefault() {
+		return nil, errors.New("kube client not initialised yet")
+	}
+	node := readDeviceK8sName()
+	if node == "" {
+		return nil, errors.New("device name not yet available")
+	}
+	callCtx, cancel := context.WithTimeout(ctx, nvidiaAPICallBudget)
+	defer cancel()
+	list, err := kubeclient.Default().Clientset.CoreV1().Pods(nvidiaPluginNamespace).List(callCtx,
+		metav1.ListOptions{LabelSelector: nvidiaPluginSelector, FieldSelector: "spec.nodeName=" + node})
+	if err != nil {
+		return nil, fmt.Errorf("list device plugin pods: %w", err)
+	}
+	var pods []nvidiaPluginPod
+	for _, p := range list.Items {
+		pod := nvidiaPluginPod{Name: p.Name, Annotation: p.Annotations[NvidiaGPUSetAnnotation]}
+		for _, cs := range p.Status.ContainerStatuses {
+			if cs.State.Running != nil {
+				pod.Started = cs.State.Running.StartedAt.Time
+			}
+		}
+		pods = append(pods, pod)
+	}
+	return pods, nil
+}
+
+func annotateNvidiaPluginPod(ctx context.Context, name, value string) error {
+	patch, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"annotations": map[string]any{NvidiaGPUSetAnnotation: value},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("build annotation patch: %w", err)
+	}
+	callCtx, cancel := context.WithTimeout(ctx, nvidiaAPICallBudget)
+	defer cancel()
+	if _, err := kubeclient.Default().Clientset.CoreV1().Pods(nvidiaPluginNamespace).Patch(callCtx,
+		name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		return fmt.Errorf("annotate pod %s: %w", name, err)
+	}
+	return nil
+}
+
+func deleteNvidiaPluginPod(ctx context.Context, name string) error {
+	callCtx, cancel := context.WithTimeout(ctx, nvidiaAPICallBudget)
+	defer cancel()
+	if err := kubeclient.Default().Clientset.CoreV1().Pods(nvidiaPluginNamespace).Delete(callCtx,
+		name, metav1.DeleteOptions{}); err != nil {
+		return fmt.Errorf("delete pod %s: %w", name, err)
+	}
+	return nil
 }
 
 // StageNvidiaManifest refreshes the staged device plugin manifest from the

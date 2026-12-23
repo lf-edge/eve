@@ -51,6 +51,7 @@ import (
 	"golang.org/x/sys/unix"
 	"gopkg.in/natefinch/lumberjack.v2"
 
+	"github.com/lf-edge/eve/pkg/kube/kube-init/assignableadapters"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/clusterconn"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/clustermode"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/components"
@@ -762,6 +763,9 @@ func main() {
 		}
 		if err := nodeagentstatus.Register(psMgr); err != nil {
 			log.Fatalf("register NodeAgentStatus subscription: %v", err)
+		}
+		if err := assignableadapters.Register(psMgr); err != nil {
+			log.Fatalf("register AssignableAdapters subscription: %v", err)
 		}
 	}
 	if err := encconfig.Register(psMgr); err != nil {
