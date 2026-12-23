@@ -1,0 +1,305 @@
+// Copyright (c) 2026 Zededa, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+package layers
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/lf-edge/eve/pkg/pillar/base"
+	fileutils "github.com/lf-edge/eve/pkg/pillar/utils/file"
+)
+
+// qemuImgTimeout bounds one qemu-img command. A merge copies everything the
+// guest wrote since the snapshot.
+const qemuImgTimeout = 24 * time.Hour
+
+// Image is one file of a volume, as "qemu-img info" reports it.
+type Image struct {
+	Filename  string `json:"filename"`
+	Format    string `json:"format"`
+	Snapshots []struct {
+		Name string `json:"name"`
+	} `json:"snapshots"`
+}
+
+func qemuImg(log *base.LogObject, args ...string) error {
+	log.Noticef("qemu-img %s", strings.Join(args, " "))
+	output, err := base.Exec(log, "/usr/bin/qemu-img", args...).
+		WithUnlimitedTimeout(qemuImgTimeout).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("qemu-img %s failed: %w, %s", args[0], err, output)
+	}
+	return nil
+}
+
+// Chain returns the files of the volume at volumePath by their names in the
+// layer directory, the top first. The order of the layers is nowhere but in
+// their headers.
+func Chain(log *base.LogObject, volumePath string) ([]Image, error) {
+	top := Top(volumePath)
+	args := []string{"info", "-U", "--backing-chain", "--output=json", top}
+	if format := formatOf(top); format != "" {
+		args = append([]string{"info", "-f", format}, args[1:]...)
+	}
+	output, err := base.Exec(log, "/usr/bin/qemu-img", args...).WithUnlimitedTimeout(qemuImgTimeout).Output()
+	if err != nil {
+		return nil, fmt.Errorf("qemu-img info of %s failed: %w", top, err)
+	}
+	var chain []Image
+	if err := json.Unmarshal(output, &chain); err != nil {
+		return nil, fmt.Errorf("qemu-img info of %s: %w", top, err)
+	}
+	for _, image := range chain {
+		// A file that is in the chain under a name that cannot be looked
+		// up would pass for unused.
+		if _, err := os.Stat(image.Filename); err != nil {
+			return nil, err
+		}
+		if format := formatOf(image.Filename); format != "" && image.Format != format {
+			return nil, fmt.Errorf("image %s is opened as %s", image.Filename, image.Format)
+		}
+	}
+	return chain, nil
+}
+
+// formatOf returns the format that an image of a volume has by its name, or
+// "" for a name that tells none. The format of a raw or qcow2 volume is never
+// asked of qemu-img: a guest can write the header of a qcow2 image to its raw
+// disk, with any file of the host as the image below it.
+func formatOf(file string) string {
+	switch filepath.Ext(file) {
+	case ".raw":
+		return "raw"
+	case ".qcow2":
+		return "qcow2"
+	}
+	return ""
+}
+
+// LayerPath returns the file that holds what is written to the volume at
+// volumePath after the snapshot.
+func LayerPath(volumePath, snapshotID string) string {
+	return filepath.Join(Dir(volumePath), snapshotID+".qcow2")
+}
+
+// volumeOfLayer returns the volume path that belongs to the layer.
+func volumeOfLayer(layer string) string {
+	dir := filepath.Dir(layer)
+	return VolumePath(filepath.Join(strings.TrimSuffix(filepath.Dir(dir), "-layers"),
+		filepath.Base(dir)+".qcow2"))
+}
+
+// indexOf returns the place of file in the chain, or -1. It compares the
+// files and not their names: a layer taken for unused is removed.
+func indexOf(chain []Image, file string) int {
+	fi, err := os.Stat(file)
+	if err != nil {
+		return -1
+	}
+	for i, image := range chain {
+		if other, err := os.Stat(image.Filename); err == nil && os.SameFile(fi, other) {
+			return i
+		}
+	}
+	return -1
+}
+
+// newLayer creates an empty layer on the image below it. The header names
+// that image by its name in the layer directory, which never changes.
+func newLayer(log *base.LogObject, layer string, below Image) error {
+	if err := qemuImg(log, "create", "-f", "qcow2", "-b", below.Filename, "-F", below.Format, layer); err != nil {
+		return err
+	}
+	if err := fileutils.DirSync(layer); err != nil {
+		return err
+	}
+	return fileutils.DirSync(filepath.Dir(layer))
+}
+
+// moveVolumePath makes the volume path a hard link to file and returns it.
+// Its name has the format of file. The path is never missing: an EVE that
+// does not know the layer directory starts the app on it after a fallback.
+func moveVolumePath(volumePath, file string) (string, error) {
+	// Only a base can be raw. A layer can have a temporary name.
+	format := ".qcow2"
+	if filepath.Ext(file) == ".raw" {
+		format = ".raw"
+	}
+	newPath := strings.TrimSuffix(volumePath, filepath.Ext(volumePath)) + format
+	tmp := newPath + ".tmp"
+	_ = os.Remove(tmp)
+	if err := os.Link(file, tmp); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, newPath); err != nil {
+		return "", err
+	}
+	dir := filepath.Dir(newPath)
+	if err := fileutils.DirSync(dir); err != nil {
+		return "", err
+	}
+	if newPath != volumePath {
+		// Only now: if both names exist after a crash, the raw one counts,
+		// and it has the same data as the other at this point.
+		if err := os.Remove(volumePath); err != nil {
+			return "", err
+		}
+		if err := fileutils.DirSync(dir); err != nil {
+			return "", err
+		}
+	}
+	return newPath, nil
+}
+
+// Create puts a new layer on the volume at volumePath and returns its file.
+// The files below it do not change from then on: they are the snapshot. The
+// volume must not be in use. A failed Create is undone with Delete.
+func Create(log *base.LogObject, volumePath, snapshotID string) (string, error) {
+	if snapshotID == "" || filepath.Base(snapshotID) != snapshotID {
+		return "", fmt.Errorf("%q cannot name a layer", snapshotID)
+	}
+	volumePath = VolumePath(volumePath)
+	layer := LayerPath(volumePath, snapshotID)
+	if err := Ensure(volumePath); err != nil {
+		return "", fmt.Errorf("no layer directory for volume %s: %w", volumePath, err)
+	}
+	chain, err := Chain(log, volumePath)
+	if err != nil {
+		return "", err
+	}
+	top := chain[0]
+	if _, err := os.Lstat(layer); err == nil {
+		return "", fmt.Errorf("layer %s exists", layer)
+	}
+	if err := newLayer(log, layer, top); err != nil {
+		return layer, err
+	}
+	if fi, err := os.Lstat(top.Filename); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		// The volume path is about to name the layer, so the base needs a
+		// name of its own. It is the same file as before.
+		tmp := top.Filename + ".tmp"
+		_ = os.Remove(tmp)
+		if err := os.Link(volumePath, tmp); err != nil {
+			return layer, err
+		}
+		if err := os.Rename(tmp, top.Filename); err != nil {
+			return layer, err
+		}
+		if err := fileutils.DirSync(filepath.Dir(layer)); err != nil {
+			return layer, err
+		}
+	}
+	// The layer is empty, so both names show the same data.
+	_, err = moveVolumePath(volumePath, layer)
+	return layer, err
+}
+
+// Delete merges the layer into the image below it and removes it, which
+// deletes the snapshot that the image below was. A layer that is gone or in
+// no chain was merged before, or never used. The volume must not be in use.
+// Delete can be run again after a crash at any point.
+func Delete(log *base.LogObject, layer string) error {
+	if _, err := os.Lstat(layer); os.IsNotExist(err) {
+		return nil
+	}
+	volumePath := volumeOfLayer(layer)
+	chain, err := Chain(log, volumePath)
+	if err != nil {
+		return err
+	}
+	if i := indexOf(chain, layer); i >= 0 {
+		if i+1 == len(chain) {
+			return fmt.Errorf("layer %s has no image below it", layer)
+		}
+		below := chain[i+1]
+		if snapshots := chain[i].Snapshots; len(snapshots) > 0 {
+			// Taken by an EVE without layers that ran after a fallback.
+			return fmt.Errorf("layer %s holds the snapshot %s, which has to be deleted first",
+				layer, snapshots[0].Name)
+		}
+		if err := qemuImg(log, "commit", "-d", layer); err != nil {
+			return err
+		}
+		// The layer goes, so its data has to be safe in the image below.
+		if err := fileutils.DirSync(below.Filename); err != nil {
+			return err
+		}
+		if i == 0 {
+			_, err = moveVolumePath(volumePath, below.Filename)
+		} else {
+			// The header alone: the image below has the data now.
+			// shortcut: qemu-img rewrites the header in place, as QEMU does
+			// in a live merge. A power cut in that write can break it on a
+			// disk with 512 byte sectors; rebase a copy and rename it if
+			// that ever shows.
+			above := chain[i-1].Filename
+			if err = qemuImg(log, "rebase", "-u", "-b", below.Filename, "-F", below.Format, above); err == nil {
+				err = fileutils.DirSync(above)
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(layer); err != nil {
+		return err
+	}
+	return fileutils.DirSync(filepath.Dir(layer))
+}
+
+// Rollback puts the volume back to the snapshot of the layer: an empty layer
+// takes its place, and the layers above it are dropped. The volume path names
+// the old top until the new layer is ready and the snapshot from then on,
+// never a mix. The volume must not be in use. Rollback can be run again
+// after a crash at any point.
+func Rollback(log *base.LogObject, layer string) error {
+	volumePath := volumeOfLayer(layer)
+	dir := filepath.Dir(layer)
+	fresh := layer + ".new"
+	if Top(volumePath) != fresh {
+		chain, err := Chain(log, volumePath)
+		if err != nil {
+			return err
+		}
+		i := indexOf(chain, layer)
+		if i < 0 || i+1 == len(chain) {
+			return fmt.Errorf("volume %s has no layer %s", volumePath, layer)
+		}
+		_ = os.Remove(fresh)
+		if err := newLayer(log, fresh, chain[i+1]); err != nil {
+			return err
+		}
+		if _, err := moveVolumePath(volumePath, fresh); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(fresh, layer); err != nil {
+		return err
+	}
+	// What the volume no longer uses: the layers that were above.
+	chain, err := Chain(log, volumePath)
+	if err != nil {
+		return err
+	}
+	if indexOf(chain, layer) != 0 {
+		return fmt.Errorf("volume %s is not on layer %s after the rollback", volumePath, layer)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if name := filepath.Join(dir, entry.Name()); indexOf(chain, name) < 0 {
+			if err := os.Remove(name); err != nil {
+				return err
+			}
+		}
+	}
+	return fileutils.DirSync(dir)
+}

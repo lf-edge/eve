@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	zconfig "github.com/lf-edge/eve-api/go/config"
 	"github.com/lf-edge/eve/pkg/pillar/diskmetrics"
+	"github.com/lf-edge/eve/pkg/pillar/layers"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	"github.com/lf-edge/eve/pkg/pillar/utils"
 	fileutils "github.com/lf-edge/eve/pkg/pillar/utils/file"
@@ -44,6 +46,12 @@ const (
 // snapshot action can leave damaged.
 type imageVerifier interface {
 	VerifyImage() error
+}
+
+// snapshotNamer is a volume handler that knows the meta of a snapshot before
+// it creates it.
+type snapshotNamer interface {
+	SnapshotMeta(snapshotID string) interface{}
 }
 
 func (action snapshotAction) String() string {
@@ -489,6 +497,13 @@ func startSnapshotAction(ctx *volumemgrContext, status *types.VolumesSnapshotSta
 		_ = publishVolumesSnapshotStatus(ctx, status)
 		return
 	}
+	if action == snapshotCreate {
+		if err := nameSnapshotFiles(ctx, status, volumes); err != nil {
+			snapshotError(status, "Failed to %s snapshot %s: %s", action, status.SnapshotID, err)
+			_ = publishVolumesSnapshotStatus(ctx, status)
+			return
+		}
+	}
 	work := snapshotWork{action: action, appUUID: status.AppUUID, status: *status, volumes: volumes}
 	// The worker counts a job as pending a moment longer than it takes to
 	// deliver its result, so every job needs a key of its own.
@@ -513,6 +528,56 @@ func startSnapshotAction(ctx *volumemgrContext, status *types.VolumesSnapshotSta
 	}
 	for _, volume := range volumes {
 		ctx.snapshotVolumesInFlight[volume.status.Key()] = status.SnapshotID
+	}
+}
+
+// nameSnapshotFiles puts what the creation is going to make on the volumes
+// into the record. A creation that a reboot cuts off cannot do that any more,
+// and the deletion of the snapshot removes what the record names. So the
+// creation must not start without this record.
+func nameSnapshotFiles(ctx *volumemgrContext, status *types.VolumesSnapshotStatus, volumes []snapshotVolume) error {
+	named := false
+	for _, volume := range volumes {
+		namer, ok := getSnapshotVolumeHandler(ctx, &volume.status).(snapshotNamer)
+		if !ok {
+			continue
+		}
+		if meta := namer.SnapshotMeta(status.SnapshotID); meta != nil {
+			status.VolumeSnapshotMeta[volume.status.VolumeID.String()] = meta
+			named = true
+		}
+	}
+	if !named {
+		return nil
+	}
+	return publishVolumesSnapshotStatus(ctx, status)
+}
+
+// refreshVolumePaths publishes the volumes whose path a snapshot action has
+// changed: a raw volume has a qcow2 name while it has a layer.
+func refreshVolumePaths(ctx *volumemgrContext, d *snapshotWork) {
+	for _, volume := range d.volumes {
+		vs := ctx.LookupVolumeStatus(volume.status.Key())
+		if vs == nil {
+			continue
+		}
+		path := layers.VolumePath(vs.FileLocation)
+		if path == vs.FileLocation {
+			continue
+		}
+		log.Noticef("refreshVolumePaths: volume %s is at %s now", vs.Key(), path)
+		// The disk metric of a volume is known by its path.
+		if metric := lookupAppDiskMetric(ctx, vs.FileLocation); metric != nil {
+			unpublishAppDiskMetrics(ctx, metric)
+		}
+		vs.FileLocation = path
+		vs.ContentFormat = zconfig.Format_QCOW2
+		if filepath.Ext(path) == ".raw" {
+			vs.ContentFormat = zconfig.Format_RAW
+		}
+		publishVolumeStatus(ctx, vs)
+		updateVolumeRefStatus(ctx, vs)
+		_ = createOrUpdateAppDiskMetrics(ctx, agentName, vs)
 	}
 }
 
@@ -608,7 +673,7 @@ func snapshotWorker(ctxPtr interface{}, w worker.Work) worker.WorkResult {
 		case snapshotCreate:
 			var snapshotMeta interface{}
 			var timeCreated time.Time
-			snapshotMeta, timeCreated, err = volumeHandler.CreateSnapshot()
+			snapshotMeta, timeCreated, err = volumeHandler.CreateSnapshot(snapshotID)
 			if err == nil {
 				d.status.TimeCreated = timeCreated
 			}
@@ -694,6 +759,7 @@ func processSnapshotResult(ctxPtr interface{}, res worker.WorkResult) error {
 	d := res.Description.(snapshotWork)
 	snapshotID := d.status.SnapshotID
 	delete(ctx.snapshotOpInFlight, d.appUUID)
+	refreshVolumePaths(ctx, &d)
 	destroyVolumesAfterSnapshot(ctx, snapshotID)
 	applyVolumeErrors(ctx, &d)
 	finishSnapshotAction(ctx, &d.status, d.action)

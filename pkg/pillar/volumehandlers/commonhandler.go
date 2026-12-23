@@ -17,7 +17,7 @@ type commonVolumeHandler struct {
 	log           *base.LogObject
 }
 
-func (handler *commonVolumeHandler) CreateSnapshot() (interface{}, time.Time, error) {
+func (handler *commonVolumeHandler) CreateSnapshot(string) (interface{}, time.Time, error) {
 	return nil, time.Time{}, nil
 }
 

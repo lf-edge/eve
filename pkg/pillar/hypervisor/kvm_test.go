@@ -3705,3 +3705,21 @@ func TestCreateDomConfigBlockIOThread(t *testing.T) {
 		})
 	}
 }
+
+// zedmanager can hand over the name that a raw volume had while it had a
+// layer. The file is mounted into the container of QEMU by its name.
+func TestCurrentDisksHaveThePathOfTheVolumeAsItIsNow(t *testing.T) {
+	now := filepath.Join(t.TempDir(), "volume#0.raw")
+	if err := os.WriteFile(now, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	before := strings.TrimSuffix(now, "raw") + "qcow2"
+	disks := []types.DiskStatus{{FileLocation: before}, {FileLocation: "/dev/zvol/pool/volume"}}
+	current := currentDisks(disks)
+	if current[0].FileLocation != now || current[1].FileLocation != disks[1].FileLocation {
+		t.Errorf("currentDisks() = %s, %s", current[0].FileLocation, current[1].FileLocation)
+	}
+	if disks[0].FileLocation != before {
+		t.Error("currentDisks() changed the status of the caller")
+	}
+}

@@ -582,7 +582,7 @@ func (handler *volumeHandlerCSI) CopyImgDirToRawImg(ctx context.Context, log *ba
 	return nil
 }
 
-func (handler *volumeHandlerCSI) CreateSnapshot() (interface{}, time.Time, error) {
+func (handler *volumeHandlerCSI) CreateSnapshot(string) (interface{}, time.Time, error) {
 	//TODO implement me
 	errStr := fmt.Sprintf("CreateSnapshot not implemented for CSI")
 	handler.log.Error(errStr)

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -161,12 +162,19 @@ func (handler *volumeHandlerFile) CreateVolume() (string, error) {
 // ensureLayerDir gives a raw or qcow2 volume its layer directory. A volume
 // works without one, so a failure is only logged.
 func (handler *volumeHandlerFile) ensureLayerDir() {
-	switch handler.status.ContentFormat {
-	case zconfig.Format_RAW, zconfig.Format_QCOW2:
-		if err := layers.Ensure(handler.status.PathName()); err != nil {
-			handler.log.Errorf("no layer directory for volume %s: %v", handler.status.Key(), err)
-		}
+	if !handler.layered() {
+		return
 	}
+	if err := layers.Ensure(handler.status.PathName()); err != nil {
+		handler.log.Errorf("no layer directory for volume %s: %v", handler.status.Key(), err)
+	}
+}
+
+// layered tells if the volume has a layer directory, and so can have
+// snapshots.
+func (handler *volumeHandlerFile) layered() bool {
+	format := handler.status.ContentFormat
+	return format == zconfig.Format_RAW || format == zconfig.Format_QCOW2
 }
 
 func (handler *volumeHandlerFile) DestroyVolume() (string, error) {
@@ -218,71 +226,123 @@ func (handler *volumeHandlerFile) maybeResizeDisk(ctx context.Context, diskfile 
 	return nil
 }
 
-// CreateSnapshot creates a snapshot of the volume, returns snapshot name as metadata
-func (handler *volumeHandlerFile) CreateSnapshot() (interface{}, time.Time, error) {
-	handler.log.Noticef("CreateSnapshot for a file based volume (%s)", handler.status.FileLocation)
-	createSnapContext := context.Background()
-	snapshotName := handler.status.Key() + "-snapshot-" + time.Now().Format("20060102150405")
-	baseImagFile := handler.status.FileLocation
-	// XXX: we only support qcow2 for now
-	if handler.status.ContentFormat != zconfig.Format_QCOW2 {
-		return "", time.Time{}, fmt.Errorf("CreateSnapshot: unsupported format %s", handler.status.ContentFormat.String())
+// SnapshotMeta returns what CreateSnapshot is going to return for the
+// snapshot, or nil if the volume cannot have one.
+func (handler *volumeHandlerFile) SnapshotMeta(snapshotID string) interface{} {
+	if !handler.layered() {
+		return nil
 	}
-	err := diskmetrics.CreateSnapshot(createSnapContext, handler.log, baseImagFile, snapshotName)
-	if err != nil {
-		handler.log.Errorf("CreateSnapshot: error creating snapshot image: %s", err)
-		var sound *diskmetrics.SoundImageError
-		if errors.Is(err, diskmetrics.ErrImageNotVerified) || errors.As(err, &sound) {
-			// qemu-img ran, so the snapshot may be there. The name is
-			// needed to delete it.
-			return snapshotName, time.Time{}, err
-		}
-		return "", time.Time{}, err
-	}
-	// Replace VolumeStatus with a new snapshot file
-	timeCreated := time.Now()
-	handler.log.Noticef("CreateSnapshot: created snapshot %s %s", snapshotName, timeCreated.Format("02.01.2006 at 15:04:05"))
-	return snapshotName, timeCreated, nil
+	return layers.LayerPath(handler.status.FileLocation, snapshotID)
 }
 
-// VerifyImage checks the disk image and repairs it if needed. volumemgr
-// calls it for an image that a failed snapshot action may have left damaged.
+// CreateSnapshot puts a layer on the volume and returns its file as metadata
+func (handler *volumeHandlerFile) CreateSnapshot(snapshotID string) (interface{}, time.Time, error) {
+	handler.log.Noticef("CreateSnapshot for a file based volume (%s)", handler.status.FileLocation)
+	if !handler.layered() {
+		return "", time.Time{}, fmt.Errorf("CreateSnapshot: unsupported format %s", handler.status.ContentFormat.String())
+	}
+	layer, err := layers.Create(handler.log, handler.status.FileLocation, snapshotID)
+	if err != nil {
+		handler.log.Errorf("CreateSnapshot: %s", err)
+		// The layer may be there, and its name is needed to remove it.
+		return layer, time.Time{}, handler.layerError(err)
+	}
+	return layer, time.Now(), nil
+}
+
+// layerError checks the image files after a layer command that failed, as
+// volumemgr has to know if the volume can still be used.
+func (handler *volumeHandlerFile) layerError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if verifyErr := handler.VerifyImage(); verifyErr != nil {
+		return fmt.Errorf("%w; after: %s", verifyErr, err)
+	}
+	return &diskmetrics.SoundImageError{Err: err}
+}
+
+// VerifyImage checks the image files of the volume and repairs them if
+// needed. volumemgr calls it for a volume that a failed snapshot action may
+// have left damaged.
 func (handler *volumeHandlerFile) VerifyImage() error {
-	return diskmetrics.VerifyImg(context.Background(), handler.log, handler.status.FileLocation)
+	ctx := context.Background()
+	chain, err := layers.Chain(handler.log, handler.status.FileLocation)
+	if err != nil {
+		return fmt.Errorf("%w: %s", diskmetrics.ErrImageNotVerified, err)
+	}
+	for _, image := range chain {
+		// A raw image has nothing to check.
+		if image.Format != "qcow2" {
+			continue
+		}
+		if err := diskmetrics.VerifyImg(ctx, handler.log, image.Filename); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// snapshotName returns the name of an internal snapshot, which an EVE
+// without layers took. The meta of a layer is its path.
+func snapshotName(snapshotMeta interface{}) (name string, internal bool, err error) {
+	name, ok := snapshotMeta.(string)
+	if !ok {
+		return "", false, errors.New("snapshotMeta is not a string")
+	}
+	return name, !filepath.IsAbs(name), nil
 }
 
 func (handler *volumeHandlerFile) RollbackToSnapshot(snapshotMeta interface{}) error {
-	snapshotName, ok := snapshotMeta.(string)
-	if !ok {
-		errStr := fmt.Sprintf("RollbackToSnapshot: snapshotMeta is not a string")
-		handler.log.Error(errStr)
-		return errors.New(errStr)
+	name, internal, err := snapshotName(snapshotMeta)
+	switch {
+	case err != nil:
+	case internal:
+		// It fails if the snapshot is below a layer: the volume would
+		// show a mix.
+		err = diskmetrics.ApplySnapshot(context.Background(), handler.log, handler.status.FileLocation, name)
+	default:
+		err = handler.layerError(layers.Rollback(handler.log, name))
 	}
-	err := diskmetrics.ApplySnapshot(context.Background(), handler.log, handler.status.FileLocation, snapshotName)
 	if err != nil {
 		// %w: volumemgr looks for diskmetrics.ErrImageNotVerified.
-		err = fmt.Errorf("RollbackToSnapshot: error applying snapshot image: %w", err)
+		err = fmt.Errorf("RollbackToSnapshot: %w", err)
 		handler.log.Error(err)
 		return err
 	}
-	// Run with the base image file
-	handler.log.Noticef("RollbackToSnapshot for a file based volume (%s) to snapshot (%s)", handler.status.FileLocation, snapshotName)
+	handler.log.Noticef("RollbackToSnapshot for a file based volume (%s) to snapshot (%s)", handler.status.FileLocation, name)
 	return nil
 }
 
 func (handler *volumeHandlerFile) DeleteSnapshot(snapshotMeta interface{}) error {
-	snapshotName, ok := snapshotMeta.(string)
-	if !ok {
-		errStr := fmt.Sprintf("DeleteSnapshot: snapshotMeta is not a string")
-		handler.log.Error(errStr)
-		return errors.New(errStr)
+	name, internal, err := snapshotName(snapshotMeta)
+	switch {
+	case err != nil:
+	case internal:
+		err = handler.deleteInternalSnapshot(name)
+	default:
+		err = handler.layerError(layers.Delete(handler.log, name))
 	}
-	err := diskmetrics.DeleteSnapshot(context.Background(), handler.log, handler.status.FileLocation, snapshotName)
 	if err != nil {
-		handler.log.Errorf("DeleteSnapshot: error deleting snapshot image: %s", err)
-		return err
+		handler.log.Errorf("DeleteSnapshot: %s", err)
 	}
-	return nil
+	return err
+}
+
+// deleteInternalSnapshot deletes the snapshot from the image file that has
+// it, which is below the layers that were made since.
+func (handler *volumeHandlerFile) deleteInternalSnapshot(name string) error {
+	file := handler.status.FileLocation
+	if chain, err := layers.Chain(handler.log, file); err == nil {
+		for _, image := range chain {
+			for _, snapshot := range image.Snapshots {
+				if snapshot.Name == name {
+					file = image.Filename
+				}
+			}
+		}
+	}
+	return diskmetrics.DeleteSnapshot(context.Background(), handler.log, file, name)
 }
 
 func (handler *volumeHandlerFile) GetAllDataSets() ([]types.ImgInfo, error) {

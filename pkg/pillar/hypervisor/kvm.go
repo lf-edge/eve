@@ -945,12 +945,25 @@ func cleanupOVMFSettings(domainName string) error {
 	return nil
 }
 
+// currentDisks returns the disks with the paths that their volumes have now.
+// The status can have the name that a raw volume had before a snapshot gave
+// it a layer or took its last one away, and that name is gone.
+func currentDisks(disks []types.DiskStatus) []types.DiskStatus {
+	current := make([]types.DiskStatus, len(disks))
+	for i, ds := range disks {
+		ds.FileLocation = layers.VolumePath(ds.FileLocation)
+		current[i] = ds
+	}
+	return current
+}
+
 // Setup sets up kvm
 // Note: globalConfig can be nil only in unit tests. In production, it is always
 // provided by domainmgr from agentlog.GetGlobalConfig().
 func (ctx KvmContext) Setup(status types.DomainStatus, config types.DomainConfig,
 	aa *types.AssignableAdapters, globalConfig *types.ConfigItemValueMap, file *os.File) error {
 
+	status.DiskStatusList = currentDisks(status.DiskStatusList)
 	diskStatusList := status.DiskStatusList
 	domainName := status.DomainName
 	domainUUID := status.UUIDandVersion.UUID
@@ -1893,7 +1906,7 @@ func (ctx KvmContext) CreateDomConfig(domainName string,
 		}
 		// QEMU opens an image again by this name, so it has to be one that
 		// stays when a snapshot moves the volume path to another file.
-		ds.FileLocation = layers.Top(ds.FileLocation)
+		ds.FileLocation, ds.Format = layers.Disk(ds.FileLocation, ds.Format)
 		diskContext.DiskStatus = ds
 		if err := tQemuDisk.Execute(file, diskContext); err != nil {
 			return logError("can't write to config file %s (%v)", file.Name(), err)

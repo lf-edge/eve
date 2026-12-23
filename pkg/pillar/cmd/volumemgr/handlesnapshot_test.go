@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	zconfig "github.com/lf-edge/eve-api/go/config"
 	"github.com/lf-edge/eve/pkg/pillar/base"
 	"github.com/lf-edge/eve/pkg/pillar/diskmetrics"
 	"github.com/lf-edge/eve/pkg/pillar/pubsub"
@@ -62,6 +63,8 @@ type fakeSnapshotVolumes struct {
 	removeFails map[string]bool
 	fail        map[string]error
 	block       chan struct{}
+	// names makes the handlers know the meta of a snapshot beforehand
+	names bool
 }
 
 func (f *fakeSnapshotVolumes) call(action string, volume *types.VolumeStatus) error {
@@ -87,13 +90,20 @@ type fakeSnapshotHandler struct {
 	volume *types.VolumeStatus
 }
 
-func (h fakeSnapshotHandler) CreateSnapshot() (interface{}, time.Time, error) {
+func (h fakeSnapshotHandler) CreateSnapshot(string) (interface{}, time.Time, error) {
 	err := h.fake.call("create", h.volume)
 	var sound *diskmetrics.SoundImageError
 	if err != nil && !errors.Is(err, diskmetrics.ErrImageNotVerified) && !errors.As(err, &sound) {
 		return "", time.Time{}, err
 	}
 	return "meta of " + h.volume.DisplayName, time.Unix(1, 0), err
+}
+
+func (h fakeSnapshotHandler) SnapshotMeta(string) interface{} {
+	if !h.fake.names {
+		return nil
+	}
+	return "meta of " + h.volume.DisplayName
 }
 
 func (h fakeSnapshotHandler) RollbackToSnapshot(interface{}) error {
@@ -125,6 +135,8 @@ func newSnapshotTestContext(t *testing.T) (*volumemgrContext, pubsub.Publication
 	}
 	pub := newPub(types.VolumesSnapshotStatus{})
 	ctx := &volumemgrContext{
+		ps:                       ps,
+		pubAppDiskMetric:         newPub(types.AppDiskMetric{}),
 		pubVolumesSnapStatus:     pub,
 		subVolumesSnapConfig:     &snapshotConfigs{items: map[string]interface{}{}},
 		pubVolumeStatus:          newPub(types.VolumeStatus{}),
@@ -1380,4 +1392,85 @@ func TestSnapshotRecordFiles(t *testing.T) {
 		assert.Equal(t, map[string]interface{}{"22222222-2222-2222-2222-222222222222": "s1"},
 			saved["VolumeSnapshotMeta"])
 	})
+}
+
+// A reboot can cut a creation off at any point. The record that is on disk
+// then has to name what the creation may have left on the volumes, as the
+// deletion of the snapshot removes only that.
+func TestSnapshotCreationNamesItsFilesFirst(t *testing.T) {
+	ctx, _, fake := newSnapshotTestContext(t)
+	ids := snapshotTestVolumes(t, ctx, "a")
+	fake.names = true
+	fake.block = make(chan struct{})
+	wantSnapshot(ctx, snapshotTestConfig("s1", ids, 0))
+
+	record := fake.records["s1"]
+	assert.Equal(t, types.VolumesSnapshotStateCreating, record.State)
+	assert.Equal(t, "meta of a", record.VolumeSnapshotMeta[ids[0].String()])
+	assert.Empty(t, fake.made(), "the handler has not started")
+	close(fake.block)
+	finishSnapshotWork(t, ctx)
+}
+
+// A raw volume has a qcow2 name while it has a layer. zedmanager starts the
+// app with what the volume status says.
+func TestSnapshotActionPublishesTheNewNameOfAVolume(t *testing.T) {
+	ctx, _, _ := newSnapshotTestContext(t)
+	ids := snapshotTestVolumes(t, ctx, "a")
+	withLayer := filepath.Join(t.TempDir(), "volume#0.qcow2")
+	assert.NoError(t, os.WriteFile(withLayer, nil, 0600))
+	key := types.VolumeStatus{VolumeID: ids[0]}.Key()
+	vs := ctx.LookupVolumeStatus(key)
+	vs.FileLocation = withLayer[:len(withLayer)-len("qcow2")] + "raw"
+	vs.ContentFormat = zconfig.Format_RAW
+	publishVolumeStatus(ctx, vs)
+	publishAppDiskMetrics(ctx, &types.AppDiskMetric{DiskPath: vs.FileLocation})
+
+	wantSnapshot(ctx, snapshotTestConfig("s1", ids, 0))
+	finishSnapshotWork(t, ctx)
+
+	vs = ctx.LookupVolumeStatus(key)
+	assert.Equal(t, withLayer, vs.FileLocation)
+	assert.Equal(t, zconfig.Format_QCOW2, vs.ContentFormat)
+	var refs []types.VolumeRefStatus
+	for _, st := range ctx.pubVolumeRefStatus.GetAll() {
+		refs = append(refs, st.(types.VolumeRefStatus))
+	}
+	if assert.Len(t, refs, 1) {
+		assert.Equal(t, withLayer, refs[0].ActiveFileLocation)
+		assert.Equal(t, zconfig.Format_QCOW2, refs[0].ContentFormat)
+	}
+	for path := range ctx.pubAppDiskMetric.GetAll() {
+		assert.Equal(t, types.PathToKey(withLayer), path, "the metric of the old name stays behind")
+	}
+}
+
+// Without the record nothing names the files after a reboot.
+func TestSnapshotCreationDoesNotStartWithoutTheRecordOfItsFiles(t *testing.T) {
+	ctx, pub, fake := newSnapshotTestContext(t)
+	ids := snapshotTestVolumes(t, ctx, "a")
+	fake.names = true
+	fake.saveFails["s1"] = true
+	wantSnapshot(ctx, snapshotTestConfig("s1", ids, 0))
+
+	status, _ := snapshotStatus(pub, "s1")
+	assert.Contains(t, status.Error, "disk full")
+	assert.Empty(t, fake.made())
+	assert.Empty(t, ctx.snapshotOpInFlight)
+}
+
+// The record names a file for every volume before the first one is made, so
+// a creation that fails takes back the names of the volumes it did not get to.
+func TestFailedSnapshotCreationLeavesNoNamedFile(t *testing.T) {
+	ctx, pub, fake := newSnapshotTestContext(t)
+	ids := snapshotTestVolumes(t, ctx, "a", "b")
+	fake.names = true
+	fake.fail["create a"] = errors.New("no space")
+	wantSnapshot(ctx, snapshotTestConfig("s1", ids, 0))
+	finishSnapshotWork(t, ctx)
+
+	status, _ := snapshotStatus(pub, "s1")
+	assert.Contains(t, status.Error, "no space")
+	assert.Empty(t, status.VolumeSnapshotMeta)
+	assert.Subset(t, fake.made(), []string{"delete a", "delete b"})
 }

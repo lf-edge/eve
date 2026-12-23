@@ -163,6 +163,12 @@ func SizeFromDir(log *base.LogObject, dirname string, tick func()) (uint64, erro
 			log.Tracef("File %s counted already\n", path)
 			return nil
 		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 &&
+			strings.HasSuffix(filepath.Dir(filepath.Dir(path)), "-layers") {
+			// The other name of this file of a layer directory is its
+			// volume path, where it is counted.
+			return nil
+		}
 		size := fileSize(path, info)
 		log.Tracef("File %s Size %d\n", path, size)
 		totalUsed += size

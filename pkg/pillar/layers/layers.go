@@ -11,6 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	zconfig "github.com/lf-edge/eve-api/go/config"
+	fileutils "github.com/lf-edge/eve/pkg/pillar/utils/file"
 )
 
 // Dir returns the layer directory of the volume at volumePath:
@@ -20,6 +23,38 @@ func Dir(volumePath string) string {
 	return filepath.Join(filepath.Clean(dir)+"-layers", strings.TrimSuffix(file, filepath.Ext(file)))
 }
 
+// VolumePath returns the name that the volume at volumePath has now. A raw
+// volume has a qcow2 name while it has a layer: an EVE that does not know
+// the layer directory takes the format of a volume from its name. If both
+// names are there after a crash, the raw one counts, as it does for that EVE.
+func VolumePath(volumePath string) string {
+	ext := filepath.Ext(volumePath)
+	if ext != ".raw" && ext != ".qcow2" {
+		return volumePath
+	}
+	for _, format := range []string{".raw", ".qcow2"} {
+		name := strings.TrimSuffix(volumePath, ext) + format
+		if _, err := os.Stat(name); err == nil {
+			return name
+		}
+	}
+	return volumePath
+}
+
+// Disk returns the file and the format to start QEMU with, for a disk whose
+// config has the volume path and the format from the time it was made.
+func Disk(volumePath string, format zconfig.Format) (string, zconfig.Format) {
+	top := Top(volumePath)
+	switch {
+	case top == volumePath:
+		return volumePath, format
+	case filepath.Ext(top) == ".raw":
+		return top, zconfig.Format_RAW
+	default:
+		return top, zconfig.Format_QCOW2
+	}
+}
+
 // Top returns the name to start QEMU on: the one that the newest file of the
 // volume has in the layer directory. The volume path always names that file,
 // but it moves to a new file with a snapshot, and QEMU opens an image again
@@ -27,6 +62,7 @@ func Dir(volumePath string) string {
 // cannot be read like a soft link, so the name is found by comparing files.
 // Without a name in the layer directory Top returns volumePath.
 func Top(volumePath string) string {
+	volumePath = VolumePath(volumePath)
 	volume, err := os.Stat(volumePath)
 	if err != nil {
 		return volumePath
@@ -46,6 +82,10 @@ func Top(volumePath string) string {
 // It is a soft link: an EVE that does not know the layer directory deletes
 // a volume by its path alone, and a hard link would keep the space.
 func Ensure(volumePath string) error {
+	if ext := filepath.Ext(volumePath); ext == ".raw" {
+		// Left by a crash while the volume path changed its name.
+		_ = os.Remove(strings.TrimSuffix(volumePath, ext) + ".qcow2")
+	}
 	if Top(volumePath) != volumePath {
 		return nil
 	}
@@ -54,7 +94,17 @@ func Ensure(volumePath string) error {
 		return err
 	}
 	// Fails on a base that is not this volume, and leaves it alone.
-	return os.Symlink(volumePath, filepath.Join(dir, "base"+filepath.Ext(volumePath)))
+	if err := os.Symlink(volumePath, filepath.Join(dir, "base"+filepath.Ext(volumePath))); err != nil {
+		return err
+	}
+	// A layer names the file below it by this directory, so it has to be
+	// there after a power cut, with the directories it is in.
+	for _, created := range []string{dir, filepath.Dir(dir), filepath.Dir(filepath.Dir(dir))} {
+		if err := fileutils.DirSync(created); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Remove deletes the layer directory of the volume at volumePath.

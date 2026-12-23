@@ -34,7 +34,7 @@ type VolumeHandler interface {
 	// to be used in storage usage calculation
 	UsageFromStatus() uint64
 	// CreateSnapshot handles snapshot creation process, returns snapshot metadata
-	CreateSnapshot() (interface{}, time.Time, error)
+	CreateSnapshot(snapshotID string) (interface{}, time.Time, error)
 	// RollbackToSnapshot handles rollback process
 	RollbackToSnapshot(snapshotMeta interface{}) error
 	// DeleteSnapshot handles snapshot deletion

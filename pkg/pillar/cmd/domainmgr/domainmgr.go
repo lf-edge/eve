@@ -44,6 +44,7 @@ import (
 	"github.com/lf-edge/eve/pkg/pillar/hypervisor"
 	"github.com/lf-edge/eve/pkg/pillar/kernelcmdline"
 	"github.com/lf-edge/eve/pkg/pillar/kubeapi"
+	"github.com/lf-edge/eve/pkg/pillar/layers"
 	"github.com/lf-edge/eve/pkg/pillar/pubsub"
 	"github.com/lf-edge/eve/pkg/pillar/qemudump"
 	"github.com/lf-edge/eve/pkg/pillar/sema"
@@ -2319,14 +2320,17 @@ func checkDiskFormats(disks []types.DiskStatus) error {
 		if ds.Format == zconfig.Format_FmtUnknown || ds.Format == zconfig.Format_CONTAINER {
 			continue
 		}
-		format, err := utils.GetVolumeFormat(log, ds.FileLocation)
+		// The config can have the name and the format that the volume
+		// had before a snapshot.
+		file, expected := layers.Disk(ds.FileLocation, ds.Format)
+		format, err := utils.GetVolumeFormat(log, file)
 		if err != nil {
 			return err
 		}
-		if format != ds.Format {
+		if format != expected {
 			return fmt.Errorf("Disk format mismatch, format in config %v and output of qemu-img/zfs get %v\n"+
 				"Note: Format mismatch may be because of disk corruption also.",
-				ds.Format, format)
+				expected, format)
 		}
 	}
 	return nil
