@@ -170,10 +170,12 @@ func TestKvmToKRepartitionNoVolmig(test *testing.T) {
 	// before the update that causes it, so the declaration cannot race it.
 	device.ExpectAdditionalReboots(1)
 	log.Infof("kvm→k hop: arming the offline %s", decision)
-	stopStates := logConversionStates(device)
+	stopStates := watchConversionStates(device)
 	device.UpgradeEVE(p.targetVersion, evetest.HypervisorKubevirt,
 		evetest.BaseOSDatastoreHTTP, true, false, conversionUpgradeTimeout)
-	stopStates()
+	conversionStates := stopStates()
+	log.Infof("the controller must have seen the conversion phases")
+	assertConversionPhases(t, conversionStates)
 	conversionOK = true
 	evetest.Checkpoint("conversion-complete")
 

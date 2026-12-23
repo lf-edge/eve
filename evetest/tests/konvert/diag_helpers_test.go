@@ -10,6 +10,11 @@ import (
 	"strings"
 	"time"
 
+	// revive:disable:dot-imports
+	. "github.com/onsi/gomega"
+
+	eveinfo "github.com/lf-edge/eve-api/go/info"
+
 	"github.com/lf-edge/eve/evetest"
 )
 
@@ -388,28 +393,91 @@ func captureOnConsoleAlarm(device *evetest.EdgeDevice) {
 // `[CONVERT-STATE] <state> <partition>=<substatus>...` until the returned stop
 // is called, so a hung or slow conversion shows which stage it reached.
 func logConversionStates(device *evetest.EdgeDevice) (stop func()) {
+	stopWatch := watchConversionStates(device)
+	return func() { stopWatch() }
+}
+
+// conversionObservation is one distinct report of the device's state together
+// with the non-zero sub-status of each of its base-OS images.
+type conversionObservation struct {
+	state eveinfo.ZDeviceState
+	subs  []eveinfo.BaseOsSubStatus
+}
+
+// watchConversionStates is logConversionStates that also records what it logs.
+// The returned stop ends the watch and returns the distinct reports seen, in
+// order.
+func watchConversionStates(device *evetest.EdgeDevice) (stop func() []conversionObservation) {
 	updates, unsubscribe := device.WatchDeviceInfo()
 	done := make(chan struct{})
+	var seen []conversionObservation
 	go func() {
 		defer close(done)
 		var last string
 		for info := range updates {
-			cur := info.GetState().String()
+			obs := conversionObservation{state: info.GetState()}
+			cur := obs.state.String()
 			for _, sw := range info.GetSwList() {
 				if sw.GetSubStatus() != 0 {
+					obs.subs = append(obs.subs, sw.GetSubStatus())
 					cur += fmt.Sprintf(" %s=%s", sw.GetPartitionLabel(), sw.GetSubStatus())
 				}
 			}
 			if cur != last {
 				evetest.Logger().Infof("[CONVERT-STATE] %s", cur)
+				seen = append(seen, obs)
 				last = cur
 			}
 		}
 	}()
-	return func() {
+	return func() []conversionObservation {
 		unsubscribe()
 		<-done
+		return seen
 	}
+}
+
+// Sub-status values the conversion reports for the image being installed
+// (eve-api BaseOsSubStatus). This module's pinned eve-api predates them, so
+// they are numeric here.
+const (
+	subStatusConvertInstalling        eveinfo.BaseOsSubStatus = 9
+	subStatusConvertRebootingToTarget eveinfo.BaseOsSubStatus = 10
+)
+
+// assertConversionPhases asserts that seen shows the controller a conversion in
+// progress: ZDEVICE_STATE_CONVERTING with the installing sub-status, then with
+// the rebooting-to-target sub-status, then ZDEVICE_STATE_ONLINE again. It checks
+// the order and not adjacency, and not the resize-boot phase, which a reboot can
+// hide from the controller.
+func assertConversionPhases(t Gomega, seen []conversionObservation) {
+	find := func(from int, sub eveinfo.BaseOsSubStatus) int {
+		for i := from; i < len(seen); i++ {
+			if seen[i].state != eveinfo.ZDeviceState_ZDEVICE_STATE_CONVERTING {
+				continue
+			}
+			for _, s := range seen[i].subs {
+				if s == sub {
+					return i
+				}
+			}
+		}
+		return -1
+	}
+	installing := find(0, subStatusConvertInstalling)
+	t.Expect(installing).To(BeNumerically(">=", 0),
+		"no CONVERTING report carried the installing sub-status; saw %v", seen)
+	rebooting := find(installing+1, subStatusConvertRebootingToTarget)
+	t.Expect(rebooting).To(BeNumerically(">", installing),
+		"no CONVERTING report carried the rebooting-to-target sub-status after the installing one; saw %v", seen)
+	online := false
+	for _, o := range seen[rebooting+1:] {
+		if o.state == eveinfo.ZDeviceState_ZDEVICE_STATE_ONLINE {
+			online = true
+		}
+	}
+	t.Expect(online).To(BeTrue(),
+		"the device did not report ONLINE after the conversion phases; saw %v", seen)
 }
 
 // dumpNewlogInventory records what /persist/newlog holds, for a failure that
