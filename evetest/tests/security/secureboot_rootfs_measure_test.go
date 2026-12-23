@@ -134,23 +134,76 @@ func expectRootfsMeasured(t *WithT, device *evetest.EdgeDevice, when string) roo
 	return rootfsMeasurement{pcr: want, rootHash: rootHash[1], sigLen: n}
 }
 
-// readVerityDescriptor reads the 4 KiB descriptor that follows the squashfs on
-// the partition the device booted from. The squashfs ends at bytes_used,
-// which the descriptor area follows after rounding up to verityDescriptorAlign.
-func readVerityDescriptor(t *WithT, device *evetest.EdgeDevice) []byte {
+// verityDescriptorLocation returns the device node of the partition the device
+// booted from and the byte offset of its verity descriptor. The squashfs ends
+// at bytes_used, which the descriptor area follows after rounding up to
+// verityDescriptorAlign.
+func verityDescriptorLocation(t *WithT, device *evetest.EdgeDevice) (string, uint64) {
 	part := sbCurpart(t, device)
 	dev := "$(/sbin/findfs PARTLABEL=" + part + ")"
-	raw := func(args string) []byte {
-		out := runInPillar(t, device, "sh -c 'dd if="+dev+" "+args+" 2>/dev/null | base64'")
-		b, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(out), ""))
-		t.Expect(err).ToNot(HaveOccurred(), "decoding the read of %s", part)
-		return b
-	}
-	sb := raw(fmt.Sprintf("bs=1 skip=%d count=8", squashBytesUsedOffset))
+	sb := readPartition(t, device, dev, fmt.Sprintf("bs=1 skip=%d count=8", squashBytesUsedOffset))
 	t.Expect(sb).To(HaveLen(8), "bytes_used of the squashfs on %s", part)
 	used := binary.LittleEndian.Uint64(sb)
-	offset := (used + verityDescriptorAlign - 1) / verityDescriptorAlign * verityDescriptorAlign
-	block := raw(fmt.Sprintf("bs=%d skip=%d count=1", verityDescriptorSize, offset/verityDescriptorSize))
-	t.Expect(block).To(HaveLen(verityDescriptorSize), "descriptor block at %d on %s", offset, part)
+	return dev, (used + verityDescriptorAlign - 1) / verityDescriptorAlign * verityDescriptorAlign
+}
+
+// readPartition runs dd with args against the device node expression dev in
+// pillar and returns what it read.
+func readPartition(t *WithT, device *evetest.EdgeDevice, dev, args string) []byte {
+	out := runInPillar(t, device, "sh -c 'dd if="+dev+" "+args+" 2>/dev/null | base64'")
+	b, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(out), ""))
+	t.Expect(err).ToNot(HaveOccurred(), "decoding the read of %s", dev)
+	return b
+}
+
+// readVerityDescriptor reads the 4 KiB descriptor that follows the squashfs on
+// the partition the device booted from.
+func readVerityDescriptor(t *WithT, device *evetest.EdgeDevice) []byte {
+	dev, offset := verityDescriptorLocation(t, device)
+	block := readPartition(t, device, dev,
+		fmt.Sprintf("bs=%d skip=%d count=1", verityDescriptorSize, offset/verityDescriptorSize))
+	t.Expect(block).To(HaveLen(verityDescriptorSize), "descriptor block at %d on %s", offset, dev)
 	return block
+}
+
+// TestSecureBootRootfsMeasuredNoTPM checks that an image with a verity
+// descriptor boots through dm-verity on a device without a TPM: GRUB's measurefs
+// has nothing to extend and prints nothing, and the boot and a reboot work.
+func TestSecureBootRootfsMeasuredNoTPM(test *testing.T) {
+	evetestT := evetest.Init(test)
+	t := NewGomegaWithT(evetestT)
+	defer evetest.Close()
+
+	evetest.Setup(
+		evetest.RequireEdgeDevice{
+			Name:              devName,
+			WithHypervisor:    evetest.HypervisorKVM,
+			WithTPM:           false,
+			WithFilesystem:    evetest.FilesystemEXT4,
+			DeviceReusePolicy: evetest.CreateFromScratchWithLiveImage,
+		},
+		evetest.RequireNetworkModel{
+			NetworkModel: netmodels.SingleEthWithDHCP,
+		},
+	)
+	device := evetest.GetEdgeDevice(devName)
+
+	device.ApplyConfig(vaultMgmtPortConfig(), true, true)
+	sbAwaitBoot(t, device, false, "after onboarding")
+	evetest.Checkpoint("onboarded")
+	sbExpectTPM(t, device, false)
+	check := func(when string) {
+		t.Expect(sbShell(t, device, "awk '$2 == \"/\" {print $1}' /proc/1/mounts | tail -1")).To(
+			Equal("/dev/mapper/eve-root"), "root device "+when)
+		t.Expect(string(readVerityDescriptor(t, device))).To(HavePrefix("EVE-VERITY-1\n"),
+			"the descriptor must be on the partition "+when)
+		t.Expect(consoleSince(t, device, 0)).ToNot(ContainSubstring("measurefs"),
+			"measurefs must print nothing without a TPM "+when)
+	}
+	check("on the first boot")
+
+	device.RequestReboot(false, true)
+	sbAwaitBoot(t, device, false, "after a reboot")
+	evetest.Checkpoint("rebooted")
+	check("after a reboot")
 }
