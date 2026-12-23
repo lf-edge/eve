@@ -84,6 +84,7 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+      actions: read
       issues: read
       pull-requests: read
     defaults:
@@ -117,7 +118,7 @@ jobs:
       # job writes (the team with its Slack member IDs from the
       # EVETEST_TRIAGE_TEAM repository variable, Claude's raw output, the Slack
       # payload) goes to $PRIVATE, which Claude's commands cannot read.
-      - name: Collect the ledger, open PRs and team
+      - name: Collect the ledger, PRs, issues and team
         env:
           GH_TOKEN: ${{ github.token }}
           TEAM_JSON: ${{ vars.EVETEST_TRIAGE_TEAM }}
@@ -159,6 +160,20 @@ jobs:
             | jq '[.[] | {number, title, author: .author.login, labels: [.labels[].name], updatedAt,
                           body: ((.body // "")[0:2000])}]' \
             > "$DATA/open-issues.json"
+          gh pr list -R "$GITHUB_REPOSITORY" --state merged --base "$BRANCH" --limit 500 \
+            --search "merged:>=$WINDOW_START" \
+            --json number,title,author,mergedAt,mergeCommit,body,files \
+            | jq '[.[] | {number, title, author: .author.login, mergedAt, mergeCommit,
+                          body: ((.body // "")[0:1500]), files: [.files[].path]}]' \
+            > "$DATA/merged-prs.json"
+          gh issue list -R "$GITHUB_REPOSITORY" --state closed --limit 500 \
+            --search "closed:>=$WINDOW_START" \
+            --json number,title,author,labels,closedAt,stateReason,body \
+            | jq '[.[] | {number, title, author: .author.login, labels: [.labels[].name], closedAt,
+                          stateReason, body: ((.body // "")[0:2000])}]' \
+            > "$DATA/closed-issues.json"
+
+          "$TRIAGE_DIR/previous.sh" "$PRIVATE/previous-summary.md"
 
           DATA="$DATA" PRIVATE="$PRIVATE" "$TRIAGE_DIR/team.sh"
 
@@ -226,6 +241,9 @@ jobs:
             --records "$DATA/records.jsonl" --triage "$PRIVATE/claude-triage.json" \
             --triage-out "$DATA/triage.json" \
             --team "$TEAM" --repo "$GITHUB_REPOSITORY" --branch "$BRANCH" \
+            --open-prs "$DATA/open-prs.json" --merged-prs "$DATA/merged-prs.json" \
+            --closed-issues "$DATA/closed-issues.json" \
+            --previous-summary "$PRIVATE/previous-summary.md" --src "$GITHUB_WORKSPACE/src" \
             --today "$TODAY" --lookback-days "$LOOKBACK_DAYS" --history-days "$HISTORY_DAYS" \
             --min-occurrences "$MIN_OCCURRENCES" \
             --pages-url "$PAGES_URL" --ledger-url "$LEDGER_URL" \
@@ -245,6 +263,8 @@ jobs:
           fi
           curl -fsS -X POST -H 'Content-Type: application/json' \
             --data-binary @"$PRIVATE/slack.json" "$SLACK_WEBHOOK_URL"
+          # previous.sh compares only with reports that carry this marker.
+          touch "$DATA/posted"
 
       - name: Upload triage data
         if: always()

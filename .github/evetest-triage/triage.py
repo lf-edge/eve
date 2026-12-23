@@ -9,6 +9,7 @@
                       compute counts/dates/links from the records themselves,
                       apply the recurrence filter and produce the Slack message
                       plus a Markdown report for the job summary.
+                      Each reported bug is tagged fixed, in-review, in-draft or new.
 
 Claude only decides which records belong together, what kind of bug each group
 is, and who should look at it; every number and URL in the output is derived
@@ -22,6 +23,7 @@ import http.client
 import json
 import os
 import re
+import subprocess
 import sys
 import urllib.request
 
@@ -59,6 +61,9 @@ KNOWN_TOKEN = re.compile(
 LONG_RUN = re.compile(r"[A-Za-z0-9+/=_-]{64,}")
 HEX_RUN = re.compile(r"[0-9a-fA-F]+")
 COMMIT_SHA = re.compile(r"[0-9a-f]{7,40}")
+# The emoji stands in for colour, which neither Slack nor GitHub Markdown has.
+TAGS = {"fixed": "\u2705", "in-review": "\U0001f440", "in-draft": "\U0001f6a7",
+        "new": "\U0001f195"}
 # Categories that are reported when they recur, with their group heading and
 # how one of them is counted in the intro.
 REPORTED = {
@@ -452,6 +457,37 @@ def attach_records(triage, records):
     return issues, assigned
 
 
+def load_by_number(path):
+    """A list of PRs or issues written by gh, by number; None without a path."""
+    if not path:
+        return None
+    with open(path, encoding="utf-8") as src:
+        return {item["number"]: item for item in json.load(src)}
+
+
+def reported_records(path):
+    """The ids of the records behind the bugs an earlier job summary reported,
+    from the last column of its table; None without a summary."""
+    if not path or not os.path.exists(path):
+        return None
+    ids = set()
+    with open(path, encoding="utf-8") as src:
+        for line in src:
+            if line.startswith("| reported |"):
+                ids.update(line.rstrip().rstrip("|").rsplit("|", 1)[1].split())
+    return ids
+
+
+def contains_commit(src, commit, ancestor):
+    """Whether commit is ancestor or descends from it in the checkout src;
+    None if that cannot be told."""
+    if not (src and commit and ancestor):
+        return None
+    status = subprocess.run(["git", "-C", src, "merge-base", "--is-ancestor", ancestor, commit],
+                            check=False, capture_output=True).returncode
+    return {0: True, 1: False}.get(status)
+
+
 def apply_verdicts(issues, args, window_start, history_start):
     """Count each issue's runs and decide whether it is reported."""
     for issue in issues:
@@ -470,18 +506,112 @@ def apply_verdicts(issues, args, window_start, history_start):
 
 
 @dataclasses.dataclass
-class Context:
+class Context:  # pylint: disable=too-many-instance-attributes
     """What rendering needs besides the issues themselves."""
 
     args: argparse.Namespace
     team: dict
     window_start: str
     ledger_start_run: int
+    # PRs by number; without open_prs every PR Claude lists counts as open.
+    open_prs: dict = None
+    merged_prs: dict = None
+    closed_issues: dict = None
+    # Record ids behind the previously reported bugs, None if unknown.
+    previous: set = None
 
     @property
     def repo_url(self):
         """The repository's GitHub URL."""
         return f"https://github.com/{self.args.repo}"
+
+
+@dataclasses.dataclass
+class FixState:
+    """The numbers of the PRs Claude listed for an issue, by what became of them."""
+
+    open: list
+    draft: list
+    merged: list
+    # Merged, but not a high confidence fix.
+    possible: list
+    # Merged, yet a run that included the merge still failed.
+    ineffective: list
+    # Merged, but whether the failing runs included the merge is unknown.
+    unchecked: list
+    tag: str
+
+
+def merged_list(state, issue, merged, ctx):
+    """The list of state for a merged PR, by whether a failing run included it."""
+    commit = (merged.get("mergeCommit") or {}).get("oid", "")
+    included = [contains_commit(ctx.args.src, r["eve_commit"], commit) for r in issue["recs"]]
+    if True in included:
+        return state.ineffective
+    return state.unchecked if None in included else state.merged
+
+
+def fix_state(issue, ctx):
+    """Sort an issue's fix PRs and decide its tag. Only a high confidence PR
+    makes a bug fixed, in-review or in-draft."""
+    state = FixState([], [], [], [], [], [], "")
+    high = set()
+    for fix in issue.get("fix_prs", []):
+        number = fix.get("number")
+        if not isinstance(number, int) or number <= 0:
+            continue
+        if fix.get("confidence") == "high":
+            high.add(number)
+        merged = (ctx.merged_prs or {}).get(number)
+        if merged:
+            merged_list(state, issue, merged, ctx).append(number)
+        elif ctx.open_prs is None:
+            state.open.append(number)
+        elif number in ctx.open_prs:
+            draft = ctx.open_prs[number].get("isDraft")
+            (state.draft if draft else state.open).append(number)
+    state.possible = [n for n in state.merged if n not in high]
+    state.merged = [n for n in state.merged if n in high]
+    if state.merged:
+        state.tag = "fixed"
+    elif high.intersection(state.open):
+        state.tag = "in-review"
+    elif high.intersection(state.draft):
+        state.tag = "in-draft"
+    elif ctx.previous is not None and not ctx.previous.intersection(r["id"] for r in issue["recs"]):
+        state.tag = "new"
+    return state
+
+
+def cached_fix_state(issue, ctx):
+    """fix_state, computed once per issue as it runs git."""
+    if "fix_state" not in issue:
+        issue["fix_state"] = fix_state(issue, ctx)
+    return issue["fix_state"]
+
+
+def pr_links(fmt, ctx, numbers):
+    """Links to the first two of the PRs."""
+    return ", ".join(fmt.link(f"{ctx.repo_url}/pull/{n}", f"#{n}") for n in numbers[:2])
+
+
+def tagged_title(issue, ctx):
+    """The issue's title, prefixed with its tag if it has one."""
+    tag = cached_fix_state(issue, ctx).tag
+    title = shorten(issue["title"], MAX_TITLE_CHARS)
+    return f"{TAGS[tag]} [{tag}] {title}" if tag else title
+
+
+def tracked_in(fmt, issue, ctx):
+    """The sentence linking the first two issues that report the bug, if any."""
+    tracked = [t["number"] for t in issue.get("tracking_issues", [])
+               if isinstance(t.get("number"), int) and t["number"] > 0]
+    if not tracked:
+        return ""
+    return ". Tracked in " + ", ".join(
+        fmt.link(f"{ctx.repo_url}/issues/{n}", f"#{n}")
+        + (" (closed)" if n in (ctx.closed_issues or {}) else "")
+        for n in tracked[:2])
 
 
 def bug_line(fmt, issue, ctx):
@@ -505,20 +635,19 @@ def bug_line(fmt, issue, ctx):
         f"({issue['week_runs']} this week), {first_desc}. "
         f"Latest failure: {fmt.link(failure_url(latest), latest['date'])}"
     )
-    tracked = [t["number"] for t in issue.get("tracking_issues", [])
-               if isinstance(t.get("number"), int) and t["number"] > 0]
-    if tracked:
-        stats += ". Tracked in " + ", ".join(
-            fmt.link(f"{repo_url}/issues/{n}", f"#{n}") for n in tracked[:2])
-    prs = [p["number"] for p in issue.get("fix_prs", [])
-           if isinstance(p.get("number"), int) and p["number"] > 0]
-    if prs:
-        stats += ". Fix in review: " + ", ".join(
-            fmt.link(f"{repo_url}/pull/{n}", f"#{n}") for n in prs[:2])
+    stats += tracked_in(fmt, issue, ctx)
+    state = cached_fix_state(issue, ctx)
+    for label, numbers in (("Fixed by", state.merged),
+                           ("Possible fix merged:", state.possible), ("Fix in review:", state.open),
+                           ("Draft fix:", state.draft),
+                           ("Still failing with", state.ineffective),
+                           ("Merged, unverified:", state.unchecked)):
+        if numbers:
+            stats += f". {label} " + pr_links(fmt, ctx, numbers)
     members = [ctx.team.get(o["github"].lower()) for o in issue.get("owners", [])[:2]]
     owners = [fmt.mention(member) for member in members if member]
     stats += ". " + (" ".join(owners) if owners else "Owner: ?")
-    return (f"{fmt.item}{fmt.bold(fmt.escape(shorten(issue['title'], MAX_TITLE_CHARS)))}: "
+    return (f"{fmt.item}{fmt.bold(fmt.escape(tagged_title(issue, ctx)))}: "
             f"{fmt.escape(shorten(issue.get('summary', ''), MAX_SUMMARY_CHARS))}"
             f"{fmt.indent}{stats}")
 
@@ -605,9 +734,12 @@ def markdown_report(ctx, issues, unassigned, message):
         prs = ", ".join(f"#{p['number']} ({p.get('confidence', '')})"
                         for p in issue.get("fix_prs", []))
         tracked = ", ".join(f"#{t['number']}" for t in issue.get("tracking_issues", []))
+        # Only posted bugs are tagged.
+        reported = issue["verdict"] == "reported"
+        title = tagged_title(issue, ctx) if reported else issue["title"]
         lines.append(
             f"| {issue['verdict']} | {issue.get('category')} "
-            f"| [{table_cell(issue['title'])}]({failure_url(issue['latest'])})"
+            f"| [{table_cell(title)}]({failure_url(issue['latest'])})"
             f"<br>{table_cell(issue.get('summary', ''))}"
             f"<br>_{table_cell(issue.get('category_reason', ''))}_ "
             f"| {issue['week_runs']} / {issue['history_runs']} "
@@ -639,7 +771,11 @@ def cmd_render(args):
     unassigned = sorted({rid for rid, r in records.items() if r["date"] > window_start}
                         - assigned) if not args.incomplete else []
     ctx = Context(args=args, team=load_team(args.team), window_start=window_start,
-                  ledger_start_run=min((r["run"] for r in records.values()), default=None))
+                  ledger_start_run=min((r["run"] for r in records.values()), default=None),
+                  open_prs=load_by_number(args.open_prs),
+                  merged_prs=load_by_number(args.merged_prs),
+                  closed_issues=load_by_number(args.closed_issues),
+                  previous=reported_records(args.previous_summary))
     title = f"Evetest weekly triage: {args.branch}"
     if args.incomplete:
         args.incomplete = re.sub(r"[^\w .-]", "", args.incomplete)[:80]
@@ -676,6 +812,13 @@ def main():
     cmd.add_argument("--triage-out", default="",
                      help="output: Claude's structured output with secret-like strings redacted")
     cmd.add_argument("--team", required=True)
+    cmd.add_argument("--open-prs", default="", help="open-prs.json")
+    cmd.add_argument("--merged-prs", default="", help="merged-prs.json")
+    cmd.add_argument("--closed-issues", default="", help="closed-issues.json")
+    cmd.add_argument("--previous-summary", default="",
+                     help="job summary of the previously posted report, to tag new bugs")
+    cmd.add_argument("--src", default="",
+                     help="checkout, to tell whether a failing run already had a merged fix")
     cmd.add_argument("--repo", required=True, help="owner/name")
     cmd.add_argument("--branch", required=True)
     cmd.add_argument("--today", default=dt.date.today().isoformat())
