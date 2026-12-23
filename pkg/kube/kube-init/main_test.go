@@ -941,6 +941,7 @@ func TestTransitionTable(t *testing.T) {
 			d := newTestDaemon()
 			d.state = tt.initState
 			d.phase = tt.initPhase
+			d.deployPending = tt.initPhase == PhaseFirstBoot
 			d.restartReason = tt.initReason
 			if tt.setupFn != nil {
 				tt.setupFn(d)
@@ -1797,4 +1798,55 @@ func TestWaitForWorker(t *testing.T) {
 		cancel()
 		waitForWorker(ctx, make(chan struct{}), time.Hour)
 	})
+}
+
+// TestFirstBootDeploysAfterRestart checks that a k3s restart before the
+// first boot has finished still leads to DEPLOYING.
+func TestFirstBootDeploysAfterRestart(t *testing.T) {
+	crash := Event{Type: EvK3sExited, Err: errors.New("crashed")}
+	restarted := []Event{{Type: EvK3sStarted}, {Type: EvImagesDone}, {Type: EvK3sReady}}
+	for _, tc := range []struct {
+		name   string
+		events []Event
+	}{
+		{"backoff expires", []Event{{Type: EvBackoffExpired}}},
+		{"SIGHUP in backoff", []Event{{Type: EvSIGHUP}, {Type: EvHooksDone}}},
+		{"hooks error", []Event{{Type: EvSIGHUP},
+			{Type: EvError, Err: errors.New("hook")}}},
+		{"cluster recycle in backoff", []Event{{Type: EvClusterRecycle},
+			{Type: EvHooksDone}, {Type: EvConfigureDone}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newTestDaemon()
+			d.state = StateInit
+			d.initRes = &initResult{phase: PhaseFirstBoot}
+			events := []Event{{Type: EvPrereqsDone}, {Type: EvInstallDone},
+				{Type: EvContainerdReady}, {Type: EvConfigureDone},
+				{Type: EvK3sStarted}, {Type: EvImagesDone}, crash}
+			events = append(events, tc.events...)
+			events = append(events, restarted...)
+			for _, ev := range events {
+				d.handleEvent(context.Background(), ev)
+			}
+			if d.state != StateDeploying {
+				t.Errorf("state = %v, want %v", d.state, StateDeploying)
+			}
+		})
+	}
+}
+
+// TestNoDeployAfterSnapshot checks that a crash after the first boot has
+// finished restarts k3s without deploying again.
+func TestNoDeployAfterSnapshot(t *testing.T) {
+	d := newTestDaemon()
+	d.state = StateSnapshot
+	d.deployPending = true
+	for _, ev := range []Event{{Type: EvSnapshotDone},
+		{Type: EvK3sExited, Err: errors.New("crashed")}, {Type: EvBackoffExpired},
+		{Type: EvK3sStarted}, {Type: EvImagesDone}, {Type: EvK3sReady}} {
+		d.handleEvent(context.Background(), ev)
+	}
+	if d.state != StateRunning {
+		t.Errorf("state = %v, want %v", d.state, StateRunning)
+	}
 }

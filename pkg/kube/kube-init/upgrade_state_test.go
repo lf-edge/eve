@@ -185,6 +185,7 @@ func TestWaitUpgradeTransitions(t *testing.T) {
 			d := newTestDaemon()
 			d.state = tt.initState
 			d.phase = tt.initPhase
+			d.deployPending = tt.initPhase == PhaseFirstBoot
 			d.passPendingFn = tt.pendingFn
 
 			d.handleEvent(ctx, tt.event)
