@@ -172,6 +172,11 @@ func (s *Supervisor) Start() error {
 // after the port-poll budget elapses — a follow-up Start would fail
 // with "address in use".
 func (s *Supervisor) Stop() error {
+	// A nil *Supervisor in an interface passes a caller's nil check,
+	// and has no k3s to stop.
+	if s == nil {
+		return nil
+	}
 	s.stopMu.Lock()
 	defer s.stopMu.Unlock()
 	return s.stopK3s()
