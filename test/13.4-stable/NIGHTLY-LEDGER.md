@@ -2,6 +2,95 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-23 -- 0.0.0-13.4-stable-70280308 (run #188)](https://github.com/lf-edge/eve/actions/runs/51251991540)
+
+[Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/188/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestDNSFunctionality
+
+##### Failure
+
+```
+timed out after 5m0.000376568s (excluding download) waiting for app "a9032a66-5d59-46b9-be45-4bee5f42aac7" () on device "edge-dev" to reach RUNNING state (last state: INVALID)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence: `evetest eve collect-info` and `evetest eve ssh` both fail right now with "failed to detect any IP address for EVE device edge-dev", and pinging the device's eth0/eth1 management IPs (172.30.0.123, 172.30.1.42) directly from the SDN gets 100% packet loss — the device (state `SUSPECT`) is completely network-isolated, not merely slow. The EVE console log pinpoints the trigger: at 05:14:02–05:14:07, right as the test's phase 4 (`local-ni` network-instance + `dns-test-app` creation) kicked in, zedrouter's NI reconciler tore down and renamed *all four* physical interfaces (`keth0..keth3 → eth0..eth3`, each briefly "left promiscuous mode"), not just the one port (`ethernet1`) the new NI actually uses. From that instant the device has continuously logged "Have 0 total ports... Have no currently working DevicePortConfig... No management ports passed test" every diag cycle through my live check at 05:22 — 8+ minutes and still ongoing, with no recovery attempt succeeding — which is why `volumemgr` could never resolve the app's image ("No IP management port addresses with cost <= 0") and why the app stayed stuck unresolved, reported by the harness as last state `INVALID`. The console shows no kernel panic or reboot during this window, so the guest itself is alive but its network stack never re-acquired any interface/DHCP after that reconfig — this is a genuine, sustained connectivity loss, not infra overload (broker is only 22% CPU / 73% memory, no swap).
+
+This is a more severe variant of a known, recurring pattern in `live-ledger.md`: entries for `TestAccessVLANs`/`TestControllerFaultsSuite` describe the same "boot-time networking race — `No IP management port addresses with cost <= 0`" symptom following NI creation, but in every prior ledger instance it self-cleared within 1–2 minutes; here it never recovered at all through an 8+ minute window and is still broken live. No exact match for "all four ports torn down simultaneously by a single-port NI creation, never recovering" appears in the ledger, so this specific manifestation looks new, though it shares the same underlying mechanism class. I can't determine from available evidence why recovery didn't happen this time (the device log stream is dominated/truncated by extremely verbose per-packet pcap debug logging that caps out well before reaching this window, and the device is now unreachable for further live digging).
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+
+Timed out after 180.000s.
+EVE should get device metrics through to the controller via the app-routed management path (mgmt path migrated to the gateway app)
+Expected
+    <<-chan *metrics.DeviceMetric | len:0, cap:100>: 0x20d73a1c4d20
+to receive something.
+```
+
+##### Claude's conclusion
+
+Host is healthy (38% CPU, no swap, only 2 sessions), ruling out infra contention.
+
+###### Root cause
+
+Live evidence confirms the well-known "DPC cutover race / budget too tight" for `TestMgmtTrafficRoutedViaApp`. At `05:52:29`, phase 4 applied the new mgmt DPC (static `10.60.20.5`/gw `10.60.20.150` on eth1, routed through `mgmt-gw-app`'s NAT) and started the 180s wait, which timed out at `05:55:30`. The live `/persist/status/nim/DevicePortConfigList/global.json` on the still-paused device shows that DPC is `State:2` (FAIL), `LastSucceeded: never`, with `LastFailed: 05:56:27` — "context deadline exceeded" via eth1 src `10.60.20.5` — i.e. it took ~3m58s to even declare failure, almost 4 minutes past the test's 180s budget, so the genuine app-routed metrics round-trip never had a chance to complete in time. Device state has since degraded from ONLINE to SUSPECT (`05:57:51`), consistent with the DPC still not having converged.
+
+This is the same long-recurring issue in `live-ledger.md`: the "DPC cutover race / budget too tight" class for this test dates back to at least run #35 (2026-11-21), and this exact checkpoint wording ("mgmt path migrated to the gateway app") previously tripped in run #101 (2026-12-04) and run #111 (2026-12-06) with an identical mechanism (new DPC genuinely takes ~4 minutes to fail/converge, well over the 180s budget). It does not share a root cause with this run's earlier `TestDNSFunctionality` failure (NI-reconciler interface-teardown/no-recovery), which is a distinct mechanism.
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.001328789s (excluding download) waiting for app "fc19237f-3934-4f0c-b8b4-465e04e4574e" (flowlog-test-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Broker is healthy (11% CPU, no swap, 72% VM memory, plenty of storage) — not overcommitted. This confirms the issue is not infra contention.
+
+**Root cause:** `flowlog-test-app` (`fc19237f-3934-4f0c-b8b4-465e04e4574e`) never left `RESOLVING_TAG`. Live device logs show `downloader` issued its OCI tag-resolve call for `192.168.170.2:5000/lfedge/evetest-ubuntu-ctr:1.0` at 05:21:41.282–288 (`manifestsDescImg(...)`), and no further activity for that resolve request appears in the logs through the 5-minute timeout and up to my live check (device time 05:27:04, >5 min later) — `zedagent` is still logging `FileLocation is empty`/`ActiveFileLocation is empty` for the associated volume every ~15s. The device itself is healthy and idle, and a live `curl` from the device to the same registry endpoint returns instantly (`http_code=200`, 5ms), ruling out registry/network unavailability. `evetest broker status` shows the host lightly loaded (11% CPU, no swap, 72% VM memory committed, ample storage), ruling out infra contention too — the resolve goroutine itself simply stalled and never returned, retried, or logged again.
+
+This is the exact same signature documented repeatedly in `live-ledger.md` for the `TestFlowLog`/`TestSwitchNetInstanceACLsWithFlowLog` family hanging in `RESOLVING_TAG` against this same registry — a known, long-recurring issue dating back to at least run #30 (2026-11-20), and seen in every one of the last several nightly runs including yesterday (2026-12-22, run #183) and the day before (2026-12-21, run #178), each time attributed to `downloader`'s stall-detector (`maxStalledTime`, default 600s) being structurally unable to fire before the test's fixed 5-minute timeout. No PR diff was supplied for this investigation, so no RELATED line applies.
+
+### TestSecuritySuite: failure analysis
+
+#### TestAppVTPM
+
+##### Failure
+
+```
+
+Timed out after 120.000s.
+The function passed to Eventually failed at /evetest/tests/security/vtpm_test.go:187 with:
+no SWTPM process for app 35704cf4-7b29-4df3-8517-18327bd172c7 found on the host: SWTPM_OWNER=none
+STATE_ENCRYPTED=false
+
+Expected
+    <string>: SWTPM_OWNER=none
+    STATE_ENCRYPTED=false
+    
+not to contain substring
+    <string>: SWTPM_OWNER=none
+```
+
+##### Claude's conclusion
+
+This confirms the exact mechanism from the ledger live, on top of the timing evidence already gathered.
+
+**Root cause:** This is the fourth consecutive daily recurrence of a known, recurring issue first seen 2026-12-19 (run #168), repeated 2026-12-20 (#173), 2026-12-21 (#178), and 2026-12-22 (#183). Live device logs show `vaultmgr` (zedbox) correctly probed the TPM at 05:23:48 and got `SHA-256 PCR bank supported: true (TPM enabled: true)`, but the separate `vtpm` service process probed independently at 05:24:50.792 and got `SHA-256 PCR bank supported: false (TPM enabled: false)`, causing `domainmgr` to log `refusing the legacy disk key: the TPM reports no SHA-256 PCR bank but holds a sealed disk key` and never start SWTPM for app `35704cf4-7b29-4df3-8517-18327bd172c7` — exactly the `SWTPM_OWNER=none` the test observes. I confirmed live on the device that `/config` (where `device.cert.pem`/`device.key.pem` live, the file-existence check behind `evetpm.IsTpmEnabled()`) does not exist inside the `vtpm` container, so that probe can never see the TPM as enabled and always short-circuits to "no SHA-256 bank," regardless of the TPM's real state. This traces to the `vtpm`/`evetpm` commits vendored into `13.4-stable` on 2026-12-18 (`cfc606693`, `6fa27fa9d`, `2375faaca`, `cf0d045c1`, `702803088`), which remain HEAD of this branch — the regression is still unfixed.
+
 ## [2026-12-22 -- 0.0.0-13.4-stable-70280308 (run #183)](https://github.com/lf-edge/eve/actions/runs/50976912000)
 
 [Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/183/)
