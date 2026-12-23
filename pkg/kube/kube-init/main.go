@@ -1563,14 +1563,23 @@ func (d *daemon) passRetryDue() bool {
 	return true
 }
 
-// componentPassPending reports whether this boot still owes the
-// cluster a component update pass, in which case WAIT_UPGRADE runs it
-// before RUNNING. Only replicated clusters are updated this way, as
-// in the health worker. A pass that already failed in this process is
-// not pending: it is not retried.
+// k3sSwapDue reports whether a k3s version change deferred for the
+// EVE image commit can be made now.
+func k3sSwapDue() bool {
+	return update.K3sSwapDeferred() && !nodeagentstatus.ImageUnderTest()
+}
+
+// componentPassPending reports whether WAIT_UPGRADE has work to run
+// before RUNNING: a due k3s swap, on any cluster type, or this boot's
+// component update pass. Only replicated clusters have the latter, as
+// in the health worker, and a pass that already failed in this process
+// is not pending: it is not retried.
 func (d *daemon) componentPassPending() bool {
 	if d.passPendingFn != nil {
 		return d.passPendingFn()
+	}
+	if k3sSwapDue() {
+		return true
 	}
 	if d.kc == nil || d.updateState == updateStateFailed {
 		return false
@@ -1604,6 +1613,11 @@ func (d *daemon) workUpgrade(workCtx context.Context) error {
 	if d.supervisor != nil {
 		sup = swapStopper{d}
 	}
+	swapOnly := update.K3sSwapDeferred()
+	if swapOnly {
+		ct, err := k3s.GetClusterType()
+		swapOnly = err != nil || ct != k3s.ClusterTypeReplicated
+	}
 	_, err := update.CheckNodeComponents(workCtx, sup)
 	if d.k3sSwapStop.Load() {
 		// k3s was stopped for the swap: start it again whether or
@@ -1616,6 +1630,9 @@ func (d *daemon) workUpgrade(workCtx context.Context) error {
 	}
 	if err != nil {
 		return fmt.Errorf("k3s version check: %w", err)
+	}
+	if swapOnly {
+		return nil
 	}
 	if err := update.PassGate(workCtx); err != nil {
 		return err
@@ -4006,6 +4023,16 @@ func (d *daemon) runHealthWorker(ctx context.Context, mon *monitor.Monitor, sup 
 		return
 	}
 
+	// A k3s swap deferred for the EVE image commit goes through
+	// WAIT_UPGRADE, which stops k3s as planned.
+	if tryPass && k3sSwapDue() {
+		select {
+		case d.eventCh <- Event{Type: EvUpdateRetry}:
+		case <-ctx.Done():
+		}
+		return
+	}
+
 	ct, err := k3s.GetClusterType()
 	if err != nil {
 		log.Printf("WARNING: get cluster type: %v", err)
@@ -4133,10 +4160,12 @@ func (d *daemon) runHealthWorker(ctx context.Context, mon *monitor.Monitor, sup 
 		// receives drift signals via the registration manifest
 		// server, not via update-component, so this only fires
 		// for replicated clusters.
-		if updated, err := update.CheckNodeComponents(ctx, sup); err != nil {
-			log.Printf("WARNING: k3s version check: %v", err)
-		} else if updated {
-			log.Printf("k3s updated; supervisor will restart on next exit")
+		if !update.K3sSwapDeferred() {
+			if updated, err := update.CheckNodeComponents(ctx, sup); err != nil {
+				log.Printf("WARNING: k3s version check: %v", err)
+			} else if updated {
+				log.Printf("k3s updated; supervisor will restart on next exit")
+			}
 		}
 
 		if err := components.LonghornPostInstallConfig(); err != nil {
