@@ -5,7 +5,7 @@
 
 ARG PLATFORM=generic
 
-FROM lfedge/eve-alpine:baaf760745e9195ab7785673983a7d9d51586166 AS build-base
+FROM lfedge/eve-alpine:3256c32c4036531d61b312f1e660f2f2ce790e42 AS build-base
 ENV BUILD_PKGS="autoconf automake bash build-base coreutils gettext git glib-dev libtool libmd-dev m4 ncurses-dev tar xz-dev yq zstd-dev dpkg"
 
 RUN eve-alpine-deploy.sh
@@ -228,7 +228,7 @@ CMD []
 # /opt/vendor/nvidia; buildkit builds only the stages the selected platform
 # reaches, so neither pipeline runs for the other.
 # ---------------------------------------------------------------------------
-FROM lfedge/eve-alpine:baaf760745e9195ab7785673983a7d9d51586166 AS dgpu-base
+FROM lfedge/eve-alpine:3256c32c4036531d61b312f1e660f2f2ce790e42 AS dgpu-base
 ENV BUILD_PKGS="dpkg tar zstd"
 RUN eve-alpine-deploy.sh && \
     mkdir -p /staging/opt /staging/etc && \

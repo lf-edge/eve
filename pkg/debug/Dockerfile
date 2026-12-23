@@ -8,9 +8,9 @@
 # has a fast path for stack unwinding. This also happens
 # to be a perfect place to put any other kind of debug info
 # into the package: see abuild/etc/abuild.conf.
-FROM lfedge/eve-recovertpm:c5c81091e0b55d4bc4b738a2dac4d2766dc49297 AS recovertpm
-FROM lfedge/eve-bpftrace:8d18362ae7fba6d9c32376637e940f24a58e4989 AS bpftrace
-FROM lfedge/eve-alpine:baaf760745e9195ab7785673983a7d9d51586166 AS build
+FROM lfedge/eve-recovertpm:07619f8dae0ecaaae753b10c4c2b7d91d68ebe89 AS recovertpm
+FROM lfedge/eve-bpftrace:15b078700013cefd155bf293d027937609984a19 AS bpftrace
+FROM lfedge/eve-alpine:3256c32c4036531d61b312f1e660f2f2ce790e42 AS build
 ENV BUILD_PKGS="abuild curl tar make linux-headers patch g++ git gcc gpg gettext gettext-static ncurses-dev jq autoconf openssl-dev zlib-dev zlib-static gpg-agent pciutils usbutils lsblk"
 # Feel free to add additional packages here, but be aware that
 # EVE's rootfs image can be no larger than 300Mb (and don't

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # hadolint ignore=DL3029
-FROM --platform=$BUILDPLATFORM lfedge/eve-alpine:baaf760745e9195ab7785673983a7d9d51586166 AS build
+FROM --platform=$BUILDPLATFORM lfedge/eve-alpine:3256c32c4036531d61b312f1e660f2f2ce790e42 AS build
 ARG TARGETARCH
 
 # build the tpm-recovery tool

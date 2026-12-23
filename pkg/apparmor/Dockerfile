@@ -16,7 +16,7 @@ ARG BUILD_PKGS_BASE="linux-headers musl-dev musl-utils git gcc g++ \
 # Headers and libraries of the target that libapparmor and the parser build
 # against.
 ARG TARGET_DEV_PKGS="musl-dev musl-libintl libgcc linux-headers"
-ARG EVE_ALPINE_IMAGE=lfedge/eve-alpine:baaf760745e9195ab7785673983a7d9d51586166
+ARG EVE_ALPINE_IMAGE=lfedge/eve-alpine:3256c32c4036531d61b312f1e660f2f2ce790e42
 ARG APPARMOR_VERSION=4.1.3
 
 # The base the parser runs on.

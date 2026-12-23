@@ -46,6 +46,7 @@ llvm18-libs
 llvm18-linker-tools
 llvm18-static
 llvm18-test-utils
+lshw
 mtdev
 ossp-uuid
 ossp-uuid-libs

@@ -15,7 +15,7 @@
 # partitions/eve-lun0.yaml). It adds the board's files and EVE's partition
 # images (ESP, rootfs, config) and produces the directory to flash with qdl.
 
-FROM lfedge/eve-alpine:baaf760745e9195ab7785673983a7d9d51586166 AS build
+FROM lfedge/eve-alpine:3256c32c4036531d61b312f1e660f2f2ce790e42 AS build
 # qcom-ptool needs PyYAML and jsonschema, at build time (base layouts) and when
 # the bundle is made (GPT generation)
 ENV BUILD_PKGS="python3 py3-jsonschema py3-yaml unzip"
