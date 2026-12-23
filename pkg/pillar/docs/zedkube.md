@@ -371,10 +371,34 @@ Note: For eve baseos image updates this path waits until a new baseos image is f
      drained at once and evicting pods is futile: NodeDrainStatus -> COMPLETE. A node cordoned earlier is
      still busy with its own reboot or update and does not count. The tie-breaker node is always cordoned,
      so its cordon time is ignored.
+   - Wait until another node can take the workloads, see [below](#waiting-for-the-other-nodes)
+      - while waiting: NodeDrainStatus stays CORDONED, with what is missing in `Reason`
    - Retry Drain up to 5 times
       - between tries: NodeDrainStatus -> DRAINRETRYING
       - on failure: NodeDrainStatus -> FAILEDDRAIN
+   - Wait until etcd keeps quorum without this node
+      - while waiting: NodeDrainStatus -> CORDONED, with what is missing in `Reason`
    - NodeDrainStatus -> COMPLETE
+
+### Waiting for the other nodes
+
+A drain waits at two points, for a reboot, shutdown and EVE update alike:
+
+1. Before the eviction, until another node is Ready and not cordoned. Evicted workloads would otherwise
+   have no node to go to. A node is Ready for a while after its reboot before it is uncordoned.
+1. After the eviction, until enough other etcd members are Ready to keep quorum once this node stops: more
+   than half of all members, so both other nodes in a three node cluster. This comes last because another
+   node can go down during the eviction.
+
+Both waits together last at most `kubernetes.drain.quorum.wait.timeout` seconds, an hour by default, not
+counting the eviction itself. The drain then continues, so that a cluster with a permanently failed node can
+still be rebooted or updated: without evicting anything if the first wait timed out, and without quorum if
+the second did. A node list which can't be read counts as not ready.
+
+The quorum wait does not apply to a cluster with one or two etcd members on Kubernetes nodes, which includes
+[2-Node HA](../../../docs/EVE-K-2-NODE-HA.md), nor to a node which is not an etcd member.
+
+Look for `drain-wait`, `drain-wait-done` and `drain-wait-timeout` in the zedkube log.
 
 ## Cluster Leader Election
 

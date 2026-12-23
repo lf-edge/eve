@@ -188,6 +188,13 @@ func nodeReadyCondition(node *corev1.Node) (ready bool, since time.Time, found b
 	return false, time.Time{}, false
 }
 
+// HasReadyCondition reports whether the Ready condition of the given node is
+// True, for a caller that already holds the Node object.
+func HasReadyCondition(node *corev1.Node) bool {
+	ready, _, found := nodeReadyCondition(node)
+	return found && ready
+}
+
 // IsNodeReady reports whether the named Kubernetes node's Ready condition is
 // currently true. Any lookup failure (API unreachable, node not found) is
 // treated as "cannot confirm" -- false, the safe direction for a caller
@@ -202,6 +209,5 @@ func IsNodeReady(nodeName string) bool {
 	if err != nil {
 		return false
 	}
-	ready, _, found := nodeReadyCondition(node)
-	return found && ready
+	return HasReadyCondition(node)
 }
