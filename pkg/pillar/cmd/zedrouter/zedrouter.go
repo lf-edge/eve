@@ -76,7 +76,7 @@ type zedrouter struct {
 	runCtx context.Context
 
 	// CLI options
-	enableArpSnooping  bool // enable/disable switch NI arp snooping
+	enableArpSnooping  bool // enable/disable NI arp snooping
 	localLegacyMACAddr bool // switch to legacy MAC address generation
 
 	controllerHostname string

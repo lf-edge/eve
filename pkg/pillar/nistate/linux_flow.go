@@ -305,15 +305,59 @@ func (lc *LinuxCollector) convertConntrackToFlow(
 	return ipFlow, false
 }
 
+// BPF programs capturing ARP in Local NIs, used instead of the NI-type independent
+// DNS-only program when an app with a static IP is connected.
+const (
+	arpFilter       = "arp"
+	dnsAndARPFilter = "(udp and port 53) or arp"
+)
+
+var (
+	// tcpdump -dd "arp"
+	arpInstructions = []bpf.RawInstruction{
+		{Op: 0x28, Jt: 0, Jf: 0, K: 0x0000000c},
+		{Op: 0x15, Jt: 0, Jf: 1, K: 0x00000806},
+		{Op: 0x6, Jt: 0, Jf: 0, K: 0x00040000},
+		{Op: 0x6, Jt: 0, Jf: 0, K: 0x00000000},
+	}
+	// tcpdump -dd "(udp and port 53) or arp"
+	dnsAndARPInstructions = []bpf.RawInstruction{
+		{Op: 0x28, Jt: 0, Jf: 0, K: 0x0000000c},
+		{Op: 0x15, Jt: 0, Jf: 9, K: 0x00000800},
+		{Op: 0x30, Jt: 0, Jf: 0, K: 0x00000017},
+		{Op: 0x15, Jt: 0, Jf: 16, K: 0x00000011},
+		{Op: 0x28, Jt: 0, Jf: 0, K: 0x00000014},
+		{Op: 0x45, Jt: 14, Jf: 0, K: 0x00001fff},
+		{Op: 0xb1, Jt: 0, Jf: 0, K: 0x0000000e},
+		{Op: 0x48, Jt: 0, Jf: 0, K: 0x0000000e},
+		{Op: 0x15, Jt: 10, Jf: 0, K: 0x00000035},
+		{Op: 0x48, Jt: 0, Jf: 0, K: 0x00000010},
+		{Op: 0x15, Jt: 8, Jf: 9, K: 0x00000035},
+		{Op: 0x15, Jt: 0, Jf: 6, K: 0x000086dd},
+		{Op: 0x30, Jt: 0, Jf: 0, K: 0x00000014},
+		{Op: 0x15, Jt: 0, Jf: 6, K: 0x00000011},
+		{Op: 0x28, Jt: 0, Jf: 0, K: 0x00000036},
+		{Op: 0x15, Jt: 3, Jf: 0, K: 0x00000035},
+		{Op: 0x28, Jt: 0, Jf: 0, K: 0x00000038},
+		{Op: 0x15, Jt: 1, Jf: 2, K: 0x00000035},
+		{Op: 0x15, Jt: 0, Jf: 1, K: 0x00000806},
+		{Op: 0x6, Jt: 0, Jf: 0, K: 0x00040000},
+		{Op: 0x6, Jt: 0, Jf: 0, K: 0x00000000},
+	}
+)
+
 // Sniff DNS traffic to capture domain name resolutions performed by apps.
 // For switch network instances also capture DHCP and IPv6 DAD traffic to learn
 // IP assignments for VIFs.
+// ARP traffic is captured if scope.arp is set: in Switch NIs to learn IP assignments
+// for VIFs, in Local NIs to learn the address used by an app with a static IP.
 // This function is merely capturing packets and then sending them to runStateCollecting,
 // so that all state collecting and processing happens from the main event loop
 // (to simplify and avoid race conditions...).
 func (lc *LinuxCollector) sniffDNSandDHCP(ctx context.Context, wg *sync.WaitGroup,
-	br NIBridge, niType types.NetworkInstanceType, enableArpSnoop bool) {
+	br NIBridge, niType types.NetworkInstanceType, scope pcapScope) {
 	defer wg.Done()
+	enableArpSnoop := scope.arp
 	var (
 		snapshotLen int32 = 1280             // draft-madi-dnsop-udp4dns-00
 		promiscuous       = true             // mainly for switched network
@@ -434,6 +478,18 @@ func (lc *LinuxCollector) sniffDNSandDHCP(ctx context.Context, wg *sync.WaitGrou
 				{Op: 0x6, Jt: 0, Jf: 0, K: 0x00040000},
 				{Op: 0x6, Jt: 0, Jf: 0, K: 0x00000000},
 			}
+		}
+	} else if scope.arp {
+		// Local NI with an app that has a static IP. ARP requests are broadcast and
+		// replies are addressed to the bridge itself, so promiscuous mode, which
+		// degrades forwarding performance, is needed only to capture DNS.
+		promiscuous = scope.dns
+		if scope.dns {
+			filter = dnsAndARPFilter
+			rawInstructions = dnsAndARPInstructions
+		} else {
+			filter = arpFilter
+			rawInstructions = arpInstructions
 		}
 	}
 	pcapIfName := br.BrIfName
@@ -569,8 +625,7 @@ func (lc *LinuxCollector) processCapturedPacket(
 		if dnslayer != nil {
 			lc.processDNSPacketInfo(niInfo, packet)
 		}
-	} else if niInfo.config.Type == types.NetworkInstanceTypeSwitch &&
-		packet.LinkLayer() != nil {
+	} else if niInfo.pcap.arp && packet.LinkLayer() != nil {
 		addrUpdates := lc.processARPPacket(niInfo, packet)
 		if len(addrUpdates) > 0 {
 			return addrUpdates
@@ -614,6 +669,10 @@ func (lc *LinuxCollector) processARPPacket(
 		gotAddress = arp.SourceProtAddress
 	} else {
 		gotAddress = arp.DstProtAddress
+	}
+	if net.IP(gotAddress).IsUnspecified() {
+		// ARP probe (RFC 5227): the sender does not use the address yet.
+		return nil
 	}
 	validUntil := time.Now().Add(lc.arpSnoopExpiry)
 	update := vif.addIP(gotAddress, types.AddressSourceStatic, validUntil)

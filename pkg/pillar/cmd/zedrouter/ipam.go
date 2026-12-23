@@ -223,15 +223,23 @@ func (z *zedrouter) recordAssignedIPsToAdapterStatus(adapter *types.AppNetAdapte
 		return
 	}
 	adapter.AssignedAddresses = vifAddrs.AssignedAddrs
-	adapter.IPAddrMisMatch = false
-	if !netutils.IsEmptyIP(adapter.AppIPAddr) {
-		leasedIP := adapter.AssignedAddresses.GetInternallyLeasedIPv4Addr()
-		if !adapter.AppIPAddr.Equal(leasedIP) {
-			// Config and status do not match.
-			adapter.IPAddrMisMatch = true
+	adapter.IPAddrMisMatch = isIPAddrMismatch(adapter.AppIPAddr, vifAddrs.IPv4Addrs)
+	adapter.IPv4Assigned = len(vifAddrs.IPv4Addrs) > 0
+}
+
+// isIPAddrMismatch returns true if the application config assigns a static IP address
+// to the adapter, but the guest was observed (DHCP lease or ARP) using IPv4 addresses
+// none of which is the configured one. Nothing observed is not a mismatch.
+func isIPAddrMismatch(configured net.IP, observed []types.AssignedAddr) bool {
+	if netutils.IsEmptyIP(configured) || len(observed) == 0 {
+		return false
+	}
+	for _, addr := range observed {
+		if addr.Address.Equal(configured) {
+			return false
 		}
 	}
-	adapter.IPv4Assigned = len(vifAddrs.IPv4Addrs) > 0
+	return true
 }
 
 func (z *zedrouter) removeAssignedIPsFromAppNetStatus(status *types.AppNetworkStatus) {
