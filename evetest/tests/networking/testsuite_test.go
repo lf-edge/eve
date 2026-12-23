@@ -207,6 +207,8 @@ func TestBootstrapSuite(test *testing.T) {
 //   - TestDeviceNTPConfig -- per-port NTP server aggregation (DHCP + static,
 //     exclusive-override) and chronyd synchronization against real public
 //     NTP servers.
+//   - TestMgmtDSCP -- network.mgmt.dscp marks the device's connections to
+//     the controller; change, out-of-range value and disabling.
 //   - TestActiveBackupBond / TestLACPBond -- bond status, failover,
 //     LACP negotiation.
 //   - TestVLANSubinterfaces / TestVLANSubinterfacesOnTopOfLAGs -- VLAN
@@ -268,6 +270,9 @@ func TestDeviceConnectivitySuite(test *testing.T) {
 		},
 		evetest.TestCase{
 			Test: TestDeviceNTPConfig,
+		},
+		evetest.TestCase{
+			Test: TestMgmtDSCP,
 		},
 		evetest.TestCase{
 			Test: TestActiveBackupBond,

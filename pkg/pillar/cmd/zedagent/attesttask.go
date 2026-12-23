@@ -95,6 +95,7 @@ func trySendToController(attestReq *attest.ZAttestReq,
 			BailOnHTTPErr:  bailOnHTTPErr,
 			Iteration:      attestCtx.Iteration,
 			SuppressLogs:   expectNoConn,
+			DSCP:           attestCtx.zedagentCtx.mgmtDSCP(),
 		})
 	if err != nil || len(rv.RespContents) == 0 {
 		// Error case handled below

@@ -769,6 +769,7 @@ func requestConfigByURL(getconfigCtx *getconfigContext, url string,
 			BailOnHTTPErr: false,
 			Iteration:     iteration,
 			SuppressLogs:  expectNoConn,
+			DSCP:          getconfigCtx.zedagentCtx.mgmtDSCP(),
 		})
 	if err != nil {
 		newCount := types.LedBlinkConnectingToController

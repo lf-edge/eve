@@ -227,6 +227,7 @@ func TestNewConfigItemSpecMap(t *testing.T) {
 		ForceFallbackCounter,
 		LogRemainToSendMBytes,
 		DownloadMaxPortCost,
+		NetworkMgmtDSCP,
 		BlobDownloadMaxRetries,
 		VolumemgrWorkerPoolSize,
 		DownloaderTransportHandlers,

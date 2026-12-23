@@ -33,9 +33,12 @@ var nilUUID = uuid.UUID{} // used as a constant
 // the "/api/v2/edgeDevice/ping" endpoint provided by the controller.
 type ControllerConnectivityTester struct {
 	// Exported attributes below should be injected.
-	Log            *base.LogObject
-	AgentName      string
-	TestTimeout    time.Duration // can be changed in run-time
+	Log         *base.LogObject
+	AgentName   string
+	TestTimeout time.Duration // can be changed in run-time
+	// MgmtDSCP is the DSCP set on connections to the controller (network.mgmt.dscp).
+	// Can be changed in run-time.
+	MgmtDSCP       uint8
 	Metrics        *controllerconn.AgentMetrics
 	NetworkMonitor netmonitor.NetworkMonitor
 
@@ -192,6 +195,7 @@ func (t *ControllerConnectivityTester) testControllerConnectivity(
 			Iteration:      t.iteration,
 			SuppressLogs:   suppressLogs,
 			NetTraceFolder: connTest.netTraceFolder,
+			DSCP:           t.MgmtDSCP,
 		})
 
 	rv.intfStatusMap = verifyRV.IntfStatusMap
