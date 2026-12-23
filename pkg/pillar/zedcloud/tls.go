@@ -60,42 +60,16 @@ func UpdateTLSConfig(zedcloudCtx *ZedCloudContext, clientCert *tls.Certificate) 
 	return nil
 }
 
-// GetTlsConfig creates and returns a TlsConfig based on current root CA certificates
-// If a clientCert is specified it overrides the device*Name files.
-// XXX why would ctx be nil??
-func GetTlsConfig(dns *types.DeviceNetworkStatus, clientCert *tls.Certificate, ctx *ZedCloudContext) (*tls.Config, error) {
-	if clientCert == nil {
-		deviceTLSCert, err := GetClientCert()
-		if err != nil {
-			return nil, err
-		}
-		clientCert = &deviceTLSCert
-	}
-
-	// Load CA certificates
-	// The RootCA will have both wellknown signed CA and private root CA
-	// This allows the V2 API transition to be decoupled from the server
-	// certificate transition.
-	// - First the cloud server move to support V2
-	// - Then edge devices move to new image with V2 support and start to use
-	//   V2 API
-	// - When all the remote edge devices are on V2 API capable image, the server
-	//   can switch the certificate from private CA to well-known signed CA
-	// Thus V1 device can only talk to server with private Root-CA, V2
-	// device can talk to V2 enabled server with either private or well-known Root-CAs
-	// and only V2 includes proxy Cert CA
-	caCertPool := x509.NewCertPool()
-
+// loadRootCAs builds a fresh pool so removed proxy certificates are no longer trusted.
+// V1 trusts only the controller root. V2 also trusts system and proxy roots.
+func loadRootCAs(dns *types.DeviceNetworkStatus, ctx *ZedCloudContext) (*x509.CertPool, error) {
+	var caCertPool *x509.CertPool
 	if ctx != nil && ctx.V2API {
-		// Load the well-known CAs from config directory (integrity protected)
-		caCert, err := os.ReadFile(types.V2TLSBaseFile)
+		var err error
+		caCertPool, err = x509.SystemCertPool()
 		if err != nil {
-			return nil, err
-		}
-		if !caCertPool.AppendCertsFromPEM(caCert) {
-			errStr := fmt.Sprintf("Failed to append certs from %s", types.V2TLSBaseFile)
-			ctx.log.Error(errStr)
-			return nil, errors.New(errStr)
+			ctx.log.Warnf("SystemCertPool failed (%v), using configured roots only", err)
+			caCertPool = x509.NewCertPool()
 		}
 
 		// Append any proxy certs from any interface/port to caCertPool
@@ -109,33 +83,43 @@ func GetTlsConfig(dns *types.DeviceNetworkStatus, clientCert *tls.Certificate, c
 						pemStr = pemStr[:maxPrintedLen/2] + "..." +
 							pemStr[len(pemStr)-(maxPrintedLen/2):]
 					}
-					errStr := fmt.Sprintf("Failed to append ProxyCertPEM %s for %s",
+					return nil, fmt.Errorf("failed to append ProxyCertPEM %s for %s",
 						pemStr, port.IfName)
-					ctx.log.Error(errStr)
-					return nil, errors.New(errStr)
 				}
 			}
 		}
+	} else {
+		caCertPool = x509.NewCertPool()
 	}
 
-	// Also append the v1's private signed root-cert
-	caCert1, err := os.ReadFile(types.RootCertFileName)
+	// The controller root is also trusted for object signing.
+	controllerRoot, err := os.ReadFile(types.RootCertFileName)
 	if err != nil {
 		return nil, err
 	}
-	caCertStr := string(caCert1) // prevent potential memory leak
-	if !caCertPool.AppendCertsFromPEM([]byte(caCertStr)) {
-		errStr := fmt.Sprintf("Failed to append certs from %s",
-			types.RootCertFileName)
-		if ctx != nil {
-			ctx.log.Error(errStr)
+	if !caCertPool.AppendCertsFromPEM(controllerRoot) {
+		return nil, fmt.Errorf("failed to append certs from %s", types.RootCertFileName)
+	}
+	return caCertPool, nil
+}
+
+// GetTlsConfig creates and returns a TlsConfig based on current root CA certificates
+// If a clientCert is specified it overrides the device*Name files.
+// XXX why would ctx be nil??
+func GetTlsConfig(dns *types.DeviceNetworkStatus, clientCert *tls.Certificate, ctx *ZedCloudContext) (*tls.Config, error) {
+	if clientCert == nil {
+		deviceTLSCert, err := GetClientCert()
+		if err != nil {
+			return nil, err
 		}
-		return nil, errors.New(errStr)
+		clientCert = &deviceTLSCert
 	}
 
-	// Add on proxy certs if any
+	caCertPool, err := loadRootCAs(dns, ctx)
+	if err != nil {
+		return nil, err
+	}
 	if ctx != nil && ctx.V2API {
-		// save the proxy certs in zedcloud Context, could be empty
 		ctx.PrevCertPEM = cacheProxyCerts(dns)
 	}
 
@@ -225,49 +209,14 @@ func UpdateTLSProxyCerts(ctx *ZedCloudContext) bool {
 		return false
 	}
 
-	if checkProxyCertsChanged(ctx, devNS) {
-		// we have the proxy certs already or both empty, no change
+	if !ctx.V2API || checkProxyCertsChanged(ctx, devNS) {
 		return false
 	}
 
-	var caCertPool *x509.CertPool
-	if len(ctx.PrevCertPEM) > 0 {
-
-		// previous certs we have are different, lets rebuild from beginning
-		caCertPool = x509.NewCertPool()
-		// Load the well-known CAs from config directory (integrity protected)
-		caCert, err := os.ReadFile(types.V2TLSBaseFile)
-		if err != nil {
-			errStr := fmt.Sprintf("Failed to read %s", types.V2TLSBaseFile)
-			ctx.log.Error(errStr)
-			return false
-		}
-		if !caCertPool.AppendCertsFromPEM(caCert) {
-			errStr := fmt.Sprintf("Failed to append certs from %s", types.V2TLSBaseFile)
-			ctx.log.Error(errStr)
-			return false
-		}
-		log.Functionf("UpdateTLSProxyCerts: rebuild root CA\n")
-	} else {
-		// we don't have proxy certs, add them if any exist
-		caCertPool = tlsCfg.RootCAs
-	}
-
-	if caCertPool == nil {
-		errStr := fmt.Sprintf("caCertPool is nil")
-		log.Error(errStr)
+	caCertPool, err := loadRootCAs(devNS, ctx)
+	if err != nil {
+		log.Errorf("UpdateTLSProxyCerts: %v", err)
 		return false
-	}
-
-	// AppendCertsFromPEM checks duplicates inside
-	for _, port := range devNS.Ports {
-		for _, pem := range port.ProxyCertPEM {
-			if !caCertPool.AppendCertsFromPEM(pem) {
-				errStr := fmt.Sprintf("Failed to append certs from proxy pem")
-				log.Error(errStr)
-				return false
-			}
-		}
 	}
 
 	// May updating the /etc/ssl/certs for proxy certs in /usr/local/share/ca-certificates directory
@@ -368,13 +317,7 @@ func updateEtcSSLforProxyCerts(ctx *ZedCloudContext, dns *types.DeviceNetworkSta
 	}
 }
 
-// InitializeCertDir is called by zedbox to make sure we have the initial
-// files in /persist/certs from /config/ under a sha-based name.
-// Also, the currently used base file is indicated by the content of
-// /persist/certs/v2tlsbaseroot-certificates.sha256. This is to prepare for a
-// future feature where the controller can update the base file.
-// Note that programmatically we add any proxy certificates to the list of roots
-// we trust separately from the file content.
+// InitializeCertDir ensures the persistent certificate directory exists.
 func InitializeCertDir(log *base.LogObject) error {
 	if _, err := os.Stat(types.CertificateDirname); err != nil {
 		log.Tracef("Create %s", types.CertificateDirname)
