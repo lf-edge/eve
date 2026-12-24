@@ -2,6 +2,272 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-24 -- 17.0.2-rc3 (run #190)](https://github.com/lf-edge/eve/actions/runs/51478220968)
+
+[Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/190/)
+
+### TestNativeKubeSuite: failure analysis
+
+#### TestKubeServiceNetworkingWithFlowLogging
+
+##### Failure
+
+```
+
+Told to stop trying after 50.140s.
+kubectl apply manifest:
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: svc-test
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: np-server
+  namespace: svc-test
+  labels:
+    app: np-server
+spec:
+  containers:
+  - name: np-server
+    image: lfedge/evetest-ubuntu-ctr:1.2
+    command: ["perl", "-e", "use IO::Socket::INET;\n$s = IO::Socket::INET->new(Listen=>20, LocalPort=>$ARGV[0], ReuseAddr=>1) or die $!;\nwhile ($c = $s->accept) {\n  while (defined($l = <$c>) && $l =~ /\\S/) {}\n  print $c \"HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n$ARGV[1]\\n\";\n  close $c;\n}", "8080", "nodeport-ok"]
+    ports:
+    - containerPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: np-server
+  namespace: svc-test
+spec:
+  type: NodePort
+  selector:
+    app: np-server
+  ports:
+  - port: 8080
+    targetPort: 8080
+    nodePort: 30080
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ing-server
+  namespace: svc-test
+  labels:
+    app: ing-server
+spec:
+  containers:
+  - name: ing-server
+    image: lfedge/evetest-ubuntu-ctr:1.2
+    command: ["perl", "-e", "use IO::Socket::INET;\n$s = IO::Socket::INET->new(Listen=>20, LocalPort=>$ARGV[0], ReuseAddr=>1) or die $!;\nwhile ($c = $s->accept) {\n  while (defined($l = <$c>) && $l =~ /\\S/) {}\n  print $c \"HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n$ARGV[1]\\n\";\n  close $c;\n}", "80", "ingress-ok"]
+    ports:
+    - containerPort: 80
+      hostPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ing-server
+  namespace: svc-test
+spec:
+  type: ClusterIP
+  selector:
+    app: ing-server
+  ports:
+  - port: 80
+    targetPort: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ing-server
+  namespace: svc-test
+spec:
+  rules:
+  - host: ingress.test
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: ing-server
+            port:
+              number: 80
+
+kubectl apply failed: failed to execute script over SSH for EVE device edge-dev: Process exited with status 1 (stderr: time="2026-12-24T01:18:49Z" level=warning msg="DEPRECATION: The support for cgroup v1 is deprecated since containerd v2.2 and will be removed by no later than May 2029. Upgrade the host to use cgroup v2."
+Error from server (Forbidden): error when creating "STDIN": pods "np-server" is forbidden: error looking up service account svc-test/default: serviceaccount "default" not found
+Error from server (Forbidden): error when creating "STDIN": pods "ing-server" is forbidden: error looking up service account svc-test/default: serviceaccount "default" not found
+)
+At one point, however, the function did return successfully.
+Yet, Eventually failed because the matcher was not satisfied:
+Expected success, but got an error:
+    <*fmt.wrapError | 0x30f8b4b3bd80>: 
+    failed to execute script over SSH for EVE device edge-dev: Process exited with status 1 (stderr: time="2026-12-24T01:18:39Z" level=warning msg="DEPRECATION: The support for cgroup v1 is deprecated since containerd v2.2 and will be removed by no later than May 2029. Upgrade the host to use cgroup v2."
+    error: error validating "STDIN": error validating data: failed to download openapi: the server is currently unable to handle the request; if you choose to ignore these errors, turn validation off with --validate=false
+    )
+    {
+        msg: "failed to execute script over SSH for EVE device edge-dev: Process exited with status 1 (stderr: time=\"2026-12-24T01:18:39Z\" level=warning msg=\"DEPRECATION: The support for cgroup v1 is deprecated since containerd v2.2 and will be removed by no later than May 2029. Upgrade the host to use cgroup v2.\"\nerror: error validating \"STDIN\": error validating data: failed to download openapi: the server is currently unable to handle the request; if you choose to ignore these errors, turn validation off with --validate=false\n)",
+        err: <*ssh.ExitError | 0x30f8b4f3f140>{
+            Waitmsg: {status: 1, signal: "", msg: "", lang: ""},
+        },
+    }
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The test's `kubectl apply` (01:18:39–01:18:52) landed squarely inside the k3s control plane's initial bootstrap window: `edge-dev` only booted at 01:08:48, and its own `zedkube` logs show repeated `apiserver not ready` errors at 01:18:27–01:18:37 (`getKubeNodes`, `GetAllKubeServices`, `publishNodeHealth`, leader-election all failing with that exact message), with the node's admission status staying `NODE_ADMISSION_JOINING` until 01:20:03 — about 1.5 minutes *after* the test gave up. That explains both symptoms: the API server flapping/unavailable produced "failed to download openapi: the server is currently unable to handle the request," and because the serviceaccount-token controller hadn't finished initializing yet, the newly-created `svc-test` namespace had no `default` serviceaccount, producing "serviceaccount 'default' not found." Live `kubectl get pods -A` still shows several `kube-system`/`cdi` pods in `Terminating` with restart counts and a `k3s server`/`k3s init` process that had just (re)started at 01:20, and the device is severely CPU-starved right now (load average ~10 vs. `nproc`=1 inside the VM), consistent with kubevirt+CDI+longhorn+k3s all converging simultaneously on an undersized VM — the Proxmox broker host itself is healthy (37% CPU), so this isn't host contention.
+
+This is the same known/recurring root-cause class documented in the ledger — single-node `HV=k` cluster bring-up overwhelming a resource-constrained test VM, first seen 2026-11-15/17 (`TestVaultZvolTrimReclaimsBlocks`, `edge-dev3` longhorn-CRD stall) and recurring as `TestPortScanSuite/TestExternalPortScanKubevirt` (`NODE_ADMISSION_JOINING` stuck, load 9.93/4vCPU) — though this exact manifestation (serviceaccount/openapi failures on `TestKubeServiceNetworkingWithFlowLogging`) hasn't appeared before; earlier `TestNativeKubeSuite`/`TestKubeServiceNetworkingWithFlowLogging` ledger entries were from a different mechanism (mid-suite VM resets wiping `/persist`), not this one. It does not share a root cause with any other failure in tonight's run, since this is the only failure investigated so far.
+#### TestKubeLoadBalancerNetworkingWithoutFlowLogging
+
+##### Failure
+
+```
+
+Told to stop trying after 30.002s.
+kubectl apply manifest:
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: svc-test
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: lb-http
+  namespace: svc-test
+  labels:
+    app: lb-http
+spec:
+  containers:
+  - name: lb-http
+    image: lfedge/evetest-ubuntu-ctr:1.2
+    command: ["perl", "-e", "use IO::Socket::INET;\n$s = IO::Socket::INET->new(Listen=>20, LocalPort=>$ARGV[0], ReuseAddr=>1) or die $!;\nwhile ($c = $s->accept) {\n  while (defined($l = <$c>) && $l =~ /\\S/) {}\n  print $c \"HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n$ARGV[1]\\n\";\n  close $c;\n}", "80", "lb-http-ok"]
+    ports:
+    - containerPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lb-http
+  namespace: svc-test
+spec:
+  type: LoadBalancer
+  selector:
+    app: lb-http
+  ports:
+  - port: 80
+    targetPort: 80
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: lb-https
+  namespace: svc-test
+  labels:
+    app: lb-https
+spec:
+  containers:
+  - name: lb-https
+    image: lfedge/evetest-ubuntu-ctr:1.2
+    command: ["perl", "-e", "use IO::Socket::INET;\n$s = IO::Socket::INET->new(Listen=>20, LocalPort=>$ARGV[0], ReuseAddr=>1) or die $!;\nwhile ($c = $s->accept) {\n  while (defined($l = <$c>) && $l =~ /\\S/) {}\n  print $c \"HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n$ARGV[1]\\n\";\n  close $c;\n}", "443", "lb-https-ok"]
+    ports:
+    - containerPort: 443
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lb-https
+  namespace: svc-test
+spec:
+  type: LoadBalancer
+  selector:
+    app: lb-https
+  ports:
+  - port: 443
+    targetPort: 443
+
+kubectl apply failed: failed to execute script over SSH for EVE device edge-dev: SSH session creation on 172.20.20.57:22: context deadline exceeded (stderr: )
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence confirms this is an unexpected VM reset mid-suite, the same signature documented before for this exact test. `evetest eve console-output` shows the EVE console jumping straight from a live root shell prompt (`linuxkit-da3978d019f2:~#`) directly into GRUB/firmware boot again, with no kernel panic, OOM, or watchdog trace in between — consistent with an external hard reset, not a software-triggered reboot. `evetest eve info` confirms the device came up with `lastRebootReason: "NORMAL: First boot of device - at 2026-12-24T01:26:58Z"` and a brand-new device identity (`HostName: c4fda984-…`), and Adam's log (`adam-stdout`) shows a fresh `/api/v2/edgedevice/register` at 01:28:07 under yet another new CN (`cdf6948a-…`), distinct from the device's original 01:10:55 registration — i.e. `/persist` was wiped and the device fully re-provisioned. `uptime` shows only ~10 minutes since boot at the time of this failure, so the test's `kubectl apply` over SSH hit the 30s deadline because the device was mid re-initialization (vault/certs/k3s rebuilding), not because it was genuinely unreachable or slow.
+
+This is **not** the same root cause as the earlier-investigated failure in this run (`TestKubeServiceNetworkingWithFlowLogging`, root-caused to an apiserver-not-ready bootstrap window on the device's *original* boot) — the VM reset happened as a separate, later event. However, per `live-ledger.md`, this exact failure mode on this exact test (`TestKubeLoadBalancerNetworkingWithoutFlowLogging`, SSH `context deadline exceeded` due to an unexpected mid-suite VM reset and `/persist` wipe/re-provisioning) is a known, recurring issue, previously seen on 2026-12-20 (run #170) and 2026-12-22 (run #180). The broker host is only moderately loaded (35% CPU, load 30–42/96 cores, 80% of memory assigned to 90 running VMs) — not an obvious smoking gun, but a plausible contributing factor to sporadic VM resets under that commitment level.
+#### TestKubeLoadBalancerNetworkingWithFlowLogging
+
+##### Failure
+
+```
+
+Timed out after 300.001s.
+kube-vip must assign a virtual IP to service lb-http
+Expected
+    <string>: 
+not to be empty
+```
+
+##### Claude's conclusion
+
+**Likely root cause:** Live evidence shows `kube-init` on `edge-dev` only applied the Kube-VIP resources at boot+11m50s (`/persist/kubelog/k3s-install.log`: "applying Kube-VIP resources" at 01:53:50, "Kube-VIP resources applied" at 01:53:51) — there was no `kube-vip-ds`/`kube-vip-cloud-provider` pod or DaemonSet at all when checked moments earlier (`kubectl get pods/ds -A` at 01:53:33/41 show neither), and `lb-http`'s `EXTERNAL-IP` is still `<pending>` 6m21s after creation. The delay stems from an unusually slow `DEPLOYING` phase (7m49s, boot+2m37s→boot+10m26s) followed by a scripted `single-to-cluster` cluster transition that stopped k3s, rotated the token, and restarted it from scratch (`CLUSTER_TRANSITION`/`STARTING_K3S`/`IMPORTING`/`WAIT_K3S_READY`, boot+10m43s→boot+11m23s) before kube-vip could even be reapplied — this recycle landed squarely inside (and after) the test's 300s VIP-wait window. The device is also on its third fresh boot of this run (`lastRebootReason: "NORMAL: First boot of device - at 2026-12-24T01:42:23Z"`, new HostName `503eea0f-…`), following the external VM reset already documented for this run's second failure, so the device never got a chance to reach steady state before this test ran. The broker host itself is healthy (27% CPU, no swap), ruling out host overload as the direct trigger. This shares the same failure mechanism already seen twice in the ledger for this exact test — `TestKubeLoadBalancerNetworkingWithFlowLogging` failing on 2026-12-21 (run #175) and 2026-12-22 (run #182) due to a post-bootstrap "recycle"/cluster-transition event disrupting kube-vip right at the test's deadline — making this a known, recurring issue first seen 2026-12-21, now compounded by the repeated external device resets observed earlier tonight.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+Timed out waiting for app "fa0f660a-61ed-4963-9e7e-4e71ad46ff63" to be scheduled in cluster "purge-failover-cluster"
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This run's `TestVMAppPurgeDuringFailover` failure is **not** the usual known `zedkube`/`zedmanager` failover-designation deadlock the ledger has recorded almost nightly since 2026-11-15/19 (most recently 2026-12-23/run #180) — this time the app never even reached the failover/purge stage. The config was submitted normally for `failover-purge-app` (`fa0f660a-61ed-4963-9e7e-4e71ad46ff63`) on `edge-dev1` at 02:32:58, and its content tree downloaded/verified/loaded cleanly by 02:33:36, but at 02:34:26 `volumemgr`'s `CreateVolume` call failed permanently with:
+
+```
+Error CreateVolume .../080d2bfc-...#0.container err: PrepareContainerRootDir: Could not create snapshot ...
+CreateSnapshotForImage: could not unpack clientImageObj docker.io/.../evetest-ubuntu-ctr@sha256:333e5cba9272...:
+UnpackClientImage: unable to unpack image: ...: mismatched image rootfs and manifest layers
+```
+
+The volume stayed wedged in `CREATING_VOLUME` with that error from 02:34:26 through the paused device's current live state (confirmed via `kubectl get vmirs,vmi,pods,pvc -n eve-kube-app` → "No resources found", and no retry of `CreateVolume` ever logged again). Since the PVC/VMI are never produced, the app never gets "scheduled" at all — matching the test's exact `Timed out waiting for app ... to be scheduled` failure, which comes from a different code path (`waitForAppRunningMitigatingPVCStall`/`FindDeviceHostingApp` in `edgecluster.go:305`) than the usual post-purge `found []` VMIRS check. The broker host is only moderately loaded (21% CPU, no swap, 73% VM memory assigned across 6 sessions), so infra overcommit doesn't look like the cause.
+
+This is a distinct, new failure signature — a genuine content-addressable-store/containerd image-unpack error ("mismatched image rootfs and manifest layers") for the shared `evetest-ubuntu-ctr` test fixture image, which does not appear anywhere in `live-ledger.md`'s history (the ledger's prior `CREATING_VOLUME`/`UnpackClientImage` entries for other tests were silent I/O hangs with no error, not this explicit mismatch error). It does not share a root cause with the well-known recurring `zedkube` deadlock this test normally hits, nor with any other failure already logged in this run's ledger.
+
+### TestSecuritySuite: failure analysis
+
+#### TestControllerEncryptCertChange
+
+##### Failure
+
+```
+
+Expected
+    <uint64>: 2
+to be zero-valued
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The failure is a cumulative-metric leak from the *previous* test in the suite, not a bug triggered by `TestControllerEncryptCertChange` itself. Live device logs show that during `TestControllerSigningCertChange` (which ran immediately before and passed), right after its reboot `domainmgr` hit a transient race decrypting app `d4e6f4fc-...` (signing-cert-app2)'s cloud-init cipher block: `cipherblock decryption failed, Controller Certificate get fail` → `falling back to cleartext ... no fallback data` at 01:43:04, because zedagent hadn't yet republished the ECDH controller cert after the reboot. It self-healed 13s later (`clearing existing error`), but this bumped domainmgr's cumulative `CipherMetrics` to `FailureCount:2` (`TypeCounters: DecryptFailed=1, MissingFallback=1`), and that counter is never reset — it persists for the life of the `zedbox` process, across tests, since the device is reused (`DeviceReusePolicy: ResetDeviceConfig`, "Reusing devices from the previous test").
+
+`TestControllerEncryptCertChange`'s `assertCipherDecryptionSucceeded` (helpers_test.go:180-184) asserts domainmgr's `FailureCount` is an absolute zero rather than a delta from a baseline taken at test start, so it immediately failed on the stale count of 2 left over from the prior test, exactly matching the reported `<uint64>: 2 to be zero-valued`.
+
+This is a distinct failure signature from this run's earlier `TestControllerSigningCertChange` ledger entry (that one was a vault-unseal/PCR14/cert-flip-flop timeout causing an app to never reach RUNNING) — here `TestControllerSigningCertChange` actually passed; it's a lower-severity transient race in the same reboot-after-cert-rotation area whose side effect only surfaces via the next test's over-strict assertion. I found no prior occurrence of this test or this `FailureCount`/`zero-valued` signature in `live-ledger.md`, so this is a new, previously unrecorded issue, likely best fixed by having `assertCipherDecryptionSucceeded` compare against a metrics snapshot taken at test start rather than an absolute zero.
+
 ## [2026-12-23 -- 17.0.2-rc3 (run #185)](https://github.com/lf-edge/eve/actions/runs/51213890537)
 
 [Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/185/)
