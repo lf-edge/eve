@@ -1194,9 +1194,14 @@ func newCommitWait(t *testing.T, partState string, left bool, err error) *commit
 		}
 	}
 	// Cancelling ends a worker still holding, which ends its hold; no
-	// test may leave one behind for the next.
+	// test may leave one behind for the next. The worker has to have
+	// returned, not only released its hold: one that had not reached its
+	// hold yet would read holdContainerdCheck after it is restored.
 	t.Cleanup(func() {
 		cancel()
+		if err := waitForWork(context.Background(), w.d.runningWork(), 2*time.Second); err != nil {
+			t.Errorf("the worker did not return: %v", err)
+		}
 		w.released(2 * time.Second)
 	})
 	return w
