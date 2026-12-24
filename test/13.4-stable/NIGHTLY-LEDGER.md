@@ -2,6 +2,60 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-24 -- 0.0.0-13.4-stable-b1df551f (run #193)](https://github.com/lf-edge/eve/actions/runs/51513776170)
+
+[Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/193/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+
+Timed out after 180.001s.
+EVE should get device metrics through to the controller via the app-routed management path (mgmt path migrated to the gateway app)
+Expected
+    <<-chan *metrics.DeviceMetric | len:0, cap:100>: 0x3412eb17b20
+to receive something.
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence confirms this is the same "DPC cutover race / budget too tight" issue seen in this run's ledger history. Phase 4 applied the new mgmt DPC (static `10.60.20.5`/gw `10.60.20.150` on eth1, routed through `mgmt-gw-app`'s NAT) at `05:43:21.220`, and the test's 180s wait expired at `05:46:21.669`. Reading `/persist/status/nim/DevicePortConfigList/global.json` live on the still-paused device shows that DPC entry progressed `State:2 (FAIL, LastFailed 05:43:53)` → `State:3 (SUCCESS, LastSucceeded 05:47:09)` — i.e. it took ~3m48s from application to final convergence, roughly 48s past the test's 3-minute budget, so the metrics round-trip genuinely had no chance to land in time. `ip route`/`ip rule` on the device now show the new DPC correctly active and routing default traffic via `10.60.20.150` on eth1, confirming it did eventually converge, just too late.
+
+This is the identical, long-recurring mechanism documented in `live-ledger.md` for this exact test/checkpoint ("mgmt path migrated to the gateway app"), dating back to at least run #35 (2026-11-21), and recurring in run #101 (2026-12-04), run #111 (2026-12-06), and most recently yesterday's run #188 (2026-12-23) — each time the new DPC takes roughly 4 minutes to converge/fail, exceeding the fixed 180s test timeout. It does not share a root cause with any other failure from this run; no PR diff was supplied for this investigation.
+
+### TestSecuritySuite: failure analysis
+
+#### TestAppVTPM
+
+##### Failure
+
+```
+
+Timed out after 120.001s.
+The function passed to Eventually failed at /evetest/tests/security/vtpm_test.go:187 with:
+no SWTPM process for app 74124c79-0835-4f01-b8a2-2c765373df86 found on the host: SWTPM_OWNER=none
+STATE_ENCRYPTED=false
+
+Expected
+    <string>: SWTPM_OWNER=none
+    STATE_ENCRYPTED=false
+    
+not to contain substring
+    <string>: SWTPM_OWNER=none
+```
+
+##### Claude's conclusion
+
+This confirms it: the `vtpm` container's rootfs has no `/config` mount at all (only `persist`, `run`, `dev`, etc.), so `evetpm.IsTpmEnabled()`'s file-existence check against `/config/device.cert.pem` can never see the TPM as enabled inside that container, regardless of the actual hardware TPM state.
+
+**Root cause:** Confirmed live and matches the ledger exactly. At 05:09:34.514 the device logs `vtpm| SHA-256 PCR bank supported: false (TPM enabled: false)`, which immediately causes `domainmgr` to log `refusing the legacy disk key: the TPM reports no SHA-256 PCR bank but holds a sealed disk key` and never launch SWTPM for app `74124c79-0835-4f01-b8a2-2c765373df86` — exactly the `SWTPM_OWNER=none` the test observes. I inspected the live `vtpm` process's mount namespace (pid 2952) directly and confirmed it has no `/config` directory at all (unlike the host/shim namespace, which does), so the `vtpm` service's TPM-enabled probe always short-circuits to false — it's structurally unable to see the TPM as enabled. This is the same known, recurring issue the ledger has tracked daily since 2026-12-19 (runs #168, #173, #178, #183, and now this run), attributed to the `vtpm`/`evetpm` commits vendored into `13.4-stable` on 2026-12-18 (`cfc606693`, `6fa27fa9d`, `2375faaca`, `cf0d045c1`, `702803088`) — all of which remain at or near HEAD of this branch (only `b1df551f9`, an unrelated zedcloud TLS change, is newer). This is the fifth consecutive day of this unfixed regression.
+
 ## [2026-12-23 -- 0.0.0-13.4-stable-70280308 (run #188)](https://github.com/lf-edge/eve/actions/runs/51251991540)
 
 [Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/188/)
