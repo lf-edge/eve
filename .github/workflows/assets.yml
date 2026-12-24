@@ -244,6 +244,17 @@ jobs:
             # Rename the file
             mv "$file" "assets/$new_name"
           done
+          # GitHub rejects release assets of 2 GiB or more. EVE-k files that
+          # large are not uploaded, and <prefix>.omitted names them.
+          # sha256sums still lists them, but a copy generated again from
+          # lfedge/eve need not match its hash.
+          omitted=""
+          if [ "$HV" = k ]; then
+            omitted=$(find assets -type f -size +2147483647c -printf '%f\n' | sort)
+          fi
+          if [ -n "$omitted" ]; then
+            echo "$omitted" > "assets/${ARCH}.${HV}.${{ matrix.platform }}.omitted"
+          fi
           # Create sha256sums file and summary of file sizes
           sha256_file="${ARCH}.${HV}.${{ matrix.platform }}.sha256sums"
           sizes_file="${ARCH}.${HV}.${{ matrix.platform }}.sizes"
@@ -278,6 +289,10 @@ jobs:
           upload_failed=0
           for file in assets/*; do
             file_name=$(basename $file)
+            if grep -qxF "$file_name" <<< "$omitted"; then
+              echo "::warning::not uploading $file_name: over the 2 GiB asset limit"
+              continue
+            fi
             echo "Uploading ${file_name}..."
             # The assignment sits inside the `if` so that a curl exit code does
             # not trip `bash -e` and abandon the assets queued behind this one.
