@@ -66,3 +66,24 @@ func TestAppDiskMetricLogCreateModifyDelete(t *testing.T) {
 	m.LogModify(log, m)
 	m.LogDelete(log)
 }
+
+func TestIsVirtualBlockDevice(t *testing.T) {
+	for name, want := range map[string]bool{
+		"loop0":     true,
+		"loop463":   true,
+		"ram15":     true,
+		"nbd0":      true,
+		"sda":       false,
+		"sda1":      false,
+		"nvme0n1":   false,
+		"nvme0n1p9": false,
+		"mmcblk0":   false,
+		"vda":       false,
+		"zram0":     false,
+		"dm-0":      false,
+	} {
+		if got := IsVirtualBlockDevice(name); got != want {
+			t.Errorf("IsVirtualBlockDevice(%q) = %v, want %v", name, got, want)
+		}
+	}
+}

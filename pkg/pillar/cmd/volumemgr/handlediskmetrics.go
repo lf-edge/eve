@@ -41,6 +41,42 @@ func unpublishDiskMetrics(ctx *volumemgrContext, statuses ...*types.DiskMetric) 
 	}
 }
 
+// diskScanGroup is a kind of disk metric that the disk scan lists in one
+// go, so that what a listing leaves out is gone.
+type diskScanGroup int
+
+const (
+	scanBlockDevices diskScanGroup = iota
+	scanLargeFiles
+	scanDatasets
+)
+
+// unpublishGoneDiskMetrics unpublishes the metrics of group that the last
+// listing of group found and this one did not: a disk that was removed, a
+// large file that was deleted, a dataset that was destroyed. Call it only
+// after a listing that succeeded: a failed one finds nothing. The reported
+// paths, measured by every scan, and the PVC metrics, cleaned up where they
+// are published, belong to no group and are never touched.
+func unpublishGoneDiskMetrics(ctx *volumemgrContext, group diskScanGroup, found []*types.DiskMetric) {
+	current := make(map[string]struct{}, len(found))
+	for _, metric := range found {
+		current[metric.Key()] = struct{}{}
+	}
+	for key := range ctx.scannedDiskMetrics[group] {
+		if _, ok := current[key]; ok {
+			continue
+		}
+		if c, _ := ctx.pubDiskMetric.Get(key); c != nil {
+			metric := c.(types.DiskMetric)
+			unpublishDiskMetrics(ctx, &metric)
+		}
+	}
+	if ctx.scannedDiskMetrics == nil {
+		ctx.scannedDiskMetrics = make(map[diskScanGroup]map[string]struct{})
+	}
+	ctx.scannedDiskMetrics[group] = current
+}
+
 func lookupDiskMetric(ctx *volumemgrContext, key string) *types.DiskMetric {
 	key = types.PathToKey(key)
 	log.Tracef("lookupDiskMetric(%s)", key)
@@ -142,11 +178,19 @@ func createOrUpdateDiskMetrics(ctx *volumemgrContext, wdName string) {
 	// so the walks report progress as they go rather than only between paths.
 	wdTick := func() { ctx.ps.StillRunning(wdName, warningTime, errorTime) }
 
-	disks := diskmetrics.FindDisksPartitions(log)
+	// The metrics of each group whose listing succeeded, for
+	// unpublishGoneDiskMetrics.
+	listed := make(map[diskScanGroup][]*types.DiskMetric)
+
+	disks, err := diskmetrics.FindDisksPartitions(log)
+	if err != nil {
+		log.Errorf("createOrUpdateDiskMetrics: %v", err)
+	} else {
+		listed[scanBlockDevices] = []*types.DiskMetric{}
+	}
 	for _, d := range disks {
 		ctx.ps.StillRunning(wdName, warningTime, errorTime)
-		size, _ := diskmetrics.PartitionSize(log, d.Name)
-		log.Tracef("createOrUpdateDiskMetrics: Disk/partition %s size %d", d.Name, size)
+		log.Tracef("createOrUpdateDiskMetrics: Disk/partition %s size %d", d.Name, d.Size)
 		var metric *types.DiskMetric
 		metric = lookupDiskMetric(ctx, d.Name)
 		if metric == nil {
@@ -155,7 +199,7 @@ func createOrUpdateDiskMetrics(ctx *volumemgrContext, wdName string) {
 		} else {
 			log.Functionf("createOrUpdateDiskMetrics: updating DiskMetric for %s", d.Name)
 		}
-		metric.TotalBytes = size
+		metric.TotalBytes = d.Size
 		metric.PartitionLabel = d.PartitionLabel
 		metric.PartitionType = d.PartitionType
 		metric.PartitionUUID = d.PartitionUUID
@@ -168,6 +212,7 @@ func createOrUpdateDiskMetrics(ctx *volumemgrContext, wdName string) {
 		}
 		// XXX do we have a mountpath? Combine with paths below if same?
 		diskMetricList = append(diskMetricList, metric)
+		listed[scanBlockDevices] = append(listed[scanBlockDevices], metric)
 	}
 
 	var persistUsage uint64
@@ -270,6 +315,7 @@ func createOrUpdateDiskMetrics(ctx *volumemgrContext, wdName string) {
 	if err != nil {
 		log.Errorf("FindLargeFiles Failed: %s", err)
 	} else {
+		listed[scanLargeFiles] = []*types.DiskMetric{}
 		for _, item := range list {
 			metric := &(types.DiskMetric{
 				DiskPath:  item.Path,
@@ -277,6 +323,7 @@ func createOrUpdateDiskMetrics(ctx *volumemgrContext, wdName string) {
 				IsDir:     false,
 			})
 			diskMetricList = append(diskMetricList, metric)
+			listed[scanLargeFiles] = append(listed[scanLargeFiles], metric)
 		}
 	}
 
@@ -289,6 +336,7 @@ func createOrUpdateDiskMetrics(ctx *volumemgrContext, wdName string) {
 		if err != nil {
 			log.Error(err)
 		} else {
+			listed[scanDatasets] = []*types.DiskMetric{}
 			for _, img := range items {
 				metric := &types.DiskMetric{
 					DiskPath:   "dataset " + img.Filename,
@@ -297,11 +345,15 @@ func createOrUpdateDiskMetrics(ctx *volumemgrContext, wdName string) {
 					IsDir:      true,
 				}
 				diskMetricList = append(diskMetricList, metric)
+				listed[scanDatasets] = append(listed[scanDatasets], metric)
 			}
 		}
 	}
 
 	publishDiskMetrics(ctx, diskMetricList...)
+	for group, found := range listed {
+		unpublishGoneDiskMetrics(ctx, group, found)
+	}
 	for _, volumeStatus := range getAllVolumeStatus(ctx) {
 		ctx.ps.StillRunning(wdName, warningTime, errorTime)
 		if err := createOrUpdateAppDiskMetrics(ctx, wdName, volumeStatus); err != nil {

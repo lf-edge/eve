@@ -17,7 +17,8 @@ import (
 )
 
 // ReadSMARTinfoForDisks - сollects disks information via API,
-// returns types.DisksInformation
+// returns types.DisksInformation. Loop, RAM and network block devices
+// (types.IsVirtualBlockDevice) are left out: they have no SMART data.
 func ReadSMARTinfoForDisks() (*types.DisksInformation, error) {
 	disksInfo := new(types.DisksInformation)
 	// Get information about disks
@@ -27,6 +28,9 @@ func ReadSMARTinfoForDisks() (*types.DisksInformation, error) {
 	}
 
 	for _, disk := range block.Disks {
+		if types.IsVirtualBlockDevice(disk.Name) {
+			continue
+		}
 		diskName := fmt.Sprintf("/dev/%v", disk.Name)
 		var diskSmartInfo *types.DiskSmartInfo
 

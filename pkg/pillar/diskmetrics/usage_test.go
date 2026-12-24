@@ -242,6 +242,43 @@ func TestParseLsblkPartitions(t *testing.T) {
 			},
 		},
 		{
+			name: "type and size, as a number or as a string from lsblk before 2.37",
+			input: `{
+              "blockdevices": [
+                {"name":"nvme0n1","type":"disk","size":512110190592,"partlabel":null,"parttype":null,"partuuid":null},
+                {"name":"nvme0n1p1","type":"part","size":"36700160","partlabel":"EFI System","parttype":"` + efiGUID + `","partuuid":"11111111-1111-1111-1111-111111111111"},
+                {"name":"sr0","type":"rom","size":null,"partlabel":null,"parttype":null,"partuuid":null}
+              ]
+            }`,
+			want: []DiskPartition{
+				{Name: "nvme0n1", Type: "disk", Size: 512110190592},
+				{Name: "nvme0n1p1", Type: "part", Size: 36700160, PartitionLabel: "EFI System", PartitionType: efiGUID, PartitionUUID: "11111111-1111-1111-1111-111111111111"},
+				{Name: "sr0", Type: "rom"},
+			},
+		},
+		{
+			name: "loop, RAM and network block devices are left out",
+			input: `{
+              "blockdevices": [
+                {"name":"sda","type":"disk","size":256060514304,"partlabel":null,"parttype":null,"partuuid":null},
+                {"name":"loop0","type":"loop","size":2097152,"partlabel":null,"parttype":null,"partuuid":null},
+                {"name":"loop463","type":"loop","size":65536,"partlabel":null,"parttype":null,"partuuid":null},
+                {"name":"ram0","type":"disk","size":4194304,"partlabel":null,"parttype":null,"partuuid":null},
+                {"name":"nbd15","type":"disk","size":0,"partlabel":null,"parttype":null,"partuuid":null},
+                {"name":"zram0","type":"disk","size":1073741824,"partlabel":null,"parttype":null,"partuuid":null}
+              ]
+            }`,
+			want: []DiskPartition{
+				{Name: "sda", Type: "disk", Size: 256060514304},
+				{Name: "zram0", Type: "disk", Size: 1073741824},
+			},
+		},
+		{
+			name:    "size that is not a number",
+			input:   `{"blockdevices":[{"name":"sda","type":"disk","size":"1.5G"}]}`,
+			wantErr: true,
+		},
+		{
 			name:  "empty blockdevices list",
 			input: `{"blockdevices":[]}`,
 			want:  []DiskPartition{},

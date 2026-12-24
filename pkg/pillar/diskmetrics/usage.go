@@ -190,72 +190,69 @@ func fileSize(path string, info os.FileInfo) uint64 {
 	return size
 }
 
-// PartitionSize - Given "sdb1" return the size of the partition; "sdb"
-// to size of disk. Returns size and a bool to indicate that it is a partition.
-func PartitionSize(log *base.LogObject, part string) (uint64, bool) {
-	out, err := base.Exec(log, "lsblk", "-nbdo", "SIZE", "/dev/"+part).Output()
-	if err != nil {
-		log.Errorf("lsblk -nbdo SIZE %s failed %s\n", "/dev/"+part, err)
-		return 0, false
-	}
-	res := strings.Split(string(out), "\n")
-	val, err := strconv.ParseUint(strings.TrimSpace(res[0]), 10, 64)
-	if err != nil {
-		log.Errorf("parseUint(%s) failed %s\n", strings.TrimSpace(res[0]), err)
-		return 0, false
-	}
-	isPart := strings.EqualFold(diskType(log, part), "part")
-	return val, isPart
-}
-
-// diskType returns a string like "disk", "part", "loop"
-func diskType(log *base.LogObject, part string) string {
-	out, err := base.Exec(log, "lsblk", "-nbdo", "TYPE", "/dev/"+part).Output()
-	if err != nil {
-		log.Errorf("lsblk -nbdo TYPE %s failed %s\n", "/dev/"+part, err)
-		return ""
-	}
-	return strings.TrimSpace(string(out))
-}
-
 // DiskPartition is a block device or partition discovered by lsblk,
 // optionally enriched with GPT identity fields.
 type DiskPartition struct {
 	Name           string // E.g., "sda3"
+	Type           string // lsblk's TYPE, e.g. "disk" or "part"
+	Size           uint64 // in bytes
 	PartitionLabel string // GPT PARTLABEL; "" for non-GPT
 	PartitionType  string // GPT partition type GUID; "" for non-GPT
 	PartitionUUID  string // GPT PARTUUID; "" for non-GPT
 }
 
 // FindDisksPartitions returns every block device and partition the kernel
-// exposes, enriched with GPT identity when available. Whole-disk entries
-// and partitions on non-GPT disks leave the partition* fields empty.
-func FindDisksPartitions(log *base.LogObject) []DiskPartition {
-	out, err := base.Exec(log, "lsblk", "-J", "-l",
-		"-o", "NAME,PARTLABEL,PARTTYPE,PARTUUID").Output()
+// exposes, except loop, RAM and network block devices
+// (types.IsVirtualBlockDevice), with its type and size and, when available,
+// its GPT identity. Whole-disk entries and partitions on non-GPT disks leave
+// the partition* fields empty. One lsblk call reports everything, so the
+// cost does not grow with a process per device.
+func FindDisksPartitions(log *base.LogObject) ([]DiskPartition, error) {
+	out, err := base.Exec(log, "lsblk", "-J", "-l", "-b",
+		"-o", "NAME,TYPE,SIZE,PARTLABEL,PARTTYPE,PARTUUID").Output()
 	if err != nil {
-		log.Errorf("lsblk -J -l -o NAME,PARTLABEL,PARTTYPE,PARTUUID failed: %s", err)
-		return nil
+		return nil, fmt.Errorf("lsblk -J -l -b -o NAME,TYPE,SIZE,PARTLABEL,PARTTYPE,PARTUUID: %w", err)
 	}
 	parts, err := parseLsblkPartitions(out)
 	if err != nil {
-		log.Errorf("lsblk JSON decode failed: %s", err)
+		return nil, fmt.Errorf("lsblk JSON decode: %w", err)
+	}
+	return parts, nil
+}
+
+// lsblkSize is lsblk's SIZE in bytes. util-linux prints it in JSON as a
+// number from 2.37 on and as a string before.
+type lsblkSize uint64
+
+// UnmarshalJSON accepts a number, a string holding one, or null.
+func (s *lsblkSize) UnmarshalJSON(data []byte) error {
+	text := strings.Trim(string(data), `"`)
+	if text == "" || text == "null" {
+		*s = 0
 		return nil
 	}
-	return parts
+	v, err := strconv.ParseUint(text, 10, 64)
+	if err != nil {
+		return fmt.Errorf("lsblk size %s: %w", data, err)
+	}
+	*s = lsblkSize(v)
+	return nil
 }
 
 // parseLsblkPartitions decodes the JSON produced by
-// `lsblk -J -l -o NAME,PARTLABEL,PARTTYPE,PARTUUID` into DiskPartition
-// records. Split out from FindDisksPartitions so the parsing can be
-// unit-tested without shelling out to lsblk.
+// `lsblk -J -l -b -o NAME,TYPE,SIZE,PARTLABEL,PARTTYPE,PARTUUID` into
+// DiskPartition records, leaving out the virtual block devices. Split out
+// from FindDisksPartitions so the parsing can be unit-tested without
+// shelling out to lsblk.
 func parseLsblkPartitions(out []byte) ([]DiskPartition, error) {
 	var parsed struct {
 		BlockDevices []struct {
-			Name      string `json:"name"`
-			PartLabel string `json:"partlabel"`
-			PartType  string `json:"parttype"`
-			PartUUID  string `json:"partuuid"`
+			Name      string    `json:"name"`
+			Type      string    `json:"type"`
+			Size      lsblkSize `json:"size"`
+			PartLabel string    `json:"partlabel"`
+			PartType  string    `json:"parttype"`
+			PartUUID  string    `json:"partuuid"`
 		} `json:"blockdevices"`
 	}
 	if err := json.Unmarshal(out, &parsed); err != nil {
@@ -263,8 +260,13 @@ func parseLsblkPartitions(out []byte) ([]DiskPartition, error) {
 	}
 	result := make([]DiskPartition, 0, len(parsed.BlockDevices))
 	for _, e := range parsed.BlockDevices {
+		if types.IsVirtualBlockDevice(e.Name) {
+			continue
+		}
 		result = append(result, DiskPartition{
 			Name:           e.Name,
+			Type:           e.Type,
+			Size:           uint64(e.Size),
 			PartitionLabel: e.PartLabel,
 			PartitionType:  e.PartType,
 			PartitionUUID:  e.PartUUID,
@@ -277,17 +279,19 @@ func parseLsblkPartitions(out []byte) ([]DiskPartition, error) {
 // The assumption is that this is not a removalable disk like a USB disk
 // with the installer image
 func FindLargestDisk(log *base.LogObject) string {
-
 	var maxsize uint64
 	var maxdisk string
-	disksAndPartitions := FindDisksPartitions(log)
-	for _, part := range disksAndPartitions {
-		if !strings.EqualFold(diskType(log, part.Name), "disk") {
+	parts, err := FindDisksPartitions(log)
+	if err != nil {
+		log.Errorf("FindLargestDisk: %v", err)
+		return ""
+	}
+	for _, part := range parts {
+		if !strings.EqualFold(part.Type, "disk") {
 			continue
 		}
-		size, _ := PartitionSize(log, part.Name)
-		if size > maxsize {
-			maxsize = size
+		if part.Size > maxsize {
+			maxsize = part.Size
 			maxdisk = part.Name
 		}
 	}
