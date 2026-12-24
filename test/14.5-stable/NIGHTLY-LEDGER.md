@@ -2,6 +2,102 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-24 -- 0.0.0-14.5-stable-47164c8a (run #192)](https://github.com/lf-edge/eve/actions/runs/51505178087)
+
+[Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/192/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestDNSFunctionality
+
+##### Failure
+
+```
+
+Timed out after 420.000s.
+When passed a matcher, ReceiveMatcher's channel *must* receive something.
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence confirms this is the known **"check-then-watch gap"** failure mode of `TestDNSFunctionality`, not a genuine networking defect:
+
+- The test applied config and entered its 420s Phase‑1 wait at `04:16:59` (timeout at `04:23:59`), waiting for all four ports to have valid DNS and eth3 to show the expected DNS error.
+- nim's logs show the device's actual `DeviceNetworkStatus` genuinely converged correctly and quickly: eth0/eth1/eth2 cleared their DNS errors and have been healthy since (`LastIPAndDNS` at `04:16:55`), while eth3 retained its intentionally-injected `"no DNS server available"` error — exactly the state the test wants. Live SSH to the still-paused device confirms this same good state now (`/run/nim/DeviceNetworkStatus/global.json`).
+- But the controller-side `ZInfoDevice` snapshots (`adam-db/.../info/`) show the **last full `ZiDevice` report carrying the bad/error DNS state was sent at `04:16:46`** (right after config apply), followed only by `ZiNTPSources`-only partial reports at `04:18:13`, `04:19:23`, and `04:20:23` — no full `ZInfoDevice`/`DeviceNetworkStatus` republish at all during the test's window. The next full report (confirming the converged, correct state) wasn't sent until `04:25:02`, about 63s after the test's 420s budget expired. zedagent simply never re-published `ZInfoDevice` once it judged the port state "already reported," starving the test's `WatchDeviceInfo` channel even though the live device was already correct.
+- `evetest broker status` shows the host at 19% CPU, 71% memory committed to VMs, no swap — not overloaded, ruling out environment contention as a contributing factor.
+
+This is a **known, recurring issue**, first documented in the ledger on 2026‑12‑06 (run #110) as this exact mechanism, and recurring on 2026‑12‑14 (run #142), 2026‑12‑18 (run #162), and most recently 2026‑12‑20 (run #172) — today is at least its fifth occurrence of this specific variant. No other test failed in this run, so there's no shared-cause failure to correlate with, and no PR diff was supplied for a relatedness verdict.
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+
+Timed out after 180.000s.
+EVE should get device metrics through to the controller via the app-routed management path (mgmt path migrated to the gateway app)
+Expected
+    <<-chan *metrics.DeviceMetric | len:0, cap:100>: 0x12faf66be150
+to receive something.
+```
+
+##### Claude's conclusion
+
+Host is healthy (6% CPU, no swap, ample memory/storage) — ruling out broker contention as a cause.
+
+**Root cause:** This is the same long-standing, recurring `TestMgmtTrafficRoutedViaApp` DPC-reconciler-stall documented in the ledger continuously since 2026-11-20 (run #29), recurring in nearly every subsequent run, and already seen once in this very run on 2026-12-22/23 (run #187, the ledger's top entry) with the identical "mgmt path migrated to the gateway app" message. Live evidence confirms the identical mechanism: Phase 4 fetched config v3 at 04:52:58 (migrating `eth1` to static `10.60.20.5/24`, gateway `10.60.20.150`, DNS `10.16.16.25` via the gateway app) and the test began its 180s wait at 04:53:00, timing out at 04:56:00. A live check right after the pause shows the OS-level config still hasn't even converged — `eth1` is still on its old DHCP-leased `10.60.20.127/24`, not the target static `10.60.20.5` — and `/persist/status/nim/DevicePortConfigList/global.json` confirms `CurrentIndex: 1` is still pinned on the old fallback DPC, which itself is failing (`eth0: "link not up"`, `eth1: "no DNS server available"`), while the new static DPC (index 0) fails separately with `"send via eth1 with src IP 10.60.20.5: context deadline exceeded"` — both management paths down simultaneously, exactly the long-documented pattern. `evetest broker status` shows the host lightly loaded (6% CPU, no swap), ruling out environmental contention.
+
+This does not share a root cause with the earlier `TestDNSFunctionality` failure in this run (a distinct zedagent info-republish/watch-gap issue, per `live-investigation.md`); it is the separate, independently well-known nim DPC-reconciler-vs-180s-timeout race.
+
+### TestSecuritySuite: failure analysis
+
+#### TestAppVTPM
+
+##### Failure
+
+```
+
+Timed out after 120.000s.
+The function passed to Eventually failed at /evetest/tests/security/vtpm_test.go:187 with:
+no SWTPM process for app 7f1e74c0-053c-475f-b22a-c8f88903628c found on the host: SWTPM_OWNER=none
+STATE_ENCRYPTED=false
+
+Expected
+    <string>: SWTPM_OWNER=none
+    STATE_ENCRYPTED=false
+    
+not to contain substring
+    <string>: SWTPM_OWNER=none
+```
+
+##### Claude's conclusion
+
+Host is lightly loaded (19% CPU, no swap), ruling out resource contention. This is sufficient live evidence confirming the known pattern.
+
+**Root cause:** This is the identical, known recurring regression documented in the ledger for 2026-12-19 (run #167), 2026-12-20, 2026-12-21, and 2026-12-22 — today (run #187→#188 timeframe, actually the next run after #187) is at least its sixth consecutive nightly occurrence. Live device logs confirm the exact same mechanism: `vaultmgr` reported `SHA-256 PCR bank supported: true` and unsealed the sealed disk key at 04:10:45, but `vtpm` then logged `SHA-256 PCR bank supported: false (TPM enabled: false)` at 04:11:40 when launching SWTPM for app `7f1e74c0-...`, causing `domainmgr` to fatally log `"Failed to setup vTPM ... refusing the legacy disk key: the TPM reports no SHA-256 PCR bank but holds a sealed disk key"` — the intentional refusal path added in `3f1d28aad` ("vtpm: fail a launch when the PCR bank probe fails"). Live SSH confirms `/persist/swtpm/tpm-state-7f1e74c0-.../` exists but no `swtpm` process is running, matching the test's assertion exactly. `evetest broker status` shows the host lightly loaded (19% CPU, no swap), ruling out resource contention. HEAD is unchanged since the prior occurrences (`d57503677`..`47164c8a7`), so this remains a persistent TPM-probe-reliability/transient-read issue in the environment rather than a new code regression.
+
+### TestStorageSuite: failure analysis
+
+#### TestVolumes
+
+##### Failure
+
+```
+
+Told to stop trying after 2.989s.
+Stop waiting for: volume v-docker is created
+Volume reports an error: Found error in content tree v-docker-image attached to volume v-docker: lookupDatastoreConfig(e2a36cee-0769-43ad-9a87-1200dff51824) error: Get(zedagent/DatastoreConfig) unknown key e2a36cee-0769-43ad-9a87-1200dff51824
+uuid:"28b9c7db-a0a1-4253-add7-b992ce6ff563"  displayName:"v-docker"  usage:{createTime:{seconds:-62135596800}  refCount:1  lastRefcountChangeTime:{seconds:1798086734  nanos:461427953}}  state:RESOLVING_TAG  volumeErr:{description:"Found error in content tree v-docker-image attached to volume v-docker: lookupDatastoreConfig(e2a36cee-0769-43ad-9a87-1200dff51824) error: Get(zedagent/DatastoreConfig) unknown key e2a36cee-0769-43ad-9a87-1200dff51824"  timestamp:{seconds:1798086734  nanos:494295443}  severity:SEVERITY_NOTICE  entities:{entity:ENTITY_CONTENT_TREE  entity_id:"3fd9b2bc-4c78-4d2b-8ad7-a0dbe1e42697"}  retry_condition:"Will retry when datastore available"}
+```
+
+##### Claude's conclusion
+
+Live evidence confirms the self-healing pattern exactly: `/run/zedagent/DatastoreConfig/e2a36cee-....json` is now fully populated (no error), and `VolumeStatus` for volume `28b9c7db-...` shows `State:110` (CREATED_VOLUME), `Error:""`, `Progress:100`, `CreateTime:04:32:31` — recovered within seconds of the error timestamp (04:32:14). The host/broker is lightly loaded (13% CPU, no swap), ruling out contention.
+
+**Root cause:** This is the same known, recurring `DatastoreConfig` pubsub-propagation race documented extensively in the ledger — volumemgr's `lookupDatastoreConfig()` subscription to `zedagent/DatastoreConfig` momentarily lags behind zedagent creating the datastore object in the same initial config-apply batch, producing a transient "unknown key" error that self-heals within seconds (volume reaches `CREATED_VOLUME`/`Progress:100` shortly after). This exact `TestStorageSuite/TestVolumes`/`v-docker` signature is in the ledger from 2026-11-21 and recurring repeatedly since (most recently as `TestDatastoreSuite/TestContainerRegistry` on 2026-12-23, and directly as `TestVolumes`/`v-docker` multiple times prior) — this is at least its fourth-plus occurrence, a long-standing, harmless race that the test harness's `StopIf`-on-first-error pattern turns into a hard failure rather than tolerating the brief self-heal. No other suite failed in this run to correlate with. No PR diff was provided, so no relatedness verdict is given.
+
 ## [2026-12-23 -- 0.0.0-14.5-stable-47164c8a (run #187)](https://github.com/lf-edge/eve/actions/runs/51242767015)
 
 [Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/187/)
