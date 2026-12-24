@@ -290,3 +290,33 @@ func TestRecordInitialK3sVersion(t *testing.T) {
 }
 
 func ptr(s string) *string { return &s }
+
+func TestProvisionKubeletDropIn(t *testing.T) {
+	orig := kubeletDropInPath
+	t.Cleanup(func() { kubeletDropInPath = orig })
+	kubeletDropInPath = filepath.Join(t.TempDir(), "a", "b", "99-eve.conf")
+
+	for i := 0; i < 2; i++ {
+		if err := ProvisionKubeletDropIn(); err != nil {
+			t.Fatalf("call %d: %v", i, err)
+		}
+		got, err := os.ReadFile(kubeletDropInPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != kubeletDropIn {
+			t.Fatalf("call %d: content %q", i, got)
+		}
+	}
+
+	if err := os.WriteFile(kubeletDropInPath, []byte("stale"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ProvisionKubeletDropIn(); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(kubeletDropInPath)
+	if string(got) != kubeletDropIn {
+		t.Fatalf("stale file not replaced: %q", got)
+	}
+}

@@ -79,6 +79,22 @@ const (
 	cpuManagerStateFile = "/var/lib/kubelet/cpu_manager_state"
 )
 
+// kubeletDropInPath is a kubelet config drop-in. k3s starts kubelet with
+// --config-dir pointing at this directory and applies the files in
+// lexical order, so it sorts after k3s's own 00-k3s-defaults.conf.
+var kubeletDropInPath = "/var/lib/rancher/k3s/agent/etc/kubelet.conf.d/99-eve.conf"
+
+// kubeletDropIn lets a pod that uses imagePullPolicy Never run an image that
+// kubelet also pulled under another name. EVE provisions app images under its
+// own reference names, and with the default policy kubelet refuses them
+// (ErrImageNeverPull) when it has a pull record for the same image ID under a
+// different repository name. Turning the KubeletEnsureSecretPulledImages
+// feature gate off instead makes kubelet fail config validation.
+const kubeletDropIn = `apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+imagePullCredentialsVerificationPolicy: NeverVerify
+`
+
 // Polling cadences. Test code may shrink these via t.Cleanup.
 var (
 	defaultPollInterval = 5 * time.Second
@@ -179,6 +195,10 @@ func RunAll(ctx context.Context) (deviceName, uuid, eveRelease string, err error
 		// not block boot. k3s will fail to start later with a
 		// clearer error message that the operator can act on.
 		log.Printf("WARNING: CleanCPUManagerState: %v", err)
+	}
+
+	if err := ProvisionKubeletDropIn(); err != nil {
+		return "", "", "", fmt.Errorf("ProvisionKubeletDropIn: %w", err)
 	}
 
 	eveRelease, err = WaitEveRelease(ctx)
@@ -993,6 +1013,23 @@ func CleanCPUManagerState() error {
 	if err := os.Remove(cpuManagerStateFile); err != nil {
 		return fmt.Errorf("remove %s: %w", cpuManagerStateFile, err)
 	}
+	return nil
+}
+
+// ProvisionKubeletDropIn writes the kubelet config drop-in before k3s starts.
+// The content is rewritten only when it differs from what is on disk.
+func ProvisionKubeletDropIn() error {
+	cur, err := os.ReadFile(kubeletDropInPath)
+	if err == nil && string(cur) == kubeletDropIn {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(kubeletDropInPath), 0755); err != nil {
+		return fmt.Errorf("mkdir %s: %w", filepath.Dir(kubeletDropInPath), err)
+	}
+	if err := os.WriteFile(kubeletDropInPath, []byte(kubeletDropIn), 0644); err != nil {
+		return fmt.Errorf("write %s: %w", kubeletDropInPath, err)
+	}
+	log.Printf("wrote kubelet config drop-in %s", kubeletDropInPath)
 	return nil
 }
 
