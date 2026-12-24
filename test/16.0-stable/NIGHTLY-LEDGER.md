@@ -2,6 +2,43 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-24 -- 0.0.0-16.0-stable-e2ab0c19 (run #191)](https://github.com/lf-edge/eve/actions/runs/51496387546)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/191/)
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNIPortConfigRace
+
+##### Failure
+
+```
+Device "edge-dev" failed to confirm the latest config (version 1): timed out waiting for LastProcessedConfig >= 2026-12-24 03:42:44.601384183 +0000 UTC
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The device's own port reconfiguration succeeded correctly — live `ip -4 addr show` on `edge-dev` confirms `eth1` currently has no IPv4 address (as the config intends), and `/run/nim/DevicePortConfig` shows the version-1 DPC reached `DPC_SUCCESS` at 03:43:26, ~42s after being submitted. The test failure is not caused by EVE mis-applying the network config, but by **zedagent's zedcloud client retaining a stale cached source IP for `eth1`**: during the pre-onboarding "lastresort" DPC bootstrap (03:41:40–03:42:38), `eth1` briefly held a DHCP lease (`10.53.20.188`) from the SDN's bridge1 network while probing for an uplink. After the real config made `eth1` a no-IP L2-only port and the DPC succeeded, zedagent's deferred metrics-POST logic still tried to send via `eth1` using that long-gone `10.53.20.188` address at 03:44:28, hanging until it finally timed out at 03:44:48 ("`context deadline exceeded`"). In parallel, the `configTimerTask` responsible for polling/acknowledging the config (`getLatestConfig`) went completely silent after 03:42:53 and never logged another attempt before the test gave up at 03:44:46 — consistent with the same client machinery being stuck on the dead cached address and never getting back around to confirming `LastProcessedConfig` within the 2-minute window. The broker host is healthy (11% CPU, no swap, 69% memory committed), ruling out host overcommit.
+
+This is a **known, recurring bug class**, not new: the ledger shows the identical mechanism — zedagent's metrics-report path binding to a stale/torn-down source IP across a port reconfiguration and hanging for the full client timeout, which hides the already-correct `LastProcessedConfig` from the controller until the stuck POST clears — first seen 2026-12-13 for `TestStaticIPv4Only` (run #136, DHCP→static transition) and recurring 2026-12-19 for `TestSRIOVInterfaceOrder` (SR-IOV role transition). Tonight it recurs again under a third trigger (the bootstrap-lease-on-`eth1` → no-IP transition in `TestSwitchNIPortConfigRace`), notably failing even before the test reached any of its intended Switch-NI race scenarios (Phases A–G), at the very first `ApplyConfig` call. No prior ledger entry exists for this specific test, but it's the same recurring zedagent/zedcloud staleness bug, not a new independent issue.
+#### TestSwitchNIDeletedWithAppsAttached
+
+##### Failure
+
+```
+timed out after 5m0.000945159s (excluding download) waiting for app "bcfcebfe-92fa-4f98-8b6a-252249d0b305" (app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Host is healthy (9% CPU, no swap, 69% memory committed to VMs) — ruling out environment overcommit as the cause.
+
+**Root cause:** `app-1` (`bcfcebfe-92fa-4f98-8b6a-252249d0b305`) is stuck in `RESOLVING_TAG`. Live `/proc/net/tcp` on `edge-dev` shows a TCP connection to `192.168.170.2:5000` (hex `02AAA8C0:1388`) still `ESTABLISHED` with unacknowledged data stuck in the send queue (`tx_queue=0x228`) and 11 retransmits, while a fresh `curl` to that same registry from the same device succeeds instantly (200, 7.8ms) — i.e. the registry is reachable, but this specific connection is black-holed. Device logs confirm the prior resolve request for this datastore+image (`57a225b6-f011-4ab8-baf6-931a2e8adf6a+lfedge/evetest-ubuntu-ctr:1.2`) produced no further resolve-related log lines after 03:54:44, consistent with the stalled connection hanging forever since the OCI resolve path has no end-to-end timeout.
+
+This is the **same known, long-recurring issue** for this exact test, first logged in the ledger on 2026-11-23 and recurring repeatedly since (2026-11-26, 2026-11-29, 2026-11-30, and others) — same registry, same `RESOLVING_TAG` symptom, same TCP-black-hole-with-retransmits fingerprint. It does not share a root cause with this run's earlier `TestSwitchNIPortConfigRace` failure (that one was a zedagent/zedcloud stale-source-IP metrics-POST hang, unrelated to registry connectivity). This is a pre-existing environment/network flake (likely SDN connection-tracking/NAT), not a new product or test-logic bug.
+
 ## [2026-12-23 -- 0.0.0-16.0-stable-e2ab0c19 (run #186)](https://github.com/lf-edge/eve/actions/runs/51233371477)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/186/)
