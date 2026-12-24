@@ -3,8 +3,8 @@
 # Copyright (c) 2023-2026 Zededa, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-FROM lfedge/eve-uefi:02ebd6982ceef88a2fc550e65582a5a1c5c0658f AS uefi-build
-FROM lfedge/eve-alpine:313e46f544cbd964fe6f01fb297ec340023ea3ad AS runx-build
+FROM lfedge/eve-uefi:52b35ed14962deac9a70ac705337069f9ad126be AS uefi-build
+FROM lfedge/eve-alpine:3f2b73223e840d8cbc284082318016d969235d5a AS runx-build
 ENV BUILD_PKGS="mkinitfs gcc musl-dev e2fsprogs chrony agetty"
 RUN eve-alpine-deploy.sh
 
@@ -20,14 +20,14 @@ RUN gcc -s -o /chroot2 /tmp/chroot2.c -Wall -Werror
 RUN gcc -s -o /hacf /tmp/hacf.c -Wall -Werror
 RUN mkinitfs -n -F base -i /init-initrd -o /runx-initrd
 
-FROM lfedge/eve-alpine:313e46f544cbd964fe6f01fb297ec340023ea3ad AS build
+FROM lfedge/eve-alpine:3f2b73223e840d8cbc284082318016d969235d5a AS build
 ENV BUILD_PKGS="\
     gcc make libc-dev dev86 xz-dev perl bash python3-dev \
     gettext iasl util-linux-dev ncurses-dev glib-dev \
     pixman-dev libaio-dev yajl-dev argp-standalone \
     linux-headers git patch texinfo tar libcap-ng-dev \
     attr-dev flex bison cmake libusb-dev zstd-dev \
-    python3 build-base ninja gnutls-dev agetty py3-setuptools"
+    python3 build-base ninja gnutls-dev agetty py3-setuptools py3-distlib"
 
 ENV BUILD_PKGS_arm64=dtc-dev
 
@@ -169,7 +169,9 @@ WORKDIR /xen
 # ENV EXTRA_QEMUU_CONFIGURE_ARGS="${EXTRA_QEMUU_CONFIGURE_ARGS} --extra-cflags=-DCONFIG_EVE_CRASH_INJECTOR"
 
 # disable golang as it does not play well together with musl (stderr is defined as FILE* const and fails to compile)
-RUN ./configure --prefix=/usr --disable-xen --disable-golang --disable-qemu-traditional --disable-docs --enable-9pfs \
+# GCC 15 finds a call of bzero() with a null pointer in tools/xentrace/xenalyze.c
+# of Xen 4.21.1 (-Wnonnull), which the -Werror of the tools build turns into an error.
+RUN ./configure --prefix=/usr --disable-werror --disable-xen --disable-golang --disable-qemu-traditional --disable-docs --enable-9pfs \
     --with-system-ovmf=/usr/lib/xen/boot/ovmf.bin --disable-stubdom --disable-openbios \
     --enable-vhost-vsock --enable-vhost-scsi \
     --disable-microblaze --disable-mips --disable-ppc \

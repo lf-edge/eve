@@ -8,9 +8,9 @@
 # has a fast path for stack unwinding. This also happens
 # to be a perfect place to put any other kind of debug info
 # into the package: see abuild/etc/abuild.conf.
-FROM lfedge/eve-recovertpm:80f5e03b4286cd3741a27d59930a115d76aeb333 AS recovertpm
-FROM lfedge/eve-bpftrace:cdfef9f4e1a34cc1967c877fda220e1d2a7ecb7a AS bpftrace
-FROM lfedge/eve-alpine:313e46f544cbd964fe6f01fb297ec340023ea3ad AS build
+FROM lfedge/eve-recovertpm:952e08eb7d531066cb8a4aef5c7d40900c316384 AS recovertpm
+FROM lfedge/eve-bpftrace:b065ad1181ac27806ed55d9986a5e1b31b312437 AS bpftrace
+FROM lfedge/eve-alpine:3f2b73223e840d8cbc284082318016d969235d5a AS build
 ENV BUILD_PKGS="abuild curl tar make linux-headers patch g++ git gcc gpg gettext gettext-static ncurses-dev jq autoconf openssl-dev zlib-dev zlib-static gpg-agent pciutils usbutils lsblk"
 # Feel free to add additional packages here, but be aware that
 # EVE's rootfs image can be no larger than 300Mb (and don't
@@ -28,7 +28,7 @@ RUN adduser -G abuild -D builder || :
 RUN abuild-keygen -a -n
 
 COPY --chown=builder:abuild abuild/ /
-ENV MUSL_VERSION="1.2.5"
+ENV MUSL_VERSION="1.2.6"
 ENV DISTFILES_MIRROR="/tmp/mirror"
 RUN mkdir -p ${DISTFILES_MIRROR}
 ADD --chown=builder:abuild http://ftp.us.debian.org/debian/pool/main/m/musl/musl_${MUSL_VERSION}.orig.tar.gz /var/cache/distfiles//musl-v${MUSL_VERSION}.tar.gz

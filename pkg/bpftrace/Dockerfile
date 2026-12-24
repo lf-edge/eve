@@ -2,29 +2,29 @@
 
 # Copyright (c) 2024 Zededa, Inc.
 # SPDX-License-Identifier: Apache-2.0
-FROM lfedge/eve-alpine:313e46f544cbd964fe6f01fb297ec340023ea3ad AS build
+FROM lfedge/eve-alpine:3f2b73223e840d8cbc284082318016d969235d5a AS build
 
-ENV BUILD_PKGS libbpf-dev make gcc g++ git perl linux-headers musl-dev cmake elfutils-dev llvm17-libs llvm17-dev llvm17-gtest llvm17-static cereal flex bison clang17-extra-tools clang17-dev clang17-static pahole gtest-dev bash py3-setuptools zip zlib-dev
+ENV BUILD_PKGS libbpf-dev make gcc g++ git perl linux-headers musl-dev cmake elfutils-dev llvm18-libs llvm18-dev llvm18-gtest llvm18-static cereal flex bison clang18-extra-tools clang18-dev clang18-static pahole gtest-dev bash py3-setuptools zip zlib-dev
 
 RUN eve-alpine-deploy.sh
 
-RUN ln -s /usr/lib/cmake/clang17 /usr/lib/cmake/clang
+RUN ln -s /usr/lib/cmake/clang18 /usr/lib/cmake/clang
 
 # compile bcc from source as alpine's bcc crashes in bcc_elf_is_shared_obj(rel_path.c_str()); during bpftrace test
 WORKDIR /usr/src
 # bcc compilation process needs .git directory
-ADD --keep-git-dir=true https://github.com/iovisor/bcc.git#v0.27.0 /usr/src/bcc
+ADD --keep-git-dir=true https://github.com/iovisor/bcc.git#v0.30.0 /usr/src/bcc
 RUN mkdir /usr/src/bcc/build
 WORKDIR /usr/src/bcc/build
-RUN perl -pni.bak -e 's/CMAKE_CXX_STANDARD 14/CMAKE_CXX_STANDARD 17/g' ../CMakeLists.txt
-RUN perl -pni.bak -e 's!llvm-c/Transforms/IPO.h!llvm/Transforms/IPO.h!g' ../src/cc/bpf_module.cc
-RUN perl -pni.bak -e 's/#pragma GCC poison reallocarray strlcpy//g' ../src/cc/libbpf/src/libbpf_internal.h
-RUN cmake -DCMAKE_INSTALL_PREFIX:PATH=/usr -DCMAKE_CXX_COMPILER=clang++-17 -DCMAKE_C_COMPILER=clang-17 -DENABLE_EXAMPLES=OFF -DENABLE_MAN=OFF ..
+# bcc asks for CMake 2.8.12, which CMake 4 only accepts with the policy override.
+# libdebuginfod would make libbcc_bpf.so depend on libcurl and its libraries,
+# none of which are copied below.
+RUN cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_INSTALL_PREFIX:PATH=/usr -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_C_COMPILER=clang-18 -DENABLE_EXAMPLES=OFF -DENABLE_MAN=OFF -DENABLE_LIBDEBUGINFOD=OFF ..
 RUN make -j "$(getconf _NPROCESSORS_ONLN)"
 RUN make install
 
 # Register bcc in the APK DB, mandatory for it to be included in the SBOM.
-RUN register-sbom-pkg.sh -n bcc -v 0.27.0 -l Apache-2.0 -u https://github.com/iovisor/bcc.git
+RUN register-sbom-pkg.sh -n bcc -v 0.30.0 -l Apache-2.0 -u https://github.com/iovisor/bcc.git
 
 RUN mkdir -p /usr/src
 ADD https://github.com/bpftrace/bpftrace.git#v0.20.3 /usr/src/bpftrace
@@ -33,7 +33,10 @@ WORKDIR /usr/src/bpftrace
 RUN for i in patches/*.patch; do git apply "$i"; done
 RUN mkdir build
 WORKDIR /usr/src/bpftrace/build
-RUN cmake -DCMAKE_INSTALL_PREFIX:PATH=/usr -DCMAKE_CXX_COMPILER=clang++-17 -DCMAKE_C_COMPILER=clang-17 ..
+# The build is not optimized, and for such a build the libstdc++ of GCC 15 turns
+# its assertions on. bpftrace 0.20.3 reads an empty std::optional when it reports
+# some script errors and would abort there instead.
+RUN cmake -DCMAKE_INSTALL_PREFIX:PATH=/usr -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_FLAGS=-D_GLIBCXX_NO_ASSERTIONS ..
 RUN make -j "$(getconf _NPROCESSORS_ONLN)"
 RUN make install
 

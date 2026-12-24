@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Zededa, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-FROM lfedge/eve-alpine:313e46f544cbd964fe6f01fb297ec340023ea3ad AS build-arm64
+FROM lfedge/eve-alpine:3f2b73223e840d8cbc284082318016d969235d5a AS build-arm64
 
 ARG BUILD_PKGS="bash binutils-dev bsd-compat-headers build-base bc bison \
   cmake flex openssl-dev util-linux-dev linux-headers swig git gnutls-dev \
@@ -12,19 +12,10 @@ ARG BUILD_PKGS="bash binutils-dev bsd-compat-headers build-base bc bison \
 # hadolint ignore=DL3006
 RUN eve-alpine-deploy.sh
 
-COPY patches /patches
-
 ENV OPTEE_CLIENT_VERSION=4.9.0
 ADD --keep-git-dir=true https://github.com/OP-TEE/optee_client.git#${OPTEE_CLIENT_VERSION} /optee_client
 
 WORKDIR /optee_client
-
-# Apply patches
-RUN git config --global user.name 'Project EVE' && \
-    git config --global user.email 'builder@projecteve.dev' && \
-    for x in /patches/*.patch; do \
-      git am $x; \
-    done
 
 # Build tee-supplicant
 RUN cmake -DCMAKE_INSTALL_PREFIX=/build/usr && \

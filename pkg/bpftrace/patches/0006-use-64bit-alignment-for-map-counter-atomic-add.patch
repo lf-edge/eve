@@ -1,0 +1,30 @@
+From 3878a437ca946ab69cc92bcd2cb3c2369625b3dc Mon Sep 17 00:00:00 2001
+From: Frank van der Linden <fvdl@google.com>
+Date: Mon, 11 Mar 2024 15:35:32 +0000
+Subject: [PATCH 6/6] use 64bit alignment for map counter atomic add
+
+For an atomic inc of a map counter (ringbuf loss counter), generate
+IR with 64bit alignment. This is more correct, and will avoid problems
+with upcoming LLVM versions, as they will emit a function call for
+a potentially unaligned atomicrmw. This will lead to an error like this:
+
+error: <unknown>:0:0: in function BEGIN i64 (ptr): t15: i64 = GlobalAddress<ptr @__atomic_compare_exchange> 0 too many arguments
+
+[EVE: backport of https://github.com/bpftrace/bpftrace/pull/3045, which is
+in bpftrace 0.21.0, without the CHANGELOG hunk. LLVM 18 is such a version.]
+---
+ src/ast/irbuilderbpf.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/ast/irbuilderbpf.cpp b/src/ast/irbuilderbpf.cpp
+--- a/src/ast/irbuilderbpf.cpp
++++ b/src/ast/irbuilderbpf.cpp
+@@ -1561,7 +1561,7 @@
+   CREATE_ATOMIC_RMW(AtomicRMWInst::BinOp::Add,
+                     val,
+                     getInt64(1),
+-                    1,
++                    8,
+                     AtomicOrdering::SequentiallyConsistent);
+   CreateBr(lookup_merge_block);
+ 
