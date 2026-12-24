@@ -19,8 +19,10 @@ import (
 	"github.com/lf-edge/eve/pkg/pillar/base"
 	"github.com/lf-edge/eve/pkg/pillar/cputopology"
 	"github.com/lf-edge/eve/pkg/pillar/evetpm"
+	"github.com/lf-edge/eve/pkg/pillar/types"
 	"github.com/lf-edge/eve/pkg/pillar/utils/generics"
 	"github.com/zededa/ghw"
+	"github.com/zededa/ghw/pkg/block"
 	"github.com/zededa/ghw/pkg/can"
 	"github.com/zededa/ghw/pkg/cpu"
 	"github.com/zededa/ghw/pkg/memory"
@@ -549,7 +551,20 @@ func getStorageBytes() (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return uint64(blockInfo.TotalPhysicalBytes), nil
+	return storageBytes(blockInfo.Disks), nil
+}
+
+// storageBytes sums the sizes of the disks, leaving out the loop, RAM and
+// network block devices (types.IsVirtualBlockDevice) ghw also lists: their
+// sizes are image files and memory, not storage.
+func storageBytes(disks []*block.Disk) uint64 {
+	var total uint64
+	for _, disk := range disks {
+		if !types.IsVirtualBlockDevice(disk.Name) {
+			total += disk.SizeBytes
+		}
+	}
+	return total
 }
 
 func watchdogPresent() (bool, error) {
