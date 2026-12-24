@@ -207,6 +207,9 @@ type volumemgrContext struct {
 	// Held on the context, mirroring zedmanager's backupDNIDFunc, so the
 	// gate can be decided in a test without a cluster.
 	isCurrentlyBackupDNIDFunc backupDNIDFunc
+	// scannedDiskMetrics holds, per group, the keys of the disk metrics the
+	// last listing of the group found, so the next can unpublish what is gone.
+	scannedDiskMetrics map[diskScanGroup]map[string]struct{}
 }
 
 func (ctxPtr *volumemgrContext) lookupVolumeStatusByUUID(id string) *types.VolumeStatus {

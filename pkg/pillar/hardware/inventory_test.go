@@ -15,6 +15,7 @@ import (
 	"github.com/lf-edge/eve-api/go/info"
 	"github.com/lf-edge/eve/pkg/pillar/agentlog"
 	"github.com/lf-edge/eve/pkg/pillar/cputopology"
+	"github.com/zededa/ghw/pkg/block"
 	"github.com/zededa/ghw/pkg/cpu"
 	"github.com/zededa/ghw/pkg/memory"
 	"github.com/zededa/ghw/pkg/util"
@@ -234,5 +235,21 @@ func TestCacheLevel(t *testing.T) {
 		if got := cacheLevel(&memory.Cache{Level: tc.level, Type: tc.typ}); got != tc.want {
 			t.Errorf("level %d %v: %v, want %v", tc.level, tc.typ, got, tc.want)
 		}
+	}
+}
+
+// The storage total counts the disks and leaves out the loop, RAM and
+// network block devices ghw lists with them.
+func TestStorageBytes(t *testing.T) {
+	disks := []*block.Disk{
+		{Name: "nvme0n1", SizeBytes: 512110190592},
+		{Name: "sda", SizeBytes: 256060514304},
+		{Name: "loop0", SizeBytes: 2097152},
+		{Name: "ram0", SizeBytes: 67108864},
+		{Name: "ram15", SizeBytes: 67108864},
+		{Name: "nbd0"},
+	}
+	if got, want := storageBytes(disks), uint64(512110190592+256060514304); got != want {
+		t.Errorf("storageBytes = %d, want %d", got, want)
 	}
 }

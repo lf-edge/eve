@@ -9,6 +9,25 @@ import (
 	"github.com/lf-edge/eve/pkg/pillar/base"
 )
 
+// virtualBlockDevicePrefixes name the block devices that hold no storage of
+// their own: loop devices, RAM disks and network block devices.
+var virtualBlockDevicePrefixes = []string{"loop", "ram", "nbd"}
+
+// IsVirtualBlockDevice reports whether the block device named name, as in
+// /dev/<name>, is a loop, RAM or network block device rather than storage.
+// Under EVE-K, containerd mounts every EROFS image layer through a loop
+// device, hundreds of them on a node, and the kernel creates the RAM and
+// network block devices whether they are used or not. Disk scans and the
+// disk reports leave them out.
+func IsVirtualBlockDevice(name string) bool {
+	for _, prefix := range virtualBlockDevicePrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // ReportDiskPaths Report disk usage for these paths
 var ReportDiskPaths = []string{
 	"/",       // overlayfs inside EVE
