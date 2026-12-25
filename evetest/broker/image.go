@@ -300,6 +300,10 @@ type buildNetworkBootImageParams struct {
 	// dockerImageName is the name of the EVE Docker image to extract UEFI
 	// firmware from.
 	dockerImageName string
+	// firmwareDir, when set, is a directory holding OVMF_CODE.fd and
+	// OVMF_VARS.fd that replaces the firmware of dockerImageName, e.g. firmware
+	// with Secure Boot enforcing and a custom db.
+	firmwareDir string
 	// diskSize is the size (in bytes) of the blank target disk that the
 	// network installer will write EVE onto.
 	diskSize uint64
@@ -342,10 +346,14 @@ func buildNetworkBootImage(ctx context.Context, log *logrus.Entry,
 	}()
 
 	result.firmwareDir = filepath.Join(params.imageDirPath, "firmware")
-	err = utils.ExtractFromDockerImage(ctx, log,
-		params.dockerImageName, params.imageDirPath, "/bits/firmware")
+	if params.firmwareDir != "" {
+		err = copyFirmwareDir(params.firmwareDir, result.firmwareDir)
+	} else {
+		err = utils.ExtractFromDockerImage(ctx, log,
+			params.dockerImageName, params.imageDirPath, "/bits/firmware")
+	}
 	if err != nil {
-		err = fmt.Errorf("failed to extract UEFI firmware from EVE image %s: %w",
+		err = fmt.Errorf("failed to prepare UEFI firmware for EVE image %s: %w",
 			params.dockerImageName, err)
 		return result, err
 	}
@@ -371,6 +379,19 @@ func buildNetworkBootImage(ctx context.Context, log *logrus.Entry,
 	}
 	result.disks = append(result.disks, extraDisks...)
 	return result, nil
+}
+
+// copyFirmwareDir copies the UEFI firmware in src to dst, which holds the
+// device's own writable copy of OVMF_VARS.fd. src must hold OVMF_CODE.fd and
+// OVMF_VARS.fd.
+func copyFirmwareDir(src, dst string) error {
+	for _, name := range []string{"OVMF_CODE.fd", "OVMF_VARS.fd"} {
+		if _, err := os.Stat(filepath.Join(src, name)); err != nil {
+			return fmt.Errorf("firmware directory %q is not usable by the broker: %w",
+				src, err)
+		}
+	}
+	return utils.CopyFolder(src, dst)
 }
 
 // resolveSoftSerial returns the soft serial number to write into a device's

@@ -644,14 +644,6 @@ func (b *broker) BuildImage(
 	// itself, which makes the upload pointless.
 	var liveSource *api.LocalLiveImageSource
 	if live := req.GetLiveImage(); live != nil {
-		if req.MakeInstaller {
-			err := fmt.Errorf(
-				"device %q requests an installer image, which a local live image "+
-					"cannot provide; unset EVETEST_EVE_LIVE_IMAGE to use the container path",
-				req.DeviceName)
-			log.Error(err)
-			return nil, err
-		}
 		if b.provider.DiskImageStrategy() == provider.DiskImageLegacyBuild {
 			err := fmt.Errorf(
 				"device %q requests a local live image, but the %T provider still uses "+
@@ -707,6 +699,7 @@ func (b *broker) BuildImage(
 		eveImage, err = buildNetworkBootImage(ctx, log, buildNetworkBootImageParams{
 			imageDirPath:    imageDirPath,
 			dockerImageName: dockerImageName,
+			firmwareDir:     req.GetLiveImageSource().GetFirmwareDir(),
 			diskSize:        req.DiskBytes,
 			extraDiskBytes:  req.ExtraDiskBytes,
 		})
@@ -1849,7 +1842,8 @@ func (b *broker) runDeviceInstaller(ctx context.Context, log *logrus.Entry,
 // finished writing EVE onto the target disk, which is what this observes.
 // On timeout (or the status channel closing without ever reporting Stopped),
 // it tears the device down so the caller doesn't leak provider resources,
-// and returns an error.
+// and returns an error ending with the tail of the device's console, which
+// shows whether the firmware, the installer or the install itself stopped it.
 func (b *broker) waitForDeviceStop(ctx context.Context, log *logrus.Entry,
 	dev *device, timeout time.Duration) error {
 	installCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -1860,12 +1854,21 @@ func (b *broker) waitForDeviceStop(ctx context.Context, log *logrus.Entry,
 			return nil
 		}
 	}
+	console, err := b.provider.GetDeviceConsoleOutput(
+		logger.WithLogger(context.Background(), log), dev.providerDevName)
+	if err != nil {
+		console = fmt.Sprintf("(console unavailable: %v)", err)
+	}
+	const consoleTailBytes = 2048
+	if len(console) > consoleTailBytes {
+		console = console[len(console)-consoleTailBytes:]
+	}
 	if err := teardownDeviceFresh(b.provider, log, dev.providerDevName); err != nil {
 		log.Warnf("Failed to teardown device %q after installation timeout: %v",
 			dev.deviceName, err)
 	}
-	return fmt.Errorf("EVE installation timed out or failed for device %q",
-		dev.deviceName)
+	return fmt.Errorf("EVE installation timed out or failed for device %q; "+
+		"console tail:\n%s", dev.deviceName, console)
 }
 
 // teardownDeviceFresh tears down a single device on a context detached from

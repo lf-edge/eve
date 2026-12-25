@@ -269,9 +269,20 @@ func PullDockerImage(ctx context.Context, log *logrus.Entry, imageName string,
 // is still returned.
 func RunDockerCommand(ctx context.Context, log *logrus.Entry, image string, command string,
 	volumeMap map[string]string, platform string) (result string, err error) {
+	return RunDockerCommandWithReadOnlyVolumes(
+		ctx, log, image, command, volumeMap, nil, platform)
+}
 
-	log.Debugf("Running 'docker run %s %s' (platform=%q) with volumes %v",
-		image, command, platform, volumeMap)
+// RunDockerCommandWithReadOnlyVolumes is RunDockerCommand with additional
+// bind mounts that the container cannot write to: readOnlyVolumeMap maps
+// container paths to host paths like volumeMap does. An empty command runs the
+// image's default command.
+func RunDockerCommandWithReadOnlyVolumes(ctx context.Context, log *logrus.Entry,
+	image string, command string, volumeMap, readOnlyVolumeMap map[string]string,
+	platform string) (result string, err error) {
+
+	log.Debugf("Running 'docker run %s %s' (platform=%q) with volumes %v and "+
+		"read-only volumes %v", image, command, platform, volumeMap, readOnlyVolumeMap)
 
 	cli, err := client.New(client.FromEnv)
 	if err != nil {
@@ -279,12 +290,20 @@ func RunDockerCommand(ctx context.Context, log *logrus.Entry, image string, comm
 	}
 
 	// Build mount list from the volume map (container target → host source).
-	mounts := make([]mount.Mount, 0, len(volumeMap))
+	mounts := make([]mount.Mount, 0, len(volumeMap)+len(readOnlyVolumeMap))
 	for target, source := range volumeMap {
 		mounts = append(mounts, mount.Mount{
 			Type:   mount.TypeBind,
 			Source: source,
 			Target: target,
+		})
+	}
+	for target, source := range readOnlyVolumeMap {
+		mounts = append(mounts, mount.Mount{
+			Type:     mount.TypeBind,
+			Source:   source,
+			Target:   target,
+			ReadOnly: true,
 		})
 	}
 
