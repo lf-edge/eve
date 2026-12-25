@@ -2,6 +2,385 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-25 -- 0.0.0-17.0-stable-ec6b7c80 (run #195)](https://github.com/lf-edge/eve/actions/runs/51698168204)
+
+[Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/195/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestDNSFunctionality
+
+##### Failure
+
+```
+
+Timed out after 420.000s.
+Expected to satisfy: All four ports have expected DNS servers; eth3 has DNS resolution error; DPC is healthy
+machineArch:"x86_64"  cpuArch:"x86_64"  platform:"x86_64"  ncpu:4  memory:7796  storage:42022  powerCycleCounter:-1  minfo:{manufacturer:"QEMU"  productName:"Standard PC (Q35 + ICH9, 2009)"  version:"pc-q35-11.1"  serialNumber:"PJHD6HOF"  UUID:"Not Settable"  biosVendor:"EDK II"  biosVersion:"unknown"  biosReleaseDate:"02/02/2022"}  assignableAdapters:{type:PhyIoNetEth  name:"ethernet0"  members:"ethernet0"  usedByBaseOS:true  ioAddressList:{macAddress:"da:39:78:d0:19:f2"}  usage:PhyIoUsageMgmtOnly}  assignableAdapters:{type:PhyIoNetEth  name:"ethernet1"  members:"ethernet1"  usedByBaseOS:true  ioAddressList:{macAddress:"1e:68:56:62:e1:30"}  usage:PhyIoUsageMgmtAndApps}  assignableAdapters:{type:PhyIoNetEth  name:"ethernet2"  members:"ethernet2"  usedByBaseOS:true  ioAddressList:{macAddress:"ce:30:0f:9c:43:d9"}  usage:PhyIoUsageMgmtAndApps}  assignableAdapters:{type:PhyIoNetEth  name:"ethernet3"  members:"ethernet3"  usedByBaseOS:true  ioAddressList:{macAddress:"d6:42:ef:26:d8:c8"}  usage:PhyIoUsageMgmtOnly}  dns:{DNSservers:"10.35.4.25:53"  DNSservers:"10.35.5.25:53"  DNSservers:"10.35.6.25:53"}  storageList:{mountPath:"/config"  total:5}  storageList:{mountPath:"/"  total:3898}  storageList:{device:"nbd7"}  storageList:{device:"/persist/vector/data/buffer/v2/dev_upload_socket/buffer-data-0.dat"}  storageList:{mountPath:"/persist/memory-monitor/output"}  storageList:{mountPath:"/persist/certs"}  storageList:{device:"nbd6"}  storageList:{device:"nbd12"}  storageList:{device:"nbd4"}  storageList:{device:"nbd1"}  storageList:{mountPath:"/persist/pubsub-large"}  storageList:{device:"nbd11"}  storageList:{device:"vda1"  total:2048  partitionLabel:"EFI System"  partitionTypeGuid:"c12a7328-f81f-11d2-ba4b-00a0c93ec93b"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30051"}  storageList:{device:"nbd13"}  storageList:{device:"/persist/vector/data/buffer/v2/keep_sent_queue_socket/buffer-data-0.dat"}  storageList:{device:"nbd3"}  storageList:{mountPath:"/persist/log"}  storageList:{mountPath:"/persist/vault/volumes"}  storageList:{device:"nbd5"}  storageList:{mountPath:"/persist/tmp"}  storageList:{device:"nbd0"}  storageList:{mountPath:"/persist/vault/verifier"}  storageList:{mountPath:"/persist"  total:42022  storageLocation:true}  storageList:{mountPath:"/persist/patchEnvelopesUsageCache"}  storageList:{mountPath:"/persist/nettrace"}  storageList:{device:"nbd14"}  storageList:{mountPath:"/persist/vault/downloader"}  storageList:{mountPath:"/persist/vault"}  storageList:{device:"nbd10"}  storageList:{device:"vda4"  total:5  partitionLabel:"CONFIG"  partitionTypeGuid:"13307e62-cd9c-4920-8f9b-91b45828b798"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30054"}  storageList:{device:"nbd15"}  storageList:{mountPath:"/persist/clear"}  storageList:{mountPath:"/persist/newlog"}  storageList:{mountPath:"/persist/netdump"}  storageList:{mountPath:"/persist/vault/containerd"}  storageList:{mountPath:"/persist/containerd-system-root"}  storageList:{mountPath:"/persist/clear/volumes"}  storageList:{mountPath:"/persist/agentdebug"}  storageList:{mountPath:"/persist/patchEnvelopesCache"}  storageList:{device:"nbd8"}  storageList:{mountPath:"/persist/status"}  storageList:{device:"vda3"  total:10240  partitionLabel:"IMGB"  partitionTypeGuid:"5dfbf5f4-2848-4bac-aa5e-0d9a20b745a6"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30053"}  storageList:{device:"nbd9"}  storageList:{mountPath:"/persist/ingested"}  storageList:{device:"vda"  total:65536}  storageList:{mountPath:"/persist/checkpoint"}  storageList:{mountPath:"/hostfs"  total:281}  storageList:{device:"nbd2"}  storageList:{device:"vda2"  total:10240  partitionLabel:"IMGA"  partitionTypeGuid:"5dfbf5f4-2848-4bac-aa5e-0d9a20b745a6"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30052"}  storageList:{device:"vda9"  total:43001  partitionLabel:"P3"  partitionTypeGuid:"5f24425a-2dfa-11e8-a270-7b663faccc2c"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30059"}  bootTime:{seconds:1798164615}  swList:{activated:true  partitionLabel:"IMGA"  partitionDevice:"/dev/vda2"  partitionState:"active"  status:INSTALLED  shortVersion:"0.0.0-17.0-stable-ec6b7c80-kvm-amd64"  downloadProgress:100  userStatus:UPDATED}  swList:{partitionLabel:"IMGB"  partitionDevice:"/dev/vda3"  partitionState:"unused"  status:INITIAL}  HostName:"9b14be05-7a00-4f3c-bea0-ef3c3dc0543a"  lastRebootReason:"NORMAL: First boot of device - at 2026-12-25T02:11:15.454700683Z"  lastRebootTime:{seconds:1798164675  nanos:454700683}  systemAdapter:{status:{version:1  key:"zedagent"  timePriority:{seconds:1798164722  nanos:414154370}  lastSucceeded:{seconds:1798165106  nanos:677949454}  ports:{ifname:"eth0"  name:"ethernet0"  isMgmt:true  dhcpType:4  subnet:"172.30.0.0/24"  domainname:"test."  proxy:{}  macAddr:"da:39:78:d0:19:f2"  IPAddrs:"172.30.0.123"  defaultRouters:"172.30.0.1"  dns:{DNSservers:"10.35.5.25"  DNSservers:"10.35.0.25"  DNSdomain:"test."}  up:true  location:{UnderlayIP:"80.81.249.9"  City:"Berlin"  Country:"DE"  Loc:"52.5244,13.4105"  Org:"AS15657 Speedbone Internet & Connectivity GmbH"  Postal:"10119"}  err:{timestamp:{seconds:1798165046  nanos:405472464}}  usage:PhyIoUsageMgmtOnly  networkUUID:"438ff6bb-df54-4fc7-b38f-9fa464b7eb7c"  cost:2  mtu:1500  config_source:{origin:NETWORK_CONFIG_ORIGIN_CONTROLLER  submitted_at:{seconds:1798164722  nanos:414154370}}  pnac_status:{}}  ports:{ifname:"eth1"  name:"ethernet1"  isMgmt:true  dhcpType:4  subnet:"172.30.1.0/24"  domainname:"test."  proxy:{}  macAddr:"1e:68:56:62:e1:30"  IPAddrs:"172.30.1.42"  defaultRouters:"172.30.1.1"  dns:{DNSservers:"10.35.6.25"  DNSservers:"10.35.1.25"  DNSservers:"10.35.2.25"  DNSdomain:"test."}  up:true  location:{UnderlayIP:"80.81.249.9"  City:"Berlin"  Country:"DE"  Loc:"52.5244,13.4105"  Org:"AS15657 Speedbone Internet & Connectivity GmbH"  Postal:"10119"}  err:{timestamp:{seconds:1798165106  nanos:677534471}}  usage:PhyIoUsageMgmtAndApps  networkUUID:"afa6a4b7-9b24-413d-9b4c-5ab13f75cb24"  cost:2  mtu:1500  config_source:{origin:NETWORK_CONFIG_ORIGIN_CONTROLLER  submitted_at:{seconds:1798164722  nanos:414154370}}  pnac_status:{}}  ports:{ifname:"eth2"  name:"ethernet2"  isMgmt:true  dhcpType:4  subnet:"172.30.2.0/24"  proxy:{}  macAddr:"ce:30:0f:9c:43:d9"  IPAddrs:"172.30.2.146"  defaultRouters:"172.30.2.1"  dns:{DNSservers:"10.35.7.25"}  up:true  location:{UnderlayIP:"80.81.249.9"  City:"Berlin"  Country:"DE"  Loc:"52.5244,13.4105"  Org:"AS15657 Speedbone Internet & Connectivity GmbH"  Postal:"10119"}  err:{description:"All attempts to connect to https://adam.evetest:443/api/v2/edgedevice/ping failed: send via eth2 with src IP 172.30.2.146: Get \"https://adam.evetest:443/api/v2/edgedevice/ping\": interface eth2: no DNS server available"  timestamp:{seconds:1798165106  nanos:662126238}  severity:SEVERITY_ERROR}  usage:PhyIoUsageMgmtAndApps  networkUUID:"6281405c-ad52-4b27-a116-2f0ae9b15ea8"  cost:1  mtu:1500  config_source:{origin:NETWORK_CONFIG_ORIGIN_CONTROLLER  submitted_at:{seconds:1798164722  nanos:414154370}}  pnac_status:{}}  ports:{ifname:"eth3"  name:"ethernet3"  isMgmt:true  free:true  dhcpType:4  subnet:"172.30.3.0/24"  domainname:"test."  proxy:{}  macAddr:"d6:42:ef:26:d8:c8"  IPAddrs:"172.30.3.10"  defaultRouters:"172.30.3.1"  dns:{DNSservers:"10.35.4.25"  DNSdomain:"test."}  up:true  location:{UnderlayIP:"80.81.249.9"  City:"Berlin"  Country:"DE"  Loc:"52.5244,13.4105"  Org:"AS15657 Speedbone Internet & Connectivity GmbH"  Postal:"10119"}  err:{description:"All attempts to connect to https://adam.evetest:443/api/v2/edgedevice/ping failed: send via eth3 with src IP 172.30.3.10: Get \"https://adam.evetest:443/api/v2/edgedevice/ping\": dial tcp: lookup adam.evetest on 10.35.4.25:53: server misbehaving"  timestamp:{seconds:1798165106  nanos:661588565}  severity:SEVERITY_ERROR}  usage:PhyIoUsageMgmtOnly  networkUUID:"f404059a-6d51-4fd7-b0e9-ba1ae5f92c19"  mtu:1500  config_source:{origin:NETWORK_CONFIG_ORIGIN_CONTROLLER  submitted_at:{seconds:1798164722  nanos:414154370}}  pnac_status:{}}}}  HSMStatus:NOTFOUND  dataSecAtRestInfo:{status:DATASEC_AT_REST_DISABLED  info:"TPM is either absent or not in use"  vaultList:{name:"Application Data Store"  status:DATASEC_AT_REST_DISABLED  vaultErr:{description:"TPM is either absent or not in use"  timestamp:{seconds:1798164704  nanos:75762121}  severity:SEVERITY_ERROR}  pcrStatus:PCR_DISABLED  unlock_method:VAULT_UNLOCK_METHOD_NO_TPM}}  sec_info:{sha_root_ca:"a@ \x1ab\xbc\xf5\xd5(c-\xed\xa6\xef\xb2\\\xe6\xf5a\xfcd\x1e]oP\x1cQ$\xa9\x93\xcb\xc9"}  configItemStatus:{configItems:{key:"agent.nim.debug.loglevel"  value:{value:"debug"}}  configItems:{key:"agent.nim.debug.remote.loglevel"  value:{value:"debug"}}  configItems:{key:"app.allow.vnc"  value:{value:"true"}}  configItems:{key:"debug.default.loglevel"  value:{value:"debug"}}  configItems:{key:"debug.default.remote.loglevel"  value:{value:"debug"}}  configItems:{key:"debug.enable.console"  value:{value:"true"}}  configItems:{key:"debug.enable.ssh"  value:{value:"ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC+H1RQUqHjFBJgGpslC73XsLz8Fg5WpNPble9naKyWz1Um8D2bOtQK/yguCImPeBYcH7/73z8dtC6d+dT0UF26+o7Vh6RN/U2X/5nkaZr7oM5QwwZTsD7Nd2Szww9wrRhXvpV0aFgUBDM9BIF1qBQxLNd+Jp8uttrgF3zj/cm7+SXllG54sv8WFBMfTX7J8cQ1jxLyp/Sc6PXK0zBaVzZwhmCCmI6CIzJK6ahMRgXm2vSP6doYibkB3ETSskaCXSHxDiZoaQK2ZY+GqNZkUusbau43MXVPTiJknXqUcmXhQmwyMSltQ3G54jcgn4TDObSQnW7vGdLI7zIEAHnk5D1BmKzQUBh5aRLdhBtb6T3uvVtAqGgnXWKD+d2GjMiy4G31zfIlArvC3G8LxwsDoxQL0XKaFjnEmXIptVXC68zq+laIM8YGDDOCEc6RfczP7lA4p6rv0gQUfTNqy0P3a4ulvIDb4hET1Gkh+Azkuw1do9NIhXPxDBmPdkTnKwJv6XelpdCPCw1QT5o7WdOkUgorf/e03jGDnnn1QBWpSPB9gLB/oDmT/Gzm8tCYaq7ggwYUq1fSMBvnbFaclH1KVcC2Gwn8UPLt9HHa/mGywuISZYl3gy7ztlKyAjHEZH053U7I8OaMvv/CFo9aR4Teeb5848REZYAes+yJIz3lJV1K5Q=="}}  configItems:{key:"newlog.allow.fastupload"  value:{value:"true"}}  configItems:{key:"timer.config.interval"  value:{value:"5"}}  configItems:{key:"timer.deviceinfo.interval"  value:{value:"30"}}  configItems:{key:"timer.download.retry"  value:{value:"60"}}  configItems:{key:"timer.location.app.interval"  value:{value:"20"}}  configItems:{key:"timer.location.cloud.interval"  value:{value:"300"}}  configItems:{key:"timer.metric.interval"  value:{value:"20"}}  configItems:{key:"timer.port.testduration"  value:{value:"10"}}  configItems:{key:"timer.port.testinterval"  value:{value:"60"}}  configItems:{key:"timer.test.baseimage.update"  value:{value:"60"}}}  last_boot_reason:BOOT_REASON_FIRST  hardware_watchdog_present:true  capabilities:{HWAssistedVirtualization:true  IOVirtualization:true}  state:ZDEVICE_STATE_ONLINE  storage_info:{pool_name:"/persist"  storage_type:STORAGE_TYPE_INFO_EXT4  storage_state:STORAGE_STATUS_ONLINE  disks:{disk_name:{name:"/dev/vda9"  serial:"unknown"}  status:STORAGE_STATUS_ONLINE  smart_status:"failed"}}  attestation_info:{state:ATTESTATION_STATE_COMPLETE}  api_capability:API_CAPABILITY_APP_INSTANCE_NET_INTERFACE_CHANGE  optional_capabilities:{hw_inventory_support:true}  device_name:"edge-dev"
+```
+
+##### Claude's conclusion
+
+This confirms `eth2` has never once succeeded since boot (`last-succeeded: 0001-01-01T00:00:00Z`), consistently failing with "no DNS server available" every retry cycle — not a transient race, but persistent for the entire test window, matching the recurring ledger pattern.
+
+I have enough evidence now.
+
+###### Root cause
+
+Live `DeviceNetworkStatus`/zedagent logs on the paused device show `eth2` has a correctly configured DNS server (`10.35.7.25`, also present and correctly ordered in `/etc/resolv.conf`), is `Up`, yet every connectivity-test attempt since boot (`last-succeeded` still `0001-01-01T00:00:00Z`) fails with `interface eth2: no DNS server available` — so the test's "DPC is healthy" condition never passes (meanwhile `eth3`'s "server misbehaving" DNS error is the expected resolution failure the test wants on that port, so `eth2` is the actual blocker, not `eth3`). This matches the exact mechanism documented in `pkg/pillar/controllerconn/resolver.go`'s own comments: a known race/limitation where the custom per-interface DNS resolver can report no DNS server available for a port even though `/etc/resolv.conf` has one, due to timing between `nim` rewriting resolv.conf and the Go resolver picking it up (see `dpcmanager/verify.go`'s `verifyDPC`). Per `live-ledger.md`, this identical signature (`eth2` falsely reporting "no DNS server available" despite a configured server) is a known, recurring issue first seen 2026-11-29 (run #73), and recurring on 2026-11-30 (#78) and 2026-12-13 (#135) — tonight's failure is the same ongoing, unresolved bug, not a new regression. `evetest broker status` shows the broker host itself healthy (23% CPU, no swap), so environment contention isn't a contributing factor here. No PR diff was provided for this investigation, so no relatedness verdict applies.
+
+### TestNativeKubeSuite: failure analysis
+
+#### TestKubeServiceNetworkingWithoutFlowLogging
+
+##### Failure
+
+```
+
+Told to stop trying after 30.001s.
+kubectl apply manifest:
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: svc-test
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: np-server
+  namespace: svc-test
+  labels:
+    app: np-server
+spec:
+  containers:
+  - name: np-server
+    image: lfedge/evetest-ubuntu-ctr:1.2
+    command: ["perl", "-e", "use IO::Socket::INET;\n$s = IO::Socket::INET->new(Listen=>20, LocalPort=>$ARGV[0], ReuseAddr=>1) or die $!;\nwhile ($c = $s->accept) {\n  while (defined($l = <$c>) && $l =~ /\\S/) {}\n  print $c \"HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n$ARGV[1]\\n\";\n  close $c;\n}", "8080", "nodeport-ok"]
+    ports:
+    - containerPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: np-server
+  namespace: svc-test
+spec:
+  type: NodePort
+  selector:
+    app: np-server
+  ports:
+  - port: 8080
+    targetPort: 8080
+    nodePort: 30080
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ing-server
+  namespace: svc-test
+  labels:
+    app: ing-server
+spec:
+  containers:
+  - name: ing-server
+    image: lfedge/evetest-ubuntu-ctr:1.2
+    command: ["perl", "-e", "use IO::Socket::INET;\n$s = IO::Socket::INET->new(Listen=>20, LocalPort=>$ARGV[0], ReuseAddr=>1) or die $!;\nwhile ($c = $s->accept) {\n  while (defined($l = <$c>) && $l =~ /\\S/) {}\n  print $c \"HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n$ARGV[1]\\n\";\n  close $c;\n}", "80", "ingress-ok"]
+    ports:
+    - containerPort: 80
+      hostPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ing-server
+  namespace: svc-test
+spec:
+  type: ClusterIP
+  selector:
+    app: ing-server
+  ports:
+  - port: 80
+    targetPort: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ing-server
+  namespace: svc-test
+spec:
+  rules:
+  - host: ingress.test
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: ing-server
+            port:
+              number: 80
+
+kubectl apply failed: failed to execute script over SSH for EVE device edge-dev: SSH command on 172.20.20.123:22: context deadline exceeded (stderr: )
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The `kubectl apply` command itself connected over SSH fine (`Connected to endpoint 172.20.20.123:22 on attempt 1/3` at 01:15:56) but then hung and was killed by the test's 30s deadline at 01:16:23. Live evidence shows the node's kubelet was CPU-starved exactly during that window: `/persist/kubelog/k3s.log` shows an `ExecSync cmd from runtime service failed ... timeout 1s exceeded: context deadline exceeded` readiness-probe failure at 01:16:09 (squarely inside the 01:15:56–01:16:23 apply attempt), plus a storm of `pod_startup_latency_tracker` entries just before it showing trivial container pulls taking 30s+ (`csi-attacher`/`csi-provisioner`/`csi-snapshotter` pods each took ~32–33s end-to-end, `engine-image-ei` took 2m47s) and KubeVirt's aggregated-API-service controller repeatedly failing/retrying (`connection refused`/`no route to host` to the virt-api subresource endpoint, 01:15:34–01:15:38). This is a single-node `HV=k` cluster (k3s + CDI + KubeVirt + Longhorn, all on a 4-vCPU VM) still mid-bootstrap and badly CPU-contended when the test's "cluster-is-ready" checkpoint fired — the checkpoint itself took 5m23s to pass (01:10:18→01:15:41), and the apply landed just 15s after that into a node still finishing component startup, causing the apiserver/kubelet to be too slow to answer the apply's exec/admission calls within 30s. The broker host itself is only moderately loaded (32% CPU, but 88/93 VM slots and 79% of memory committed), consistent with being a contributing but not primary factor.
+
+This is the same known/recurring failure **class** documented in the ledger — "single-node `HV=k` cluster bring-up overwhelming a resource-constrained test VM" — first seen 2026-11-15/17 and most recently hitting this exact suite last night (2026-12-24, run #190: `TestKubeServiceNetworkingWithFlowLogging` failed with apiserver-not-ready during bootstrap, and `TestKubeLoadBalancerNetworkingWithoutFlowLogging` failed via a mid-suite VM reset). Tonight's manifestation (`TestKubeServiceNetworkingWithoutFlowLogging`, kubectl-apply SSH command timeout from kubelet/CPU contention rather than apiserver-unavailable or a VM reset) is a new specific symptom within that same recurring class — it hasn't appeared in this exact form before, but shares the same underlying mechanism as last night's sibling-test failure in the same suite.
+#### TestKubeLoadBalancerNetworkingWithoutFlowLogging
+
+##### Failure
+
+```
+
+Told to stop trying after 30.001s.
+kubectl apply manifest:
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: svc-test
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: lb-http
+  namespace: svc-test
+  labels:
+    app: lb-http
+spec:
+  containers:
+  - name: lb-http
+    image: lfedge/evetest-ubuntu-ctr:1.2
+    command: ["perl", "-e", "use IO::Socket::INET;\n$s = IO::Socket::INET->new(Listen=>20, LocalPort=>$ARGV[0], ReuseAddr=>1) or die $!;\nwhile ($c = $s->accept) {\n  while (defined($l = <$c>) && $l =~ /\\S/) {}\n  print $c \"HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n$ARGV[1]\\n\";\n  close $c;\n}", "80", "lb-http-ok"]
+    ports:
+    - containerPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lb-http
+  namespace: svc-test
+spec:
+  type: LoadBalancer
+  selector:
+    app: lb-http
+  ports:
+  - port: 80
+    targetPort: 80
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: lb-https
+  namespace: svc-test
+  labels:
+    app: lb-https
+spec:
+  containers:
+  - name: lb-https
+    image: lfedge/evetest-ubuntu-ctr:1.2
+    command: ["perl", "-e", "use IO::Socket::INET;\n$s = IO::Socket::INET->new(Listen=>20, LocalPort=>$ARGV[0], ReuseAddr=>1) or die $!;\nwhile ($c = $s->accept) {\n  while (defined($l = <$c>) && $l =~ /\\S/) {}\n  print $c \"HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n$ARGV[1]\\n\";\n  close $c;\n}", "443", "lb-https-ok"]
+    ports:
+    - containerPort: 443
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lb-https
+  namespace: svc-test
+spec:
+  type: LoadBalancer
+  selector:
+    app: lb-https
+  ports:
+  - port: 443
+    targetPort: 443
+
+kubectl apply failed: failed to execute script over SSH for EVE device edge-dev: SSH handshake with 172.20.20.57:22: context deadline exceeded (stderr: )
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence shows the node was severely CPU/IO-starved at the exact moment of the `kubectl apply`: `/persist/kubelog/k3s.log` shows a storm of Longhorn CSI pods (`csi-attacher`, `csi-provisioner`, `csi-resizer`, `csi-snapshotter`, `longhorn-csi-plugin`) all created at 01:42:53 — right when the cluster-ready checkpoint passed and the test's apply fired — each taking **75–83 seconds** to start (`podStartE2EDuration="1m15s"`–`"1m23s"`), alongside ongoing KubeVirt `virt-api`/`virt-operator`/`cdi-operator` churn. `evetest eve ssh` now shows `uptime` load average of **13.57/8.59/3.96 on a 4-vCPU VM** (`nproc`=4), i.e. ~3.5x oversubscribed, fully explaining why the SSH TCP/crypto handshake itself couldn't complete within the test's 30s deadline (`SSH handshake with 172.20.20.57:22: context deadline exceeded`) — a more severe variant of CPU starvation than a merely-slow `kubectl exec`. The console log shows only a single, normal boot for this device (~01:37:10–01:37:24), so this was not a mid-suite VM reset this time.
+
+This is the same root-cause **mechanism** as the earlier-investigated failure in this run (`TestKubeServiceNetworkingWithoutFlowLogging`, kubelet exec timeout from CPU contention during single-node `HV=k` bootstrap) — both stem from the same overloaded 4-vCPU k3s+KubeVirt+CDI+Longhorn bring-up. Per the ledger, this exact test (`TestKubeLoadBalancerNetworkingWithoutFlowLogging`) has a known recurring failure history, though previously manifesting as mid-suite VM resets/`/persist` re-provisioning (2026-12-20 run #170, 2026-12-22 run #180, 2026-12-24 run #190) rather than tonight's SSH-handshake-timeout-from-CPU-starvation variant — same recurring class (resource-constrained single-node `HV=k` cluster bring-up, first seen 2026-11-15/17), new specific symptom.
+#### TestKubeLoadBalancerNetworkingWithFlowLogging
+
+##### Failure
+
+```
+
+Told to stop trying after 30.001s.
+kubectl apply manifest:
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: svc-test
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: lb-http
+  namespace: svc-test
+  labels:
+    app: lb-http
+spec:
+  containers:
+  - name: lb-http
+    image: lfedge/evetest-ubuntu-ctr:1.2
+    command: ["perl", "-e", "use IO::Socket::INET;\n$s = IO::Socket::INET->new(Listen=>20, LocalPort=>$ARGV[0], ReuseAddr=>1) or die $!;\nwhile ($c = $s->accept) {\n  while (defined($l = <$c>) && $l =~ /\\S/) {}\n  print $c \"HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n$ARGV[1]\\n\";\n  close $c;\n}", "80", "lb-http-ok"]
+    ports:
+    - containerPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lb-http
+  namespace: svc-test
+spec:
+  type: LoadBalancer
+  selector:
+    app: lb-http
+  ports:
+  - port: 80
+    targetPort: 80
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: lb-https
+  namespace: svc-test
+  labels:
+    app: lb-https
+spec:
+  containers:
+  - name: lb-https
+    image: lfedge/evetest-ubuntu-ctr:1.2
+    command: ["perl", "-e", "use IO::Socket::INET;\n$s = IO::Socket::INET->new(Listen=>20, LocalPort=>$ARGV[0], ReuseAddr=>1) or die $!;\nwhile ($c = $s->accept) {\n  while (defined($l = <$c>) && $l =~ /\\S/) {}\n  print $c \"HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n$ARGV[1]\\n\";\n  close $c;\n}", "443", "lb-https-ok"]
+    ports:
+    - containerPort: 443
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lb-https
+  namespace: svc-test
+spec:
+  type: LoadBalancer
+  selector:
+    app: lb-https
+  ports:
+  - port: 443
+    targetPort: 443
+
+kubectl apply failed: failed to execute script over SSH for EVE device edge-dev: SSH session creation on 172.20.20.57:22: context deadline exceeded (stderr: )
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is the same underlying mechanism as the two earlier failures already investigated in this run (`TestKubeServiceNetworkingWithoutFlowLogging` and `TestKubeLoadBalancerNetworkingWithoutFlowLogging`): a CPU/IO-starved single-node `HV=k` (k3s + CDI + KubeVirt + Longhorn) bring-up on a 4-vCPU VM. Live evidence from `/persist/kubelog/k3s-install.log` on `edge-dev` shows Longhorn only reached readiness at 01:58:55 (`ready complete in 4m36.336s`), the `cluster-is-ready` checkpoint fired 10s later at 01:59:05, and KubeVirt was *still not ready* even at 02:00:59 (`kubevirt: progress ... ready=6` — the deploy never finished). The test's `kubectl apply` fired at ~01:59:20 (right after `network-instance-configured`) into a node still mid-bootstrap, and died 30s later at 01:59:50 unable to even create an SSH session. `uptime`/`/proc/loadavg` on the device confirms sustained overload: load average 10.22/8.91/4.70 on only 4 vCPUs, persisting minutes after the failure (and the harness's own post-failure reconnect attempts kept hitting `i/o timeout` for over a minute).
+
+This is a known/recurring issue: this exact test (`TestKubeLoadBalancerNetworkingWithFlowLogging`) failed in runs #175 (2026-12-21), #182 (2026-12-22), and #190 (2026-12-24), first seen 2026-12-21 — though those prior occurrences manifested via kube-vip VIP delay or cluster "recycle"/datastore-migration events rather than tonight's plain CPU-starvation-during-apply symptom. Tonight's failure is a new specific symptom of that same known recurring class (resource-constrained single-node `HV=k` bootstrap), and it shares its root cause with the other two failures already investigated in this same run.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestDNIDandBackupDNID
+
+##### Failure
+
+```
+
+Timed out after 480.001s.
+app 2ef50af6-027a-4abc-8f22-5eae88de8c94 never served its readiness marker at http://172.20.20.226:8081/
+The function passed to Eventually returned the following error:
+    <*url.Error | 0x20adce31cd50>: 
+    Get "http://172.20.20.226:8081/": dial tcp 172.20.20.226:8081: connect: no route to host
+    {
+        Op: "Get",
+        URL: "http://172.20.20.226:8081/",
+        Err: <*net.OpError | 0x20adce9003c0>{
+            Op: "dial",
+            Net: "tcp",
+            Source: nil,
+            Addr: <*net.TCPAddr | 0x20adce1baf00>{
+                IP: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 172, 20, 20, 226],
+                Port: 8081,
+                Zone: "",
+            },
+            Err: <*os.SyscallError | 0x20adcdfb0be0>{
+                Syscall: "connect",
+                Err: <syscall.Errno>0x71,
+            },
+        },
+    }
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live diagnosis on the paused `edge-dev1` (172.20.20.226) shows the EVE/zedrouter/kubevirt networking plumbing for `vm1` (app `2ef50af6…`) is entirely correct — the DNAT rule (`8081 → 10.11.12.2:80`) is installed, the tap device `nbu1x1` is properly enslaved to bridge `bn1`, and the qemu process for the VM has been running continuously since 01:45 with no restarts. But `arping`/`ip neigh` show `10.11.12.2` as `FAILED` on `bn1` and the dnsmasq lease file for `bn1` is empty — the guest never did DHCP. Pulling the actual guest serial console confirms why: the Alpine cloud-init image (`generic_alpine-3.24.1-x86_64-bios-cloudinit-r0.qcow2`) boots its kernel cleanly but then just sits at an interactive `login:` prompt — a full grep of the console log for `cloud-init|network|eth0|dhcp` finds nothing at all, i.e. cloud-init (and therefore network/eth0 configuration and the app's own readiness-marker HTTP server) never ran. That's exactly why the controller-side readiness check to the DNAT'd port got "no route to host": there was never anything listening on `10.11.12.2`.
+
+This doesn't share a root cause with this run's earlier `volumemgr` image-download stall for the same app (which self-recovered via retry before `vm1` reached `RUNNING`) — that was a transient Alpine CDN read timeout, unrelated to this guest-boot/cloud-init failure. Per the ledger, `TestDNIDandBackupDNID`/`TestNodeClusterResilienceSuite` has hit a very similar signature before — on 2026-12-23 (run #185), a sibling VM (`vm3`) in this same test never completed DHCP despite fully correct host-side network plumbing, and that entry noted it couldn't see inside the guest to say more than "guest-boot networking failure." Tonight's live serial-console evidence sharpens that same recurring class into a specific mechanism: the Alpine cloud-init test-fixture image intermittently fails to run cloud-init/network-init on first boot, leaving the VM stuck at a bare login prompt with no network. So this is the same known/recurring issue, first observed 2026-12-23, now with a clearer root-cause mechanism.
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.001s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+This is a very well-documented, long-standing recurring bug. The live evidence matches it exactly.
+
+**Root cause:** This is the same long-standing `zedkube`/`zedmanager` failover-designation deadlock that has recurred in this ledger on nearly every nightly run since 2026-11-15/19 (most recently 2026-12-23 run #185, and dozens of entries before that), always for this exact test. Live evidence confirms the identical signature on `edge-dev3` (the node the app failed over to, after `edge-dev1` was powered off and is now `EVE_DEVICE_STATE_SUSPECT`): `zedkube.checkAppsStatus` permanently reports app `30ebd9d2-9f96-49eb-8502-b83d8fe8fd29` as `IsDNidNode:false ScheduledOnThisNode:false AppKubeStatus:NotInCluster`, and `zedmanager.getKubeAppActivateStatus`/`publishAppInstanceStatus` continuously log "not designated" / "suppressed," looping unchanged well past the 900s timeout. Because the app is never (re-)designated to a surviving node after the purge deletes the old-generation VMIRS, no domain config is ever handed to `domainmgr`, so no replacement VMIRS is ever created — `kubectl get vmirs,vmi,pods` on `edge-dev2`/`edge-dev3` returns "No resources found," exactly matching the `found []` assertion failure. This does not share a root cause with this run's earlier `TestDNIDandBackupDNID` failure (a guest-boot/cloud-init networking issue, unrelated). This is a known, unfixed, recurring issue dating back to 2026-11-15/2026-11-19, not a new regression.
+
+### TestStorageSuite: failure analysis
+
+#### TestVaultTrimAvoidsLowDiskSpaceMaintenance
+
+##### Failure
+
+```
+
+Timed out after 122.000s.
+/persist/vault ext4-on-zvol must be mounted before writing test data
+Expected success, but got an error:
+    <*fmt.wrapError | 0x24e1974f5de0>: 
+    failed to execute script over SSH for EVE device edge-dev: SSH handshake with 172.20.20.123:22: context deadline exceeded (stderr: )
+    {
+        msg: "failed to execute script over SSH for EVE device edge-dev: SSH handshake with 172.20.20.123:22: context deadline exceeded (stderr: )",
+        err: <*fmt.wrapError | 0x24e1974f5dc0>{
+            msg: "SSH handshake with 172.20.20.123:22: context deadline exceeded",
+            err: <context.deadlineExceededError>{},
+        },
+    }
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is the same resource‑contention failure mode already documented repeatedly in the ledger for `TestStorageSuite` under `HV=k`, just manifesting on a different test this time. Live evidence: `edge-dev` (4 vCPU/8 GiB) has been up only ~11 min with `load average: 12.16, 11.56, 5.96`, and `kubectl get pods -A` shows the whole kubevirt+CDI+longhorn stack still mid first‑boot bring‑up — `virt-handler` stuck `0/1 PodInitializing`, and `csi-attacher`/`csi-resizer`/`cdi-apiserver`/`longhorn-manager` all already restarted once within the last 3–7 minutes. The gotest.json timeline confirms this directly: the harness marked the cluster node "ready" at 02:00:44 (only ~8 min after boot), and SSH to the device then repeatedly flapped (connect → `i/o timeout` → reconnect, roughly every 20–30s) from 02:01:10 through 02:03:09, ultimately failing the SSH handshake entirely and timing out the `waitForVaultMounted` check at 122s. No panic/OOM/watchdog reboot shows up in dmesg, and the broker host itself (`pve-kratos`, 29% CPU, load 24–30/96 cores) is healthy — so this is CPU/scheduling starvation local to the single-boot, resource‑constrained device VM, not a device crash or broker overload.
+
+This device was reused (not rebooted) from the immediately preceding `TestVaultZvolTrimReclaimsBlocks`, which itself passed in this same run — so the contention didn't cause an outright failure there, but left the VM still absorbing the simultaneous kubevirt/CDI/longhorn bootstrap storm when the next test's heavy vault I/O began, tipping it over into SSH connectivity loss here.
+
+Per `live-ledger.md`, this exact mechanism — zvol-trim/vault I/O plus simultaneous kubevirt+CDI+longhorn first-boot bring-up overwhelming a single 4vCPU/8GB `HV=k` device VM — is a known, recurring issue for `TestStorageSuite`, first recorded 2026-11-18 (run #24) and recurring on 2026-11-19, 2026-11-21, 2026-11-23, 2026-11-26, and 2026-12-17/18 (always against `TestVaultZvolTrimReclaimsBlocks`). Tonight's failure is a new symptom (SSH handshake timeout on `TestVaultTrimAvoidsLowDiskSpaceMaintenance`) of that same unfixed underlying contention problem, not a distinct bug.
+
 ## [2026-12-24 -- 17.0.2-rc3 (run #190)](https://github.com/lf-edge/eve/actions/runs/51478220968)
 
 [Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/190/)
