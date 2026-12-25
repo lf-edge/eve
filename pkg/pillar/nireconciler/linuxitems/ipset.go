@@ -5,7 +5,6 @@ package linuxitems
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -120,11 +119,42 @@ func (c *IPSetConfigurator) Create(ctx context.Context, item dg.Item) error {
 	return nil
 }
 
-// Modify is not implemented.
-// Note that zedrouter does not need to ever modify Entries - they are either static
-// or dynamically managed by dnsmasq, i.e. outside zedrouter.
+// Modify adds and removes entries to match the new item.
+// Entries added at runtime by other processes (e.g. dnsmasq) are left untouched.
 func (c *IPSetConfigurator) Modify(ctx context.Context, oldItem, newItem dg.Item) (err error) {
-	return errors.New("not implemented")
+	oldSet, isIPSet := oldItem.(IPSet)
+	if !isIPSet {
+		return fmt.Errorf("invalid item type %T, expected IPSet", oldItem)
+	}
+	newSet, isIPSet := newItem.(IPSet)
+	if !isIPSet {
+		return fmt.Errorf("invalid item type %T, expected IPSet", newItem)
+	}
+	for _, entry := range newSet.Entries {
+		if generics.ContainsItem(oldSet.Entries, entry) {
+			continue
+		}
+		args := []string{"-exist", "add", newSet.SetName, entry}
+		if output, err := base.Exec(c.Log, ipsetCmd, args...).CombinedOutput(); err != nil {
+			err = fmt.Errorf("failed to add entry %s into ipset %s: %s (err: %w)",
+				entry, newSet.SetName, strings.TrimSpace(string(output)), err)
+			c.Log.Error(err)
+			return err
+		}
+	}
+	for _, entry := range oldSet.Entries {
+		if generics.ContainsItem(newSet.Entries, entry) {
+			continue
+		}
+		args := []string{"-exist", "del", newSet.SetName, entry}
+		if output, err := base.Exec(c.Log, ipsetCmd, args...).CombinedOutput(); err != nil {
+			err = fmt.Errorf("failed to remove entry %s from ipset %s: %s (err: %w)",
+				entry, newSet.SetName, strings.TrimSpace(string(output)), err)
+			c.Log.Error(err)
+			return err
+		}
+	}
+	return nil
 }
 
 // Delete removes ipset.
@@ -142,7 +172,17 @@ func (c *IPSetConfigurator) Delete(ctx context.Context, item dg.Item) error {
 	return nil
 }
 
-// NeedsRecreate always returns true - Modify is not implemented.
+// NeedsRecreate returns true if anything other than the entries changes.
 func (c *IPSetConfigurator) NeedsRecreate(oldItem, newItem dg.Item) (recreate bool) {
-	return true
+	oldSet, isIPSet := oldItem.(IPSet)
+	if !isIPSet {
+		return true
+	}
+	newSet, isIPSet := newItem.(IPSet)
+	if !isIPSet {
+		return true
+	}
+	return oldSet.SetName != newSet.SetName ||
+		oldSet.TypeName != newSet.TypeName ||
+		oldSet.AddrFamily != newSet.AddrFamily
 }
