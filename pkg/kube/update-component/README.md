@@ -10,7 +10,16 @@ Supported Components: cdi, kubevirt, longhorn, multus
 
 Upgrade Interface:
 
-1. GetVersion - returns a string version
+1. ConfiguredVersion - returns the version the component was last told to run,
+    the one in the manifest applied last. It moves as soon as an upgrade is
+    applied.
+1. DeployedVersion - returns the version the component has finished rolling
+    out, or "" while it has none. KubeVirt and CDI report it in their CR
+    status and keep the old version during a rollout. Multus has no rollout
+    record, so it reports its configured version, and Ready checks that every
+    pod runs it.
+    Longhorn records it once longhorn-manager has upgraded, before the volume
+    engines move to it.
 1. UpgradeSupported - accepts source and destination version, checks component backend to determine
     if the upgrade is supported.  Some components have strict version max distance upgrade rules.
     eg. v1.0.0->v3.1.0 not supported.
@@ -57,8 +66,8 @@ $ echo $?
 ### Check Upgrade Can Start "--check-upgrade-ready"
 
 Check once, without waiting, whether `--upgrade` would get past its readiness
-check now: rc 0 if the component is ready at its running version or an
-interrupted upgrade already applied the expected one, rc 2 otherwise, with the
+check now: rc 0 if the component is ready at its deployed version or an
+interrupted upgrade already configured the expected one, rc 2 otherwise, with the
 reason on stderr. kube-init asks this before it retries a deferred pass.
 
 ### Check Component Uptime "--get-uptime"
@@ -70,7 +79,9 @@ eg.
 
 ### Compare Component Version Against Expected "--compare"
 
-Just compare current version, return 0 for matching, 1 for not matching
+Compare the deployed version with the expected one, return 0 for matching, 1
+for not matching. A configured version that has not rolled out yet does not
+match.
 eg.
 `$ /usr/bin/update-component --versions-file /etc/expected_versions.yaml --component longhorn --compare
 $ echo $?
@@ -93,11 +104,13 @@ constraints deny, or that fails once it has started changing the cluster,
 exits 1. The reason is on stderr.
 
 Once the manifest is applied, the run waits up to 20 minutes for the component
-to report the new version, then exits 0 either way: images are pulled at this
+to deploy the new version, then exits 0 either way: images are pulled at this
 point, and the caller's `--check-comp-ready` decides. If an earlier run was
-interrupted after applying Longhorn's manifest, the next run applies it again
-instead of waiting for the old version to be ready; if the pre-upgrade settings
-cannot be applied on such a run, it still exits 2.
+interrupted after applying a manifest, the component is configured at the
+expected version but has not deployed it. The next run then applies the
+manifest again instead of waiting for the old version to be ready; if
+Longhorn's pre-upgrade settings cannot be applied on such a run, it still
+exits 2.
 
 Longhorn is upgraded from the manifest the kube container ships for the
 expected version, `/etc/lh-cfg-<version>.yaml`. It may move up by one minor
