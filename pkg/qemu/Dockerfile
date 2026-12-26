@@ -24,9 +24,9 @@ ARG BUILD_PKGS_BASE="build-base meson samurai pkgconf python3 py3-setuptools py3
 # Headers and libraries of the target that QEMU and liburing build against.
 ARG TARGET_DEV_PKGS="musl-dev libgcc linux-headers glib-dev pixman-dev zlib-dev gnutls-dev \
     libusb-dev zstd-dev libaio-dev bzip2-dev libcap-ng-dev attr-dev util-linux-dev dtc-dev"
-ARG EVE_ALPINE_IMAGE=lfedge/eve-alpine:baaf760745e9195ab7785673983a7d9d51586166
+ARG EVE_ALPINE_IMAGE=lfedge/eve-alpine:61f5ee858943c9c4aacb3dc580c6e5ea793fc05d
 
-FROM lfedge/eve-uefi:e53e1b21f6a0a913069eb65a7b8a387eb620cf65 AS uefi-build
+FROM lfedge/eve-uefi:dc141dd5706892093a0763351895e34fc2904cb0 AS uefi-build
 
 # The base the scripts run on, and the Alpine libraries QEMU links.
 # hadolint ignore=DL3006

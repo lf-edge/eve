@@ -36,7 +36,7 @@ ADD https://github.com/k3s-io/k3s/releases/download/${K3S_VERSION}/k3s-arm64 /k3
 # hadolint ignore=DL3006
 FROM k3s-${TARGETARCH} AS k3s
 
-FROM lfedge/eve-alpine:baaf760745e9195ab7785673983a7d9d51586166 AS build
+FROM lfedge/eve-alpine:61f5ee858943c9c4aacb3dc580c6e5ea793fc05d AS build
 
 ARG TARGETARCH
 ENV PKGS="alpine-baselayout musl-utils iproute2 iptables curl openrc \
