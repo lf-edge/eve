@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-FROM lfedge/eve-alpine:fdd203cfda43dadd2b363ce843e073e9d7d89ea8 AS build-base
+FROM lfedge/eve-alpine:7449beacc564244f445a07d9d5815e7ed6b4f9e4 AS build-base
 
 FROM build-base AS build-amd64
 FROM build-base AS build-arm64
