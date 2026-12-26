@@ -5,9 +5,9 @@ ARG EVE_KERNEL
 # hadolint ignore=DL3006
 FROM ${EVE_KERNEL} AS kernel
 
-FROM lfedge/eve-bpftrace:bc625d6870b12ba0255555d5f14acd3d3ab7e123 AS eve-bpftrace
+FROM lfedge/eve-bpftrace:beacad39cc874ef5a658d40c41c1142cbdb767e8 AS eve-bpftrace
 
-FROM lfedge/eve-alpine:fdd203cfda43dadd2b363ce843e073e9d7d89ea8 AS bpftrace
+FROM lfedge/eve-alpine:7449beacc564244f445a07d9d5815e7ed6b4f9e4 AS bpftrace
 
 # Runtime libraries of the bpftrace 0.23.3 build in pkg/bpftrace (LLVM 20),
 # copied into the compile VM by copy-out.sh (which needs ldd from musl-utils).
