@@ -2,6 +2,695 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-26 -- 0.0.0-master-76070fe2 (run #199)](https://github.com/lf-edge/eve/actions/runs/51854208271)
+
+[Full report](https://lf-edge.github.io/eve/test/master/runs/199/)
+
+### TestAppsSuite: failure analysis
+
+#### TestMemoryPressureEvents
+
+##### Failure
+
+```
+
+Timed out after 300.001s.
+the watcher did not force a GC on pillar's memory pressure
+Expected
+    <int>: 1
+to be >
+    <int>: 1
+```
+
+##### Claude's conclusion
+
+Host load is healthy (25% CPU, no swap), so this isn't infra flakiness — consistent with a deterministic code-level bug rather than environment contention. I have sufficient evidence to conclude.
+
+**Root cause:** Live logs confirm the exact documented mechanism — at 22:25:46 a forced GC set watcher's rate-limit gate to `next GC when MemStats.Alloc=82735KB`, but watcher's own heap samples stayed flat in the 30–43MB range for the rest of the test window. Three genuine cgroup pressure events fired on `eve/services/pillar` at 22:33:34, 22:33:58, and 22:34:32 (logged by `memory-monitor`), but since the heap never climbed back to the ~82MB gate, none of them triggered a second forced GC, leaving the test's GC counter stuck at 1 instead of >1. Broker host load is healthy (25% CPU, no swap), ruling out infra contention. This is the identical watcher gate-vs-heap mismatch recorded in `live-ledger.md` for this exact test going back to run #82 (2026-12-01) and recurring on nearly every night since, including earlier tonight in this same run (#194) — so this is a long-standing known/recurring issue, not a new regression.
+
+### TestBootstrapSuite: failure analysis
+
+#### TestBootstrapWithLastResortDisabled
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-kvm-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev": failed to copy template disk to "/root/.evetest/images/eve-9cb99251-edge-dev/disk.qcow2": write /root/.evetest/images/eve-9cb99251-edge-dev/disk.qcow2: copy_file_range: no space left on device
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is a disk-space exhaustion on the evetest broker host (`pve-kratos`), not an EVE/pillar bug — no EVE device was ever created (`evetest status` shows "No EVE devices found"), and the failure happened in evetest's own image-staging step within ~1 second of "Reusing cached EVE image template," writing the per-device overlay `/root/.evetest/images/eve-9cb99251-edge-dev/disk.qcow2`. Tellingly, the ZFS-backed pools `evetest broker status` reports (`zfspool`: 2080.5/6088.0 GiB free, `evetest-import`: 2080.5/2080.6 GiB free) are both healthy, so `/root/.evetest/images` must live on a separate, unreported filesystem (likely the broker's local root/`/root` volume) that filled up independently — consistent with the ledger's recurring theme of this exact path (`/root/.evetest/images/...disk.qcow2`) being a chronic trouble spot on this broker, though usually via a different symptom (qcow2 `refcount block` metadata corruption, seen many nights across the ledger) rather than this specific `copy_file_range: no space left on device` signature.
+
+I found no prior ledger entry matching this exact "no space left on device"/`copy_file_range` signature at this path, so it's not a previously-documented recurring failure in that specific form — but it is part of the same broader, well-established class of broker-local-storage pressure at `/root/.evetest/images` that recurs throughout the ledger (e.g. the `/tmp`-full case for `TestBootstrapWithInstaller` on 2026-11-14/run #17, and the many qcow2-corruption cases on this same path across multiple nights). No other failure has been investigated in this run yet, so there's nothing to compare for a shared root cause tonight, and no PR diff was supplied for a RELATED assessment.
+
+### TestBulkDeploymentSuite: failure analysis
+
+#### TestBulkAppDeployment
+
+##### Failure
+
+```
+
+deployment: not every application reached RUNNING:
+app 48749d70-108b-403a-81b3-5350167d8e95 did not reach RUNNING within 50m0s (last state INSTALLED)
+app 3e1913d0-dbf6-4730-b604-076362509ae6 did not reach RUNNING within 50m0s (last state INSTALLED)
+app 63a90d03-8cb0-467b-ae60-8ecaff5b1aa7 did not reach RUNNING within 50m0s (last state INSTALLED)
+app 7d1aa92b-e7e2-45f8-96f4-b12617d1ad60 did not reach RUNNING within 50m0s (last state INSTALLED)
+app 64874939-521b-4890-b930-1dfa16f56b3d did not reach RUNNING within 50m0s (last state INSTALLED)
+app 61ac7aa4-7d18-40d7-8aaf-3ed8c079cb01 did not reach RUNNING within 50m0s (last state INSTALLED)
+app 4f2a9979-6e01-4da9-ba02-6e48ffc0459f did not reach RUNNING within 50m0s (last state INSTALLED)
+app f66845ae-978b-4b54-9215-0638813542d4 did not reach RUNNING within 50m0s (last state INSTALLED)
+app 057d0619-dcea-4563-a501-eff7c2050999 did not reach RUNNING within 50m0s (last state INSTALLED)
+app 8c62136c-f495-47e9-bbcb-8226afc718e0 did not reach RUNNING within 50m0s (last state INSTALLED)
+app 95c58f6e-a21b-4c47-9754-913aac8874ee did not reach RUNNING within 50m0s (last state INSTALLED)
+app af4a2817-29d6-457a-a185-c6f46de7bdf9 did not reach RUNNING within 50m0s (last state INSTALLED)
+app 51bf990d-ef75-4afe-9756-4c117ad99368 did not reach RUNNING within 50m0s (last state INSTALLED)
+app cca411c2-4d41-4039-ab1a-795ca7df88de did not reach RUNNING within 50m0s (last state INSTALLED)
+app 82dbec92-a7b4-4eb0-b8ca-353b3a6bc2a8 did not reach RUNNING within 50m0s (last state INSTALLED)
+app 3545bbf0-e73b-48fd-8ac8-a57fabdb0a2a did not reach RUNNING within 50m0s (last state INSTALLED)
+app da344ec7-825e-40f1-8731-e2ccea48ea73 did not reach RUNNING within 50m0s (last state INSTALLED)
+app 3578f4bc-5d14-4e8d-b93a-28f1714fd2b5 did not reach RUNNING within 50m0s (last state INSTALLED)
+Expected
+    <[]error | len:18, cap:32>: [
+        <*errors.errorString | 0xa5a17b72960>{
+            s: "app 48749d70-108b-403a-81b3-5350167d8e95 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xa5a1759d670>{
+            s: "app 3e1913d0-dbf6-4730-b604-076362509ae6 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xa5a17b72980>{
+            s: "app 63a90d03-8cb0-467b-ae60-8ecaff5b1aa7 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xa5a1759d680>{
+            s: "app 7d1aa92b-e7e2-45f8-96f4-b12617d1ad60 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xa5a1759d690>{
+            s: "app 64874939-521b-4890-b930-1dfa16f56b3d did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xa5a17b72990>{
+            s: "app 61ac7aa4-7d18-40d7-8aaf-3ed8c079cb01 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xa5a17b729a0>{
+            s: "app 4f2a9979-6e01-4da9-ba02-6e48ffc0459f did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xa5a17b729b0>{
+            s: "app f66845ae-978b-4b54-9215-0638813542d4 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xa5a1759d6a0>{
+            s: "app 057d0619-dcea-4563-a501-eff7c2050999 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xa5a17b729c0>{
+            s: "app 8c62136c-f495-47e9-bbcb-8226afc718e0 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xa5a1759d6b0>{
+            s: "app 95c58f6e-a21b-4c47-9754-913aac8874ee did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xa5a17b729d0>{
+            s: "app af4a2817-29d6-457a-a185-c6f46de7bdf9 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xa5a17b729e0>{
+            s: "app 51bf990d-ef75-4afe-9756-4c117ad99368 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xa5a1759d6c0>{
+            s: "app cca411c2-4d41-4039-ab1a-795ca7df88de did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xa5a17b729f0>{
+            s: "app 82dbec92-a7b4-4eb0-b8ca-353b3a6bc2a8 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xa5a1759d6d0>{
+            s: "app 3545bbf0-e73b-48fd-8ac8-a57fabdb0a2a did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xa5a17b72a00>{
+            s: "app da344ec7-825e-40f1-8731-e2ccea48ea73 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xa5a1759d6e0>{
+            s: "app 3578f4bc-5d14-4e8d-b93a-28f1714fd2b5 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+    ]
+to be empty
+```
+
+##### Claude's conclusion
+
+This confirms it exactly: live evidence matches the vTPM cap exhaustion signature precisely — `vTPM startup failed ... received status code 429 ... vTPM max number of SWTPM instances reached 32`, and 33 live `swtpm` processes currently running on the device (at the 32-instance soft cap plus one in flux), with exactly 18 stuck apps = 50 − 32.
+
+**Root cause:** This is the identical `pkg/vtpm/swtpm-vtpm` hard cap of 32 concurrent SWTPM instances that this suite structurally exceeds by launching 50 apps — confirmed live via `app-info` showing the app permanently stuck with `vTPM max number of SWTPM instances reached 32` and 33 `swtpm` processes currently running on the device. The broker host (`pve-kratos`) is lightly loaded (11% CPU, load 13.66, no swap), ruling out infra contention. This is a known, recurring issue per `live-ledger.md`, previously logged for this same suite in run #184 (2026-12-23) and run #189 (2026-12-24) — this run (#51854208271, building commit `76070fe2`) is simply the latest recurrence of the same unresolved structural cap vs. test-app-count mismatch, not a new regression.
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestPNACWithoutProxy
+
+##### Failure
+
+```
+
+Timed out after 600.001s.
+Expected to satisfy: Device has enrolled NEW certificate for 802.1x AND deleted the obsolete certificate
+machineArch:"x86_64" cpuArch:"x86_64" platform:"x86_64" ncpu:4 memory:7919 storage:40006 powerCycleCounter:-1 minfo:{manufacturer:"QEMU" productName:"Standard PC (Q35 + ICH9, 2009)" version:"pc-q35-11.1" serialNumber:"C4TK02HA" UUID:"Not Settable" biosVendor:"EDK II" biosVersion:"unknown" biosReleaseDate:"02/02/2022"} assignableAdapters:{type:PhyIoNetEth name:"ethernet0" members:"ethernet0" usedByBaseOS:true ioAddressList:{macAddress:"da:39:78:d0:19:f2"} usage:PhyIoUsageMgmtAndApps} dns:{DNSservers:"127.0.0.1:53" DNSsearch:"test."} storageList:{device:"nbd13"} storageList:{mountPath:"/persist/newlog"} storageList:{device:"nbd4"} storageList:{device:"nbd10"} storageList:{device:"vda" total:65536} storageList:{mountPath:"/persist/memory-monitor/output"} storageList:{mountPath:"/persist/status"} storageList:{device:"nbd3"} storageList:{device:"vda9" total:40953 partitionLabel:"P3" partitionTypeGuid:"5f24425a-2dfa-11e8-a270-7b663faccc2c" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30059"} storageList:{device:"nbd0"} storageList:{device:"vda2" total:10240 partitionLabel:"IMGA" partitionTypeGuid:"5dfbf5f4-2848-4bac-aa5e-0d9a20b745a6" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30052"} storageList:{device:"nbd14"} storageList:{mountPath:"/persist/patchEnvelopesUsageCache"} storageList:{device:"vda4" total:5 partitionLabel:"CONFIG" partitionTypeGuid:"13307e62-cd9c-4920-8f9b-91b45828b798" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30054"} storageList:{device:"nbd11"} storageList:{device:"nbd15"} storageList:{mountPath:"/persist/vault/verifier"} storageList:{device:"nbd7"} storageList:{mountPath:"/persist/ingested"} storageList:{mountPath:"/persist/checkpoint"} storageList:{mountPath:"/persist/vault/downloader"} storageList:{mountPath:"/persist/netdump"} storageList:{mountPath:"/persist/agentdebug"} storageList:{device:"nbd8"} storageList:{mountPath:"/persist/log"} storageList:{device:"nbd6"} storageList:{device:"/persist/vector/data/buffer/v2/keep_sent_queue_socket/buffer-data-0.dat"} storageList:{mountPath:"/persist/certs"} storageList:{mountPath:"/persist/clear/volumes"} storageList:{mountPath:"/persist/patchEnvelopesCache"} storageList:{device:"/persist/vector/data/buffer/v2/dev_upload_socket/buffer-data-0.dat"} storageList:{device:"nbd1"} storageList:{device:"vda7" total:2048 partitionLabel:"EFI System" partitionTypeGuid:"c12a7328-f81f-11d2-ba4b-00a0c93ec93b" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30056"} storageList:{device:"nbd2"} storageList:{mountPath:"/hostfs" total:245} storageList:{mountPath:"/persist/tmp"} storageList:{device:"vda3" total:10240 partitionLabel:"IMGB" partitionTypeGuid:"5dfbf5f4-2848-4bac-aa5e-0d9a20b745a6" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30053"} storageList:{mountPath:"/persist" total:40006 storageLocation:true} storageList:{mountPath:"/persist/containerd-system-root"} storageList:{mountPath:"/persist/vault/containerd"} storageList:{device:"nbd5"} storageList:{device:"vda1" total:2048 partitionLabel:"EFI System" partitionTypeGuid:"c12a7328-f81f-11d2-ba4b-00a0c93ec93b" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30051"} storageList:{mountPath:"/config" total:5} storageList:{device:"nbd9"} storageList:{mountPath:"/persist/nettrace"} storageList:{device:"nbd12"} storageList:{mountPath:"/" total:3960} storageList:{mountPath:"/persist/clear"} storageList:{mountPath:"/persist/lost+found"} storageList:{mountPath:"/persist/vault"} storageList:{mountPath:"/persist/vault/volumes"} bootTime:{seconds:1798236479} swList:{activated:true partitionLabel:"IMGA" partitionDevice:"/dev/vda2" partitionState:"active" status:INSTALLED shortVersion:"0.0.0-master-76070fe2-kvm-amd64" downloadProgress:100 userStatus:UPDATED} swList:{partitionLabel:"IMGB" partitionDevice:"/dev/vda3" partitionState:"unused" status:INITIAL} HostName:"347790ab-8d53-4711-ac74-264c66369be2" lastRebootReason:"NORMAL: First boot of device - at 2026-12-25T22:08:42.77228211Z" lastRebootTime:{seconds:1798236522 nanos:772282110} systemAdapter:{status:{version:1 key:"zedagent" timePriority:{seconds:1798236605 nanos:491509197} lastSucceeded:{seconds:1798236623 nanos:454088049} ports:{ifname:"eth0" name:"ethernet0" isMgmt:true free:true dhcpType:4 subnet:"172.20.20.0/24" domainname:"test." proxy:{} macAddr:"da:39:78:d0:19:f2" IPAddrs:"172.20.20.123" defaultRouters:"172.20.20.1" dns:{DNSservers:"10.16.16.25" DNSdomain:"test."} up:true err:{timestamp:{seconds:1798236623 nanos:453956363}} usage:PhyIoUsageMgmtAndApps networkUUID:"bb14e18b-58e7-4e04-8228-95fdf364a45d" mtu:1500 config_source:{origin:NETWORK_CONFIG_ORIGIN_CONTROLLER submitted_at:{seconds:1798236605 nanos:491509197}} pnac_status:{enabled:true state:SUPPLICANT_STATE_AUTHENTICATED last_auth_timestamp:{seconds:1798236617}}}}} HSMStatus:NOTFOUND dataSecAtRestInfo:{status:DATASEC_AT_REST_DISABLED info:"TPM is either absent or not in use" vaultList:{name:"Application Data Store" status:DATASEC_AT_REST_DISABLED vaultErr:{description:"TPM is either absent or not in use" timestamp:{seconds:1798236588 nanos:593830166} severity:SEVERITY_ERROR} pcrStatus:PCR_DISABLED unlock_method:VAULT_UNLOCK_METHOD_NO_TPM}} sec_info:{sha_root_ca:"w\xe8vƌ\x96\xa1\xa1\xb6\xfd\xe6\x9bB\xb8\x08t\xc4?\x0c\xb0W\x9a\xf2ߏ\x95\xafq\x16\xdev\xe9"} configItemStatus:{configItems:{key:"app.allow.vnc" value:{value:"true"}} configItems:{key:"debug.default.loglevel" value:{value:"debug"}} configItems:{key:"debug.default.remote.loglevel" value:{value:"debug"}} configItems:{key:"debug.enable.console" value:{value:"true"}} configItems:{key:"debug.enable.ssh" value:{value:"ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC+H1RQUqHjFBJgGpslC73XsLz8Fg5WpNPble9naKyWz1Um8D2bOtQK/yguCImPeBYcH7/73z8dtC6d+dT0UF26+o7Vh6RN/U2X/5nkaZr7oM5QwwZTsD7Nd2Szww9wrRhXvpV0aFgUBDM9BIF1qBQxLNd+Jp8uttrgF3zj/cm7+SXllG54sv8WFBMfTX7J8cQ1jxLyp/Sc6PXK0zBaVzZwhmCCmI6CIzJK6ahMRgXm2vSP6doYibkB3ETSskaCXSHxDiZoaQK2ZY+GqNZkUusbau43MXVPTiJknXqUcmXhQmwyMSltQ3G54jcgn4TDObSQnW7vGdLI7zIEAHnk5D1BmKzQUBh5aRLdhBtb6T3uvVtAqGgnXWKD+d2GjMiy4G31zfIlArvC3G8LxwsDoxQL0XKaFjnEmXIptVXC68zq+laIM8YGDDOCEc6RfczP7lA4p6rv0gQUfTNqy0P3a4ulvIDb4hET1Gkh+Azkuw1do9NIhXPxDBmPdkTnKwJv6XelpdCPCw1QT5o7WdOkUgorf/e03jGDnnn1QBWpSPB9gLB/oDmT/Gzm8tCYaq7ggwYUq1fSMBvnbFaclH1KVcC2Gwn8UPLt9HHa/mGywuISZYl3gy7ztlKyAjHEZH053U7I8OaMvv/CFo9aR4Teeb5848REZYAes+yJIz3lJV1K5Q=="}} configItems:{key:"newlog.allow.fastupload" value:{value:"true"}} configItems:{key:"scep.retry.interval" value:{value:"60"}} configItems:{key:"timer.config.interval" value:{value:"5"}} configItems:{key:"timer.deviceinfo.interval" value:{value:"30"}} configItems:{key:"timer.download.retry" value:{value:"60"}} configItems:{key:"timer.location.app.interval" value:{value:"20"}} configItems:{key:"timer.location.cloud.interval" value:{value:"300"}} configItems:{key:"timer.metric.interval" value:{value:"20"}} configItems:{key:"timer.port.testbetterinterval" value:{value:"60"}} configItems:{key:"timer.port.testfailinterval" value:{value:"60"}} configItems:{key:"timer.test.baseimage.update" value:{value:"60"}}} last_boot_reason:BOOT_REASON_FIRST hardware_watchdog_present:true reboot_inprogress:true capabilities:{HWAssistedVirtualization:true IOVirtualization:true} state:ZDEVICE_STATE_REBOOTING storage_info:{pool_name:"/persist" storage_type:STORAGE_TYPE_INFO_EXT4 storage_state:STORAGE_STATUS_ONLINE disks:{disk_name:{name:"/dev/vda9" serial:"unknown"} status:STORAGE_STATUS_ONLINE smart_status:"failed"}} attestation_info:{state:ATTESTATION_STATE_COMPLETE error:{description:"[ATTEST] No escrow data" timestamp:{seconds:1798236598 nanos:345370721} severity:SEVERITY_ERROR}} api_capability:API_CAPABILITY_DEFERRED_QUEUE_METRICS optional_capabilities:{hw_inventory_support:true cpu_placement:true} device_name:"edge-dev" enrolled_certs:{cert_enrollment_profile_name:"scep-test" subject:{common_name:"edge-dev" organization:"lf-edge" country:"US"} issuer:{common_name:"SCEP CA" organization:"Example" organizational_unit:"Lab" country:"US"} san_uri:"urn:Name:edge-dev" issue_timestamp:{seconds:1798236014} expiration_timestamp:{seconds:1829772614} renew_period_percent:50 sha256_fingerprint:"390fdf264f58d70c3bd23d430631a231a465e8ddaff146d9b8923604e489f7b6" status:CERT_STATUS_AVAILABLE} cpu_pools:{kind:CPU_POOL_KIND_HOUSEKEEPING cpu_ids:0 cpu_ids:1 cpu_ids:2 cpu_ids:3 free_cpu_ids:3 total_threads:4 allocated_threads:3 free_threads:1 total_cores:4 free_whole_cores:1} cpu_pools:{kind:CPU_POOL_KIND_DEDICATED} cpu_pools:{kind:CPU_POOL_KIND_ISOLATED}
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live SDN hostapd logs show `edge-dev` (MAC `da:39:78:d0:19:f2`) completed a clean EAP-TLS handshake (`CTRL-EVENT-EAP-SUCCESS` → `AP-STA-CONNECTED`) at `t=1798236617`, matching `pnac_status.last_auth_timestamp` in `evetest status`. 139s later (`t=1798236756`), hostapd initiated a re-authentication (`CTRL-EVENT-EAP-STARTED`) that never completed — the station disconnected (`AP-STA-DISCONNECTED`) mid-handshake and a further `EAP-STARTED`/`EAP-PROPOSED-METHOD` exchange was left hanging with no subsequent `EAP-SUCCESS` or `EAP-FAILURE`. No further 802.1X events have occurred since (now ~784s later, well past the test's 600s timeout), and `evetest status` shows the device stuck with `state:ZDEVICE_STATE_REBOOTING`/`reboot_inprogress:true` and `EVE_DEVICE_STATE_SUSPECT`. The broker (`pve-kratos`, 29% CPU, no swap, healthy storage) shows no infra contention, so this is a device/wpa_supplicant-vs-reboot timing defect, not environment flakiness.
+
+This is a known, long-recurring issue in the ledger: the exact "`Device has enrolled NEW certificate for 802.1x`" timeout signature on `TestPNACWithProxy`/`TestPNACWithoutProxy` first appears on 2026-11-09 (run #12) and recurs on roughly 20+ nightly runs since, including the previous night (2026-12-24, run #189, both as `TestPNACWithProxy` with the identical EAP-Success→stuck-reauth mechanism, and `TestPNACWithoutProxy` with a related zedagent stale-cert-reporting variant). Tonight's failure is the same stuck-reauth mechanism as `TestPNACWithProxy` in this very run's earlier failures, not a new regression.
+
+No PR diff was supplied for this investigation.
+#### TestPNACWithProxy
+
+##### Failure
+
+```
+
+Timed out after 600.001s.
+Expected to satisfy: Device has enrolled NEW certificate for 802.1x AND deleted the obsolete certificate
+machineArch:"x86_64" cpuArch:"x86_64" platform:"x86_64" ncpu:4 memory:7919 storage:40006 powerCycleCounter:-1 minfo:{manufacturer:"QEMU" productName:"Standard PC (Q35 + ICH9, 2009)" version:"pc-q35-11.1" serialNumber:"USWX1P8A" UUID:"Not Settable" biosVendor:"EDK II" biosVersion:"unknown" biosReleaseDate:"02/02/2022"} assignableAdapters:{type:PhyIoNetEth name:"ethernet0" members:"ethernet0" usedByBaseOS:true ioAddressList:{macAddress:"da:39:78:d0:19:f2"} usage:PhyIoUsageMgmtAndApps} dns:{DNSservers:"127.0.0.1:53" DNSsearch:"test."} storageList:{mountPath:"/persist/log"} storageList:{device:"nbd9"} storageList:{device:"nbd11"} storageList:{device:"nbd2"} storageList:{device:"vda7" total:2048 partitionLabel:"EFI System" partitionTypeGuid:"c12a7328-f81f-11d2-ba4b-00a0c93ec93b" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30056"} storageList:{mountPath:"/persist/newlog"} storageList:{device:"nbd10"} storageList:{device:"nbd0"} storageList:{mountPath:"/persist/nettrace"} storageList:{mountPath:"/persist/lost+found"} storageList:{device:"vda1" total:2048 partitionLabel:"EFI System" partitionTypeGuid:"c12a7328-f81f-11d2-ba4b-00a0c93ec93b" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30051"} storageList:{mountPath:"/persist/vault/verifier"} storageList:{mountPath:"/persist/clear"} storageList:{device:"nbd13"} storageList:{mountPath:"/persist/patchEnvelopesUsageCache"} storageList:{mountPath:"/persist/memory-monitor/output"} storageList:{device:"nbd1"} storageList:{mountPath:"/" total:3960} storageList:{device:"vda9" total:40953 partitionLabel:"P3" partitionTypeGuid:"5f24425a-2dfa-11e8-a270-7b663faccc2c" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30059"} storageList:{mountPath:"/persist/agentdebug"} storageList:{device:"/persist/vector/data/buffer/v2/keep_sent_queue_socket/buffer-data-0.dat"} storageList:{device:"nbd3"} storageList:{mountPath:"/persist/vault"} storageList:{device:"nbd7"} storageList:{mountPath:"/persist/vault/volumes"} storageList:{device:"vda4" total:5 partitionLabel:"CONFIG" partitionTypeGuid:"13307e62-cd9c-4920-8f9b-91b45828b798" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30054"} storageList:{device:"nbd8"} storageList:{device:"/persist/vector/data/buffer/v2/dev_upload_socket/buffer-data-0.dat"} storageList:{mountPath:"/persist/checkpoint"} storageList:{device:"nbd6"} storageList:{mountPath:"/persist/containerd-system-root"} storageList:{mountPath:"/persist/vault/downloader"} storageList:{device:"nbd14"} storageList:{mountPath:"/persist" total:40006 storageLocation:true} storageList:{mountPath:"/config" total:5} storageList:{mountPath:"/persist/patchEnvelopesCache"} storageList:{device:"vda2" total:10240 partitionLabel:"IMGA" partitionTypeGuid:"5dfbf5f4-2848-4bac-aa5e-0d9a20b745a6" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30052"} storageList:{mountPath:"/hostfs" total:245} storageList:{device:"nbd4"} storageList:{mountPath:"/persist/clear/volumes"} storageList:{mountPath:"/persist/tmp"} storageList:{device:"vda3" total:10240 partitionLabel:"IMGB" partitionTypeGuid:"5dfbf5f4-2848-4bac-aa5e-0d9a20b745a6" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30053"} storageList:{mountPath:"/persist/status"} storageList:{device:"nbd12"} storageList:{mountPath:"/persist/netdump"} storageList:{device:"vda" total:65536} storageList:{device:"nbd15"} storageList:{mountPath:"/persist/ingested"} storageList:{device:"nbd5"} storageList:{mountPath:"/persist/certs"} storageList:{mountPath:"/persist/vault/containerd"} bootTime:{seconds:1798237744} swList:{activated:true partitionLabel:"IMGA" partitionDevice:"/dev/vda2" partitionState:"active" status:INSTALLED shortVersion:"0.0.0-master-76070fe2-kvm-amd64" downloadProgress:100 userStatus:UPDATED} swList:{partitionLabel:"IMGB" partitionDevice:"/dev/vda3" partitionState:"unused" status:INITIAL} HostName:"763e220b-9628-4855-8f46-e93dc1974e01" lastRebootReason:"NORMAL: First boot of device - at 2026-12-25T22:29:38.669639693Z" lastRebootTime:{seconds:1798237778 nanos:669639693} systemAdapter:{status:{version:1 key:"zedagent" timePriority:{seconds:1798237855 nanos:861002259} lastSucceeded:{seconds:1798237871 nanos:597147570} ports:{ifname:"eth0" name:"ethernet0" isMgmt:true free:true dhcpType:4 subnet:"172.20.20.0/24" domainname:"test." proxy:{} macAddr:"da:39:78:d0:19:f2" IPAddrs:"172.20.20.123" defaultRouters:"172.20.20.1" dns:{DNSservers:"10.16.16.25" DNSdomain:"test."} up:true err:{timestamp:{seconds:1798237871 nanos:597026574}} usage:PhyIoUsageMgmtAndApps networkUUID:"2f2b54db-97ee-4aca-a29b-a96d9d91142e" mtu:1500 config_source:{origin:NETWORK_CONFIG_ORIGIN_CONTROLLER submitted_at:{seconds:1798237855 nanos:861002259}} pnac_status:{enabled:true state:SUPPLICANT_STATE_AUTHENTICATED last_auth_timestamp:{seconds:1798237865}}}}} HSMStatus:NOTFOUND dataSecAtRestInfo:{status:DATASEC_AT_REST_DISABLED info:"TPM is either absent or not in use" vaultList:{name:"Application Data Store" status:DATASEC_AT_REST_DISABLED vaultErr:{description:"TPM is either absent or not in use" timestamp:{seconds:1798237846 nanos:574835857} severity:SEVERITY_ERROR} pcrStatus:PCR_DISABLED unlock_method:VAULT_UNLOCK_METHOD_NO_TPM}} sec_info:{sha_root_ca:"w\xe8vƌ\x96\xa1\xa1\xb6\xfd\xe6\x9bB\xb8\x08t\xc4?\x0c\xb0W\x9a\xf2ߏ\x95\xafq\x16\xdev\xe9"} configItemStatus:{configItems:{key:"app.allow.vnc" value:{value:"true"}} configItems:{key:"debug.default.loglevel" value:{value:"debug"}} configItems:{key:"debug.default.remote.loglevel" value:{value:"debug"}} configItems:{key:"debug.enable.console" value:{value:"true"}} configItems:{key:"debug.enable.ssh" value:{value:"ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC+H1RQUqHjFBJgGpslC73XsLz8Fg5WpNPble9naKyWz1Um8D2bOtQK/yguCImPeBYcH7/73z8dtC6d+dT0UF26+o7Vh6RN/U2X/5nkaZr7oM5QwwZTsD7Nd2Szww9wrRhXvpV0aFgUBDM9BIF1qBQxLNd+Jp8uttrgF3zj/cm7+SXllG54sv8WFBMfTX7J8cQ1jxLyp/Sc6PXK0zBaVzZwhmCCmI6CIzJK6ahMRgXm2vSP6doYibkB3ETSskaCXSHxDiZoaQK2ZY+GqNZkUusbau43MXVPTiJknXqUcmXhQmwyMSltQ3G54jcgn4TDObSQnW7vGdLI7zIEAHnk5D1BmKzQUBh5aRLdhBtb6T3uvVtAqGgnXWKD+d2GjMiy4G31zfIlArvC3G8LxwsDoxQL0XKaFjnEmXIptVXC68zq+laIM8YGDDOCEc6RfczP7lA4p6rv0gQUfTNqy0P3a4ulvIDb4hET1Gkh+Azkuw1do9NIhXPxDBmPdkTnKwJv6XelpdCPCw1QT5o7WdOkUgorf/e03jGDnnn1QBWpSPB9gLB/oDmT/Gzm8tCYaq7ggwYUq1fSMBvnbFaclH1KVcC2Gwn8UPLt9HHa/mGywuISZYl3gy7ztlKyAjHEZH053U7I8OaMvv/CFo9aR4Teeb5848REZYAes+yJIz3lJV1K5Q=="}} configItems:{key:"newlog.allow.fastupload" value:{value:"true"}} configItems:{key:"scep.retry.interval" value:{value:"60"}} configItems:{key:"timer.config.interval" value:{value:"5"}} configItems:{key:"timer.deviceinfo.interval" value:{value:"30"}} configItems:{key:"timer.download.retry" value:{value:"60"}} configItems:{key:"timer.location.app.interval" value:{value:"20"}} configItems:{key:"timer.location.cloud.interval" value:{value:"300"}} configItems:{key:"timer.metric.interval" value:{value:"20"}} configItems:{key:"timer.port.testbetterinterval" value:{value:"60"}} configItems:{key:"timer.port.testfailinterval" value:{value:"60"}} configItems:{key:"timer.test.baseimage.update" value:{value:"60"}}} last_boot_reason:BOOT_REASON_FIRST hardware_watchdog_present:true reboot_inprogress:true capabilities:{HWAssistedVirtualization:true IOVirtualization:true} state:ZDEVICE_STATE_REBOOTING storage_info:{pool_name:"/persist" storage_type:STORAGE_TYPE_INFO_EXT4 storage_state:STORAGE_STATUS_ONLINE disks:{disk_name:{name:"/dev/vda9" serial:"unknown"} status:STORAGE_STATUS_ONLINE smart_status:"failed"}} attestation_info:{state:ATTESTATION_STATE_COMPLETE error:{description:"[ATTEST] No escrow data" timestamp:{seconds:1798237847 nanos:86383982} severity:SEVERITY_ERROR}} api_capability:API_CAPABILITY_DEFERRED_QUEUE_METRICS optional_capabilities:{hw_inventory_support:true cpu_placement:true} device_name:"edge-dev" enrolled_certs:{cert_enrollment_profile_name:"scep-test" subject:{common_name:"edge-dev" organization:"lf-edge" country:"US"} issuer:{common_name:"SCEP CA" organization:"Example" organizational_unit:"Lab" country:"US"} san_uri:"urn:Name:edge-dev" issue_timestamp:{seconds:1798237262} expiration_timestamp:{seconds:1829773862} renew_period_percent:50 sha256_fingerprint:"ab8bfa5fe8b4d0578b46efd5d47e22e95b1c04f6e6d1543b3848d21bd83bdf96" status:CERT_STATUS_AVAILABLE} cpu_pools:{kind:CPU_POOL_KIND_HOUSEKEEPING cpu_ids:0 cpu_ids:1 cpu_ids:2 cpu_ids:3 free_cpu_ids:3 total_threads:4 allocated_threads:3 free_threads:1 total_cores:4 free_whole_cores:1} cpu_pools:{kind:CPU_POOL_KIND_DEDICATED} cpu_pools:{kind:CPU_POOL_KIND_ISOLATED}
+```
+
+##### Claude's conclusion
+
+Broker health is fine (20% CPU, no swap, load normal) — this isn't infra contention.
+
+###### Root cause
+
+Live hostapd log on the SDN confirms the exact known mechanism: after the SCEP cert-rotation reboot, `edge-dev` (`da:39:78:d0:19:f2`) completes a successful EAP-TLS handshake (`CTRL-EVENT-EAP-SUCCESS` → `AP-STA-CONNECTED`, port authorized), but then immediately sends an `EAPOL-Logoff`, triggering `IEEE 802.1X: Force disconnection ... after EAP-Failure`. The ensuing re-authentication attempt (EAP identifier 22) never completes — hostapd schedules another disconnection after EAP-Failure before a new EAP-Identity/EAP-TLS exchange finishes. `evetest status` confirms the device is parked in `EVE_DEVICE_STATE_SUSPECT`/`ZDEVICE_STATE_REBOOTING` on the pre-auth VLAN (`172.20.20.123`) with only the original cert still enrolled, so it can never report the newly-enrolled cert or deleted obsolete one that the test's 600s `Eventually` waits for. Broker host load is healthy (20% CPU, no swap), ruling out infra contention.
+
+This shares the exact same root cause as the `TestPNACWithoutProxy` failure already investigated earlier in this run (recorded in `live-investigation.md`). Per `live-ledger.md`, this precise 802.1X re-auth-stall-after-EAP-Failure signature on `TestPNACWithProxy`/`TestPNACWithoutProxy` is a known, long-recurring issue first seen around 2026-11-03/2026-11-09 and recurring on dozens of nightly runs since (most recently again earlier in this very run). Tonight's failure is simply the latest instance of this same unresolved device/wpa_supplicant-vs-reboot timing bug, not a new regression. No PR diff was supplied for this investigation.
+
+### TestKubeRegistrationSuite: failure analysis
+
+#### TestKubeRegistrationClusterSetup
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev1": failed to copy template disk to "/root/.evetest/images/eve-8669427f-edge-dev1/disk.qcow2": write /root/.evetest/images/eve-8669427f-edge-dev1/disk.qcow2: copy_file_range: no space left on device
+```
+
+##### Claude's conclusion
+
+This matches a recurring class: broker-host local filesystem (staging area for image templates, under `/root/.evetest/images`, distinct from the `zfspool`/`evetest-import` ZFS pools reported healthy in `evetest broker status`) running out of space during image-template builds. It last appeared on 2026-11-14 (run #17) in `TestBootstrapSuite/TestBootstrapWithInstaller`, where `/tmp` filled up mid-build. This is the second occurrence of that specific signature, over a month later, so it's a known-but-infrequent recurring class of broker-host disk exhaustion rather than a first-time issue.
+
+**Root cause:** Live evidence (`evetest logs`) shows the broker was building EVE image template `657ddf01fa0bb3987986db94d324344d` for this `k-amd64` image, and `TestKubeRegistrationClusterSetup`'s device was waiting on that same in-progress build for ~8 minutes (`22:07:32`–`22:10:19`) before it failed with `copy_file_range: no space left on device` writing `/root/.evetest/images/eve-8669427f-edge-dev1/disk.qcow2`. `evetest broker status` shows the dedicated storage pools (`zfspool` 2145.8/6088.0 GiB free, `evetest-import` nearly empty) are healthy, and the host is busy but not pathologically overloaded (76/81 VMs, 36% CPU, no swap) — so this isn't pool exhaustion or host overload, it's the broker's local staging filesystem under `/root/.evetest/images` (separate from the reported pools) running out of room, most likely from accumulated per-session template/disk copies given 19 concurrent client sessions each building/holding their own EVE image at the same time.
+
+No other failure has been investigated yet in this run, so there's no shared root cause to compare against within tonight's run, and no PR diff was supplied here.
+#### TestKubeRegistrationAddNode
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev3": failed to copy template disk to "/root/.evetest/images/eve-8669427f-edge-dev3/disk.qcow2": write /root/.evetest/images/eve-8669427f-edge-dev3/disk.qcow2: copy_file_range: no space left on device
+```
+
+##### Claude's conclusion
+
+This confirms it directly: after `TestKubeRegistrationClusterSetup` failed at 22:10:19 with the identical `copy_file_range: no space left on device` error writing to `/root/.evetest/images/eve-8669427f-edge-dev1/disk.qcow2`, the session continued and immediately succeeded in reusing the cached template to copy disks for `edge-dev1` and `edge-dev2` (22:11:17–22:11:28), then hit the exact same error again just seconds later, at 22:11:32, writing `edge-dev3/disk.qcow2` for this `TestKubeRegistrationAddNode` test.
+
+**Root cause:** This is the same disk-exhaustion failure already investigated for `TestKubeRegistrationClusterSetup` earlier in this run, not a new issue — same client session (`8669427f` on runner `kratos-runner-evetest-02`), same broker-local staging path (`/root/.evetest/images`), same `copy_file_range: no space left on device` signature, just a different per-device disk (`edge-dev3` vs `edge-dev1`). The broker's dedicated storage pools (`zfspool`, `evetest-import`) report ample free space (2083/6088 GiB) and the host isn't swapping, so this is exhaustion of local/staging filesystem space on the runner/broker side used for template-to-disk copies, worsened by a heavily loaded broker (77 VMs, 77% of host RAM assigned across 18 concurrent sessions). I found no prior-night occurrence of this exact `copy_file_range`/`/root/.evetest/images` signature in `live-ledger.md`, so while it repeats within tonight's run, it is not yet a previously-known recurring nightly issue — this is its first appearance in the ledger's history.
+#### TestKubeRegistrationLonghornDisks
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = image for EVE device "edge-dev1" already exists
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is a direct continuation of the earlier disk-exhaustion failures in this same run (`TestKubeRegistrationClusterSetup` and `TestKubeRegistrationAddNode`), not a new independent bug. During `TestKubeRegistrationAddNode`, the broker successfully built EVE images for `edge-dev1` (22:11:24) and `edge-dev2` (22:11:28) on client session `8669427f`, then hit the same `copy_file_range: no space left on device` error building `edge-dev3` (22:11:32), failing the test. The harness logged `"Previous test failed; not reusing its devices"` and tried to build fresh images for the next test, `TestKubeRegistrationLonghornDisks`, but the broker's bookkeeping for `edge-dev1`/`edge-dev2` from the failed prior test was never cleaned up — `evetest broker status` confirms this live: client `8669427f` still shows device records for `edge-dev1` and `edge-dev2` with `CREATED: no` (image staged but VM never created). When `LonghornDisks` tried to build a fresh `edge-dev1` image under that same name, the broker rejected it with `"image for EVE device \"edge-dev1\" already exists"`.
+
+So the underlying trigger is the same broker-local-disk exhaustion already diagnosed twice earlier tonight in this run (see `live-investigation.md`), and this third failure is a secondary effect of it: a failed mid-build teardown leaves stale device/image bookkeeping that blocks the next test from reusing the same device names. `evetest broker status` now shows the storage pools recovered (2080.5/6088.0 GiB free on `zfspool`), consistent with the earlier conclusion that the exhaustion was transient. This specific "stale device left behind after a failed build, blocking the next test's build under the same name" signature doesn't appear in `live-ledger.md`, so while it stems from the known-recurring disk-exhaustion class, this particular downstream manifestation (the leftover bookkeeping causing an "already exists" cascade into a third test) hasn't been documented before tonight.
+#### TestKubeRegistrationManifestUpdate
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = image for EVE device "edge-dev1" already exists
+```
+
+##### Claude's conclusion
+
+This confirms the same cascade. Client `8669427f` still shows stale `edge-dev1`/`edge-dev2` device bookkeeping with `CREATED: no` — never cleaned up from the original `copy_file_range: no space left on device` failure several tests back — so the next test (`TestKubeRegistrationManifestUpdate`) hit the exact same "image for EVE device already exists" collision as `TestKubeRegistrationLonghornDisks` did before it.
+
+**Root cause:** This is a direct continuation of the same cascade already diagnosed twice earlier in this run. The broker's local staging disk ran out of space (`copy_file_range: no space left on device`) during `TestKubeRegistrationClusterSetup`, leaving behind stale `edge-dev1`/`edge-dev2` image bookkeeping for client session `8669427f` that was never torn down. `evetest broker status` right now still shows those exact stale entries (`CREATED: no`, no VM/CPU/memory) under session `8669427f`, which is currently running `TestKubeRegistrationManifestUpdate` — confirming the broker never released the `edge-dev1` name, so this fourth test in the run failed with the identical "image for EVE device \"edge-dev1\" already exists" error as `TestKubeRegistrationLonghornDisks` did. The storage pools have fully recovered (`zfspool` 2083.2/6088.0 GiB free, `evetest-import` fully free), consistent with the original disk-exhaustion event having been transient but its cleanup failure persisting. Per the ledger, the underlying disk-exhaustion signature is a known recurring class (last seen 2026-11-14), though this specific stale-bookkeeping cascade effect was first documented earlier tonight and is now repeating a third time within the same run.
+
+### TestNativeKubeSuite: failure analysis
+
+#### TestKubeServiceNetworkingWithoutFlowLogging
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev": failed to copy template disk to "/root/.evetest/images/eve-64515c16-edge-dev/disk.qcow2": write /root/.evetest/images/eve-64515c16-edge-dev/disk.qcow2: copy_file_range: no space left on device
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The failure happened entirely in evetest's broker-side image-prep step, before any EVE device existed (`evetest status` confirms "No EVE devices found", and `evetest broker status` shows client `64515c16` on `kratos-runner-evetest-08` with `Devices: none`). The harness log shows the broker pulled the `-k-amd64` image (slow, 3m21s), then waited ~3 minutes for another concurrent client's in-progress build of the identical image template (`657ddf01fa0bb3987986db94d324344d`) to finish, and only then tried to copy that template disk into its own per-device overlay at `/root/.evetest/images/eve-64515c16-edge-dev/disk.qcow2`, which failed with `copy_file_range: no space left on device`.
+
+`evetest broker status` right now shows the broker at 19/20 client sessions (near its concurrency cap) and the Proxmox host `pve-kratos` running 77/82 VMs at 77% of host RAM — i.e. heavily loaded, though the `zfspool`/`evetest-import` pools it reports both currently show plenty of free space. That mismatch suggests `/root/.evetest/images` is a separate, smaller local staging area (not the reported zfs pools) that filled up transiently under this near-max concurrent-build load, consistent with the broker-overcommitment pattern that recurs throughout the ledger, but with a distinct exact mechanism.
+
+This is not the same mechanism as the other failures logged tonight/recently for `TestNativeKubeSuite` (apiserver/CNI convergence races, the qcow2-refcount-corruption runs on `kratos-runner-evetest-05` in run #174, etc.) — those are either cluster-readiness races after a device boots, or on-disk qcow2 corruption rather than literal space exhaustion. I found no prior ledger entry matching this exact `copy_file_range: no space left on device` / `failed to copy template disk` signature, so this is a new, not-previously-recorded failure mode rather than a known recurring issue — though it belongs to the broader, well-documented class of shared-broker-storage/overcommitment flakiness seen repeatedly elsewhere in the ledger.
+
+No PR diff was supplied for this investigation, so no RELATED line applies.
+#### TestKubeServiceNetworkingWithFlowLogging
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev": failed to copy template disk to "/root/.evetest/images/eve-64515c16-edge-dev/disk.qcow2": write /root/.evetest/images/eve-64515c16-edge-dev/disk.qcow2: copy_file_range: no space left on device
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is the identical failure signature to `TestKubeServiceNetworkingWithoutFlowLogging`, already investigated earlier in this same run (`live-investigation.md`): `BuildImage` failing at the broker-side template-copy step with `failed to copy template disk to ".../disk.qcow2": write ...: copy_file_range: no space left on device`, for the same image (`lfedge/eve:0.0.0-master-76070fe2-k-amd64`) and even the same client/device id pattern (`eve-64515c16-edge-dev`) — no EVE device was ever provisioned (`evetest status` confirms "No EVE devices found"), so this is purely a broker-side image-prep failure, not an EVE or test-logic bug.
+
+`evetest broker status` right now shows the broker at 18/20 client sessions (near its concurrency cap), 76/82 VMs running at 77% of host RAM on `pve-kratos` — heavily loaded, consistent with contention — while the reported `zfspool` (2083.5/6088.0 GiB free) and `evetest-import` (2083.5/2083.5 GiB free) pools both currently show plenty of space, again matching the earlier finding that the actual exhausted resource is a separate, smaller local staging area (`/root/.evetest/images`) on the broker host, not the backing zfs pools.
+
+This is the same root cause as the earlier `TestKubeServiceNetworkingWithoutFlowLogging` failure in this run — both are broker-local-staging-disk exhaustion during concurrent image builds under near-max client load. It is not an exact match for any prior ledger entry (the closest is a differently-mechanismed "No space left on device" during `mkfs.fat`/`make-raw` for an installer image, also newly recorded, not `copy_file_range`), so this specific failure mode is not yet a long-standing known issue, but it belongs to the broader, repeatedly-seen pattern of broker storage/overcommitment flakiness documented throughout the ledger.
+
+No PR diff was supplied, so no RELATED line applies.
+#### TestKubeLoadBalancerNetworkingWithoutFlowLogging
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev": failed to copy template disk to "/root/.evetest/images/eve-64515c16-edge-dev/disk.qcow2": write /root/.evetest/images/eve-64515c16-edge-dev/disk.qcow2: copy_file_range: no space left on device
+```
+
+##### Claude's conclusion
+
+That gives good context — it's from run #17 (2026-11-14), broker disk exhaustion via a different mechanism (mkfs.fat/dd). Now I have enough evidence.
+
+###### Root cause
+
+This failure shares the exact same root cause as the two earlier failures already investigated in this run (`TestKubeServiceNetworkingWithoutFlowLogging` and `TestKubeServiceNetworkingWithFlowLogging`): a broker-side image-staging disk exhaustion, not an EVE or test bug. Live `evetest status` confirms no EVE device was ever provisioned for client `64515c16` (same client/host, `kratos-runner-evetest-08`), and `evetest broker status` right now shows the broker still near its concurrency cap (18/20 sessions, 77/82 VMs, 77% host RAM on `pve-kratos`) — while the reported `zfspool`/`evetest-import` pools both still show plenty of free space (2081.9/6088.0 GiB and 2081.9/2082.0 GiB). That confirms, as before, that the exhausted resource is the separate, smaller local staging area at `/root/.evetest/images` on the broker host, which filled up under the current near-max concurrent-build load, not the backing ZFS pools.
+
+This exact `copy_file_range: no space left on device` / `failed to copy template disk` signature is not present anywhere in the historical ledger — the closest prior occurrence is a differently-mechanismed broker-disk-exhaustion failure from 2026-11-14 (run #17, `TestBootstrapWithInstaller`), where `mkfs.fat`/`dd` failed writing to `/tmp` with "No space left on device" during installer-image template creation. So this precise failure mode isn't a long-standing known issue, but it's the third occurrence tonight of the same broker-local-staging-exhaustion pattern, and belongs to a broader, recurring class of broker storage/overcommitment flakiness seen repeatedly across nightly runs.
+
+No PR diff was supplied for this investigation, so no RELATED line applies.
+#### TestKubeLoadBalancerNetworkingWithFlowLogging
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev": failed to copy template disk to "/root/.evetest/images/eve-64515c16-edge-dev/disk.qcow2": write /root/.evetest/images/eve-64515c16-edge-dev/disk.qcow2: copy_file_range: no space left on device
+```
+
+##### Claude's conclusion
+
+This confirms the same signature and environment conditions as the three prior failures already investigated tonight (`TestKubeServiceNetworkingWithoutFlowLogging`, `TestKubeServiceNetworkingWithFlowLogging`, `TestKubeLoadBalancerNetworkingWithoutFlowLogging`).
+
+**Root cause:** This failure is a fourth consecutive occurrence of the exact same broker-side image-staging exhaustion already diagnosed earlier in this same run — identical error string (`failed to copy template disk to ".../disk.qcow2": ... copy_file_range: no space left on device`), same image (`lfedge/eve:0.0.0-master-76070fe2-k-amd64`), same client/device id (`eve-64515c16-edge-dev`), and `evetest status` again shows no EVE device was ever provisioned, confirming the failure occurs purely in evetest's broker-local image-prep step before EVE itself runs. `evetest broker status` currently shows the broker at 18/20 client sessions with 77/82 VMs running at 77% of host memory on `pve-kratos`, while the reported `zfspool` and `evetest-import` ZFS pools both still have ~2080 GiB free — matching the prior findings that the actual exhausted resource is the small local staging directory `/root/.evetest/images` on the broker host, not the backing ZFS pools, and that it fills up under this near-max-concurrency build load. This is the same root cause as all three earlier failures in this run, and per the ledger this exact `copy_file_range`/`failed to copy template disk` signature has no prior historical match, so it is not yet a long-standing known issue — but it is now firmly established as the dominant, recurring pattern within tonight's run (run #194), falling under the broader, well-documented class of broker storage/overcommitment flakiness seen throughout the ledger. No PR diff was supplied, so no RELATED line applies.
+#### TestNativeKubeAppNetworking
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev": failed to copy template disk to "/root/.evetest/images/eve-64515c16-edge-dev/disk.qcow2": write /root/.evetest/images/eve-64515c16-edge-dev/disk.qcow2: copy_file_range: no space left on device
+```
+
+##### Claude's conclusion
+
+Confirmed — same signature, same no-device-provisioned pattern, host still near-max concurrency with plenty of ZFS pool space.
+
+**Root cause:** This is the fifth occurrence in this same run of the identical broker-side image-staging failure already diagnosed for `TestKubeServiceNetworkingWithoutFlowLogging`, `TestKubeServiceNetworkingWithFlowLogging`, `TestKubeLoadBalancerNetworkingWithoutFlowLogging`, and `TestKubeLoadBalancerNetworkingWithFlowLogging`: `BuildImage` fails at the `copy_file_range`/`failed to copy template disk to ".../disk.qcow2"` step for the same client/device id (`eve-64515c16-edge-dev`) and same image build, before any EVE device is provisioned (`evetest status` confirms "No EVE devices found"). `evetest broker status` again shows the broker near its concurrency cap (18/20 sessions, 77/82 VMs, 1164 GiB/1510.5 GiB host RAM assigned on `pve-kratos`) while the reported `zfspool` and `evetest-import` pools both still have ~2083 GiB free — consistent with the prior finding that the resource actually exhausted is the small local staging directory `/root/.evetest/images` on the broker host, not the backing ZFS pools. This shares the exact same root cause as all four earlier failures in this run — broker-local-staging-disk exhaustion under near-max concurrent image-build load — and per the ledger this precise `copy_file_range`/`failed to copy template disk` signature has no prior historical match, so it's not a long-standing known issue, but it is now the dominant, firmly-established pattern of this run (five consecutive occurrences), falling under the broader recurring class of broker storage/overcommitment flakiness documented throughout the ledger. No PR diff was supplied, so no RELATED line applies.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestDNIDandBackupDNID
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev3": failed to copy template disk to "/root/.evetest/images/eve-52bf24e7-edge-dev3/disk.qcow2": write /root/.evetest/images/eve-52bf24e7-edge-dev3/disk.qcow2: copy_file_range: no space left on device
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is a local-disk space exhaustion on the self-hosted CI runner `kratos-runner-evetest-05`, not an EVE/pillar defect. Live broker/gotest evidence shows the harness successfully built per-device qcow2 disk images for `edge-dev1` and `edge-dev2` (each copied from the cached template `657ddf01fa0bb3987986db94d324344d` into `/root/.evetest/images/...`), then the third copy for `edge-dev3` failed outright with `copy_file_range: no space left on device` at 22:23:24 — i.e. the runner's local disk ran out mid-way through staging the three device disks this 3-node cluster test needs. I'm running on that exact runner (hostname `kratos-runner-evetest-05`, confirmed via its bind-mounted `/home/lf-edge/.evetest` → container `/root/.evetest`), and its root filesystem shows only 30G total with 15G free/52% used just ~2 minutes after the failure — plausible for this to have transiently hit zero free space while three full device-disk copies plus cached templates/docker layers/go-build cache were competing for space, then partially recovering as unrelated prior-test teardown freed space around it. The Proxmox broker host (`pve-kratos`) itself is healthy (27% CPU, zfspool 31.7% free), so this is isolated to the runner's own local storage, not the shared Proxmox backend.
+
+This doesn't share a root cause with any other failure investigated so far in this run (no other failure has been looked at yet this run). It's also not an exact match for any entry in `live-ledger.md` — the closest related history is runner `kratos-runner-evetest-05` showing up repeatedly (run spanning this same night, five-plus occurrences) for a *different* local-disk symptom on this same host: qcow2 "Marking image as corrupt (overlaps with refcount block)" corruption, and separately a documented class of broker `zfspool`/`/tmp` exhaustion (2026-11-14, run #17) for unrelated tests — but the literal "`copy_file_range: no space left on device`" signature on this runner's local `.evetest/images` path has no prior occurrence in the ledger. So this looks like a new manifestation of a recurring theme (this runner's local storage being marginal/flaky under multi-node, multi-disk test load) rather than a brand-new unrelated issue. No PR diff was supplied for this investigation.
+#### TestClusterPVCGCDeletesOnlyOrphans
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = image for EVE device "edge-dev1" already exists
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is a direct downstream consequence of the earlier `TestDNIDandBackupDNID` failure in this same run (documented in `live-investigation.md`), not an independent bug. That test built images for `edge-dev1` and `edge-dev2` successfully (`gotest.json` 22:23:12 / 22:23:17: "Built EVE image for device..."), then failed building `edge-dev3` with `copy_file_range: no space left on device` at 22:23:24 and paused. When the suite resumed at 22:26:07, the harness logged "Resumed after failure" → "Previous test failed; not reusing its devices" → "Setup complete" with **no** teardown/"Removed image directory" log lines for `edge-dev1`/`edge-dev2` in between (unlike the clean teardown sequence that precedes `TestDNIDandBackupDNID`'s own setup at 22:22:46-23:05, which does show those removal messages). So the stale `/root/.evetest/images/eve-52bf24e7-edge-dev1` directory from the aborted, disk-full prior test was never cleaned up, and `TestClusterPVCGCDeletesOnlyOrphans` immediately hit `image for EVE device "edge-dev1" already exists` trying to rebuild it under the same client session (`52bf24e7`, same runner `kratos-runner-evetest-05`) — confirmed live via `evetest broker status`, which still shows client `52bf24e7`'s `edge-dev1`/`edge-dev2` devices present with `CREATED=no`.
+
+This is the same chain as the earlier failure in this run, not a separate root cause: the first failure (local disk exhaustion on `kratos-runner-evetest-05`) left behind partially-built per-device image state, and the harness's pause/resume-with-new-test path doesn't tear down a previous failed test's already-built device images before reusing their names for the next test. This exact "stale image dir blocks next test's build after a paused failure" signature has no prior occurrence in `live-ledger.md`, so it is new as of tonight, though it belongs to the same incident as the preceding disk-space failure rather than being an unrelated bug.
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = image for EVE device "edge-dev1" already exists
+```
+
+##### Claude's conclusion
+
+Confirmed live: `edge-dev1`/`edge-dev2` with `CREATED=no` are still stuck on client `52bf24e7`, exactly the stale state the harness never cleared.
+
+###### Root cause
+
+This is the same incident chain as both prior failures in this run, not a new bug. `TestDNIDandBackupDNID` originally failed with local-disk exhaustion (`copy_file_range: no space left on device`) on runner `kratos-runner-evetest-05` while building the third of three device images, leaving `edge-dev1`/`edge-dev2` image directories built but never torn down. Every subsequent test in the suite that resumes after a pause ("Resumed after failure" → "Previous test failed; not reusing its devices") immediately hits `image for EVE device "edge-dev1" already exists`, because the harness's resume path doesn't clean up a prior failed test's already-built device images before the next test tries to reuse those same device names. This is exactly what happened with `TestClusterPVCGCDeletesOnlyOrphans` (22:26:07) and now with `TestVMAppPurgeDuringFailover` (22:27:35) — identical log sequence, identical error, same client session `52bf24e7`, same runner `kratos-runner-evetest-05`. Live `evetest broker status` confirms client `52bf24e7` still shows `edge-dev1`/`edge-dev2` present with `CREATED=no`, i.e. the stale state from the original disk-full failure is still blocking builds. This exact "stale image dir blocks next test after a paused failure" signature doesn't appear in `live-ledger.md` prior to tonight, so it's new as of this run (2026-12-25), though it's a downstream consequence of the original disk-exhaustion failure rather than an independent defect. No PR diff was supplied for this investigation.
+#### TestClusterPVCRedownload
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = image for EVE device "edge-dev2" already exists
+```
+
+##### Claude's conclusion
+
+This fully confirms it: this is the 4th consecutive hit of the identical chain.
+
+###### Root cause
+
+This is the same incident chain already documented three times tonight in `live-investigation.md`, not a new bug. `TestDNIDandBackupDNID` originally failed building `edge-dev3` with local-disk exhaustion (`copy_file_range: no space left on device`) on runner `kratos-runner-evetest-05`, leaving `edge-dev1`/`edge-dev2`'s image directories built but never torn down under client session `52bf24e7`. Every subsequent test's "Resumed after failure" → "Previous test failed; not reusing its devices" path tries to rebuild images under those same stale device names and immediately collides: `TestClusterPVCGCDeletesOnlyOrphans` (22:26:07, `edge-dev1`), `TestVMAppPurgeDuringFailover` (22:27:35, `edge-dev1`), and now `TestClusterPVCRedownload` (22:28:08, `edge-dev2`) — gotest.json shows the identical "Resumed after failure"/"Setup complete" sequence immediately followed by "image for EVE device ... already exists" each time. Live `evetest broker status` and `evetest status` confirm client `52bf24e7` on `kratos-runner-evetest-05` still shows `edge-dev1`/`edge-dev2` present with `CREATED=no` — the stale state from the original disk-full failure is still blocking builds and will keep failing every remaining test in this suite run until it's cleared. This exact "stale image dir blocks next test after a paused failure" signature doesn't appear in `live-ledger.md` prior to tonight, so it's new as of 2026-12-25, though it's purely a downstream consequence of the original disk-exhaustion failure, not an independent EVE/pillar defect. No PR diff was supplied for this investigation.
+
+### TestNodeClusterSuite: failure analysis
+
+#### TestThreeNodesCluster
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev3": failed to copy template disk to "/root/.evetest/images/eve-624dcf81-edge-dev3/disk.qcow2": write /root/.evetest/images/eve-624dcf81-edge-dev3/disk.qcow2: copy_file_range: no space left on device
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is a genuine out-of-space failure (`copy_file_range: no space left on device`), not the qcow2-corruption signature that recurs constantly in the ledger. The broker's own logs show the sequence clearly: at 22:27:01–22:27:09 this client (`624dcf81`, test `TestThreeNodesCluster`) successfully built the disk images for `edge-dev1` and `edge-dev2` by reusing cached template `657ddf01fa0bb3987986db94d324344d`, and then at 22:27:12 — just 3 seconds later — the copy of the same template for the third device, `edge-dev3`, failed outright with ENOSPC while writing `/root/.evetest/images/eve-624dcf81-edge-dev3/disk.qcow2`. Three full per-device disk copies back-to-back in ~11 seconds exhausted the local image-staging area.
+
+Notably, `evetest broker status` shows the Proxmox-backed storage pools (`zfspool`: 2125.7/6088 GiB free, `evetest-import`: fully free) are healthy, so this isn't the shared VM-disk storage running out — `/root/.evetest/images` is a separate local staging path on the broker that doesn't show up in those pool stats, and it's the one that filled. The broker was also running 17 concurrent client sessions and 73/80 VMs at the time, so simultaneous image builds from other clients are a plausible contributor to transient pressure on that local scratch space.
+
+I checked `live-ledger.md` for this exact signature (`no space left on device`, `copy_file_range`, `failed to copy template disk`) and found zero prior matches — every past `BuildImage`/disk.qcow2 failure in the ledger is the unrelated, frequently-recurring "qcow2: Marking image as corrupt (refcount block overlap)" metadata-corruption bug. So this is a new, not-previously-recorded failure mode, distinct from that known-recurring issue, and looks like broker-local storage/scratch-space exhaustion rather than an EVE/pillar defect. No PR diff was supplied, so no RELATED verdict applies.
+#### TestThreeNodesPortScan
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = image for EVE device "edge-dev1" already exists
+```
+
+##### Claude's conclusion
+
+No prior match in the ledger for this exact "image for EVE device already exists" signature — it's new as of tonight, distinct from the well-known recurring "SDN device already exists" orphaned-VM class.
+
+###### Root cause
+
+This is a direct downstream consequence of the earlier `TestThreeNodesCluster` failure in this same run, not an independent bug. `gotest.json` shows that during `TestThreeNodesCluster`'s setup, the broker successfully built and left in place `/root/.evetest/images/eve-624dcf81-edge-dev1` and `-edge-dev2` (logged at 22:27:05 and 22:27:09: `"Built EVE image for device \"edge-dev1\"..."` / `"edge-dev2"`) before the third device, `edge-dev3`, failed with the already-diagnosed ENOSPC error and the test paused. When the run was resumed and the harness moved on to the next test in the suite, `TestThreeNodesPortScan`, it logged `"Previous test failed; not reusing its devices"` — but that path only skipped *reusing* the devices, it never tore down/removed the stale `edge-dev1`/`edge-dev2` image directories left behind by the failed test (unlike normal teardown, which does log `"Removed image directory for EVE device..."`). So when `TestThreeNodesPortScan` tried to build a fresh image under the same client session (`624dcf81`) and the same device name `edge-dev1`, the broker rejected it immediately with `"image for EVE device \"edge-dev1\" already exists"`.
+
+This confirms the earlier investigation's suspicion was broker-local-state related, and both failures share the same root incident: `TestThreeNodesCluster`'s partial/aborted image build (stopped mid-way by the storage-exhaustion failure) left stale per-device image state on the broker that the "paused → resumed → next test" code path doesn't clean up before reusing the same device names. No separate infrastructure issue (host CPU/memory/storage all look healthy in `evetest broker status`) is implicated for this particular failure.
+#### TestMgmtProxy
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = image for EVE device "edge-dev1" already exists
+```
+
+##### Claude's conclusion
+
+This confirms the exact same signature as the immediately preceding `TestThreeNodesPortScan` failure. No new investigation needed on the broker side — the evidence is already conclusive from the log.
+
+###### Root cause
+
+This is the identical failure mode as the already-investigated `TestThreeNodesPortScan` failure, and both trace back to the same originating incident as `TestThreeNodesCluster`. The logs show `TestThreeNodesCluster` built and left in place `/root/.evetest/images/eve-624dcf81-edge-dev1` (and `-edge-dev2`) at 22:27:05/22:27:09 before aborting on an ENOSPC error building `edge-dev3`. Both subsequent tests in this suite (`TestThreeNodesPortScan` at 22:29:00, then `TestMgmtProxy` at 22:29:57) log `"Previous test failed; not reusing its devices"` but then immediately fail with `"image for EVE device \"edge-dev1\" already exists"` — the stale `edge-dev1` image directory from the aborted build was never cleaned up, so every subsequent test attempting to build a device named `edge-dev1` under the same client session (`624dcf81`) hits the same collision.
+
+This is not a new/independent bug: it's the second cascading symptom of the single storage-exhaustion incident during `TestThreeNodesCluster`, and shares its root cause exactly with the `TestThreeNodesPortScan` failure already recorded in `live-investigation.md`. Per the ledger, this specific "image already exists" signature has no prior occurrences, so it's new as of tonight's run — but only in the sense of being a fresh instance of the stale-image-cleanup gap, not a new type of bug once `TestThreeNodesPortScan`'s identical failure is taken into account.
+#### TestTieBreakerCluster
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = image for EVE device "edge-dev2" already exists
+```
+
+##### Claude's conclusion
+
+This confirms the chain clearly. No need for more live checks — the evidence is conclusive from logs already.
+
+**Root cause:** This is the exact same cascading failure already identified in `live-investigation.md` for `TestThreeNodesPortScan` and `TestMgmtProxy`, now hitting a third test in the chain. The root incident is `TestThreeNodesCluster` at 22:27:05–22:27:09, which built and left behind `/root/.evetest/images/eve-624dcf81-edge-dev1` and `-edge-dev2` before aborting on an ENOSPC error building `edge-dev3` at 22:27:12. Every subsequent test in this suite under the same broker client session (`624dcf81`) logs `"Previous test failed; not reusing its devices"` but that path doesn't clean up the stale per-device image directories — so each one collides on the same leftover device name. Here `TestTieBreakerCluster` hit `edge-dev2` (rather than `edge-dev1`, already consumed by the two earlier collisions) with the identical `"image for EVE device \"edge-dev2\" already exists"` error at 22:30:22. Per the ledger, this `BuildImage ... already exists` signature has zero prior occurrences before tonight's run — it's a new-as-of-tonight stale-image-cleanup gap, not a previously recurring issue, and this is its third consecutive cascading instance within the same run.
+#### TestClusterToSingleConversion
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = image for EVE device "edge-dev1" already exists
+```
+
+##### Claude's conclusion
+
+This fully confirms the chain continuing into `TestClusterToSingleConversion`.
+
+**Root cause:** This is the same cascading incident already diagnosed three times earlier in this run (`TestThreeNodesCluster` → `TestThreeNodesPortScan` → `TestMgmtProxy` → `TestTieBreakerCluster`), now claiming a fourth victim. `TestThreeNodesCluster` built and left in place `/root/.evetest/images/eve-624dcf81-edge-dev1` and `-edge-dev2` at 22:27:05/22:27:09 before aborting with ENOSPC building `edge-dev3` at 22:27:12; that partial-build cleanup gap means the stale `edge-dev1`/`edge-dev2` directories were never removed. `evetest broker status` confirms it live right now: client `624dcf81` (running `TestNodeClusterSuite/TestClusterToSingleConversion`) still shows `edge-dev1` and `edge-dev2` listed with `CREATED: no`, i.e. orphaned image-build records, not torn-down VMs. Storage itself is healthy (2051.8/6088 GiB free on `zfspool`), ruling out a fresh space exhaustion — this is purely the unresolved stale-bookkeeping collision from the original incident. Per the ledger, this "image ... already exists" signature has no prior occurrences before tonight's run, so it is not a previously-known recurring issue, but within this run it is now the fourth consecutive cascading symptom of the same single root incident.
+#### TestClusterVMApp
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = image for EVE device "edge-dev1" already exists
+```
+
+##### Claude's conclusion
+
+This confirms it directly: `TestClusterVMApp` failed at 22:31:17 with the identical `"image for EVE device \"edge-dev1\" already exists"` error, same signature as `TestThreeNodesPortScan`, `TestMgmtProxy`, and `TestTieBreakerCluster`/`TestClusterToSingleConversion` earlier in this same run, which `evetest status` now shows as cleaned up locally (`No EVE devices found`) but the stale broker-side image-directory bookkeeping persists.
+
+**Root cause:** This is the fifth consecutive cascading instance of the single incident already diagnosed in `live-investigation.md`. `TestThreeNodesCluster` (the suite's first test) built and left behind `/root/.evetest/images/eve-624dcf81-edge-dev1` and `-edge-dev2` at 22:27:05/22:27:09 before aborting with an ENOSPC error (`copy_file_range: no space left on device`) building `edge-dev3` at 22:27:12. Because the "paused → resumed → next test" path only skips *reusing* a previous test's devices rather than tearing down/removing their stale image directories, every subsequent test under the same broker client session (`624dcf81`) that happens to request device name `edge-dev1` or `edge-dev2` collides with the orphaned bookkeeping. `TestClusterVMApp` is simply the next test in sequence to hit `edge-dev1` (22:31:17), identical to the prior four failures.
+
+Per `live-ledger.md`, this specific "`BuildImage ... image for EVE device already exists`" signature has no prior occurrences in past nightly runs — it is new as of tonight (first appearing with `TestThreeNodesCluster`'s ENOSPC abort), not a previously-known recurring issue, though it belongs to the broader, well-documented class of broker-side stale-device-bookkeeping bugs seen elsewhere in the ledger (e.g. the `sdn-4bf7e75d` VM-deletion-timeout chain). This will keep failing every remaining `TestNodeClusterSuite` test that requests `edge-dev1`/`edge-dev2` under this client session until the stale image directories are manually cleared.
+
+### TestPortScanSuite: failure analysis
+
+#### TestExternalPortScanKubevirt
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev": failed to copy template disk to "/root/.evetest/images/eve-f4668334-edge-dev/disk.qcow2": write /root/.evetest/images/eve-f4668334-edge-dev/disk.qcow2: copy_file_range: no space left on device
+```
+
+##### Claude's conclusion
+
+**Root cause:** This is a plain local-disk-space exhaustion on the evetest runner itself, not an EVE/pillar bug. The broker log for this exact client session shows the sequence precisely: at 22:11:55 the sibling `TestExternalPortScanKVM`'s per-device image dir was torn down, at 22:12:08 the SDN image dir was torn down and the harness immediately logged "Reusing cached EVE image template 657ddf01fa0bb3987986db94d324344d" for the `k-amd64` variant, and just 3 seconds later (22:12:11) the `copy_file_range` call writing the fresh per-device `disk.qcow2` failed with `ENOSPC`. I confirmed via `hostname` that this session is running directly on the implicated runner, `kratos-runner-evetest-light-07`, whose root filesystem (`/dev/sda1`) is only a 30G partition — currently 52% used / 15G free even *after* both teardowns reclaimed space, confirming this "light" runner's local disk is marginally sized for holding a cached template plus a freshly copied per-device qcow2 simultaneously (ext4 has no reflink, so `copy_file_range` here does a real full-size data copy, not a cheap CoW clone). The Proxmox broker side (`pve-kratos`, zfspool, evetest-import storage) is healthy and uninvolved — this is purely local-filesystem exhaustion on the runner VM.
+
+This does not share a root cause with the two other failures already logged in tonight's ledger: the top-of-ledger run #194 entries for `TestExternalPortScanKubevirt` (and the sibling `TestKubeRegistration*` failures) all show qcow2 **corruption** (`Marking image as corrupt: Preventing invalid write on metadata`), a different build (`56e690a1`) and a different runner (`kratos-runner-evetest-light-11`) — those are stale-template-corruption issues, whereas this one (build `76070fe2`, runner `light-07`) is a clean `ENOSPC` with no corruption signature at all. I searched `live-ledger.md` for `"no space left on device"` and `copy_file_range` and found no prior match anywhere in the ledger's history, so this specific failure mode is new, not a previously-documented recurring issue — though it belongs to the same broader, long-recurring class of broker/runner-local storage flakiness (qcow2 corruption, disk exhaustion, etc.) seen repeatedly across many other ledger entries for this and other tests.
+
+### TestSecuritySuite: failure analysis
+
+#### TestAppVTPMIdentitySurvivesReboots
+
+##### Failure
+
+```
+
+write guest TPM NV marker: 
+Unexpected error:
+    <*fmt.wrapError | 0x1498d0f9e600>: 
+    failed to execute script over SSH for app 0203c305-859d-41aa-b37f-62fc994cebdb: SSH handshake with 172.20.20.123:2222: context deadline exceeded (stderr: )
+    {
+        msg: "failed to execute script over SSH for app 0203c305-859d-41aa-b37f-62fc994cebdb: SSH handshake with 172.20.20.123:2222: context deadline exceeded (stderr: )",
+        err: <*fmt.wrapError | 0x1498d0f9e5e0>{
+            msg: "SSH handshake with 172.20.20.123:2222: context deadline exceeded",
+            err: <context.deadlineExceededError>{},
+        },
+    }
+occurred
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This failure is a transient SSH-handshake stall against the app's NAT'd port 2222, not an app/TPM defect. The test's own timeline shows the TCP connection to `172.20.20.123:2222` for the `writeGuestTPMMarker` step was accepted instantly at `22:16:17.543` ("Connected to endpoint ... attempt 1/3"), but the subsequent SSH key/version handshake on that already-open socket then hung for the full 60s until the harness's context deadline fired at `22:17:17` — i.e. the TCP/NAT path worked, but the handshake itself never completed in time.
+
+Live evidence now (post-failure) shows everything healthy: the app `0203c305-...` is `RUNNING` with a correctly configured vTPM (`tpm-tis`/`tpm0` present in `/run/domainmgr/domains/dom1.cfg`, a live `swtpm` process backing it), the DNAT rule `2222 → 10.11.12.2:22` is intact, and a raw `nc` from the host to the guest's port 22 returns the SSH banner instantly. No kernel/cgroup OOM, throttle, or vif-flap events appear in `dmesg` around the failure window (the vif `nbu1x1` had settled into forwarding state 20s earlier at `22:15:57` and was never disabled again). `evetest broker status` shows the shared Proxmox host at a moderate 30% CPU but with 80% of host RAM committed across 83 running VMs — not overloaded, but consistent with scheduling jitter that could stall a guest's sshd handshake for a short window.
+
+This specific test (`TestAppVTPMIdentitySurvivesReboots`) has one prior ledger entry, from 2026-11-02, but that was a completely different mechanism (domainmgr's 10s vtpmd-launch timeout racing a slow PCR-unseal, producing a TPM-less guest — "process exited with status 1" on `/dev/tpmrm0`, not an SSH handshake timeout). The general *symptom* — a brief SSH-handshake/connect stall against `:2222` right around app boot, correlated with broker host memory/scheduling pressure — recurs several times in the ledger for *other* tests (e.g. `TestLocalNIUplinkFlap`, 2026-11-02 and later), but not previously for this test. So this is not the same documented recurring bug for this test, though it fits the broader known class of broker-load-induced guest-SSH-readiness flakiness. No PR diff was supplied for this investigation.
+
+### TestStorageSuite: failure analysis
+
+#### TestVolumeSizeAlignment
+
+##### Failure
+
+```
+Failed to setup devices [edge-dev]: rpc error: code = Unknown desc = failed to build SDN image: expected SDN image file "/root/.evetest/images/sdn-b7cdd439/evetest-sdn.img.qcow2" not found: stat /root/.evetest/images/sdn-b7cdd439/evetest-sdn.img.qcow2: no such file or directory
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The broker's SDN-image build step for this client (`b7cdd439`) failed abnormally fast: it launched `docker run lfedge/evetest-sdn:36e61ff8224d94e9 -f qcow2 image` at 22:23:20.757 and reported the resulting "Docker output:" as completely empty just 4 seconds later (22:23:24.765), after which it correctly detected the output file `evetest-sdn.img.qcow2` was never written. Compare this to the same client's two earlier, successful builds of the identical image in this same run (22:05:12→22:05:41, ~29s, and 22:14:11→22:14:21, ~10s), both of which produced the expected `dd` output (`142+1 records in/out`) before succeeding. The near-instant, output-free exit on the third attempt indicates the `docker run` container itself died/exited immediately (e.g. killed or failed to start) rather than running its normal image-build script — this is a broker-host container-runtime glitch, not an EVE/pillar defect, since no EVE device or SDN VM was ever provisioned (`evetest status` confirms "No EVE devices found").
+
+This does not share a root cause with any other failure investigated so far in this run (no other TestStorageSuite subtests have failed), and `evetest broker status` currently shows the host (`pve-kratos`) in a healthy state (36% CPU, no swap use, 78% of memory assigned to 79/84 VMs) — though that's a snapshot taken after the fact, not proof the host wasn't more loaded at 22:23. I searched `live-ledger.md` for this exact signature (empty Docker output / near-instant SDN-build failure) and found no prior match — there are other SDN-provisioning failure classes recorded (stale/orphaned SDN VM collisions, Proxmox `qmcreate`/`qemu-img convert` zvol failures, "no route to host" after VM creation) but none showing this specific "build completed with no output in a fraction of the normal time" pattern. So this is a new failure signature, not a previously documented recurring issue, though it belongs to the same broad class of broker-host image-build/VM-provisioning flakiness that recurs throughout the ledger.
+
+No PR diff was supplied for this investigation, so no relatedness assessment is given.
+#### TestVolumesOnZFS
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-kvm-amd64" failed: rpc error: code = Unknown desc = image for EVE device "edge-dev" already exists
+```
+
+##### Claude's conclusion
+
+Confirmed — no prior occurrence of this exact phrasing in the ledger.
+
+###### Root cause
+
+This is a direct continuation of the already-diagnosed `TestVolumeSizeAlignment` failure earlier in this run (same client session `b7cdd439`, host `kratos-runner-evetest-light-06`), not an independent bug. At 22:23:20, `TestVolumeSizeAlignment`'s setup successfully built the EVE image for device `edge-dev` (`"Built EVE image for device \"edge-dev\"..."`), but the subsequent SDN-image build then failed abnormally (empty, near-instant `docker run` output — the issue already diagnosed), so the overall device setup failed and paused with the EVE-side `edge-dev` image directory left in place (no teardown ever ran — `gotest.json` shows no `"Starting teardown"`/`"Removed image directory for EVE device \"edge-dev\""` between the 22:23:24 pause and the next test). When `TestVolumesOnZFS` started, the harness logged `"Previous test failed; not reusing its devices"` and attempted a fresh `BuildImage` for the same client/device name, which the broker rejected with `"image for EVE device \"edge-dev\" already exists"` because the stale directory from the aborted prior attempt was never cleaned up. `evetest status`/`broker status` confirm no EVE device or SDN VM was ever created for this session, consistent with the failure occurring purely in image staging. This exact "already exists" message has no prior occurrence in `live-ledger.md`, so it's not a previously known/recurring issue — it's a new fallout of tonight's SDN-build glitch combined with a harness gap: setup failure/pause doesn't clean up a partially-built EVE image directory before the next test retries with the same device name.
+#### TestZVolProvisionedSizeReported
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-kvm-amd64" failed: rpc error: code = Unknown desc = image for EVE device "edge-dev" already exists
+```
+
+##### Claude's conclusion
+
+"No EVE devices found" confirms no device/VM was ever created for this test — the failure occurred purely at image-staging time, consistent with the stale directory theory.
+
+###### Root cause
+
+This is a direct cascade of the same root cause already diagnosed for the immediately preceding `TestVolumesOnZFS` failure in this run, not a new/independent bug. The original SDN-build glitch at 22:23:20 left a stale `edge-dev` image directory (`/root/.evetest/images/eve-b7cdd439-edge-dev`) in place because setup aborted before teardown ran. `TestVolumesOnZFS` then retried and failed identically (`"already exists"`), and `gotest.json` shows it never cleaned up either — it logged `"Setup complete"`/`"Gathering logs..."` at 22:26:07 but no `"Removed image directory for EVE device \"edge-dev\""` between its failure and the next test. `TestZVolProvisionedSizeReported` then started immediately after (same timestamp, 22:26:07), logged the identical `"Previous test failed; not reusing its devices"` → `BuildImage ... already exists` sequence, and `evetest status` confirms "No EVE devices found," meaning no device or VM was ever provisioned — the failure is purely in stale image staging, exactly like its predecessor. This exact "already exists" message has no prior occurrence in `live-ledger.md`, so it's a new fallout (this run) of tonight's SDN-build glitch combined with a harness gap where a failed/paused setup doesn't clean up the partially-built `edge-dev` image directory before the next test retries with the same device name — and that gap is now compounding across every subsequent test in the suite until the stale directory is manually cleared.
+#### TestVaultZvolTrimReclaimsBlocks
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = image for EVE device "edge-dev" already exists
+```
+
+##### Claude's conclusion
+
+No match — confirms this exact "image for EVE device ... already exists" phrasing has no prior occurrence in the ledger, consistent with the two earlier investigations tonight.
+
+###### Root cause
+
+`TestVaultZvolTrimReclaimsBlocks` is the fourth consecutive test in this run to fail with the identical `image for EVE device "edge-dev" already exists` error, and `evetest status`/`evetest eve ssh` confirm no device or VM was ever provisioned for it. This is a direct continuation of the same root cause already diagnosed for `TestVolumeSizeAlignment` → `TestVolumesOnZFS` → `TestZVolProvisionedSizeReported` earlier in this run: at 22:23:20 the broker successfully built the `edge-dev` EVE image but the paired SDN-image build failed abnormally (an empty, near-instant `docker run` for the `evetest-sdn` image), aborting setup before teardown could run and leaving the `edge-dev` image directory on disk. Every subsequent test in the suite since then (`TestVolumesOnZFS`, `TestZVolProvisionedSizeReported`, and now `TestVaultZvolTrimReclaimsBlocks`) hits `BuildImage ... already exists` on the same stale directory because nothing has cleaned it up. I confirmed via `live-ledger.md` that this exact `"image for EVE device ... already exists"` phrasing has no prior occurrence in past nightly runs — it's a new (tonight-only) fallout of the original SDN-build glitch combined with a harness gap where a failed/paused setup doesn't remove the partially-built image directory, and it will keep failing every remaining test in the suite until that stale directory is manually cleared.
+#### TestVaultTrimAvoidsLowDiskSpaceMaintenance
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = image for EVE device "edge-dev" already exists
+```
+
+##### Claude's conclusion
+
+Confirms no prior ledger occurrence, same as the earlier three investigations noted.
+
+###### Root cause
+
+This is the fifth consecutive test in this run (`TestVolumeSizeAlignment` → `TestVolumesOnZFS` → `TestZVolProvisionedSizeReported` → `TestVaultZvolTrimReclaimsBlocks` → now `TestVaultTrimAvoidsLowDiskSpaceMaintenance`) to fail with the identical `image for EVE device "edge-dev" already exists` error, and `evetest status` again confirms "No EVE devices found" — no device or VM was ever provisioned for this test. This shares the exact same root cause already diagnosed earlier in this run: at 22:23:20 the broker's SDN-image build for client `b7cdd439` failed abnormally (empty, near-instant `docker run` output instead of the normal ~10-30s build), aborting EVE device setup before teardown could run and leaving the `edge-dev` image directory on disk. With nothing left to clean that directory, every subsequent test retrying the same device name hits `BuildImage ... already exists`. I checked `live-ledger.md` and this exact phrasing has no prior occurrence, so this is not a previously known/recurring issue — it's new fallout (tonight only) from the original SDN-build glitch combined with a harness gap where a failed/paused setup never removes the partially-built image directory, and it will continue failing every remaining test in the suite until the stale directory is manually cleared.
+#### TestZFSDiskLayout
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-kvm-amd64" failed: rpc error: code = Unknown desc = image for EVE device "edge-dev" already exists
+```
+
+##### Claude's conclusion
+
+This confirms it's the same `edge-dev` already-exists cascade (prepareImageForEVEDevice → setup.go:397), at 22:27:31, right after the previous tests in the same cascade (22:23:20 → 22:26:07). The grep of the ledger for this exact "already exists" phrase shows only the unrelated SDN-device/Proxmox-VM and volumemgr `.img` file signatures — none matching this `BuildImage ... image for EVE device ... already exists` phrasing — consistent with the prior investigations' conclusion that it's new tonight, not previously recorded.
+
+###### Root cause
+
+`TestZFSDiskLayout` is the sixth consecutive test in this run to fail with the identical `BuildImage ... image for EVE device "edge-dev" already exists` error (`evetest status` again confirms "No EVE devices found" — no device/VM was provisioned). This is a direct continuation of the same cascade already diagnosed for `TestVolumeSizeAlignment` → `TestVolumesOnZFS` → `TestZVolProvisionedSizeReported` → `TestVaultZvolTrimReclaimsBlocks` → `TestVaultTrimAvoidsLowDiskSpaceMaintenance`: the original trigger was an abnormal SDN-image build failure at 22:23:20 for client `b7cdd439` (an empty, near-instant `docker run` for `evetest-sdn` instead of its normal ~10-30s build), which aborted EVE device setup after the `edge-dev` EVE image had already been built but before teardown could run, leaving that image directory on disk. Every subsequent test retrying the same device name (`edge-dev`) now fails at the `prepareImageForEVEDevice`/`BuildImage` step with "already exists" since nothing in the harness has cleaned up the stale directory. This exact error phrasing has no prior occurrence in `live-ledger.md`, so it's not a previously-known recurring issue — it's new fallout from tonight's SDN-build glitch combined with a harness gap (a failed/paused setup doesn't remove a partially-built EVE image directory before the next test reuses the same device name), and it will keep failing every remaining test in the suite until the stale directory is cleared.
+
+### TestTelemetrySuite: failure analysis
+
+#### TestHardwareInventory
+
+##### Failure
+
+```
+
+inventory reports no TPM information
+Expected
+    <*info.TPM | 0x0>: nil
+not to be nil
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+`TestHardwareInventory` failed at `evetest/tests/telemetry/hwinventory_test.go:217` (`inventory.GetTpm()` is nil) — the very first inventory-field check, which runs against the pre-reboot `ZInfoHardware` message, before the test's own `RequestReboot` is even reached. Live evidence shows the device actually rebooted unexpectedly at 22:15:36–22:16:11 (device info: `lastRebootReason:"Unknown reboot reason - power failure or crash"`, `restartCounter:1`), minutes *before* this subtest even started (its own checkpoints show `setup-done` at 22:19:42). `/dev/tpmrm0` only appeared on the device at 22:16, i.e. during/after that same boot. Per `pkg/pillar/cmd/zedagent/zedagent.go:436`, `hardware.GetInventoryInfo()` is called once, very early in zedagent startup, "before any config is applied" — so the TPM-absent `ZInfoHardware` snapshot the test fetched from Adam's store is simply the one that boot's zedagent published while racing vtpm/`/dev/tpmrm0` readiness.
+
+This is the same underlying mechanism (zedagent's one-shot pristine hardware-inventory collection racing vtpm startup at boot) documented repeatedly in the ledger as a known, recurring issue since 2026-12-03 (run #92), recurring many times since (most heavily on 2026-12-12, run #127) — though prior entries tripped the *post-reboot* "inventory changed across reboot" / explicit "device is not a TPM 2.0" log assertion, while this instance trips the earlier *pre-reboot* "Tpm not nil" check, because the inventory it read was itself from a boot that happened to race the TPM. I could not re-confirm the exact `device is not a TPM 2.0` log line live, because the `evetest eve logs` stream has a gap for 22:16–22:18 (the window right after that unplanned reboot); TPM operations during the device's true first boot (22:09) succeeded fine, confirming the TPM hardware itself is healthy and this is a pure startup-timing race, not a broken TPM. This is the first time tonight's run (run #194) has hit `TestHardwareInventory`, so it's not a repeat within this run, but it is part of the well-established recurring class above. Broker host load (36% CPU, load ~27 on 96 CPUs, 78% of memory committed to 79 running VMs) is busy but not clearly overloaded, so it's a plausible but unconfirmed contributing factor to the timing race rather than a standalone cause.
+
+### TestTwoNodeHAClusterSuite: failure analysis
+
+#### TestTwoNodeHACluster
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "Edge-Dev1": failed to copy template disk to "/root/.evetest/images/eve-c0360d39-Edge-Dev1/disk.qcow2": write /root/.evetest/images/eve-c0360d39-Edge-Dev1/disk.qcow2: copy_file_range: no space left on device
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The failure happened entirely inside the broker's (`pve-kratos`) own image-staging step, before any EVE device booted — `evetest status` confirms "No EVE devices found." The broker log shows the sequence: this client's `lfedge/eve:...-k-amd64` pull completed fine (3m21s), then it spent ~2m47s (22:07:32→22:10:19) waiting for *another concurrent client session* to finish building the identical shared image template `657ddf01fa0bb3987986db94d324344d`. The instant that wait ended, the broker tried to copy the completed template into this client's per-device overlay at `/root/.evetest/images/eve-c0360d39-Edge-Dev1/disk.qcow2` and hit `copy_file_range: no space left on device`.
+
+That path is on a local/staging filesystem on `pve-kratos` distinct from the ZFS pools (`zfspool`, `evetest-import`) that `evetest broker status` reports — those currently show plenty of free space (2083 GiB/6088 GiB and 2083 GiB/2083 GiB respectively), so this isn't the pool the CLI can see; it's the broker's own smaller local disk used for per-device qcow2 staging before upload. `evetest broker status` right now shows the broker is heavily loaded (18 client sessions near the 20 max, 77 VMs running), consistent with many concurrent builds competing for space/writes on that one staging disk.
+
+This exact message (`copy template disk`/`copy_file_range: no space left on device`) doesn't appear verbatim anywhere in `live-ledger.md`, so it's not a literal repeat of a prior entry. However, it is clearly the same underlying recurring class documented repeatedly throughout the ledger under different specific symptoms — e.g. the many `qemu-io ... Marking image as corrupt (refcount block overlap)` failures writing to that same `/root/.evetest/images/...` staging path (one explicitly concluding "likely... a storage-layer or caching defect on the broker host['s] local image-staging disk"), plus the separate `/tmp`-ENOSPC and `zfspool`-ENOSPC entries for installer builds. All point to the same broker-local image-staging area being chronically under-provisioned/contended relative to the number of concurrent evetest sessions it serves — a long-running infrastructure weak point, not a new one tonight, though this specific manifestation is new.
+
+No PR diff was supplied, so I'm omitting a RELATED line.
+#### TestClusterDeletedWhileJoining
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-76070fe2-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev1": failed to copy template disk to "/root/.evetest/images/eve-c0360d39-edge-dev1/disk.qcow2": write /root/.evetest/images/eve-c0360d39-edge-dev1/disk.qcow2: copy_file_range: no space left on device
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is the identical failure already documented in this run's `live-investigation.md`: `evetest status` shows the exact same error — `failed to copy template disk to "/root/.evetest/images/eve-c0360d39-edge-dev1/disk.qcow2": write ... copy_file_range: no space left on device` — for the same test (`TestClusterDeletedWhileJoining` in `TestTwoNodeHAClusterSuite`), just the device name capitalization differs (`edge-dev1` vs `Edge-Dev1` from the earlier occurrence), confirming this is a repeat of the same broker-side condition rather than a new bug.
+
+As before, `evetest broker status` shows the ZFS-backed pools (`zfspool`, `evetest-import`) are healthy with ~2081.5 GiB free each, so the ENOSPC is not coming from those pools — it's the broker (`pve-kratos`)'s separate, smaller local staging filesystem under `/root/.evetest/images/` used to copy per-device qcow2 overlays before a device boots. The broker is again under heavy concurrent load (18/20 client sessions, 77 VMs running), consistent with many simultaneous image-template copies contending for that same limited staging disk.
+
+This matches the recurring pattern already called out in the ledger analysis for other ENOSPC/corruption symptoms tied to that same `/root/.evetest/images/...` staging path — a known, chronic broker-infrastructure weak point (under-provisioned/contended local staging disk), not a new regression, and it has now recurred twice within this very suite run.
+
+No PR diff was provided, so no RELATED line.
+
 ## [2026-12-25 -- 0.0.0-master-56e690a1 (run #194)](https://github.com/lf-edge/eve/actions/runs/51674454329)
 
 [Full report](https://lf-edge.github.io/eve/test/master/runs/194/)
