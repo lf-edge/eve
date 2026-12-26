@@ -3,14 +3,14 @@
 # Copyright (c) 2023-2025 Zededa, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-FROM lfedge/eve-dom0-ztools:bba82799ba1f5146a0e06a5d092c3fd87a1fff56  AS dom0
+FROM lfedge/eve-dom0-ztools:2b73dafcd130ee6b813829f17642832e979e13a6  AS dom0
 
 # ===========================================================================
 # C builds (libtpms, swtpm, tpm2-tss, tpm2-tools, ptpm)
 # These use autoconf/automake with many -dev dependencies, so for now they
 # remain under QEMU emulation when cross-building.
 # ===========================================================================
-FROM lfedge/eve-alpine:baaf760745e9195ab7785673983a7d9d51586166 AS build-c
+FROM lfedge/eve-alpine:61f5ee858943c9c4aacb3dc580c6e5ea793fc05d AS build-c
 ENV BUILD_PKGS="gcc g++ autoconf automake libtool make openssl-dev libtasn1-dev \
     json-glib-dev gnutls bash expect gawk socat libseccomp-dev gmp-dev \
     musl-utils autoconf-archive git json-c json-c-dev libcurl curl-dev \
@@ -102,7 +102,7 @@ RUN rm /out/usr/lib/libprotoc.so*
 # This avoids QEMU, which is known to deadlock on go vet / go build.
 # ===========================================================================
 # hadolint ignore=DL3029
-FROM --platform=$BUILDPLATFORM lfedge/eve-alpine:baaf760745e9195ab7785673983a7d9d51586166 AS build-go
+FROM --platform=$BUILDPLATFORM lfedge/eve-alpine:61f5ee858943c9c4aacb3dc580c6e5ea793fc05d AS build-go
 ARG TARGETARCH
 
 WORKDIR /vtpm-build

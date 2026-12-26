@@ -4,7 +4,7 @@
 ARG EVE_KERNEL
 # bpftrace-compiler --eve-bpftrace overrides this, e.g. with a pkg/bpftrace
 # build that is not published yet.
-ARG EVE_BPFTRACE=lfedge/eve-bpftrace:8d18362ae7fba6d9c32376637e940f24a58e4989
+ARG EVE_BPFTRACE=lfedge/eve-bpftrace:86710db893688e5b1877a321a5557285945879c1
 
 # hadolint ignore=DL3006
 FROM ${EVE_KERNEL} AS kernel
@@ -12,7 +12,7 @@ FROM ${EVE_KERNEL} AS kernel
 # hadolint ignore=DL3006
 FROM ${EVE_BPFTRACE} AS eve-bpftrace
 
-FROM lfedge/eve-alpine:baaf760745e9195ab7785673983a7d9d51586166 AS bpftrace
+FROM lfedge/eve-alpine:61f5ee858943c9c4aacb3dc580c6e5ea793fc05d AS bpftrace
 
 # hadolint ignore=DL3018
 RUN apk add --no-cache --initdb binutils make gcc g++ git perl musl-dev cmake zlib-dev bcc-dev libbpf-dev cereal flex bison llvm18-libs llvm18-dev llvm18-static clang18-dev clang18-static pahole gtest-dev bash
