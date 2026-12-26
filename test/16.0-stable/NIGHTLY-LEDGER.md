@@ -2,6 +2,33 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-26 -- 0.0.0-16.0-stable-c114805c (run #201)](https://github.com/lf-edge/eve/actions/runs/51887371057)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/201/)
+
+### TestDatastoreSuite: failure analysis
+
+#### TestDownloadBurstWithDeadMgmtPorts
+
+##### Failure
+
+```
+
+Timed out after 300.000s.
+the downloader did not report a transport with 1 worker(s) after the reboot, so the downloader.transport.handlers property did not take effect
+Expected
+    <[]evetest.LogMsg | len:0, cap:0>: nil
+not to be empty
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence confirms this is the exact same post-reboot log-pipeline stall logged before for this test. The device rebooted at 03:19:09 and came back `ONLINE` at 03:21:12 (boot time 03:20:23Z, confirmed by `uptime` on the live device). The downloader *did* correctly pick up the config and emit the expected message — I found `"transport.handlers:{downloader.transport.handlers 1 1 false 0..."` sitting right there in the device's local `newlogd` collect file (`/persist/newlog/collect/dev.log.keep.2586128416`) — but that file has been frozen at 368977 bytes since 03:21:09 (unchanged for 5+ minutes as of 03:26:32), and `/proc/net/unix` shows newlogd's `/run/devUpload_sink.sock` and `/run/devKeep_sink.sock` listening with **zero connected peers**, with `/persist/newlog/devUpload/` empty. So the log message was produced locally but never relayed through vector to the controller, which is what the test polls for, causing the 300s timeout.
+
+This is a known, recurring issue for this exact test with the identical mechanism, previously logged in the ledger on 2026-12-06, 2026-12-08, 2026-12-12, 2026-12-14, 2026-12-19, and most recently 2026-12-23 (run #186) — same error text, same post-reboot `newlogd`→`vector` pipeline-connection stall. It does not share a root cause with any of the other failures logged earlier tonight (those were DNS-merge, DPC-fallback-timing, and OCI-resolve-blackhole issues on other suites/devices). The broker host is healthy (16% CPU, no swap, 77% memory committed to VMs), ruling out environment overcommit.
+
 ## [2026-12-25 -- 0.0.0-16.0-stable-c114805c (run #196)](https://github.com/lf-edge/eve/actions/runs/51713486660)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/196/)
