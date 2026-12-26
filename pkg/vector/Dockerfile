@@ -67,7 +67,7 @@ RUN SOURCE_DATE_EPOCH=$(cat /source-date-epoch) cargo build --release $VECTOR_FE
 RUN cargo sbom > sbom.spdx.json
 RUN cp "/app/target/$CARGO_BUILD_TARGET/release/vector" /app/target/
 
-FROM lfedge/eve-alpine:313e46f544cbd964fe6f01fb297ec340023ea3ad AS runtime
+FROM lfedge/eve-alpine:af5b9eebf4d23ae5270945ae672a835ec5e24ad1 AS runtime
 ENV PKGS="inotify-tools"
 RUN eve-alpine-deploy.sh
 
