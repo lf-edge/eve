@@ -2,6 +2,99 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-26 -- 0.0.0-13.4-stable-b1df551f (run #203)](https://github.com/lf-edge/eve/actions/runs/51900015181)
+
+[Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/203/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestDNSFunctionality
+
+##### Failure
+
+```
+
+Timed out after 420.001s.
+When passed a matcher, ReceiveMatcher's channel *must* receive something.
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is the known `WatchDeviceInfo` **subscribe-after-send race** documented repeatedly in `live-ledger.md`.
+
+Live evidence: `evetest eve info -t` shows the device's `ZInfoDevice` already in the exact end state the test waits for — eth0/eth1/eth2 have their expected DNS sets with no error, eth3 has its expected DNS-resolution error — with `lastSucceeded` timestamped `05:14:05Z`, i.e. essentially simultaneous with (fractionally before) the `config-applied` checkpoint logged at `05:14:06Z`. Device-side logs confirm the DPC verify loop then continued running cleanly every ~60s (`timer.port.testinterval`) from `05:14:05` through `05:22:06` with no further state changes, and `adam-stdout` shows no `/info` POST after `05:17:23`, i.e. EVE legitimately stopped publishing new `ZInfoDevice` once nothing changed. Since `dns_test.go` calls `device.WatchDeviceInfo()` only *after* `ApplyConfig`/`config-applied` resolves, the one message carrying the qualifying state was published (and consumed by the harness's confirm-config wait) before the watch subscription started, so the subsequent `Eventually(devUpdates, 420s).Should(Receive(...))` never received *anything* — exactly matching the "ReceiveMatcher's channel must receive something" (zero-message) failure text.
+
+This is a known, recurring issue — identical in mechanism and timing to earlier `TestDNSFunctionality` failures in this same ledger (e.g. the entry at line 1457, "07:19:16Z info vs. 07:19:18Z checkpoint"), and traceable back to run #35 (2026-11-21). It's a latent test-harness ordering bug in `dns_test.go` (the watch is set up after the qualifying info may have already been sent), not a product or infrastructure regression, and it does not share a cause with other failure classes in the ledger (e.g. the `CREATING_VOLUME` unpack-stall-under-oversubscription class).
+
+No PR diff was supplied for this investigation, so no relatedness judgment applies.
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestLocalNIUplinkFlap
+
+##### Failure
+
+```
+
+Timed out after 300.573s.
+The function passed to Eventually failed at /evetest/tests/networking/uplink_flap_test.go:352 with:
+Unexpected error:
+    <*fmt.wrapError | 0x131fec74ada0>: 
+    unable to reach app "2e0aef9e-0cc5-4564-9a73-67645d6b1c62" SSH on device "edge-dev": no reachable endpoint among [172.20.21.42:2222]
+    {
+        msg: "unable to reach app \"2e0aef9e-0cc5-4564-9a73-67645d6b1c62\" SSH on device \"edge-dev\": no reachable endpoint among [172.20.21.42:2222]",
+        err: <*errors.errorString | 0x131feb1e8510>{
+            s: "no reachable endpoint among [172.20.21.42:2222]",
+        },
+    }
+occurred
+```
+
+##### Claude's conclusion
+
+All 8 other tests in this run passed so far — only TestLocalNIUplinkFlap is failing, confirming this is an isolated failure, not a cascading infra issue.
+
+I have enough evidence now to write the root cause.
+
+###### Root cause
+
+**Live evidence**: The test failed in Phase 1 (baseline connectivity check), before any uplink flap was even triggered. `uplink-flap-app` reached `RUNNING` cleanly at 05:49:27, and zedrouter correctly allocated IP `10.1.0.100` for its MAC (`5e:91:cb:6a:a5:02`) and wrote the static DHCP reservation to dnsmasq (confirmed by `inotify`/`read` log entries at 05:49:19.857-.859). However, unlike every other app on this device (which show a full `DHCPDISCOVER→DHCPOFFER→DHCPREQUEST→DHCPACK` sequence in the dnsmasq logs), **no DHCP exchange was ever logged for this app's MAC** — the guest never actually negotiated the lease. This is corroborated live: `ip neigh` on the device shows `10.1.0.100 FAILED` (ARP resolution failure) and the live `AppNetworkStatus` still reports `IPv4Assigned:false` for this adapter 5+ minutes after boot. The iptables DNAT rule (port 2222→10.1.0.100:22) is correctly programmed and even shows 99 real packets hitting it from the harness's repeated SSH probes, but since the guest never owns/ARPs for that address, the kernel correctly reports "no route to host"/timeout for every attempt.
+
+This does **not** share a root cause with earlier failures in this run — all 8 other tests in the suite passed, and `evetest broker status` shows the host only 8% CPU / 68% RAM-assigned with no swap, ruling out infra contention. It also does **not** match the known, ledger-documented mechanism for this same test: the one prior `TestLocalNIUplinkFlap` occurrence (run #188, 2026-12-23) had a *fast, successful* DHCP handshake and failed only due to a benign test-harness timing race (a one-shot guest-IP check racing a few seconds behind the already-completed DHCP). Today's failure is mechanically different and more severe — the guest-side DHCP negotiation itself never happened at all — so this looks like a new failure mode for this test rather than a recurrence of the known issue.
+
+I can't pin down from available evidence *why* the guest never sent a DHCP request (the guest's serial console log goes silent after early kernel boot, with no further output ever flushed, so I can't tell whether the guest's network stack hung, crashed, or simply doesn't log DHCP activity to console — direct interactive guest access would be needed to confirm).
+
+### TestSecuritySuite: failure analysis
+
+#### TestAppVTPM
+
+##### Failure
+
+```
+
+Timed out after 120.001s.
+The function passed to Eventually failed at /evetest/tests/security/vtpm_test.go:187 with:
+no SWTPM process for app ced3d280-afc5-4baf-8a70-a48e7fbd0caa found on the host: SWTPM_OWNER=none
+STATE_ENCRYPTED=false
+
+Expected
+    <string>: SWTPM_OWNER=none
+    STATE_ENCRYPTED=false
+    
+not to contain substring
+    <string>: SWTPM_OWNER=none
+```
+
+##### Claude's conclusion
+
+Confirmed: identical live evidence to the ledger's description, and the current branch HEAD (`b1df551f9`) still contains the same vendored commits (`6fa27fa9d`, `2375faaca`, `cf0d045c1`, `702803088`) the ledger has been attributing this to since 2026-12-19.
+
+**Root cause:** The `vtpm` container's rootfs has no `/config` directory (confirmed live: `ls /proc/2945/root/config` → No such file or directory, pid 2945 = `/usr/bin/vtpm` running as uid 101), so `evetpm.IsTpmEnabled()`'s file-existence check inside that container can never find `device.cert.pem` and always reports TPM disabled, regardless of actual hardware TPM state. Live logs show the split directly: `vaultmgr` reports `SHA-256 PCR bank supported: true (TPM enabled: true)` at 05:18:05 while `vtpm` independently reports `false (TPM enabled: false)` at 05:19:06 — causing `domainmgr` to refuse to launch SWTPM for the app, producing the observed `SWTPM_OWNER=none`.
+
+This is the same root cause as earlier `TestAppVTPM` failures in this same run (per the ledger entry already present for this run), and it's a known/recurring issue dating back to the nightly run on **2026-12-19** (run #168), repeating every day since (#173, #178, #183, #188, #193, and now today) — six consecutive days unfixed. No PR diff was given in this request, so no RELATED line.
+
 ## [2026-12-25 -- 0.0.0-13.4-stable-b1df551f (run #198)](https://github.com/lf-edge/eve/actions/runs/51728445350)
 
 [Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/198/)
