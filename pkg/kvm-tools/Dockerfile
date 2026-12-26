@@ -1,4 +1,4 @@
-FROM lfedge/eve-alpine:44327feff13d28d971cedf9f557b74685e0069d0 as build
+FROM lfedge/eve-alpine:55cb0e8dc93f7ebabcad339df6dc9b4dca05b317 as build
 # Building qemu in strip-down mirovm only mode:
 # qemu 5.1 dependencies: python3 glib-dev pixman-dev
 # qemu 5.2+ dependencies: py3-setuptools bash perl
