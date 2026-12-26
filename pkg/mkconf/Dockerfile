@@ -1,4 +1,4 @@
-FROM lfedge/eve-alpine:cda433a7600c2486a9011c2de8b7e676483e25ac AS build
+FROM lfedge/eve-alpine:e1a7108e4cd3421696656e83607de8469ffefb2c AS build
 
 ENV PKGS mtools dosfstools
 RUN eve-alpine-deploy.sh
