@@ -2,6 +2,28 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-27 -- 0.0.0-16.0-stable-c114805c (run #206)](https://github.com/lf-edge/eve/actions/runs/52047689598)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/206/)
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000184824s (excluding download) waiting for app "cd294fe8-5fef-4eaf-bf8c-3a1ebc010344" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+`acl-app-1` (`cd294fe8-5fef-4eaf-bf8c-3a1ebc010344`) is permanently stuck in `RESOLVING_TAG` on device `edge-dev` (confirmed live via `evetest eve app-info`). Live `/proc/net/tcp` shows two TCP connections from the device (pillar/volumemgr) to the test registry `192.168.170.2:5000` (hex `02AAA8C0:1388`) sitting `ESTABLISHED` (state `01`) with unacknowledged data stuck in the send queue (`tx_queue=0x66`) and 10 retransmits (`0x0A`) each — a classic TCP black-hole on the resolve connection. A brand-new `curl` to that same registry from the same device succeeds instantly (HTTP 200 in 6ms), proving the registry itself is healthy and only the pre-existing connection(s) are dead. The broker host is reasonably healthy (32% CPU, no swap used, 74% memory assigned to VMs across many concurrent suites), so this isn't a host-overcommit issue.
+
+This is a **known, long-recurring issue for this exact test** — the identical signature (same registry, same `RESOLVING_TAG` state, ESTABLISHED-but-black-holed TCP connections with retransmits) is logged repeatedly in the ledger for `TestSwitchNetInstanceACLsWithFlowLog`/`TestLocalNetInstanceACLsWithFlowLog`, first seen 2026-11-23 and recurring on at least 2026-11-26, 2026-11-29, 2026-11-30, 2026-12-03, 2026-12-04, 2026-12-23, 2026-12-24, and 2026-12-26 (the sibling test). It's attributed to a pre-existing infrastructure/network flake (likely SDN connection-tracking/NAT) combined with pillar's OCI tag-resolve path having no end-to-end timeout, not a new product or test-logic bug.
+
 ## [2026-12-26 -- 0.0.0-16.0-stable-c114805c (run #201)](https://github.com/lf-edge/eve/actions/runs/51887371057)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/201/)
