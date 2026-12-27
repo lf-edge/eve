@@ -2,6 +2,43 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-27 -- 0.0.0-13.4-stable-b1df551f (run #208)](https://github.com/lf-edge/eve/actions/runs/52059936439)
+
+[Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/208/)
+
+### TestSecuritySuite: failure analysis
+
+#### TestAppVTPM
+
+##### Failure
+
+```
+
+Timed out after 120.001s.
+The function passed to Eventually failed at /evetest/tests/security/vtpm_test.go:187 with:
+no SWTPM process for app c01fc0e1-7ecc-4a72-a324-d4fedec67cc0 found on the host: SWTPM_OWNER=none
+STATE_ENCRYPTED=false
+
+Expected
+    <string>: SWTPM_OWNER=none
+    STATE_ENCRYPTED=false
+    
+not to contain substring
+    <string>: SWTPM_OWNER=none
+```
+
+##### Claude's conclusion
+
+Host is healthy (10% CPU, no swap), ruling out infra contention. This is clearly not an infra-overload issue — it's the same product bug.
+
+###### Root cause
+
+This is the identical `TestAppVTPM` / `SWTPM_OWNER=none` failure documented repeatedly in `live-ledger.md` as a known, recurring regression dating back to **2026-12-19 (run #168)**, and recurring every single nightly run since (#173, #178, #183, #188, #193, #198, and now today, #203+) — at least eight consecutive days unfixed.
+
+Live evidence from this run confirms the exact same mechanism: the `vtpm` container's rootfs has no `/config` directory (`ls /proc/2950/root/config` → No such file or directory, pid 2950 confirmed as `/usr/bin/vtpm`), so `evetpm.IsTpmEnabled()`'s file-existence check inside that container can never find `device.cert.pem` and always reports the TPM as disabled regardless of actual hardware state. Device `logread` confirms it live: `vtpm` logs `SHA-256 PCR bank supported: false (TPM enabled: false)` at `05:21:33Z` — causing `domainmgr` to refuse to launch SWTPM for app `c01fc0e1-7ecc-4a72-a324-d4fedec67cc0`, producing the observed `SWTPM_OWNER=none`. `evetest broker status` shows the host lightly loaded (10% CPU, no swap), ruling out infra contention as a contributing factor.
+
+The current branch HEAD (`b1df551f9`) still carries the same vendored `vtpm`/`evetpm` commits (`6fa27fa9d`, `2375faaca`, `cf0d045c1`, `702803088`) the ledger has attributed this to since it first appeared on 2026-12-19 — this is purely a repeat occurrence of that known product-level regression, not a new issue.
+
 ## [2026-12-26 -- 0.0.0-13.4-stable-b1df551f (run #203)](https://github.com/lf-edge/eve/actions/runs/51900015181)
 
 [Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/203/)
