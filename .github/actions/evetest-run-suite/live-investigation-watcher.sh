@@ -17,6 +17,8 @@
 #
 # Expected in the environment:
 #   EVETEST_COLLECT_ARTIFACTS  (already set for every evetest invocation)
+#   EVETEST_SANDBOX_ARTIFACTS  (optional; the artifact directory of the sandbox
+#                               that evetest runs in, which only it writes to)
 #   GITHUB_REPOSITORY          (owner/repo, for the ledger fetch URL)
 #   LEDGER_BRANCH              (optional; skips the ledger lookup if unset)
 #   PR_NUMBER                  (optional; skips the PR diff fetch if unset)
@@ -102,16 +104,42 @@ while true; do
             ' <<<"$RESP")
             log "new failing test: $CURRENT_TEST"
 
-            ARTIFACT_DIR=$(find "${EVETEST_COLLECT_ARTIFACTS}" -maxdepth 1 -type d -name "${SUITE}-*" 2>/dev/null | sort | tail -1)
-            [ -n "$ARTIFACT_DIR" ] && ARTIFACT_DIR="${ARTIFACT_DIR}/"
+            SNAPSHOT_NOTE=""
+            if [ -n "${EVETEST_SANDBOX_ARTIFACTS:-}" ]; then
+                # The sandbox owns its artifact directory and can plant links in
+                # it, so nothing is written there, changed in it or followed
+                # through it: work on a copy in a directory of this user, made
+                # by a helper that copies only regular files, and refresh it on
+                # demand.
+                SUITE_DIR=$(find -P "${EVETEST_SANDBOX_ARTIFACTS}" -maxdepth 1 -type d -name "${SUITE}-*" -printf '%f\n' 2>/dev/null \
+                    | grep -E "^${SUITE}-[A-Za-z0-9._-]+\$" | sort | tail -1)
+                ARTIFACT_DIR=""
+                if [ -n "$SUITE_DIR" ]; then
+                    ARTIFACT_DIR="${EVETEST_COLLECT_ARTIFACTS}/${SUITE_DIR}/"
+                    mkdir -p "$ARTIFACT_DIR"
+                    export EVETEST_SNAPSHOT_SUBDIR="$SUITE_DIR" EVETEST_SNAPSHOT_DEST="$ARTIFACT_DIR"
+                    SNAPSHOT_SCRIPT="$(cd "$(dirname "$0")" && pwd)/snapshot-artifacts.sh"
+                    "$SNAPSHOT_SCRIPT" >>"${ARTIFACT_DIR}live-investigation.log" 2>&1 || true
+                    SNAPSHOT_NOTE="${ARTIFACT_DIR} is a copy of the files that evetest has written so far; it keeps writing
+to the original, which you cannot reach. \"evetest eve collect-info\" saves its archive there, so after it
+(or whenever you need newer files) run ${SNAPSHOT_SCRIPT} with no arguments to refresh the copy."
+                fi
+            else
+                ARTIFACT_DIR=$(find "${EVETEST_COLLECT_ARTIFACTS}" -maxdepth 1 -type d -name "${SUITE}-*" 2>/dev/null | sort | tail -1)
+                [ -n "$ARTIFACT_DIR" ] && ARTIFACT_DIR="${ARTIFACT_DIR}/"
+            fi
             if [ -z "$ARTIFACT_DIR" ]; then
                 log "could not locate an artifact directory for $SUITE; skipping investigation for $CURRENT_TEST"
             else
                 # evetest runs as root inside its container, leaving this
-                # directory (and whatever it creates in it later) root-owned.
-                # Reclaim it up front so both this script and Claude's own
+                # directory (and whatever it creates in it later) owned by
+                # root, or by the sandbox user whose rootless Docker maps to
+                # it. Reclaim it up front so both this script and Claude's own
                 # Read/Bash tool calls can freely read and write here.
-                sudo chown -R "$(id -u):$(id -g)" "$ARTIFACT_DIR"
+                if [ -z "${EVETEST_SANDBOX_ARTIFACTS:-}" ]; then
+                    ARTIFACT_OWNER=$(stat -c '%u:%g' "$ARTIFACT_DIR")
+                    sudo chown -R "$(id -u):$(id -g)" "$ARTIFACT_DIR"
+                fi
 
                 PRIOR_NOTE=""
                 if [ -s "${ARTIFACT_DIR}live-investigation.md" ]; then
@@ -171,10 +199,11 @@ This suite's own artifact directory, ${ARTIFACT_DIR}, already has whatever
 has been collected so far -- e.g. gotest.json (the raw test output up to
 this point), the Adam controller's db/ snapshot, device/SDN logs -- feel
 free to read those too if useful context, alongside investigating live.
-\"evetest eve collect-info\" also saves its tar archive into this same
-directory (its own output tells you the exact filename); tar/grep/sed/awk/
-jq and friends are available to extract and search it and any other files
-here, since Read can't look inside an archive on its own.
+\"evetest eve collect-info\" also saves its tar archive into the artifact
+directory of evetest (its own output tells you the exact filename);
+tar/grep/sed/awk/jq and friends are available to extract and search it and
+any other files here, since Read can't look inside an archive on its own.
+${SNAPSHOT_NOTE}
 
 Investigate the live system directly, not just static logs. Run
 \"evetest --help\" (and the per-command help, e.g. \"evetest eve --help\",
@@ -235,7 +264,7 @@ Without a PR diff, omit this line."
                     --output-format json \
                     --model claude-sonnet-5 \
                     --add-dir "${ARTIFACT_DIR}" \
-                    --allowedTools "Bash(evetest:*),Bash(tar:*),Bash(grep:*),Bash(sed:*),Bash(awk:*),\
+                    --allowedTools "${SNAPSHOT_SCRIPT:+Bash(${SNAPSHOT_SCRIPT}),}Bash(evetest:*),Bash(tar:*),Bash(grep:*),Bash(sed:*),Bash(awk:*),\
 Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(find:*),Bash(jq:*),Bash(wc:*),Bash(sort:*),Bash(uniq:*),Read,Grep,Glob" \
                     --disallowedTools "Bash(evetest continue:*),Bash(evetest exit:*)" \
                     --settings '{"permissions": {"deny": ["Agent"]}}' \
@@ -279,10 +308,12 @@ Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(find:*),Bash(jq:*),Bash(wc:*),Bash(so
                         ;;
                 esac
 
-                # Hand it back exactly as evetest (running as root) expects
-                # before resuming, so the rest of the test isn't affected by
-                # the ownership change above.
-                sudo chown -R root:root "$ARTIFACT_DIR"
+                # Hand it back exactly as evetest expects before resuming, so
+                # the rest of the test isn't affected by the ownership change
+                # above.
+                if [ -z "${EVETEST_SANDBOX_ARTIFACTS:-}" ]; then
+                    sudo chown -R "$ARTIFACT_OWNER" "$ARTIFACT_DIR"
+                fi
             fi
             ;;
     esac

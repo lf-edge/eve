@@ -130,6 +130,30 @@ commit status.
 
 Tests skipped on a PR are still run by the nightly workflow.
 
+The suites run code of the PR, next to the Anthropic key and GitHub token of the live failure
+investigation. So that this code cannot read them, a runner VM has an unprivileged `evetest` user with no
+sudo rights, outside the `docker` group, and its own rootless Docker daemon (set up by
+`gh-runner-installer.sh`). The suite action wipes that user's home and daemon (`evetest-reset`), gives it a
+copy of the PR's `evetest/` and `eve-tools/bpftrace-compiler`, and runs `make evetest` as that user with a
+clean environment (`evetest-run`) and with `DOCKER_HOST` pointing at its daemon, which the Makefile mounts
+into the evetest container, instead of the root Docker socket. The watcher of the investigation, the CLI
+(built from the commit of the workflow, never from the PR) and the secrets stay with the runner user, which
+never writes into, changes the owner of or follows a link in the artifact directory that the sandbox collects
+in (`/var/lib/evetest-artifacts`): `evetest-collect`, a root helper, copies it into the runner's own artifact
+directory with every path component opened without following links, taking only regular files and
+directories, and the live investigation works on such a copy. The runner's temporary files of a job live
+in `$RUNNER_TEMP`, not in the shared `/tmp`, and `evetest-reset` also removes what the sandbox user
+left in `/tmp`, `/var/tmp`, `/dev/shm` and its SysV IPC objects. The suite action uses the
+sandbox by default (`sandbox: auto`), for the nightly runs too, and runs as the runner user when the
+runner VM has no sandbox or the Makefile of the evetest checkout cannot use its Docker daemon. For a PR,
+that Makefile, like the CLI, is the trusted one from the workflow's commit, never the PR's, and it is the
+one that starts the containers (`make -f <trusted Makefile> -C <PR's evetest>`), so a PR cannot opt out
+of the sandbox by editing its own. What the PR decides is only which images run: the action computes the
+content hashes of its evetest and SDN sources with the trusted `content-hash.sh`, takes the Adam version
+from its Makefile, and pulls those images or, in the sandbox, builds them with the trusted evetest and
+SDN Makefiles and a linuxkit built from the trusted checkout. The PR's `tests/`, `netmodels/`
+and `matchers/` are bind-mounted into the evetest container, which is the only place that they run.
+
 evetest superseded [Eden](https://github.com/lf-edge/eden), which earlier ran the integration tests of
 PRs and is now obsolete.
 
@@ -141,13 +165,19 @@ stable branches keep only for their nightly runs. So a change there reaches ever
 once, and nothing on the branch can hold it back. Before merging one, check what it asks of a
 stable branch:
 
-* **evetest of the branch.** The action and the workflow run the branch's `evetest/`: `make -C evetest
-  install-cli`, `list-test-suites`, `list-tests` (its output is parsed, tags included) and `evetest
-  NAME=...`; the CLI (`evetest status`, `continue`, `eve collect-info`, `broker ...`); the
-  environment variables it honors (`EVETEST_SKIP`, `EVETEST_COLLECT_*`, `EVETEST_PAUSE_*`,
-  `EVETEST_EVE_REPO`, `EVETEST_EVE_VERSION`, `EVETEST_OUTPUT_FORMAT`, etc.); the layout of the
-  collected artifacts and the JUnit and coverage files; the test and suite names; `evetest/go.mod`
-  for the Go version. A new requirement on any of these needs the matching change backported first.
+* **evetest of the branch.** The Makefile that builds the CLI, lists the suites and tests (its output
+  is parsed, tags included) and starts the containers (`make -f <master's evetest/Makefile> -C
+  evetest ...`), the `content-hash.sh` that names the images and the CLI (`evetest status`,
+  `continue`, `eve collect-info`, `broker ...`) are master's, run over the branch's tree. What the
+  branch supplies is its `evetest/` sources: `tests/`, `netmodels/` and `matchers/` (bind-mounted
+  into the container), the files that go into the images (`Dockerfile.evetest`, `sdn/vm`, ...) with
+  the Adam version in its Makefile (`EVETEST_ADAM_VERSION`, `EVETEST_ADAM_REPO`, read with a strict
+  pattern), `eve-tools/bpftrace-compiler`, and what its framework honors: the environment variables
+  (`EVETEST_SKIP`, `EVETEST_COLLECT_*`, `EVETEST_PAUSE_*`, `EVETEST_EVE_REPO`, `EVETEST_EVE_VERSION`,
+  `EVETEST_OUTPUT_FORMAT`, etc.), the layout of the collected artifacts and the JUnit and coverage
+  files, and the test and suite names. A change to master's Makefile or `content-hash.sh` must
+  therefore still build, hash and start the evetest of every stable branch; there is no matching
+  change to backport, but compare the Makefiles of the branches before merging one.
 * **Build of the branch.** The workflows consume what the branch's PR build produces: the artifacts
   `eve-<hv>-<arch>-<platform>` and `eve-version-kvm-amd64-generic` (a version of the form
   `0.0.0-pr<ID>-...`, see build-eve), and the job names `eve (amd64, <hv>, generic)` that PR Gate
@@ -167,8 +197,9 @@ stable branch:
   (an `issue_comment` workflow, so run from master) reads master's to decide who may re-run the gate
   by commenting. A CODEOWNER of a stable branch who is not one on master cannot trigger a run from
   a comment, and vice versa: keep the lists in step.
-* **Secrets.** The workflow and the action must never come from the pull request: they hold the
-  secrets and run before its code does. Keep taking them from the commit of the workflow.
+* **Secrets.** The workflow, the action, the evetest Makefile and the evetest CLI must never come from
+  the pull request: they run next to the secrets, or decide whether its code is sandboxed. Keep taking
+  them from the commit of the workflow.
 * **A new stable branch.** A branch created from master inherits evetest-pr.yml, which never runs
   there (see above), so consider removing it in the new branch, as the existing stable branches did,
   and keep evetest-run-suite and evetest-nightly.yml for its nightly run. If the branch tests more

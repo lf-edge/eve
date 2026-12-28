@@ -15,7 +15,9 @@
 
 set -eu
 
-cd "$(dirname "$0")"
+# CONTENT_HASH_DIR names the evetest directory to hash, so that a trusted copy
+# of this script can hash a tree it does not live in.
+cd "${CONTENT_HASH_DIR:-$(dirname "$0")}"
 
 case "${1:-}" in
 framework)

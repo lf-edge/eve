@@ -824,6 +824,8 @@ jobs:
           sparse-checkout: |
             .github/actions/evetest-run-suite
             evetest
+            mk/linuxkit.mk
+            tools/github-askpass.sh
           persist-credentials: false
 
       - name: Replace the PR's evetest-run-suite with this workflow's
