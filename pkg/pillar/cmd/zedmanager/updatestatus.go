@@ -160,6 +160,11 @@ func domainIsDown(ctx *zedmanagerContext, status *types.AppInstanceStatus) bool 
 	if domainStatus := lookupDomainStatus(ctx, uuidStr); domainStatus != nil {
 		down = !domainStatus.Activated && domainStatus.State != types.BOOTING
 	}
+	// domainmgr starts a domain that it was asked to activate at a time of
+	// its own, also again after a boot that failed.
+	if dc := lookupDomainConfig(ctx, uuidStr); dc != nil && dc.Activate {
+		down = false
+	}
 	return down
 }
 

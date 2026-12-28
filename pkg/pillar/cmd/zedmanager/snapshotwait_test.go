@@ -61,8 +61,15 @@ func newSnapshotWaitTestContext(t *testing.T, configs []types.VolumesSnapshotCon
 	assert.NoError(t, err)
 	assert.NoError(t, subDomainStatus.Activate())
 
+	pubDomainConfig, err := ps.NewPublication(pubsub.PublicationOptions{
+		AgentName: agentName,
+		TopicType: types.DomainConfig{},
+	})
+	assert.NoError(t, err)
+
 	return &zedmanagerContext{
 		snapshotsRestored:    true,
+		pubDomainConfig:      pubDomainConfig,
 		pubVolumesSnapConfig: pubSnapConfig,
 		subVolumesSnapStatus: subSnapStatus,
 		subDomainStatus:      subDomainStatus,
