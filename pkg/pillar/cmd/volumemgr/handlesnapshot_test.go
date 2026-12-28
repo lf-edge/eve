@@ -60,7 +60,10 @@ type fakeSnapshotVolumes struct {
 	// records has what is saved for each snapshot
 	records map[string]types.VolumesSnapshotStatus
 	// saveFails and removeFails make the record of the snapshot unwritable
-	saveFails   map[string]bool
+	saveFails map[string]bool
+	// published has every snapshot status that was published without an
+	// error, and that zedmanager may have acted on
+	published   []types.VolumesSnapshotStatus
 	removeFails map[string]bool
 	fail        map[string]error
 	block       chan struct{}
@@ -162,7 +165,7 @@ func newSnapshotTestContext(t *testing.T) (*volumemgrContext, pubsub.Publication
 	ctx := &volumemgrContext{
 		ps:                       ps,
 		pubAppDiskMetric:         newPub(types.AppDiskMetric{}),
-		pubVolumesSnapStatus:     pub,
+		pubVolumesSnapStatus:     &recordedPublication{Publication: pub},
 		subVolumesSnapConfig:     &snapshotConfigs{items: map[string]interface{}{}},
 		pubVolumeStatus:          newPub(types.VolumeStatus{}),
 		pubVolumeRefStatus:       newPub(types.VolumeRefStatus{}),
@@ -199,6 +202,7 @@ func newSnapshotTestContext(t *testing.T) (*volumemgrContext, pubsub.Publication
 		saveFails:   map[string]bool{},
 		removeFails: map[string]bool{},
 	}
+	ctx.pubVolumesSnapStatus.(*recordedPublication).fake = fake
 	savedHandler, savedSave, savedRemove := getSnapshotVolumeHandler, saveVolumesSnapshotStatus, removeVolumesSnapshotStatus
 	getSnapshotVolumeHandler = func(_ *volumemgrContext, status *types.VolumeStatus) volumehandlers.VolumeHandler {
 		return &fakeSnapshotHandler{fake: fake, volume: status}
@@ -261,6 +265,19 @@ func snapshotTestConfig(snapshotID string, ids []uuid.UUID, rollbackCount int) t
 
 // wantSnapshot publishes the config as zedmanager does: the snapshot is to
 // exist, and to be rolled back to if the count says so.
+// recordedPublication notes what is published without an error.
+type recordedPublication struct {
+	pubsub.Publication
+	fake *fakeSnapshotVolumes
+}
+
+func (p *recordedPublication) Publish(key string, item interface{}) error {
+	if status := item.(types.VolumesSnapshotStatus); !status.HasError() && p.fake != nil {
+		p.fake.published = append(p.fake.published, status)
+	}
+	return p.Publication.Publish(key, item)
+}
+
 func wantSnapshot(ctx *volumemgrContext, config types.VolumesSnapshotConfig) {
 	configs := ctx.subVolumesSnapConfig.(*snapshotConfigs)
 	_, known := configs.items[config.Key()]
@@ -493,13 +510,17 @@ func TestSnapshotCreation(t *testing.T) {
 	t.Run("the record cannot be saved", func(t *testing.T) {
 		ctx, pub, fake := newSnapshotTestContext(t)
 		ids := snapshotTestVolumes(t, ctx, "a")
-		fake.saveFails["s1"] = true
 		wantSnapshot(ctx, snapshotTestConfig("s1", ids, 0))
+		fake.saveFails["s1"] = true
 		finishSnapshotWork(t, ctx)
 		status, _ := snapshotStatus(pub, "s1")
 		assert.Equal(t, types.VolumesSnapshotStateCreating, status.State,
 			"a snapshot that is gone after a reboot must not pass for one")
 		assert.Contains(t, status.Error, "Failed to save the record")
+		for _, published := range fake.published {
+			assert.NotEqual(t, types.VolumesSnapshotStateCreated, published.State,
+				"zedmanager deletes the old snapshot once it sees the new one Created")
+		}
 	})
 }
 
@@ -1500,4 +1521,17 @@ func TestFailedSnapshotCreationLeavesNoNamedFile(t *testing.T) {
 	assert.Contains(t, status.Error, "no space")
 	assert.Empty(t, status.VolumeSnapshotMeta)
 	assert.Subset(t, fake.made(), []string{"delete a", "delete b"})
+}
+
+// An action that a reboot would know nothing of is not begun.
+func TestSnapshotActionDoesNotStartWithoutItsRecord(t *testing.T) {
+	ctx, pub, fake := newSnapshotTestContext(t)
+	ids := snapshotTestVolumes(t, ctx, "a")
+	existingSnapshot(ctx, "s1", ids)
+	fake.saveFails["s1"] = true
+	unwantSnapshot(ctx, "s1")
+
+	status, _ := snapshotStatus(pub, "s1")
+	assert.Contains(t, status.Error, "Failed to save the record")
+	assert.Empty(t, fake.made(), "the deletion ran")
 }

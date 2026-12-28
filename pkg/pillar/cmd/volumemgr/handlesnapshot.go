@@ -388,7 +388,12 @@ func reconcileSnapshot(ctx *volumemgrContext, snapshotID string) {
 	// What is left of an earlier action is not the outcome of this one.
 	status.Verifying = false
 	status.ClearErrorWithSource()
-	_ = publishVolumesSnapshotStatus(ctx, status)
+	if err := publishVolumesSnapshotStatus(ctx, status); err != nil {
+		// A reboot would not know what was begun.
+		snapshotError(status, "Failed to save the record of snapshot %s, %s", snapshotID, err)
+		_ = publishVolumesSnapshotStatus(ctx, status)
+		return
+	}
 	if !taken {
 		retrySnapshotDeletions(ctx, status.AppUUID, snapshotID)
 	}
@@ -983,17 +988,21 @@ func lookupVolumesSnapshotConfig(ctx *volumemgrContext, key string) *types.Volum
 	return &config
 }
 
-// publishVolumesSnapshotStatus publishes the status and saves it as the
-// record of the snapshot, which is what is known of it after a reboot.
+// publishVolumesSnapshotStatus saves the status as the record of the
+// snapshot, which is what is known of it after a reboot, and publishes it.
+// zedmanager acts on what is published, so a status that could not be saved
+// is published only if it tells of an error.
 func publishVolumesSnapshotStatus(ctx *volumemgrContext, status *types.VolumesSnapshotStatus) error {
 	key := status.Key()
 	log.Functionf("publishVolumesSnapshotStatus(%s)", key)
-	pub := ctx.pubVolumesSnapStatus
-	_ = pub.Publish(key, *status)
 	err := saveVolumesSnapshotStatus(key, status)
 	if err != nil {
 		log.Errorf("publishVolumesSnapshotStatus(%s): no record: %s", key, err)
+		if !status.HasError() {
+			return err
+		}
 	}
+	_ = ctx.pubVolumesSnapStatus.Publish(key, *status)
 	return err
 }
 
