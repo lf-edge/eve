@@ -2,6 +2,100 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-28 -- 0.0.0-13.4-stable-b1df551f (run #213)](https://github.com/lf-edge/eve/actions/runs/52228169046)
+
+[Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/213/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestDNSFunctionality
+
+##### Failure
+
+```
+
+Timed out after 420.001s.
+Expected to satisfy: All four ports have expected DNS servers; eth3 has DNS resolution error; DPC is healthy
+machineArch:"x86_64"  cpuArch:"x86_64"  platform:"x86_64"  ncpu:4  memory:7816  storage:63153  powerCycleCounter:-1  minfo:{manufacturer:"QEMU"  productName:"Standard PC (Q35 + ICH9, 2009)"  version:"pc-q35-11.1"  serialNumber:"QK4XBXLB"  UUID:"Not Settable"  biosVendor:"EFI Development Kit II / OVMF"  biosVersion:"0.0.0"  biosReleaseDate:"02/06/2015"}  network:{macAddr:"da:39:78:d0:19:f2"  devName:"ethernet0"  IPAddrs:"172.30.0.123"  defaultRouters:"172.30.0.1"  dns:{DNSservers:"10.35.0.25"  DNSdomain:"test."}  ipv4_up:true  uplink:true  networkErr:{timestamp:{seconds:1798435232  nanos:798733753}}  localName:"eth0"  proxy:{}}  network:{macAddr:"1e:68:56:62:e1:30"  devName:"ethernet1"  IPAddrs:"172.30.1.42"  defaultRouters:"172.30.1.1"  dns:{DNSservers:"10.35.1.25"  DNSservers:"10.35.2.25"  DNSdomain:"test."}  ipv4_up:true  uplink:true  networkErr:{timestamp:{seconds:1798435172  nanos:705575947}}  localName:"eth1"  proxy:{}}  network:{macAddr:"ce:30:0f:9c:43:d9"  devName:"ethernet2"  IPAddrs:"172.30.2.146"  defaultRouters:"172.30.2.1"  dns:{DNSservers:"10.35.3.25"  DNSdomain:"test."}  ipv4_up:true  uplink:true  networkErr:{description:"All attempts to connect to https://adam.evetest:443/api/v2/edgedevice/ping failed: send via eth2 with src IP 172.30.2.146: Get \"https://adam.evetest:443/api/v2/edgedevice/ping\": interface eth2: no DNS server available"  timestamp:{seconds:1798435232  nanos:787988701}  severity:SEVERITY_ERROR}  localName:"eth2"  proxy:{}}  network:{macAddr:"d6:42:ef:26:d8:c8"  devName:"ethernet3"  IPAddrs:"172.30.3.10"  defaultRouters:"172.30.3.1"  dns:{DNSservers:"10.35.4.25"  DNSdomain:"test."}  ipv4_up:true  uplink:true  networkErr:{description:"All attempts to connect to https://adam.evetest:443/api/v2/edgedevice/ping failed: send via eth3 with src IP 172.30.3.10: Get \"https://adam.evetest:443/api/v2/edgedevice/ping\": dial tcp: lookup adam.evetest on 10.35.1.25:53: skipped nameserver 10.35.1.25: DNS server is from a different network"  timestamp:{seconds:1798435232  nanos:786651953}  severity:SEVERITY_ERROR}  localName:"eth3"  proxy:{}}  assignableAdapters:{type:PhyIoNetEth  name:"ethernet0"  members:"ethernet0"  usedByBaseOS:true  ioAddressList:{macAddress:"da:39:78:d0:19:f2"}  usage:PhyIoUsageMgmtOnly}  assignableAdapters:{type:PhyIoNetEth  name:"ethernet1"  members:"ethernet1"  usedByBaseOS:true  ioAddressList:{macAddress:"1e:68:56:62:e1:30"}  usage:PhyIoUsageMgmtAndApps}  assignableAdapters:{type:PhyIoNetEth  name:"ethernet2"  members:"ethernet2"  usedByBaseOS:true  ioAddressList:{macAddress:"ce:30:0f:9c:43:d9"}  usage:PhyIoUsageMgmtAndApps}  assignableAdapters:{type:PhyIoNetEth  name:"ethernet3"  members:"ethernet3"  usedByBaseOS:true  ioAddressList:{macAddress:"d6:42:ef:26:d8:c8"}  usage:PhyIoUsageMgmtOnly}  dns:{DNSservers:"10.35.4.25:53"  DNSservers:"10.35.0.25:53"  DNSservers:"10.35.1.25:53"}  storageList:{device:"nbd8"}  storageList:{mountPath:"/persist/vault/verifier"}  storageList:{mountPath:"/persist/patchEnvelopesUsageCache"}  storageList:{mountPath:"/persist/pubsub-large"}  storageList:{mountPath:"/hostfs"  total:267}  storageList:{device:"vda4"  total:1  partitionLabel:"CONFIG"  partitionTypeGuid:"13307e62-cd9c-4920-8f9b-91b45828b798"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30054"}  storageList:{mountPath:"/persist/vault/downloader"}  storageList:{device:"nbd7"}  storageList:{device:"nbd3"}  storageList:{device:"nbd5"}  storageList:{device:"nbd9"}  storageList:{mountPath:"/persist/ingested"}  storageList:{mountPath:"/persist/containerd-system-root"}  storageList:{mountPath:"/persist/certs"}  storageList:{device:"nbd11"}  storageList:{device:"vda3"  total:512  partitionLabel:"IMGB"  partitionTypeGuid:"5dfbf5f4-2848-4bac-aa5e-0d9a20b745a6"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30053"}  storageList:{mountPath:"/persist/clear/volumes"}  storageList:{mountPath:"/persist/log"}  storageList:{mountPath:"/persist/netdump"}  storageList:{device:"vda9"  total:64473  partitionLabel:"P3"  partitionTypeGuid:"5f24425a-2dfa-11e8-a270-7b663faccc2c"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30059"}  storageList:{device:"vda"  total:65536}  storageList:{device:"nbd14"}  storageList:{mountPath:"/persist/vault/containerd"}  storageList:{device:"nbd13"}  storageList:{mountPath:"/"  total:3908}  storageList:{mountPath:"/persist/vault"}  storageList:{mountPath:"/config"  total:1}  storageList:{device:"nbd6"}  storageList:{mountPath:"/persist/patchEnvelopesCache"}  storageList:{mountPath:"/persist/newlog"}  storageList:{device:"nbd4"}  storageList:{mountPath:"/persist/clear"}  storageList:{mountPath:"/persist/memory-monitor/output"}  storageList:{mountPath:"/persist/checkpoint"}  storageList:{mountPath:"/persist"  total:63153  storageLocation:true}  storageList:{mountPath:"/persist/status"}  storageList:{device:"nbd12"}  storageList:{device:"nbd2"}  storageList:{device:"vda1"  total:36  partitionLabel:"EFI System"  partitionTypeGuid:"c12a7328-f81f-11d2-ba4b-00a0c93ec93b"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30051"}  storageList:{device:"vda2"  total:512  partitionLabel:"IMGA"  partitionTypeGuid:"5dfbf5f4-2848-4bac-aa5e-0d9a20b745a6"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30052"}  storageList:{device:"nbd15"}  storageList:{mountPath:"/persist/agentdebug"}  storageList:{device:"nbd1"}  storageList:{mountPath:"/persist/tmp"}  storageList:{mountPath:"/persist/vault/volumes"}  storageList:{device:"nbd0"}  storageList:{device:"nbd10"}  bootTime:{seconds:1798434661}  swList:{activated:true  partitionLabel:"IMGA"  partitionDevice:"/dev/vda2"  partitionState:"active"  status:INSTALLED  shortVersion:"0.0.0-13.4-stable-b1df551f-kvm-amd64"  downloadProgress:100  userStatus:UPDATED}  swList:{partitionLabel:"IMGB"  partitionDevice:"/dev/vda3"  partitionState:"unused"  status:INITIAL}  HostName:"f8ef9448-9f35-4012-8efe-b9ff4e214796"  lastRebootReason:"NORMAL: First boot of device - at 2026-12-28T05:11:39.350311846Z"  lastRebootTime:{seconds:1798434699  nanos:350311846}  systemAdapter:{status:{version:1  key:"zedagent"  timePriority:{seconds:1798434785  nanos:21866558}  lastSucceeded:{seconds:1798435232  nanos:798913863}  ports:{ifname:"eth0"  name:"ethernet0"  isMgmt:true  dhcpType:4  subnet:"172.30.0.0/24"  domainname:"test."  proxy:{}  macAddr:"da:39:78:d0:19:f2"  IPAddrs:"172.30.0.123"  defaultRouters:"172.30.0.1"  dns:{DNSservers:"10.35.0.25"  DNSdomain:"test."}  up:true  err:{timestamp:{seconds:1798435232  nanos:798733753}}  usage:PhyIoUsageMgmtOnly  networkUUID:"9a479015-46a9-409b-89ad-94d1038ed253"  cost:2  mtu:1500}  ports:{ifname:"eth1"  name:"ethernet1"  isMgmt:true  dhcpType:4  subnet:"172.30.1.0/24"  domainname:"test."  proxy:{}  macAddr:"1e:68:56:62:e1:30"  IPAddrs:"172.30.1.42"  defaultRouters:"172.30.1.1"  dns:{DNSservers:"10.35.1.25"  DNSservers:"10.35.2.25"  DNSdomain:"test."}  up:true  err:{timestamp:{seconds:1798435172  nanos:705575947}}  usage:PhyIoUsageMgmtAndApps  networkUUID:"26340aab-cd77-4e27-a50b-cf88a53e2574"  cost:2  mtu:1500}  ports:{ifname:"eth2"  name:"ethernet2"  isMgmt:true  dhcpType:4  subnet:"172.30.2.0/24"  domainname:"test."  proxy:{}  macAddr:"ce:30:0f:9c:43:d9"  IPAddrs:"172.30.2.146"  defaultRouters:"172.30.2.1"  dns:{DNSservers:"10.35.3.25"  DNSdomain:"test."}  up:true  err:{description:"All attempts to connect to https://adam.evetest:443/api/v2/edgedevice/ping failed: send via eth2 with src IP 172.30.2.146: Get \"https://adam.evetest:443/api/v2/edgedevice/ping\": interface eth2: no DNS server available"  timestamp:{seconds:1798435232  nanos:787988701}  severity:SEVERITY_ERROR}  usage:PhyIoUsageMgmtAndApps  networkUUID:"49a8a7ec-be25-4367-abfb-fcd25f11acba"  cost:1  mtu:1500}  ports:{ifname:"eth3"  name:"ethernet3"  isMgmt:true  free:true  dhcpType:4  subnet:"172.30.3.0/24"  domainname:"test."  proxy:{}  macAddr:"d6:42:ef:26:d8:c8"  IPAddrs:"172.30.3.10"  defaultRouters:"172.30.3.1"  dns:{DNSservers:"10.35.4.25"  DNSdomain:"test."}  up:true  err:{description:"All attempts to connect to https://adam.evetest:443/api/v2/edgedevice/ping failed: send via eth3 with src IP 172.30.3.10: Get \"https://adam.evetest:443/api/v2/edgedevice/ping\": dial tcp: lookup adam.evetest on 10.35.1.25:53: skipped nameserver 10.35.1.25: DNS server is from a different network"  timestamp:{seconds:1798435232  nanos:786651953}  severity:SEVERITY_ERROR}  usage:PhyIoUsageMgmtOnly  networkUUID:"2619f36b-aeac-4917-a6cc-f0db984bf9a1"  mtu:1500}}}  HSMStatus:NOTFOUND  HSMInfo:"Not Available"  dataSecAtRestInfo:{status:DATASEC_AT_REST_DISABLED  info:"TPM is either absent or not in use"  vaultList:{name:"Application Data Store"  status:DATASEC_AT_REST_DISABLED  vaultErr:{description:"TPM is either absent or not in use"  timestamp:{seconds:1798434771  nanos:286701886}  severity:SEVERITY_ERROR}  pcrStatus:PCR_DISABLED  unlock_method:VAULT_UNLOCK_METHOD_NO_TPM}}  sec_info:{sha_root_ca:"\xe3|\xaa\x11\xddz\x84oCZ\x8d\xf3'\xa1\xfb\xe1\x07\xf8\xbe\xebD\xc45\xc0\x9b\x0c>\x82`g\xfek"}  configItemStatus:{configItems:{key:"agent.nim.debug.loglevel"  value:{value:"debug"}}  configItems:{key:"agent.nim.debug.remote.loglevel"  value:{value:"debug"}}  configItems:{key:"app.allow.vnc"  value:{value:"true"}}  configItems:{key:"debug.default.loglevel"  value:{value:"debug"}}  configItems:{key:"debug.default.remote.loglevel"  value:{value:"debug"}}  configItems:{key:"debug.enable.console"  value:{value:"true"}}  configItems:{key:"debug.enable.ssh"  value:{value:"ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC+H1RQUqHjFBJgGpslC73XsLz8Fg5WpNPble9naKyWz1Um8D2bOtQK/yguCImPeBYcH7/73z8dtC6d+dT0UF26+o7Vh6RN/U2X/5nkaZr7oM5QwwZTsD7Nd2Szww9wrRhXvpV0aFgUBDM9BIF1qBQxLNd+Jp8uttrgF3zj/cm7+SXllG54sv8WFBMfTX7J8cQ1jxLyp/Sc6PXK0zBaVzZwhmCCmI6CIzJK6ahMRgXm2vSP6doYibkB3ETSskaCXSHxDiZoaQK2ZY+GqNZkUusbau43MXVPTiJknXqUcmXhQmwyMSltQ3G54jcgn4TDObSQnW7vGdLI7zIEAHnk5D1BmKzQUBh5aRLdhBtb6T3uvVtAqGgnXWKD+d2GjMiy4G31zfIlArvC3G8LxwsDoxQL0XKaFjnEmXIptVXC68zq+laIM8YGDDOCEc6RfczP7lA4p6rv0gQUfTNqy0P3a4ulvIDb4hET1Gkh+Azkuw1do9NIhXPxDBmPdkTnKwJv6XelpdCPCw1QT5o7WdOkUgorf/e03jGDnnn1QBWpSPB9gLB/oDmT/Gzm8tCYaq7ggwYUq1fSMBvnbFaclH1KVcC2Gwn8UPLt9HHa/mGywuISZYl3gy7ztlKyAjHEZH053U7I8OaMvv/CFo9aR4Teeb5848REZYAes+yJIz3lJV1K5Q=="}}  configItems:{key:"newlog.allow.fastupload"  value:{value:"true"}}  configItems:{key:"timer.config.interval"  value:{value:"5"}}  configItems:{key:"timer.download.retry"  value:{value:"60"}}  configItems:{key:"timer.location.app.interval"  value:{value:"20"}}  configItems:{key:"timer.location.cloud.interval"  value:{value:"300"}}  configItems:{key:"timer.metric.interval"  value:{value:"20"}}  configItems:{key:"timer.port.testduration"  value:{value:"10"}}  configItems:{key:"timer.port.testinterval"  value:{value:"60"}}  configItems:{key:"timer.test.baseimage.update"  value:{value:"60"}}}  last_boot_reason:BOOT_REASON_FIRST  hardware_watchdog_present:true  capabilities:{HWAssistedVirtualization:true  IOVirtualization:true}  state:ZDEVICE_STATE_ONLINE  maintenance_mode_reasons:MAINTENANCE_MODE_REASON_NONE  storage_info:{pool_name:"/persist"  storage_type:STORAGE_TYPE_INFO_EXT4  storage_state:STORAGE_STATUS_ONLINE  disks:{disk_name:{name:"/dev/vda9"  serial:"unknown"}  status:STORAGE_STATUS_ONLINE  smart_status:"failed"}}  attestation_info:{state:ATTESTATION_STATE_COMPLETE}  api_capability:API_CAPABILITY_ADAPTER_USER_LABELS  optional_capabilities:{}
+```
+
+##### Claude's conclusion
+
+Host is moderately loaded (17% CPU, no swap, 72% memory assigned to VMs) but not overcommitted — this doesn't look like an infra-contention cause.
+
+###### Root cause
+
+This is the same recurring `eth2` DNS-cache bug seen before: `evetest eve info -t` shows eth2's `ZInfoDevice`/DPC stuck on `interface eth2: no DNS server available` continuously from `05:13:21Z` through my live check at `05:20:32Z` (`LastSucceeded: 0001-01-01`, i.e. never succeeded), while eth0/eth1 succeed normally and eth3 fails with its expected "different network" error — exactly the four-port pattern the test asserts against, with only eth2 anomalous. Live SSH confirms the on-disk DNS config for eth2 is completely correct (`/run/dhcpcd/resolv.conf/eth2.dhcp` → `nameserver 10.35.3.25`, also present in `/etc/resolv.conf`), so this is `nim`'s in-memory per-interface DNS view (`netmonitor.LinuxNetworkMonitor.ifIndexToDNS`/`GetInterfaceDNSInfo` in `pkg/pillar/netmonitor/linux.go`) staying stale/empty for eth2 despite the correct DHCP lease on disk — identical mechanism and log signature to the `TestDNSFunctionality` failures already recorded in `live-ledger.md` for 2026-12-19 (run #168), 2026-12-22 (run #183), and 2026-12-25 (run #198). This is now the fourth occurrence of this specific issue. `git log` shows no recent changes to `netmonitor/linux.go`, `dpcmanager/`, or `zedcloud/send.go` (the only recent commits on this branch touch `vtpm`/`evetpm`/zedcloud-TLS, per the gitStatus), confirming it's unrelated to any recent code change and is a known, unfixed product-level regression rather than an infra or new-test issue.
+
+No PR diff was supplied for this investigation, so no RELATED line.
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestLocalNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000323377s (excluding download) waiting for app "8176c9ba-3b28-4044-a66c-8d73f62d5834" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+This confirms the pattern exactly matches the ledger's well-documented recurring issue. Device/registry are healthy, host is lightly loaded (10% CPU, no swap), and the stall is specifically in the resolve goroutine itself.
+
+Root cause: `acl-app-1`'s content tree got stuck in `RESOLVING_TAG` and never left it. Live device logs show `downloader` issued its OCI tag-resolve call (`oci syncOp` for `192.168.170.2:5000/lfedge/evetest-ubuntu-ctr:1.0`) at 05:38:23.620–625, and that is the last log line ever emitted for that resolve request — no completion, retry, or error logged through the 5-minute test timeout (05:43:23) and still none as of my live check (05:44:08, ~5.5 min later). The device is healthy and idle (load average 0.10–0.36), and a live `curl` from the device to the exact same registry endpoint returns instantly (`http_code=200`, 5ms), ruling out registry/network unavailability — the resolve goroutine itself simply stalled and never returned, retried, or logged again. `evetest broker status` shows the host moderately loaded but not oversubscribed (10% CPU, 57/62 VMs, 68% memory), so infra contention doesn't look like the trigger.
+
+This is a known, long-recurring issue per `live-ledger.md`: the identical `RESOLVING_TAG` hang against this same registry for the `TestFlowLog`/`TestSwitchNetInstanceACLsWithFlowLog`/`TestLocalNetInstanceACLsWithFlowLog` family dates back to at least run #30 (2026-11-20) and has recurred in nearly every nightly run since (including yesterday's run #208, 2026-12-27), each time attributed to `downloader`'s stall-detector (`maxStalledTime`, default 600s) being structurally unable to fire before the test's fixed 5-minute timeout. This is the same mechanism, not a new regression.
+
+### TestSecuritySuite: failure analysis
+
+#### TestAppVTPM
+
+##### Failure
+
+```
+
+Timed out after 120.000s.
+The function passed to Eventually failed at /evetest/tests/security/vtpm_test.go:187 with:
+no SWTPM process for app f481e6c1-1e80-42d5-b28f-d6b0d7b2b080 found on the host: SWTPM_OWNER=none
+STATE_ENCRYPTED=false
+
+Expected
+    <string>: SWTPM_OWNER=none
+    STATE_ENCRYPTED=false
+    
+not to contain substring
+    <string>: SWTPM_OWNER=none
+```
+
+##### Claude's conclusion
+
+This confirms live evidence matching the exact known recurring mechanism, and the HEAD commits match what the ledger has attributed it to since it first appeared.
+
+###### Root cause
+
+This is the identical `TestAppVTPM`/`SWTPM_OWNER=none` regression that has recurred every nightly run since 2026-12-19 (run #168), repeating through #173, #178, #183, #188, #193, #198, #203, and now again today — at least nine consecutive days unfixed. Live evidence confirms the exact same mechanism: the `vtpm` container's mount namespace (pid 2954, uid 101) has no `/config` directory, so `evetpm.IsTpmEnabled()`'s file-existence check inside that container can never find `device.cert.pem` and always reports the TPM as disabled. Device logs show the split directly: `vaultmgr` reports `SHA-256 PCR bank supported: true (TPM enabled: true)` at 05:09:00, while `vtpm` independently reports `false (TPM enabled: false)` at 05:11:19, causing `domainmgr` to refuse to launch SWTPM for app `f481e6c1-1e80-42d5-b28f-d6b0d7b2b080` ("refusing the legacy disk key: the TPM reports no SHA-256 PCR bank but holds a sealed disk key") — exactly the observed `SWTPM_OWNER=none`. `evetest broker status` shows the host lightly loaded (12% CPU, no swap), ruling out infra contention. The branch HEAD (`b1df551f9`) still carries the same vendored `vtpm`/`evetpm` commits (`6fa27fa9d`, `2375faaca`, `cf0d045c1`, `702803088`) the ledger has attributed this to since it first appeared; this is a pure repeat of the known product-level regression, not a new issue. No PR diff was supplied in this request, so no relatedness judgment applies.
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNI
+
+##### Failure
+
+```
+Failed to setup devices [edge-dev]: rpc error: code = Unknown desc = failed to setup EVE device "edge-dev": failed to apply SDN configuration: 500 got no worker upid - start worker failed
+```
+
+##### Claude's conclusion
+
+Nothing useful there since Adam never got a device. This failure happened entirely at the broker/Proxmox level before any EVE device existed, so there's no device-side state to inspect. I have enough evidence now.
+
+###### Root cause
+
+The test failed purely during infrastructure setup, before any EVE device or SDN instance existed: the broker's own log shows the SDN VM image built successfully at 05:11:15, and 150ms later the Proxmox API call to create/start the SDN VM returned `500 got no worker upid - start worker failed` — i.e. `pvedaemon` on the Proxmox host failed to fork a worker process to even begin the VM-creation task. `evetest status` confirms "No EVE devices found" and `evetest broker status` shows the client's `Devices: none`, consistent with the failure occurring before VM creation. The broker (`pve-kratos`) was handling 11 concurrent client sessions at the time, several mid-`SetupDevices`/`TeardownDevices`, with load average 29.15 on 96 cores — a recent burst of concurrent Proxmox API/task activity is a plausible trigger for `pvedaemon` transiently failing to spawn a new worker.
+
+This is the same general failure *class* as a prior ledger entry (`TestBootstrapWithInstaller`, 2026-11-20 run #30) — a Proxmox host-side task/resource-contention failure during concurrent SDN/VM creation — but the specific error differs (storage-lock timeout there vs. worker-spawn failure here), and that single occurrence was over a month ago with no other recurrences in between, so this is not an established recurring issue, just the second observed instance of Proxmox-side setup contention under concurrent load. No PR diff was supplied, so no relatedness judgment applies.
+
 ## [2026-12-27 -- 0.0.0-13.4-stable-b1df551f (run #208)](https://github.com/lf-edge/eve/actions/runs/52059936439)
 
 [Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/208/)
