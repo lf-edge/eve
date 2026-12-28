@@ -2,6 +2,32 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-28 -- 0.0.0-16.0-stable-c114805c (run #211)](https://github.com/lf-edge/eve/actions/runs/52213532294)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/211/)
+
+### TestAppsSuite: failure analysis
+
+#### TestVMAppPurgeAfterPowerCycle
+
+##### Failure
+
+```
+
+Timed out after 951.618s.
+The function passed to Eventually failed at /evetest/tests/apps/purge_helpers_test.go:131 with:
+expected the purge counter file to exist
+Expected
+    <bool>: false
+to be true
+```
+
+##### Claude's conclusion
+
+SSH is fast and healthy right now (0.36s round-trip), confirming the device itself has recovered — the purge counter file genuinely exists on disk (`Number:1`, created 03:52:36), so this isn't a product bug in zedmanager.
+
+Root cause: the test's `purgeCounter` check failed not because the file was missing on the device, but because the harness's file-transfer path (`ReadFile`→`scpFromEVE`, bounded by a 1-minute `fileTransferTimeout`) could not retrieve it — live confirmation is that the file was sitting on disk the whole time (`/persist/status/zedmanager/UuidToNum/a88ad9ef-...json`, `Number:1`, created 03:52:36, well before the "app-is-running-again" checkpoint at 03:55:51). The log evidence seals it: between that checkpoint and the final 951.618s timeout at 04:11:43, the test emitted **zero** log lines, consistent with every poll silently hitting a transport error on the single-file `ReadPublication` path (which, unlike `ReadAllPublications`, doesn't log a warning on failure) — and the fact that total elapsed time (951s) is over 3x the configured `purgeEndStateTimeout` (300s) fits a pattern of individual scp calls each stalling for their full 60s budget rather than failing fast, repeatedly, for 16 minutes straight. This is the same general class of issue as the 2026-12-07 (run #114) ledger entry for this exact test, where an SSH data connection silently black-holed while the controller-facing HTTPS traffic kept flowing fine — but that was a different manifestation (an interactive `ssh … cat` session hanging) and the ledger explicitly noted it had no prior entries, so this is not a confirmed recurrence of an identical signature, just the same recurring infrastructure pattern (an SDN/connection-tracking black hole affecting one TCP flow while the device stays otherwise healthy) showing up a second time against this test, now via the scp path instead of interactive ssh. SSH/scp access is fast and healthy right now, and the broker host is not overcommitted (14% CPU, 71% memory assigned, no swap), ruling out host contention as the cause.
+
 ## [2026-12-27 -- 0.0.0-16.0-stable-c114805c (run #206)](https://github.com/lf-edge/eve/actions/runs/52047689598)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/206/)
