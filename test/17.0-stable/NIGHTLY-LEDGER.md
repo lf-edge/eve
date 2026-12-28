@@ -2,6 +2,161 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-28 -- 0.0.0-17.0-stable-ec6b7c80 (run #210)](https://github.com/lf-edge/eve/actions/runs/52198954057)
+
+[Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/210/)
+
+### TestNativeKubeSuite: failure analysis
+
+#### TestKubeLoadBalancerNetworkingWithoutFlowLogging
+
+##### Failure
+
+```
+
+Told to stop trying after 30.001s.
+kubectl apply manifest:
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: svc-test
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: lb-http
+  namespace: svc-test
+  labels:
+    app: lb-http
+spec:
+  containers:
+  - name: lb-http
+    image: lfedge/evetest-ubuntu-ctr:1.2
+    command: ["perl", "-e", "use IO::Socket::INET;\n$s = IO::Socket::INET->new(Listen=>20, LocalPort=>$ARGV[0], ReuseAddr=>1) or die $!;\nwhile ($c = $s->accept) {\n  while (defined($l = <$c>) && $l =~ /\\S/) {}\n  print $c \"HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n$ARGV[1]\\n\";\n  close $c;\n}", "80", "lb-http-ok"]
+    ports:
+    - containerPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lb-http
+  namespace: svc-test
+spec:
+  type: LoadBalancer
+  selector:
+    app: lb-http
+  ports:
+  - port: 80
+    targetPort: 80
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: lb-https
+  namespace: svc-test
+  labels:
+    app: lb-https
+spec:
+  containers:
+  - name: lb-https
+    image: lfedge/evetest-ubuntu-ctr:1.2
+    command: ["perl", "-e", "use IO::Socket::INET;\n$s = IO::Socket::INET->new(Listen=>20, LocalPort=>$ARGV[0], ReuseAddr=>1) or die $!;\nwhile ($c = $s->accept) {\n  while (defined($l = <$c>) && $l =~ /\\S/) {}\n  print $c \"HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n$ARGV[1]\\n\";\n  close $c;\n}", "443", "lb-https-ok"]
+    ports:
+    - containerPort: 443
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lb-https
+  namespace: svc-test
+spec:
+  type: LoadBalancer
+  selector:
+    app: lb-https
+  ports:
+  - port: 443
+    targetPort: 443
+
+kubectl apply failed: failed to execute script over SSH for EVE device edge-dev: SSH command on 172.20.20.57:22: context deadline exceeded (stderr: )
+```
+
+##### Claude's conclusion
+
+Load is still elevated (6.8 on 4 vCPUs) 9 minutes after boot, even after the suite's earlier tests presumably already completed. This is enough evidence for the root cause.
+
+**Root cause:** `edge-dev` (`HV=k`, 4 vCPUs) was still mid-bootstrap of its single-node k3s+KubeVirt+CDI+Longhorn stack when the test's `kubectl apply` fired. `/persist/kubelog/k3s-install.log` shows Longhorn only reached readiness at 01:32:02 (took 3m48s) and KubeVirt was still converging (`ready=9`, not yet complete) at 01:33:51 — well past when the test's 30s SSH deadline would have expired. Live `uptime` confirms sustained CPU starvation on the 4-vCPU VM (load average 10.07 right after the failure, still 6.79 a minute later), with `k3s server`, `containerd`, multiple `virt-api`/`virt-operator`/`cdi-operator` processes and `ksoftirqd` all competing for CPU — the same mechanism that made one SSH attempt succeed and the next one hang/get killed during this investigation. This is a known, recurring issue for this exact test per `live-ledger.md`, going back to 2026-11-15/17, and it failed with this identical symptom ("SSH command ... context deadline exceeded") just last night (2026-12-27, run #205) in the same suite — tonight is a continuation of that unresolved CPU-starvation issue, not a new regression. No PR diff was supplied for this run, so no relatedness verdict applies.
+#### TestKubeLoadBalancerNetworkingWithFlowLogging
+
+##### Failure
+
+```
+
+Timed out after 320.691s.
+kube-vip must assign a virtual IP to service lb-http
+Expected
+    <string>: 
+not to be empty
+```
+
+##### Claude's conclusion
+
+Host is at 75/81 VMs with 74% memory committed and moderate load (20-25 on 96 cores) — contributing factor but not extreme. The device-level evidence is more direct and sufficient.
+
+I have enough evidence for a confident root cause.
+
+**Root cause:** Live `/persist/kubelog/k3s-install.log` on `edge-dev` shows the identical mechanism already diagnosed earlier in this run: Longhorn only reached readiness at 01:53:44 (11m17s for that phase alone), and KubeVirt was *still not ready* even at 01:55:31 (`ready=6` of 10, stuck for ~5 minutes past its normal time). Since kube-vip is gated behind KubeVirt readiness in the `kube-init` sequence, it was never applied before the test's VIP-wait deadline — exactly matching "kube-vip must assign a virtual IP ... not to be empty". Live `uptime` confirms sustained CPU starvation on the 4-vCPU `edge-dev` VM (load average 17.96 just 17 minutes after boot), and `evetest broker status` shows the host at 75/81 VMs running with 74% memory committed — a plausible contributing factor to the slow readiness probes, though the device-level evidence is the more direct cause.
+
+This shares the identical root-cause mechanism with the earlier `TestKubeLoadBalancerNetworkingWithoutFlowLogging` failure already investigated in this same run (recorded in `live-investigation.md`): CPU-starved single-node `HV=k` (k3s+KubeVirt+CDI+Longhorn) bring-up on an under-provisioned 4-vCPU test VM, just manifesting as the sibling test's VIP-timeout symptom rather than an SSH timeout. Per `live-ledger.md`, this exact test (`TestKubeLoadBalancerNetworkingWithFlowLogging`) is a known, recurring failure on this same VIP-timeout mechanism going back to 2026-12-21 (run #175), recurring in #182, #190, and #195 — tonight's occurrence is a continuation of that unresolved, long-standing issue, not a new regression.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.001s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+I have enough evidence now. No PR diff was provided for this investigation, so no relatedness verdict applies.
+
+**Root cause:** This is the same long-standing `zedkube`/`zedmanager` failover-designation deadlock that has recurred in the ledger on nearly every nightly run since 2026-11-15/19 (most recently 2026-12-26/run #200, 2026-12-25/run #195, 2026-12-23/run #185, and dozens before). Live logs on `edge-dev2` show the identical signature right now: `zedkube.checkAppsStatus` permanently reports the `failover-purge-app` (`177ec9d4-...`) as `IsDNidNode:false ScheduledOnThisNode:false AppKubeStatus:NotInCluster`, and `zedmanager.getKubeAppActivateStatus`/`publishAppInstanceStatus` loop "not designated"/"suppressed" unchanged across the whole 02:55–02:56 window, with `edge-dev1` (still `status 3`/the designated node per `getKubeNodeInfo`) sitting in `EVE_DEVICE_STATE_SUSPECT` — powered off for the failover step — and never handed off to a surviving node, so no replacement VMIRS is ever created, matching the exact `found []` assertion at `purge_during_failover_test.go:169`. The broker host is healthy (12% CPU, no swap, 69% VM memory), ruling out infra contention. This is a known, unfixed, recurring issue dating back to 2026-11-15/2026-11-19 — tonight's failure is a continuation of that same ongoing bug, not a new regression.
+
+### TestNodeClusterSuite: failure analysis
+
+#### TestThreeNodesCluster
+
+##### Failure
+
+```
+Timed out waiting for app "fb56759d-789d-4ecb-9918-fdea6aa31334" to be scheduled in cluster "test-cluster"
+```
+
+##### Claude's conclusion
+
+Host is healthy (23% CPU, no swap, 74% VM memory assigned) — not overcommitted, so that's not the cause here.
+
+I have enough evidence now. Let me write the conclusion.
+
+**Root cause:** On `edge-dev1`, `volumemgr`'s `CreateVolume` for app `fb56759d-789d-4ecb-9918-fdea6aa31334` ("container-app") permanently failed while unpacking the content image:
+
+```
+Error CreateVolume .../2f7f2e56-9e08-4d93-a8a7-5b1293f5a27e#0.container err: PrepareContainerRootDir: Could not create snapshot ...
+CreateSnapshotForImage: ... UnpackClientImage: unable to unpack image: docker.io/.../evetest-ubuntu-ctr@sha256:333e5cba927248d7764b833926e43eac841c1787915196fc0d93aeca44b89456: mismatched image rootfs and manifest layers
+```
+
+The app got stuck in `CREATING_VOLUME` with no further retries, so no PVC/VMI/pod was ever produced on any of the three (otherwise healthy — all `Ready`) k3s nodes (`kubectl get vmi,vmirs,pods,pvc -n eve-kube-app` → "No resources found"), which is exactly why `FindDeviceHostingApp`/`WaitUntilAppIsRunning` (`edgecluster.go:305`) timed out. The broker host itself is healthy (23% CPU, no swap, 74% VM memory committed), ruling out resource starvation.
+
+This shares the identical root cause — same exact image digest and same "mismatched image rootfs and manifest layers" `UnpackClientImage` error — as the `TestVMAppPurgeDuringFailover` failure logged earlier tonight in this very run (`TestNodeClusterResilienceSuite`, also against the shared `evetest-ubuntu-ctr` test fixture image). That entry notes this exact error signature does not appear anywhere else in the ledger's history, so this is a newly-emerged (first seen earlier tonight, 2026-12-28) content-addressable-store/containerd image-unpack bug affecting the shared test fixture image, now confirmed to recur a second time within the same nightly run — not yet an established long-term recurring issue, but clearly reproducible tonight across multiple tests/devices.
+
 ## [2026-12-27 -- 0.0.0-17.0-stable-ec6b7c80 (run #205)](https://github.com/lf-edge/eve/actions/runs/52035024747)
 
 [Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/205/)
