@@ -15,7 +15,7 @@ COPY --from=iso / /
 COPY --from=raw / /
 COPY --from=ipxe / /
 COPY --from=tools /out/ /
-COPY installer /bits
+COPY eve-bits /bits
 COPY runme.sh /
 RUN mkdir /in /out
 

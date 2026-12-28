@@ -201,6 +201,11 @@ CONFIG_IMG=$(INSTALLER)/config.img
 INITRD_IMG=$(INSTALLER)/initrd.img
 INSTALLER_TAR=$(BUILD_DIR)/installer.tar
 INSTALLER_IMG=$(INSTALLER)/installer.img
+# The installer image of the EVE docker image: the installer without the
+# rootfs, which runme.sh adds when it is asked for an installer, so that the
+# image does not carry the rootfs twice.
+INSTALLER_BASE_TAR=$(BUILD_DIR)/installer-base.tar
+INSTALLER_BASE_IMG=$(BUILD_DIR)/installer-base.img
 PERSIST_IMG=$(INSTALLER)/persist.img
 NETBOOT=$(BUILD_DIR)/netboot
 IPXE_IMG=$(NETBOOT)/ipxe.efi
@@ -1102,6 +1107,21 @@ $(LIVE).raw: $(BOOT_PART) $(EFI_PART) $(ROOTFS_IMGS) $(CONFIG_IMG) $(PERSIST_IMG
 	./tools/makeflash.sh "mkimage-raw-efi" -C $| $@ $(LIVE_PART_SPEC)
 	$(QUIET): $@: Succeeded
 
+# images/installer.yml.in puts /rootfs.img into the installer: drop that one entry.
+images/out/installer-base-$(HV)-$(PLATFORM).yml: images/out/installer-$(HV)-$(PLATFORM).yml
+	awk '/^ *- path: \/rootfs.img$$/ { match($$0, /^ */); ind = RLENGTH; skip = 1; next } skip { match($$0, /^ */); if (RLENGTH > ind) next; skip = 0 } { print }' $< > $@
+	@! grep -qE '^ *(- path: /rootfs.img|source: rootfs.img)$$' $@ || { echo "ERROR: $@ still has /rootfs.img as a file"; exit 1; }
+
+$(INSTALLER_BASE_TAR): images/out/installer-base-$(HV)-$(PLATFORM).yml $(PERSIST_IMG) $(CONFIG_IMG) | $(INSTALLER)
+	$(QUIET): $@: Begin
+	./tools/makerootfs.sh tar -y $< -t $@ -d $(INSTALLER) -a $(ZARCH)
+	$(QUIET): $@: Succeeded
+
+$(INSTALLER_BASE_IMG): $(INSTALLER_BASE_TAR) | $(INSTALLER)
+	$(QUIET): $@: Begin
+	./tools/makerootfs.sh imagefromtar -t $(INSTALLER_BASE_TAR) -i $@ -f squash -a $(ZARCH)
+	$(QUIET): $@: Succeeded
+
 $(INSTALLER_IMG): $(INSTALLER_TAR) | $(INSTALLER)
 	$(QUIET): $@: Begin
 	./tools/makerootfs.sh imagefromtar -t $(INSTALLER_TAR) -i $@ -f $(ROOTFS_FORMAT) -a $(ZARCH)
@@ -1185,12 +1205,22 @@ pkg/%: eve-% FORCE
 $(RUNME) $(BUILD_YML):
 	cp pkg/eve/$(@F) $@
 
-EVE_ARTIFACTS=$(BIOS_IMG) $(EFI_PART) $(CONFIG_IMG) $(PERSIST_IMG) $(INITRD_IMG) $(ROOTFS_IMGS) $(INSTALLER_IMG) $(SBOM) $(BSP_IMX_PART) fullname-rootfs $(BOOT_PART)
+EVE_ARTIFACTS=$(BIOS_IMG) $(EFI_PART) $(CONFIG_IMG) $(PERSIST_IMG) $(INITRD_IMG) $(ROOTFS_IMGS) $(INSTALLER_BASE_IMG) $(SBOM) $(BSP_IMX_PART) fullname-rootfs $(BOOT_PART)
+
+# What the EVE docker image carries as /bits: $(INSTALLER) without installer.img,
+# which holds the rootfs.img again, and with installer-base.img instead.
+# runme.sh makes installer.img of it when an installer is asked for.
+EVE_BITS=$(BUILD_DIR)/eve-bits
 eve: $(INSTALLER) $(EVE_ARTIFACTS) current $(RUNME) $(BUILD_YML) | $(BUILD_DIR)
 	$(QUIET): "$@: Begin: EVE_REL=$(EVE_REL), HV=$(HV), LINUXKIT_PKG_TARGET=$(LINUXKIT_PKG_TARGET)"
 	cp images/out/*.yml $|
+	rm -rf $(EVE_BITS)
+	cp -al $(INSTALLER) $(EVE_BITS)
+	rm -f $(EVE_BITS)/installer.img
+	ln $(INSTALLER_BASE_IMG) $(EVE_BITS)/installer-base.img
 	$(PARSE_PKGS) pkg/eve/Dockerfile.in > $|/Dockerfile
 	$(call push-eve-image,$|,$(FORCE_BUILD) $(FORCE_BUILD_EVE))
+	rm -rf $(EVE_BITS)
 	$(QUIET): $@: Succeeded
 
 # Path to the unit-test coverage profile produced by "make test".
