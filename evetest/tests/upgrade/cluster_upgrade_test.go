@@ -62,7 +62,7 @@ import (
 //
 // Suite placement
 // ---------------
-//   - TestUpgradeSuite.
+//   - TestClusterUpgradeSuite.
 func TestThreeNodesUpgrade(test *testing.T) {
 	evetestT := evetest.Init(test)
 	t := NewGomegaWithT(evetestT)

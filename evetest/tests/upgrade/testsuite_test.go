@@ -41,7 +41,7 @@ const initialEVEVersionForSnapshotter = "17.0.1-lts"
 
 // Package layout
 // --------------
-//   - upgrade_test.go / snapshotter_upgrade_test.go: one test each.
+//   - *_upgrade_test.go and upgrade_test.go: one test each.
 //   - snapshotter_helpers_test.go: helpers observing the containerd
 //     snapshotter stores and the /persist free space they compete for, and
 //     kube-init's log of the commit wait and the migration, plus the shared
@@ -49,13 +49,12 @@ const initialEVEVersionForSnapshotter = "17.0.1-lts"
 //   - update_helpers_test.go: helpers observing a base OS update as the
 //     controller sees it, and cutting the device off from the controller.
 //
+// The tests are split into three suites so that each stays well within the CI
+// job timeout.
+//
 // TestUpgradeSuite runs TestEVEUpgrade across multiple hypervisor combinations,
-// then the EVE-k cluster upgrades, TestDeviceAddressesAcrossUpgrade, the
-// kube component upgrade tests for a single node and a three-node cluster,
-// and TestSnapshotterUpgrade across the two eve-k app modes, the forced
-// rollback, the out-of-space path, a rollback followed by a second upgrade
-// and a revert during the update test window.
-// Heavy: the cluster upgrades need EVE-k devices.
+// then TestDeviceAddressesAcrossUpgrade.
+// Heavy: the Kubevirt variant needs an EVE-k device.
 func TestUpgradeSuite(test *testing.T) {
 	evetest.Init(test, evetest.WithTags(evetest.TagHeavyTest))
 	defer evetest.Close()
@@ -121,13 +120,29 @@ func TestUpgradeSuite(test *testing.T) {
 			},
 		},
 		evetest.TestCase{
+			Test: TestDeviceAddressesAcrossUpgrade,
+		},
+	)
+}
+
+// TestClusterUpgradeSuite runs the EVE-k cluster upgrades, then the kube
+// component upgrade tests for a single node and a three-node cluster.
+// Heavy: the clusters need EVE-k devices.
+func TestClusterUpgradeSuite(test *testing.T) {
+	evetest.Init(test, evetest.WithTags(evetest.TagHeavyTest))
+	defer evetest.Close()
+
+	// Define configurable parameters available for the test suite.
+	evetest.DefineTestParameters(
+		evetest.TPMParameter(),
+	)
+
+	evetest.RunTestSuite(
+		evetest.TestCase{
 			Test: TestThreeNodesUpgrade,
 		},
 		evetest.TestCase{
 			Test: TestTwoNodeHAUpgrade,
-		},
-		evetest.TestCase{
-			Test: TestDeviceAddressesAcrossUpgrade,
 		},
 		evetest.TestCase{
 			Test: TestKubeComponentsUpgradeSingleNode,
@@ -135,6 +150,23 @@ func TestUpgradeSuite(test *testing.T) {
 		evetest.TestCase{
 			Test: TestKubeComponentsUpgradeCluster,
 		},
+	)
+}
+
+// TestSnapshotterUpgradeSuite runs TestSnapshotterUpgrade across the two eve-k
+// app modes, the forced rollback, the out-of-space path, a rollback followed by
+// a second upgrade and a revert during the update test window.
+// Heavy: the upgrades need EVE-k devices.
+func TestSnapshotterUpgradeSuite(test *testing.T) {
+	evetest.Init(test, evetest.WithTags(evetest.TagHeavyTest))
+	defer evetest.Close()
+
+	// Define configurable parameters available for the test suite.
+	evetest.DefineTestParameters(
+		evetest.TPMParameter(),
+	)
+
+	evetest.RunTestSuite(
 		evetest.TestCase{
 			Test: TestSnapshotterUpgrade,
 			Variants: []evetest.TestVariant{

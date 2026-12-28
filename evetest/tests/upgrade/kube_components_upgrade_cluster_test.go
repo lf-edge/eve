@@ -339,7 +339,7 @@ func expectKubeComponentsDeferred(t *WithT, device *evetest.EdgeDevice,
 //
 // Suite placement
 // ---------------
-//   - TestUpgradeSuite.
+//   - TestClusterUpgradeSuite.
 func TestKubeComponentsUpgradeCluster(test *testing.T) {
 	evetestT := evetest.Init(test)
 	t := NewGomegaWithT(evetestT)

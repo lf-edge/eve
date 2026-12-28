@@ -78,7 +78,7 @@ const placementSettleKey = types.GlobalSettingKey("kubernetes.vmi.deschedule.per
 //
 // Suite placement
 // ---------------
-//   - TestUpgradeSuite.
+//   - TestClusterUpgradeSuite.
 func TestTwoNodeHAUpgrade(test *testing.T) {
 	evetestT := evetest.Init(test)
 	t := NewGomegaWithT(evetestT)
