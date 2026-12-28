@@ -2,6 +2,106 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-28 -- 0.0.0-14.5-stable-08dcec0a (run #212)](https://github.com/lf-edge/eve/actions/runs/52220864311)
+
+[Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/212/)
+
+### TestDatastoreSuite: failure analysis
+
+#### TestContainerRegistry
+
+##### Failure
+
+```
+
+Told to stop trying after 1.012s.
+Stop waiting for: volume is delivered from the container registry
+Volume reports an error: Found error in content tree container-registry-test-image attached to volume container-registry-test: lookupDatastoreConfig(d067a59b-3191-4242-8c3d-460630ede0c8) error: Get(zedagent/DatastoreConfig) unknown key d067a59b-3191-4242-8c3d-460630ede0c8
+uuid:"2f2456d8-47c3-4a43-a844-905771c7e7f7" displayName:"container-registry-test" usage:{createTime:{seconds:-62135596800} refCount:1 lastRefcountChangeTime:{seconds:1798431218 nanos:191075261}} state:RESOLVING_TAG volumeErr:{description:"Found error in content tree container-registry-test-image attached to volume container-registry-test: lookupDatastoreConfig(d067a59b-3191-4242-8c3d-460630ede0c8) error: Get(zedagent/DatastoreConfig) unknown key d067a59b-3191-4242-8c3d-460630ede0c8" timestamp:{seconds:1798431218 nanos:220349346} severity:SEVERITY_NOTICE entities:{entity:ENTITY_CONTENT_TREE entity_id:"7b267f60-437e-40d1-b1cd-54ccfb70b1b5"} retry_condition:"Will retry when datastore available"}
+```
+
+##### Claude's conclusion
+
+Host is lightly loaded (16% CPU, no swap, 72% memory assigned), ruling out host contention as a contributing factor.
+
+###### Root cause
+
+This is the known, recurring `DatastoreConfig` pubsub-propagation race: volumemgr's `lookupDatastoreConfig()` subscription to `zedagent/DatastoreConfig` momentarily lagged behind zedagent creating the datastore object in the same initial config-apply batch, producing the one-time "unknown key" error. Live SSH confirms the self-heal: `/run/zedagent/DatastoreConfig/d067a59b-....json` is now fully populated, and `VolumeStatus` for `container-registry-test` shows `State:109` (CREATED_VOLUME), `Progress:100`, `Error:""`. This exact signature (`TestDatastoreSuite/TestContainerRegistry` hitting this race) has recurred repeatedly in the ledger — first documented 2026-11-21 (as `TestVolumes`/`v-docker`), and specifically as `TestContainerRegistry` on 2026-12-19, 2026-12-20, and 2026-12-23 — making this at least its fifth-plus occurrence. `evetest broker status` shows the host lightly loaded (16% CPU, no swap), ruling out host contention. The test's short `StopIf`-style wait (~1s here) is too brief to tolerate this harmless, self-healing race, turning a transient non-issue into a hard failure. No PR diff was provided, so no relatedness verdict applies.
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestDNSFunctionality
+
+##### Failure
+
+```
+
+Timed out after 420.002s.
+Expected to satisfy: All four ports have expected DNS servers; eth3 has DNS resolution error; DPC is healthy
+machineArch:"x86_64" cpuArch:"x86_64" platform:"x86_64" ncpu:4 memory:7814 storage:63153 powerCycleCounter:-1 minfo:{manufacturer:"QEMU" productName:"Standard PC (Q35 + ICH9, 2009)" version:"pc-q35-11.1" serialNumber:"KF5ETSKA" UUID:"Not Settable" biosVendor:"EDK II" biosVersion:"unknown" biosReleaseDate:"02/02/2022"} network:{macAddr:"da:39:78:d0:19:f2" devName:"ethernet0" IPAddrs:"172.30.0.123" defaultRouters:"172.30.0.1" dns:{DNSservers:"10.35.5.25" DNSservers:"10.35.0.25" DNSdomain:"test."} ipv4_up:true uplink:true networkErr:{timestamp:{seconds:1798431731 nanos:169877910}} localName:"eth0" proxy:{}} network:{macAddr:"1e:68:56:62:e1:30" devName:"ethernet1" IPAddrs:"172.30.1.42" defaultRouters:"172.30.1.1" dns:{DNSservers:"10.35.6.25" DNSservers:"10.35.1.25" DNSservers:"10.35.2.25" DNSdomain:"test."} ipv4_up:true uplink:true networkErr:{timestamp:{seconds:1798431791 nanos:292490188}} localName:"eth1" proxy:{}} network:{macAddr:"ce:30:0f:9c:43:d9" devName:"ethernet2" IPAddrs:"172.30.2.146" defaultRouters:"172.30.2.1" dns:{DNSservers:"10.35.7.25" DNSservers:"10.35.3.25" DNSdomain:"test."} ipv4_up:true uplink:true networkErr:{description:"All attempts to connect to https://adam.evetest:443/api/v2/edgedevice/ping failed: send via eth2 with src IP 172.30.2.146: Get \"https://adam.evetest:443/api/v2/edgedevice/ping\": interface eth2: no DNS server available" timestamp:{seconds:1798431791 nanos:276557021} severity:SEVERITY_ERROR} localName:"eth2" proxy:{}} network:{macAddr:"d6:42:ef:26:d8:c8" devName:"ethernet3" IPAddrs:"172.30.3.10" defaultRouters:"172.30.3.1" dns:{DNSservers:"10.35.4.25" DNSdomain:"test."} ipv4_up:true uplink:true networkErr:{description:"All attempts to connect to https://adam.evetest:443/api/v2/edgedevice/ping failed: send via eth3 with src IP 172.30.3.10: Get \"https://adam.evetest:443/api/v2/edgedevice/ping\": dial tcp: lookup adam.evetest on 10.35.1.25:53: skipped nameserver 10.35.1.25: DNS server is from a different network" timestamp:{seconds:1798431791 nanos:275264428} severity:SEVERITY_ERROR} localName:"eth3" proxy:{}} assignableAdapters:{type:PhyIoNetEth name:"ethernet0" members:"ethernet0" usedByBaseOS:true ioAddressList:{macAddress:"da:39:78:d0:19:f2"} usage:PhyIoUsageMgmtOnly} assignableAdapters:{type:PhyIoNetEth name:"ethernet1" members:"ethernet1" usedByBaseOS:true ioAddressList:{macAddress:"1e:68:56:62:e1:30"} usage:PhyIoUsageMgmtAndApps} assignableAdapters:{type:PhyIoNetEth name:"ethernet2" members:"ethernet2" usedByBaseOS:true ioAddressList:{macAddress:"ce:30:0f:9c:43:d9"} usage:PhyIoUsageMgmtAndApps} assignableAdapters:{type:PhyIoNetEth name:"ethernet3" members:"ethernet3" usedByBaseOS:true ioAddressList:{macAddress:"d6:42:ef:26:d8:c8"} usage:PhyIoUsageMgmtOnly} dns:{DNSservers:"10.35.4.25:53" DNSservers:"10.35.0.25:53" DNSservers:"10.35.1.25:53"} storageList:{device:"nbd5"} storageList:{device:"nbd14"} storageList:{mountPath:"/" total:3907} storageList:{device:"nbd13"} storageList:{mountPath:"/persist/tmp"} storageList:{device:"nbd3"} storageList:{device:"nbd1"} storageList:{device:"nbd0"} storageList:{mountPath:"/persist/newlog"} storageList:{mountPath:"/persist/agentdebug"} storageList:{mountPath:"/persist/certs"} storageList:{device:"nbd15"} storageList:{device:"vda4" total:1 partitionLabel:"CONFIG" partitionTypeGuid:"13307e62-cd9c-4920-8f9b-91b45828b798" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30054"} storageList:{device:"vda3" total:512 partitionLabel:"IMGB" partitionTypeGuid:"5dfbf5f4-2848-4bac-aa5e-0d9a20b745a6" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30053"} storageList:{mountPath:"/hostfs" total:265} storageList:{mountPath:"/persist/vault/verifier"} storageList:{device:"vda2" total:512 partitionLabel:"IMGA" partitionTypeGuid:"5dfbf5f4-2848-4bac-aa5e-0d9a20b745a6" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30052"} storageList:{mountPath:"/persist/patchEnvelopesCache"} storageList:{device:"vda9" total:64473 partitionLabel:"P3" partitionTypeGuid:"5f24425a-2dfa-11e8-a270-7b663faccc2c" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30059"} storageList:{device:"nbd7"} storageList:{mountPath:"/persist/memory-monitor/output"} storageList:{device:"nbd9"} storageList:{mountPath:"/persist/vault/volumes"} storageList:{device:"vda" total:65536} storageList:{mountPath:"/persist/status"} storageList:{device:"nbd2"} storageList:{device:"nbd11"} storageList:{mountPath:"/persist/patchEnvelopesUsageCache"} storageList:{mountPath:"/persist/checkpoint"} storageList:{mountPath:"/persist/vault/downloader"} storageList:{mountPath:"/persist/vault/containerd"} storageList:{mountPath:"/persist/clear"} storageList:{mountPath:"/persist/containerd-system-root"} storageList:{mountPath:"/persist/netdump"} storageList:{device:"vda1" total:36 partitionLabel:"EFI System" partitionTypeGuid:"c12a7328-f81f-11d2-ba4b-00a0c93ec93b" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30051"} storageList:{device:"nbd6"} storageList:{device:"nbd4"} storageList:{mountPath:"/config" total:1} storageList:{mountPath:"/persist/ingested"} storageList:{device:"nbd12"} storageList:{device:"nbd8"} storageList:{mountPath:"/persist/vault"} storageList:{mountPath:"/persist/pubsub-large"} storageList:{mountPath:"/persist/clear/volumes"} storageList:{mountPath:"/persist/log"} storageList:{device:"nbd10"} storageList:{mountPath:"/persist" total:63153 storageLocation:true} bootTime:{seconds:1798431248} swList:{activated:true partitionLabel:"IMGA" partitionDevice:"/dev/vda2" partitionState:"active" status:INSTALLED shortVersion:"0.0.0-14.5-stable-08dcec0a-kvm-amd64" downloadProgress:100 userStatus:UPDATED} swList:{partitionLabel:"IMGB" partitionDevice:"/dev/vda3" partitionState:"unused" status:INITIAL} HostName:"0afab846-6696-4135-b6c0-7084372ce690" lastRebootReason:"NORMAL: First boot of device - at 2026-12-28T04:14:42.775935798Z" lastRebootTime:{seconds:1798431282 nanos:775935798} systemAdapter:{status:{version:1 key:"zedagent" timePriority:{seconds:1798431359 nanos:503780543} lastSucceeded:{seconds:1798431791 nanos:292842015} ports:{ifname:"eth0" name:"ethernet0" isMgmt:true dhcpType:4 subnet:"172.30.0.0/24" domainname:"test." proxy:{} macAddr:"da:39:78:d0:19:f2" IPAddrs:"172.30.0.123" defaultRouters:"172.30.0.1" dns:{DNSservers:"10.35.5.25" DNSservers:"10.35.0.25" DNSdomain:"test."} up:true err:{timestamp:{seconds:1798431731 nanos:169877910}} usage:PhyIoUsageMgmtOnly networkUUID:"43cf0537-9e52-4e97-b640-5fbf3e7a22fc" cost:2 mtu:1500} ports:{ifname:"eth1" name:"ethernet1" isMgmt:true dhcpType:4 subnet:"172.30.1.0/24" domainname:"test." proxy:{} macAddr:"1e:68:56:62:e1:30" IPAddrs:"172.30.1.42" defaultRouters:"172.30.1.1" dns:{DNSservers:"10.35.6.25" DNSservers:"10.35.1.25" DNSservers:"10.35.2.25" DNSdomain:"test."} up:true err:{timestamp:{seconds:1798431791 nanos:292490188}} usage:PhyIoUsageMgmtAndApps networkUUID:"9463fb65-cd8e-41ac-90e1-84f06c2635cd" cost:2 mtu:1500} ports:{ifname:"eth2" name:"ethernet2" isMgmt:true dhcpType:4 subnet:"172.30.2.0/24" domainname:"test." proxy:{} macAddr:"ce:30:0f:9c:43:d9" IPAddrs:"172.30.2.146" defaultRouters:"172.30.2.1" dns:{DNSservers:"10.35.7.25" DNSservers:"10.35.3.25" DNSdomain:"test."} up:true err:{description:"All attempts to connect to https://adam.evetest:443/api/v2/edgedevice/ping failed: send via eth2 with src IP 172.30.2.146: Get \"https://adam.evetest:443/api/v2/edgedevice/ping\": interface eth2: no DNS server available" timestamp:{seconds:1798431791 nanos:276557021} severity:SEVERITY_ERROR} usage:PhyIoUsageMgmtAndApps networkUUID:"64a583c9-d204-43dc-b256-3f4d9697e8e2" cost:1 mtu:1500} ports:{ifname:"eth3" name:"ethernet3" isMgmt:true free:true dhcpType:4 subnet:"172.30.3.0/24" domainname:"test." proxy:{} macAddr:"d6:42:ef:26:d8:c8" IPAddrs:"172.30.3.10" defaultRouters:"172.30.3.1" dns:{DNSservers:"10.35.4.25" DNSdomain:"test."} up:true err:{description:"All attempts to connect to https://adam.evetest:443/api/v2/edgedevice/ping failed: send via eth3 with src IP 172.30.3.10: Get \"https://adam.evetest:443/api/v2/edgedevice/ping\": dial tcp: lookup adam.evetest on 10.35.1.25:53: skipped nameserver 10.35.1.25: DNS server is from a different network" timestamp:{seconds:1798431791 nanos:275264428} severity:SEVERITY_ERROR} usage:PhyIoUsageMgmtOnly networkUUID:"b9bc89cd-8091-4011-8d82-5997bfb3d97d" mtu:1500}}} HSMStatus:NOTFOUND HSMInfo:"Not Available" dataSecAtRestInfo:{status:DATASEC_AT_REST_DISABLED info:"TPM is either absent or not in use" vaultList:{name:"Application Data Store" status:DATASEC_AT_REST_DISABLED vaultErr:{description:"TPM is either absent or not in use" timestamp:{seconds:1798431351 nanos:325244343} severity:SEVERITY_ERROR} pcrStatus:PCR_DISABLED unlock_method:VAULT_UNLOCK_METHOD_NO_TPM}} sec_info:{sha_root_ca:"\xcc\x01\"\xc9\xe5\xfd\x84AV\xcdr?\xb5\xee\xc48\xc1\xd2(\x99\x8c\xe2l97\x95\xc9\xe3\t\x16\xee;"} configItemStatus:{configItems:{key:"agent.nim.debug.loglevel" value:{value:"debug"}} configItems:{key:"agent.nim.debug.remote.loglevel" value:{value:"debug"}} configItems:{key:"app.allow.vnc" value:{value:"true"}} configItems:{key:"debug.default.loglevel" value:{value:"debug"}} configItems:{key:"debug.default.remote.loglevel" value:{value:"debug"}} configItems:{key:"debug.enable.console" value:{value:"true"}} configItems:{key:"debug.enable.ssh" value:{value:"ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC+H1RQUqHjFBJgGpslC73XsLz8Fg5WpNPble9naKyWz1Um8D2bOtQK/yguCImPeBYcH7/73z8dtC6d+dT0UF26+o7Vh6RN/U2X/5nkaZr7oM5QwwZTsD7Nd2Szww9wrRhXvpV0aFgUBDM9BIF1qBQxLNd+Jp8uttrgF3zj/cm7+SXllG54sv8WFBMfTX7J8cQ1jxLyp/Sc6PXK0zBaVzZwhmCCmI6CIzJK6ahMRgXm2vSP6doYibkB3ETSskaCXSHxDiZoaQK2ZY+GqNZkUusbau43MXVPTiJknXqUcmXhQmwyMSltQ3G54jcgn4TDObSQnW7vGdLI7zIEAHnk5D1BmKzQUBh5aRLdhBtb6T3uvVtAqGgnXWKD+d2GjMiy4G31zfIlArvC3G8LxwsDoxQL0XKaFjnEmXIptVXC68zq+laIM8YGDDOCEc6RfczP7lA4p6rv0gQUfTNqy0P3a4ulvIDb4hET1Gkh+Azkuw1do9NIhXPxDBmPdkTnKwJv6XelpdCPCw1QT5o7WdOkUgorf/e03jGDnnn1QBWpSPB9gLB/oDmT/Gzm8tCYaq7ggwYUq1fSMBvnbFaclH1KVcC2Gwn8UPLt9HHa/mGywuISZYl3gy7ztlKyAjHEZH053U7I8OaMvv/CFo9aR4Teeb5848REZYAes+yJIz3lJV1K5Q=="}} configItems:{key:"newlog.allow.fastupload" value:{value:"true"}} configItems:{key:"timer.config.interval" value:{value:"5"}} configItems:{key:"timer.download.retry" value:{value:"60"}} configItems:{key:"timer.location.app.interval" value:{value:"20"}} configItems:{key:"timer.location.cloud.interval" value:{value:"300"}} configItems:{key:"timer.metric.interval" value:{value:"20"}} configItems:{key:"timer.port.testduration" value:{value:"10"}} configItems:{key:"timer.port.testinterval" value:{value:"60"}} configItems:{key:"timer.test.baseimage.update" value:{value:"60"}}} last_boot_reason:BOOT_REASON_FIRST hardware_watchdog_present:true capabilities:{HWAssistedVirtualization:true IOVirtualization:true} state:ZDEVICE_STATE_ONLINE storage_info:{pool_name:"/persist" storage_type:STORAGE_TYPE_INFO_EXT4 storage_state:STORAGE_STATUS_ONLINE disks:{disk_name:{name:"/dev/vda9" serial:"unknown"} status:STORAGE_STATUS_ONLINE smart_status:"failed"}} attestation_info:{state:ATTESTATION_STATE_COMPLETE error:{description:"[ATTEST] No escrow data" timestamp:{seconds:1798431361 nanos:199546897} severity:SEVERITY_ERROR}} api_capability:API_CAPABILITY_CELLULAR_ATTACH_CONFIG optional_capabilities:{}
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is the same known, recurring **eth2 "no DNS server available despite valid configured DNS servers"** bug, first documented in the ledger on 2026-11-22 (run #39) and recurring on 2026-11-25, 2026-11-26, 2026-11-30, and most recently just two nights ago on 2026-12-26 (run #202) — this is at least its 6th occurrence, with the identical failure predicate string (`All four ports have expected DNS servers; eth3 has DNS resolution error; DPC is healthy`).
+
+Live evidence reproduces the exact mechanism: `/run/nim/DeviceNetworkStatus/global.json` shows eth2 has `DNSServers:["10.35.7.25","10.35.3.25"]` correctly configured but `LastSucceeded:"0001-01-01T00:00:00Z"` (never succeeded) with `LastError:"...interface eth2: no DNS server available"`. `/etc/resolv.conf` shows why: nim writes nameservers per-interface-discovery order (`eth3, eth0, eth1, eth2, eth1`), so eth2's only nameserver line (`10.35.3.25`) lands 4th — beyond the Go stdlib resolver's legacy 3-line read limit — so every nameserver gets skipped as "from a different network," matching eth3's analogous documented failure for the same reason. `evetest broker status` shows the host moderately loaded (23% CPU, load 20/96 cores, no swap) — not a contributing factor.
+
+This failure is independent from the other config-in-this-session information (no PR diff was supplied for this investigation, so no relatedness verdict applies).
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+
+Timed out after 180.001s.
+EVE should get device metrics through to the controller via the app-routed management path (mgmt path migrated to the gateway app)
+Expected
+    <<-chan *metrics.DeviceMetric | len:0, cap:100>: 0x3018693acf50
+to receive something.
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is the same long-standing, recurring `TestMgmtTrafficRoutedViaApp` DPC-reconciler-vs-180s-timeout race documented in the ledger continuously since 2026-11-20 (run #29), and it occurred again just yesterday, 2026-12-27 (run #207), with the identical "mgmt path migrated to the gateway app" signature — this is at least its 6th+ consecutive/near-consecutive nightly occurrence.
+
+Live evidence reproduces the exact mechanism: config v3 (migrating eth1 to static `10.60.20.5/24`, gateway `10.60.20.150`, DNS `10.16.16.25` via the gateway app) was fetched at 04:50:07, and the test's 180s wait ran from 04:50:09 to the 04:53:09 timeout. A live check taken moments after the pause shows `DevicePortConfigList` for the new static DPC recording `LastFailed: 04:53:32` (`"no DNS server available"` / `context deadline exceeded`) immediately followed by `LastSucceeded: 04:53:42` — i.e. the DPC reconciler only converged roughly 33 seconds *after* the test's deadline had already expired, exactly the long-documented pattern where nim's reconciler doesn't finish promoting the new static config within the 180s budget. `evetest broker status` shows the host lightly loaded (6% CPU, no swap), ruling out resource contention.
+
+This does not share a root cause with this run's other already-investigated failure (`TestDNSFunctionality`, an eth2 DNS-ordering/resolv.conf-line-limit bug per `live-investigation.md`) — it's the separate, independently well-known DPC-reconciler-timing race specific to this test. No PR diff was supplied for this investigation, so no relatedness verdict applies.
+
+### TestSecuritySuite: failure analysis
+
+#### TestAppVTPM
+
+##### Failure
+
+```
+
+Timed out after 120.210s.
+The function passed to Eventually failed at /evetest/tests/security/vtpm_test.go:187 with:
+no SWTPM process for app afb92106-416b-4c44-a69a-b137c54ab17d found on the host: SWTPM_OWNER=none
+STATE_ENCRYPTED=false
+
+Expected
+    <string>: SWTPM_OWNER=none
+    STATE_ENCRYPTED=false
+    
+not to contain substring
+    <string>: SWTPM_OWNER=none
+```
+
+##### Claude's conclusion
+
+HEAD at `08dcec0a6` matches yesterday's run, with nothing vtpm/vaultmgr-related in between. I have enough evidence now.
+
+###### Root cause
+
+This is the same recurring `TestAppVTPM` regression first documented in the ledger starting 2026-12-19 (run #167), and it has recurred every single night since (confirmed through 2026-12-27, its ninth consecutive occurrence) — today, 2026-12-28, is at least its **tenth** consecutive nightly occurrence. Live device logs for app `afb92106-416b-4c44-a69a-b137c54ab17d` reproduce the identical mechanism exactly: `vtpm` logged `"SHA-256 PCR bank supported: false (TPM enabled: false)"` at 04:27:31.161, immediately causing `domainmgr` to fatally log `"Failed to setup vTPM ... refusing the legacy disk key: the TPM reports no SHA-256 PCR bank but holds a sealed disk key"` at 04:27:31.232 — the intentional refusal path added in `3f1d28aad` ("vtpm: fail a launch when the PCR bank probe fails"). No SWTPM process was ever launched for the app, matching the test's assertion precisely. `evetest broker status` shows the host lightly loaded (13% CPU, no swap used), ruling out resource contention as the cause. HEAD (`08dcec0a6`) is unchanged since yesterday's occurrence with no vtpm/vaultmgr-related commits in between, so this remains the persistent TPM-probe-reliability/transient-read issue in the environment rather than a new regression, and it does not appear to share a root cause with any other failure in this run (only `TestAppVTPM` and `TestAppArmorEnabled` have artifacts in this suite's directory).
+
 ## [2026-12-27 -- 0.0.0-14.5-stable-08dcec0a (run #207)](https://github.com/lf-edge/eve/actions/runs/52053882449)
 
 [Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/207/)
