@@ -23,7 +23,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/httpstream"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/remotecommand"
@@ -87,8 +89,9 @@ func LonghornIsReady(ctx context.Context) (bool, error) {
 	if nodeName == "" {
 		return false, nil
 	}
-	if _, err := kc.Dynamic.Resource(kubectlx.LonghornNodesGVR).Namespace(kubectlx.LonghornNamespace).
-		Get(ctx, nodeName, metav1.GetOptions{}); err != nil {
+	lhNode, err := kc.Dynamic.Resource(kubectlx.LonghornNodesGVR).Namespace(kubectlx.LonghornNamespace).
+		Get(ctx, nodeName, metav1.GetOptions{})
+	if err != nil {
 		if !apierrors.IsNotFound(err) {
 			// Anything other than NotFound (Forbidden, Unauthorized,
 			// ServerTimeout, dial failure) is NOT "node missing" —
@@ -103,6 +106,7 @@ func LonghornIsReady(ctx context.Context) (bool, error) {
 		}
 		return false, nil
 	}
+	repairStuckInstanceManagers(ctx, nodeName, lhNode.GetUID())
 	sched, err := longhornNodeSchedulable(ctx, nodeName)
 	if err != nil {
 		log.Printf("warning: read longhorn node %s Schedulable: %v", nodeName, err)
@@ -124,6 +128,49 @@ func LonghornIsReady(ctx context.Context) (bool, error) {
 		log.Printf("Longhorn is ready on node %s", nodeName)
 	})
 	return true, nil
+}
+
+// stuckInstanceManagerAge is how long an InstanceManager must have been in
+// deletion before it is repaired, so a normal delete is never raced.
+const stuckInstanceManagerAge = 5 * time.Minute
+
+// repairStuckInstanceManagers finishes the deletion of this node's
+// InstanceManagers that can never finish it themselves.
+//
+// Longhorn before v1.9.2 can create a node's InstanceManager before its
+// admission webhooks are registered (longhorn/longhorn#11654). The CR then
+// lacks the labels and owner reference the mutating webhook adds, its node
+// controller deletes it, and the validating webhook rejects every later
+// update for the missing fields, including the removal of the
+// foregroundDeletion finalizer. The node never gets a running instance
+// manager. Setting the fields and clearing the finalizer in one patch lets
+// the deletion finish; Longhorn then creates the CR again.
+func repairStuckInstanceManagers(ctx context.Context, nodeName string, nodeUID types.UID) {
+	ims := kubeclient.Default().Dynamic.
+		Resource(kubectlx.LonghornInstanceManagersGVR).Namespace(kubectlx.LonghornNamespace)
+	list, err := ims.List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return
+	}
+	for i := range list.Items {
+		im := &list.Items[i]
+		nodeID, _, _ := unstructured.NestedString(im.Object, "spec", "nodeID")
+		deleted := im.GetDeletionTimestamp()
+		if nodeID != nodeName || deleted == nil ||
+			time.Since(deleted.Time) < stuckInstanceManagerAge ||
+			len(im.GetLabels()) != 0 || len(im.GetOwnerReferences()) != 0 {
+			continue
+		}
+		patch := fmt.Sprintf(`{"metadata":{"finalizers":null,`+
+			`"labels":{"longhorn.io/component":"instance-manager",`+
+			`"longhorn.io/managed-by":"longhorn-manager","longhorn.io/node":%q},`+
+			`"ownerReferences":[{"apiVersion":"longhorn.io/v1beta2","kind":"Node",`+
+			`"name":%q,"uid":%q}]}}`, nodeName, nodeName, nodeUID)
+		_, err := ims.Patch(ctx, im.GetName(), types.MergePatchType,
+			[]byte(patch), metav1.PatchOptions{})
+		log.Printf("longhorn instance manager %s stuck in deletion since %s, repaired: err=%v",
+			im.GetName(), deleted.Format(time.RFC3339), err)
+	}
 }
 
 // longhornNodeSchedulable reads the Longhorn node's Schedulable
