@@ -137,6 +137,42 @@ create_efi_raw() {
   /make-raw "$OUTPUT_IMG" "$2" || bail "ERROR: make-raw failed to build a $1 MiB image with partitions: $2"
 }
 
+# The image has the installer without the rootfs (see Dockerfile.in), which
+# would make it carry the rootfs twice. This makes /bits/installer.img.
+assemble_installer() {
+  [ -f /bits/installer.img ] && return 0
+  echo "Making installer.img: unpacking installer-base.img" >&2
+  rm -rf /tmp/installer-root /tmp/installer-pseudo /tmp/installer-progress /bits/installer.img.new
+  mkdir /tmp/installer-root
+  unsquashfs -s /bits/installer-base.img > /dev/null 2>&1 || bail "ERROR: installer-base.img is not a squashfs image"
+  unsquashfs -q -no-progress -f -d /tmp/installer-root /bits/installer-base.img >&2 || bail "ERROR: cannot unpack installer-base.img"
+  ln /bits/rootfs.img /tmp/installer-root/rootfs.img 2>/dev/null || cp /bits/rootfs.img /tmp/installer-root/rootfs.img
+  echo "Making installer.img: compressing $(du -h /bits/rootfs.img | cut -f1) of rootfs.img, this takes a few minutes" >&2
+  # Pin the times to installer-base.img's, so that the same EVE image gives the
+  # same installer every time. mksquashfs reports its progress in percents on
+  # stdout, which goes through a pipe to be logged one line at a time.
+  local t rc next=0
+  t=$(stat -c %Y /bits/installer-base.img)
+  # rootfs.img is a link to the image's own file: set its owner and mode in the
+  # installer only.
+  echo "rootfs.img m 644 0 0" > /tmp/installer-pseudo
+  mkfifo /tmp/installer-progress
+  while read -r pct; do
+    if [ -n "$pct" ] && [ "$pct" -ge "$next" ]; then
+      echo "Making installer.img: $pct%" >&2
+      next=$(( pct / 5 * 5 + 5 ))
+    fi
+  done < /tmp/installer-progress &
+  mksquashfs /tmp/installer-root /bits/installer.img.new -noappend -comp xz -no-recovery \
+    -pf /tmp/installer-pseudo -mkfs-time "$t" -all-time "$t" -quiet -percentage > /tmp/installer-progress
+  rc=$?
+  wait
+  [ "$rc" -eq 0 ] || bail "ERROR: cannot make installer.img"
+  mv /bits/installer.img.new /bits/installer.img
+  rm -rf /tmp/installer-root /tmp/installer-pseudo /tmp/installer-progress /bits/installer-base.img
+  echo "Making installer.img: done" >&2
+}
+
 do_rootfs() {
   dump /bits/rootfs.img rootfs.img
 }
@@ -172,6 +208,7 @@ do_live() {
 }
 
 do_installer_raw() {
+  assemble_installer
   create_efi_raw "${1:-${DEFAULT_INSTALLER_IMG_SIZE}}" "efi conf_win installer inventory_win"
   dump "$OUTPUT_IMG" installer.raw
 }
@@ -179,6 +216,7 @@ do_installer_raw() {
 # create_installer_iso creates the installer iso and leaves it as /output.iso
 # common base for other usages like do_installer_iso and do_installer_net
 create_installer_iso() {
+  assemble_installer
   mkdir -p /installer_root
   cp /bits/installer.img /installer_root/
   if [ -e /bits/config.img ]; then
