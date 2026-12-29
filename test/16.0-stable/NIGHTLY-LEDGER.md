@@ -2,6 +2,30 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-29 -- 0.0.0-16.0-stable-c114805c (run #216)](https://github.com/lf-edge/eve/actions/runs/52437441992)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/216/)
+
+### TestAppRoutingSuite: failure analysis
+
+#### TestLocalNIWithMultiplePorts
+
+##### Failure
+
+```
+
+Told to stop trying after 2.306s.
+Stop waiting for: NI ONLINE with both static routes via ethernet0 and all connected routes present
+Network instance is in error state
+networkID:"99a7799a-10b7-4c81-b722-b18a5309e827"  networkVersion:"1"  instType:2  displayname:"multi-port-ni"  activated:true  CurrentUplinkIntf:"eth0"  ports:"eth0"  ports:"eth1"  ports:"eth2"  ports:"eth3"  bridgeNum:1  bridgeName:"bn1"  bridgeIPAddr:"10.50.0.1"  ipAssignments:{macAddress:"00:16:3e:06:00:01"  ipAddress:"10.50.0.1"}  networkErr:{description:"IP Route: {dst=0.0.0.0/0, gw=<nil>, port=internet, probe={enabledGwPing=true, gwPingMaxCost=5, userProbe=<none>}, preferLowerCost=true, preferStrongerWwanSignal=false} is not matching any port\nIP Route: {dst=10.88.88.0/24, gw=<nil>, port=httpserver, probe={enabledGwPing=true, gwPingMaxCost=0, userProbe=tcp://10.88.88.70:80}, preferLowerCost=true, preferStrongerWwanSignal=false} is not matching any port"  timestamp:{seconds:1798514481  nanos:350170730}  severity:SEVERITY_ERROR}  state:ZNETINST_STATE_ERROR  mtu:1500  ip_routes:{destination_network:"0.0.0.0/0"  gateway:"192.168.30.1"  port:"eth2"}  ip_routes:{destination_network:"0.0.0.0/0"  gateway:"172.22.10.1"  port:"eth0"}  ip_routes:{destination_network:"172.22.10.0/24"  port:"eth0"}  ip_routes:{destination_network:"192.168.30.0/24"  port:"eth2"}
+```
+
+##### Claude's conclusion
+
+Live state confirms table 801 (the NI's routing table) now holds the expected static/connected routes (0.0.0.0/0 unreachable fallback plus eth0/eth1/eth2 connected routes), consistent with the NI having converged after the test gave up.
+
+**Root cause:** This is the same known, recurring transient NI route-convergence race documented in the ledger since **2026-11-21**, and recurring repeatedly since (2026-11-25, 2026-11-26, 2026-12-04, and again later in this same ledger). `gotest.json` shows `multi-port-ni` going `INIT -> ERROR` at 03:21:21.730 with the identical "internet"/"httpserver" static-route "not matching any port" errors, the test giving up after only 2.306s (03:21:21.738), and the NI self-resolving `ERROR -> ONLINE` at 03:21:28.576 — about 7 seconds later. Live `ip route show table all` now confirms the NI's table 801 holds all expected routes, proving the device-side convergence completed correctly shortly after the test aborted. As previously diagnosed, `TestLocalNIWithMultiplePorts` (`evetest/tests/networking/routing_test.go`) uses `.StopIf(niHasError)` on its initial NI-online wait without the tolerance for brief transient `ERROR` states that its sibling `TestLocalNI` deliberately has, making it susceptible to this exact race on multi-uplink devices. This is not a product bug — no PR diff was given for this investigation, so I'm omitting the RELATED line.
+
 ## [2026-12-28 -- 0.0.0-16.0-stable-c114805c (run #211)](https://github.com/lf-edge/eve/actions/runs/52213532294)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/211/)
