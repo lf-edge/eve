@@ -297,3 +297,13 @@ func TestRunHooksOptionalFailureDoesNotBlock(t *testing.T) {
 		t.Error("RequiredHookFailed = true for a non-required hook")
 	}
 }
+
+// TestStopNilSupervisor: a nil *Supervisor passed as an interface has no
+// k3s to stop, and Stop says so without panicking.
+func TestStopNilSupervisor(t *testing.T) {
+	var sup *Supervisor
+	var stopper interface{ Stop() error } = sup
+	if err := stopper.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
