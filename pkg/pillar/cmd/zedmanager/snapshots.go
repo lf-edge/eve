@@ -11,9 +11,11 @@ import (
 	"sort"
 	"time"
 
+	zconfig "github.com/lf-edge/eve-api/go/config"
 	"github.com/lf-edge/eve/pkg/pillar/layers"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	"github.com/lf-edge/eve/pkg/pillar/utils"
+	"github.com/lf-edge/eve/pkg/pillar/utils/persist"
 	uuid "github.com/satori/go.uuid"
 )
 
@@ -454,7 +456,8 @@ func snapshotWaitsForUpdateTest(ctx *zedmanagerContext, config types.AppInstance
 // from the state of the app alone, so nothing of it is lost with a reboot:
 //   - one that is to be taken at once is, if the domain is down or if QEMU
 //     can do it while the app runs. Else the app is brought down for it, as
-//     for a purge.
+//     for a purge. Not if a volume of the app cannot have a snapshot: it is
+//     asked for at once then, and volumemgr tells why it fails.
 //   - one that comes with an update of the app is when the domain is down,
 //     which the restart or the purge of the update sees to.
 //
@@ -471,6 +474,7 @@ func takeSnapshots(ctx *zedmanagerContext, config types.AppInstanceConfig, statu
 	goingDown := status.RestartInprogress == types.BringDown ||
 		(status.PurgeInprogress != types.NotInprogress && status.PurgeInprogress != types.BringUp)
 	live := status.Activated && !goingDown && liveSnapshots(status)
+	refused := !snapshotPossible(status)
 	asked, unsaved := false, false
 	for _, snap := range snapshotsToTake(ctx, config) {
 		immediate := snap.SnapshotType == types.SnapshotTypeImmediate
@@ -487,7 +491,7 @@ func takeSnapshots(ctx *zedmanagerContext, config types.AppInstanceConfig, statu
 			kept = &config
 		}
 		switch {
-		case domainDown || (immediate && live):
+		case domainDown || (immediate && (live || refused)):
 			asked = askForSnapshot(ctx, config, *kept, snap) || asked
 		case immediate && !goingDown:
 			log.Noticef("takeSnapshots(%s): bringing the app down for snapshot %s", status.Key(), snap.SnapshotID)
@@ -558,6 +562,27 @@ func hasVolume(config types.AppInstanceConfig, volume types.VolumeRefConfig) boo
 		}
 	}
 	return false
+}
+
+// persistType is a variable so that tests can choose.
+var persistType = persist.ReadPersistType
+
+// snapshotPossible tells if every volume of the app can have a snapshot: an
+// image that gets layers, or a zvol. A container and an ISO image cannot,
+// and neither can an image of another format on a filesystem.
+func snapshotPossible(status *types.AppInstanceStatus) bool {
+	for _, vrs := range status.VolumeRefStatusList {
+		switch vrs.ContentFormat {
+		case zconfig.Format_RAW, zconfig.Format_QCOW2:
+		case zconfig.Format_CONTAINER, zconfig.Format_ISO:
+			return false
+		default:
+			if persistType() != types.PersistZFS {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // deleteSnapshotsNow tells if snapshots that the config no longer lists can

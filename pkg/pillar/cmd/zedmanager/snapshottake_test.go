@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	zconfig "github.com/lf-edge/eve-api/go/config"
 	"github.com/lf-edge/eve/pkg/pillar/layers"
 	"github.com/lf-edge/eve/pkg/pillar/pubsub"
 	"github.com/lf-edge/eve/pkg/pillar/types"
@@ -71,6 +72,7 @@ func appWithWantedSnapshot(t *testing.T, snapshotType types.SnapshotType) (*zedm
 	useAppConfig(t, ctx, config)
 	useLocalAppConfig(t, ctx, config)
 	status := lookupAppInstanceStatus(ctx, config.Key())
+	status.VolumeRefStatusList[0].ContentFormat = zconfig.Format_QCOW2
 	useVolumeRefStatus(t, ctx, status.VolumeRefStatusList...)
 	return ctx, config, status
 }
@@ -130,6 +132,30 @@ func TestWhenASnapshotIsTaken(t *testing.T) {
 		assert.False(t, takeSnapshots(ctx, config, status, false), "the domain is not down yet")
 		assert.Equal(t, types.BringDown, status.PurgeInprogress)
 		assert.True(t, takeSnapshots(ctx, config, status, true))
+	})
+	// volumemgr fails such a snapshot and tells why. Stopping the app for
+	// that would be for nothing.
+	t.Run("at once and without a stop, if a volume cannot have a snapshot", func(t *testing.T) {
+		keepAppConfigsInMemory(t)
+		ctx, config, status := appWithWantedSnapshot(t, types.SnapshotTypeImmediate)
+		savedType := persistType
+		t.Cleanup(func() { persistType = savedType })
+		persistType = func() types.PersistType { return types.PersistExt4 }
+		for _, format := range []zconfig.Format{zconfig.Format_VMDK, zconfig.Format_ISO, zconfig.Format_CONTAINER} {
+			status.VolumeRefStatusList[0].ContentFormat = format
+			assert.False(t, snapshotPossible(status), format.String())
+		}
+		status.VolumeRefStatusList[0].ContentFormat = zconfig.Format_VMDK
+
+		// On ZFS it is a zvol, which can have one, with the app down.
+		persistType = func() types.PersistType { return types.PersistZFS }
+		assert.True(t, snapshotPossible(status))
+		status.VolumeRefStatusList[0].ContentFormat = zconfig.Format_ISO
+		assert.False(t, snapshotPossible(status), "an ISO image is a file there as well")
+
+		assert.True(t, takeSnapshots(ctx, config, status, false))
+		assert.NotNil(t, snapshotConfig(ctx, "new"))
+		assert.Equal(t, types.NotInprogress, status.PurgeInprogress, "the app is not brought down")
 	})
 	t.Run("with a restart that is under way, and not right before it", func(t *testing.T) {
 		keepAppConfigsInMemory(t)
