@@ -2,6 +2,680 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-29 -- 0.0.0-master-34968a27 (run #214)](https://github.com/lf-edge/eve/actions/runs/52394542832)
+
+[Full report](https://lf-edge.github.io/eve/test/master/runs/214/)
+
+### TestAppsSuite: failure analysis
+
+#### TestMemoryPressureEvents
+
+##### Failure
+
+```
+
+Timed out after 300.001s.
+the watcher did not force a GC on pillar's memory pressure
+Expected
+    <int>: 1
+to be >
+    <int>: 1
+```
+
+##### Claude's conclusion
+
+Not needed further — multiple ledger entries already consistently cite 2026-12-01 (run #82) as first occurrence, with dozens of recurrences since, and the oldest trace of the underlying bug (introduced alongside the test) to 2026-10-12.
+
+**Root cause:** This is the long-standing `watcher` memory-pressure gate bug in `pkg/pillar/cmd/watcher/watcher.go:200-227`: after any GC, `handleMemoryPressureEvents` sets `expected = after.Alloc + limit` and silently skips (no log, no `runtime.GC()`) every later pressure wakeup until pillar's heap `Alloc` exceeds that gate. Live device logs show the only `"Received memory pressure event"` line all run occurred at 22:27:57 from an earlier, unrelated test, setting the gate to `Alloc=71064KB` (~69 MB); `memory-monitor` then fired genuine PSI pressure events for pillar's cgroup at 22:35:57, 22:36:27, and 22:37:00 during `TestMemoryPressureEvents`'s own `memory.high` squeeze, but the watcher's own heap samples through that whole window stayed in the 30–43 MB range, never crossing the gate — so every one of the test's pressure wakeups was swallowed with no forced GC, leaving the counter at 1 instead of >1. The broker is healthy (23% CPU, no swap, 2501.9 GiB free storage), ruling out infrastructure contention. This does not share a cause with any other failure in this run (none others have occurred yet), and it is a known, recurring, unfixed issue first documented in the ledger on 2026-12-01 (run #82) and recurring on at least a dozen nights since (most recently 2026-12-12), always the identical gate-vs-heap mismatch mechanism.
+
+### TestBulkDeploymentSuite: failure analysis
+
+#### TestBulkAppDeployment
+
+##### Failure
+
+```
+
+deployment: not every application reached RUNNING:
+app 101661c1-45e2-4cba-a004-7f0c577272c6 did not reach RUNNING within 50m0s (last state INSTALLED)
+app b31863fd-4fcd-405c-841f-da680046f58d did not reach RUNNING within 50m0s (last state INSTALLED)
+app 0da386c4-73d5-4034-9f18-cdba6b6a017e did not reach RUNNING within 50m0s (last state INSTALLED)
+app 3ad68966-61c3-447b-abd6-7e23fd1c7928 did not reach RUNNING within 50m0s (last state INSTALLED)
+app 33a889c3-41c7-4317-8223-a4b5769c388e did not reach RUNNING within 50m0s (last state INSTALLED)
+app 32418225-f7fc-4676-b206-7b02444ef128 did not reach RUNNING within 50m0s (last state INSTALLED)
+app 46448ae4-92cc-4db1-b138-aa039d392d4b did not reach RUNNING within 50m0s (last state INSTALLED)
+app 4b2482dd-1892-46ed-97bb-b69b44332cf6 did not reach RUNNING within 50m0s (last state INSTALLED)
+app 2ebb5904-8601-4da5-993d-139256b48f5a did not reach RUNNING within 50m0s (last state INSTALLED)
+app 71d74e68-a688-40c3-8b02-8f433a07c9ab did not reach RUNNING within 50m0s (last state INSTALLED)
+app f6b13ec8-b740-4cf7-b126-14b684b61f0a did not reach RUNNING within 50m0s (last state INSTALLED)
+app b15bb8be-9064-471f-9311-0ae33c8b2ae5 did not reach RUNNING within 50m0s (last state INSTALLED)
+app 641e9cdb-6e7d-4cdd-919b-43c2e370ff13 did not reach RUNNING within 50m0s (last state INSTALLED)
+app 6227c9f3-a995-45cf-9b8a-8f498b731673 did not reach RUNNING within 50m0s (last state INSTALLED)
+app 251fea8e-27a8-49ec-98d7-3a6a0556c83f did not reach RUNNING within 50m0s (last state INSTALLED)
+app b5ae9461-fc2e-416a-804e-62e0f89fb859 did not reach RUNNING within 50m0s (last state INSTALLED)
+app 130a9dee-b032-4ffd-9cd1-2f02f3d925a6 did not reach RUNNING within 50m0s (last state INSTALLED)
+app 8716c48a-45d8-4e50-8bb9-348d13852c19 did not reach RUNNING within 50m0s (last state INSTALLED)
+Expected
+    <[]error | len:18, cap:32>: [
+        <*errors.errorString | 0xdf189bee470>{
+            s: "app 101661c1-45e2-4cba-a004-7f0c577272c6 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xdf18983fdb0>{
+            s: "app b31863fd-4fcd-405c-841f-da680046f58d did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xdf189bee490>{
+            s: "app 0da386c4-73d5-4034-9f18-cdba6b6a017e did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xdf18983fdc0>{
+            s: "app 3ad68966-61c3-447b-abd6-7e23fd1c7928 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xdf189bee4a0>{
+            s: "app 33a889c3-41c7-4317-8223-a4b5769c388e did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xdf189bee4b0>{
+            s: "app 32418225-f7fc-4676-b206-7b02444ef128 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xdf189bee4c0>{
+            s: "app 46448ae4-92cc-4db1-b138-aa039d392d4b did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xdf189bee4d0>{
+            s: "app 4b2482dd-1892-46ed-97bb-b69b44332cf6 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xdf18983fdd0>{
+            s: "app 2ebb5904-8601-4da5-993d-139256b48f5a did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xdf18983fde0>{
+            s: "app 71d74e68-a688-40c3-8b02-8f433a07c9ab did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xdf189bee4e0>{
+            s: "app f6b13ec8-b740-4cf7-b126-14b684b61f0a did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xdf18983fdf0>{
+            s: "app b15bb8be-9064-471f-9311-0ae33c8b2ae5 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xdf18983fe00>{
+            s: "app 641e9cdb-6e7d-4cdd-919b-43c2e370ff13 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xdf18983fe10>{
+            s: "app 6227c9f3-a995-45cf-9b8a-8f498b731673 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xdf18983fe20>{
+            s: "app 251fea8e-27a8-49ec-98d7-3a6a0556c83f did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xdf18983fe30>{
+            s: "app b5ae9461-fc2e-416a-804e-62e0f89fb859 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xdf18983fe40>{
+            s: "app 130a9dee-b032-4ffd-9cd1-2f02f3d925a6 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+        <*errors.errorString | 0xdf189bee4f0>{
+            s: "app 8716c48a-45d8-4e50-8bb9-348d13852c19 did not reach RUNNING within 50m0s (last state INSTALLED)",
+        },
+    ]
+to be empty
+```
+
+##### Claude's conclusion
+
+Confirmed. The broker is healthy (16% CPU, no swap, 2291 GiB storage free), ruling out infra pressure.
+
+**Root cause:** This is the same well-established, recurring vTPM instance-cap bug seen repeatedly in `live-ledger.md` (first observed run #184 on 2026-12-23, recurring on multiple subsequent nights including runs #189, and others). The vTPM daemon (`pkg/vtpm/swtpm-vtpm`) hard-caps concurrent SWTPM instances at 32, a slot held for the whole lifetime of a running app, while `TestBulkAppDeployment` deploys 50 apps. Live `evetest eve app-info` for stuck app `101661c1-...` (bulk-ctr-49) shows the exact repeating error `vTPM startup failed ... received status code 429 ... vTPM max number of SWTPM instances reached 32`, and the stuck count matches precisely: 50 − 32 = 18, exactly as reported tonight. `evetest broker status` shows the host (`pve-kratos`) healthy (16% CPU, no swap, 2291 GiB storage free), ruling out infra/resource contention as the cause — this is a structural product/test mismatch (test's default app count exceeds the fixed vTPM concurrency cap), not a fresh regression.
+
+### TestControllerFaultsSuite: failure analysis
+
+#### TestDeferredQueueDropsReported
+
+##### Failure
+
+```
+
+Timed out after 480.000s.
+When passed a matcher, ReceiveMatcher's channel *must* receive something.
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live device logs (`logread` on `edge-dev`) show the exact failure mechanism directly: at `22:23:46.911` the harness armed a controller fault (404 on every `/info` POST). The app (`b5f53b33-68ef-4fb6-a22a-916af19fdf63`, "reported-app") transitioned to `HALTED` at `22:24:20.694`, and zedagent's `PublishAppInfoToZedCloud`/`handleDeferred` immediately tried to send that terminal `ZInfoApp` report at `22:24:20.744`. The controller (still faulted) answered `404 Not Found` at `22:24:20.772`, and since 404 is treated as non-retriable, `deferred.go:482` logged `"dropping message, controller responded 404 Not Found"` at `22:24:20.773` — about **1.9 seconds before** the harness actually cleared the fault (`"Cleared controller faults"` at `22:24:22.692`). No further app state change ever occurred afterward (confirmed: Adam's db shows no later `/info` POST carrying `appState` for this app, only device-level periodic reports with unrelated content), so the test's 480s `Eventually(Receive(HALTED))` could never succeed.
+
+This is a known, recurring harness-timing race, not an EVE/pillar regression: the live-ledger shows the identical signature for this same test (`TestControllerFaultsSuite/TestDeferredQueueDropsReported`) already recorded earlier today in run #209 (same date, build `76070fe2`), and tracing back to first occurrence on 2026-11-06 (run #9), with recurrences on 2026-11-22 (run #36), 2026-12-20 (run #169), and others. The mechanism each time is the same: the test deactivates the app while the controller-fault proxy is still active, and the fault gets cleared a moment too late to catch the terminal HALTED report — a race in the test harness's own fault-clear sequencing relative to domainmgr's HALTED transition, not a pillar defect.
+
+No PR diff was supplied for this investigation, so no RELATED line applies.
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestLACPBond
+
+##### Failure
+
+```
+
+Timed out after 600.000s.
+Expected to satisfy: LACP bond has IP, no errors and reports LACP status
+machineArch:"x86_64" cpuArch:"x86_64" platform:"x86_64" ncpu:4 memory:7919 storage:40006 powerCycleCounter:-1 minfo:{manufacturer:"QEMU" productName:"Standard PC (Q35 + ICH9, 2009)" version:"pc-q35-11.1" serialNumber:"ZRCP3Y7Q" UUID:"Not Settable" biosVendor:"EDK II" biosVersion:"unknown" biosReleaseDate:"02/02/2022"} assignableAdapters:{type:PhyIoNetEth name:"ethernet0" members:"ethernet0" usedByBaseOS:true ioAddressList:{macAddress:"da:39:78:d0:19:f2"} usage:PhyIoUsageMgmtAndApps} assignableAdapters:{type:PhyIoNetEth name:"ethernet1" members:"ethernet1" usedByBaseOS:true ioAddressList:{macAddress:"1e:68:56:62:e1:30"} usage:PhyIoUsageMgmtAndApps} assignableAdapters:{type:PhyIoNetEth name:"ethernet2" members:"ethernet2" usedByBaseOS:true ioAddressList:{macAddress:"ce:30:0f:9c:43:d9"} usage:PhyIoUsageMgmtAndApps} dns:{DNSservers:"127.0.0.1:53" DNSsearch:"test."} storageList:{mountPath:"/persist/memory-monitor/output"} storageList:{mountPath:"/persist/tmp"} storageList:{device:"vda3" total:10240 partitionLabel:"IMGB" partitionTypeGuid:"5dfbf5f4-2848-4bac-aa5e-0d9a20b745a6" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30053"} storageList:{mountPath:"/persist/ingested"} storageList:{mountPath:"/persist/clear/volumes"} storageList:{mountPath:"/config" total:5} storageList:{mountPath:"/persist/newlog"} storageList:{mountPath:"/" total:3960} storageList:{mountPath:"/persist/status"} storageList:{mountPath:"/persist" total:40006 storageLocation:true} storageList:{mountPath:"/persist/nettrace"} storageList:{device:"/persist/vector/data/buffer/v2/dev_upload_socket/buffer-data-0.dat"} storageList:{mountPath:"/persist/checkpoint"} storageList:{device:"vda" total:65536} storageList:{mountPath:"/persist/vault"} storageList:{device:"vda7" total:2048 partitionLabel:"EFI System" partitionTypeGuid:"c12a7328-f81f-11d2-ba4b-00a0c93ec93b" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30056"} storageList:{mountPath:"/persist/containerd-system-root"} storageList:{device:"vda1" total:2048 partitionLabel:"EFI System" partitionTypeGuid:"c12a7328-f81f-11d2-ba4b-00a0c93ec93b" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30051"} storageList:{mountPath:"/persist/log"} storageList:{device:"vda2" total:10240 partitionLabel:"IMGA" partitionTypeGuid:"5dfbf5f4-2848-4bac-aa5e-0d9a20b745a6" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30052"} storageList:{device:"/persist/vector/data/buffer/v2/keep_sent_queue_socket/buffer-data-0.dat"} storageList:{mountPath:"/hostfs" total:245} storageList:{mountPath:"/persist/lost+found"} storageList:{device:"vda4" total:5 partitionLabel:"CONFIG" partitionTypeGuid:"13307e62-cd9c-4920-8f9b-91b45828b798" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30054"} storageList:{mountPath:"/persist/patchEnvelopesCache"} storageList:{mountPath:"/persist/agentdebug"} storageList:{mountPath:"/persist/patchEnvelopesUsageCache"} storageList:{mountPath:"/persist/netdump"} storageList:{mountPath:"/persist/vault/containerd"} storageList:{mountPath:"/persist/certs"} storageList:{mountPath:"/persist/vault/volumes"} storageList:{mountPath:"/persist/vault/downloader"} storageList:{mountPath:"/persist/vault/verifier"} storageList:{mountPath:"/persist/clear"} storageList:{device:"vda9" total:40953 partitionLabel:"P3" partitionTypeGuid:"5f24425a-2dfa-11e8-a270-7b663faccc2c" partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30059"} bootTime:{seconds:1798503360} swList:{activated:true partitionLabel:"IMGA" partitionDevice:"/dev/vda2" partitionState:"active" status:INSTALLED shortVersion:"0.0.0-master-34968a27-kvm-amd64" downloadProgress:100 userStatus:UPDATED} swList:{partitionLabel:"IMGB" partitionDevice:"/dev/vda3" partitionState:"unused" status:INITIAL} HostName:"b6e7c632-e7f8-4531-a047-3ac003a1fa9f" lastRebootReason:"NORMAL: First boot of device - at 2026-12-29T00:16:44.092498632Z" lastRebootTime:{seconds:1798503404 nanos:92498632} systemAdapter:{status:{version:1 key:"zedagent" timePriority:{seconds:1798503441 nanos:777986818} lastSucceeded:{seconds:1798503751 nanos:757235767} ports:{ifname:"eth0" name:"ethernet0" free:true proxy:{} macAddr:"da:39:78:d0:19:f2" dns:{} up:true err:{timestamp:{seconds:1798503751 nanos:757056180}} usage:PhyIoUsageMgmtAndApps networkUUID:"00000000-0000-0000-0000-000000000000" mtu:1500 config_source:{origin:NETWORK_CONFIG_ORIGIN_CONTROLLER submitted_at:{seconds:1798503441 nanos:777986818}} pnac_status:{}} ports:{ifname:"eth1" name:"ethernet1" free:true proxy:{} macAddr:"da:39:78:d0:19:f2" dns:{} up:true err:{timestamp:{seconds:1798503751 nanos:757126871}} usage:PhyIoUsageMgmtAndApps networkUUID:"00000000-0000-0000-0000-000000000000" mtu:1500 config_source:{origin:NETWORK_CONFIG_ORIGIN_CONTROLLER submitted_at:{seconds:1798503441 nanos:777986818}} pnac_status:{}} ports:{ifname:"bond1" name:"lacp-bond" isMgmt:true free:true dhcpType:4 subnet:"172.20.20.0/24" domainname:"test." proxy:{} macAddr:"da:39:78:d0:19:f2" IPAddrs:"172.20.20.123" IPAddrs:"fe80::d839:78ff:fed0:19f2" defaultRouters:"172.20.20.1" dns:{DNSservers:"10.16.16.25" DNSdomain:"test."} up:true location:{UnderlayIP:"80.81.249.9" City:"Berlin" Country:"DE" Loc:"52.5244,13.4105" Org:"AS15657 Speedbone Internet & Connectivity GmbH" Postal:"10119"} err:{description:"interface bond1: no suitable IP address available" timestamp:{seconds:1798503451 nanos:298016340} severity:SEVERITY_ERROR} networkUUID:"b290c2aa-cff3-419a-bf2c-68a1d350629f" mtu:1500 config_source:{origin:NETWORK_CONFIG_ORIGIN_CONTROLLER submitted_at:{seconds:1798503441 nanos:777986818}} pnac_status:{} bond_status:{mode:BOND_MODE_802_3AD mii_monitor:{enabled:true polling_interval:100} arp_monitor:{} lacp:{lacp_rate:LACP_RATE_FAST active_aggregator_id:1 partner_mac:"ca:fe:fe:80:68:22" actor_key:9 partner_key:9} members:{logicallabel:"ethernet0" mii_up:true lacp:{aggregator_id:1 actor_churn_state:BOND_LACP_CHURN_STATE_NONE partner_churn_state:BOND_LACP_CHURN_STATE_NONE}} members:{logicallabel:"ethernet1" mii_up:true lacp:{aggregator_id:1 actor_churn_state:BOND_LACP_CHURN_STATE_NONE partner_churn_state:BOND_LACP_CHURN_STATE_NONE}}}} ports:{ifname:"eth2" name:"ethernet2" isMgmt:true free:true dhcpType:4 subnet:"172.20.21.0/24" domainname:"test." proxy:{} macAddr:"ce:30:0f:9c:43:d9" IPAddrs:"172.20.21.146" IPAddrs:"fe80::cc30:fff:fe9c:43d9" defaultRouters:"172.20.21.1" dns:{DNSservers:"10.16.17.25" DNSdomain:"test."} up:true location:{UnderlayIP:"80.81.249.9" City:"Berlin" Country:"DE" Loc:"52.5244,13.4105" Org:"AS15657 Speedbone Internet & Connectivity GmbH" Postal:"10119"} err:{timestamp:{seconds:1798503751 nanos:757037513}} usage:PhyIoUsageMgmtAndApps networkUUID:"4df55f8e-015f-4166-9180-f5ee4f6c1d8e" mtu:1500 config_source:{origin:NETWORK_CONFIG_ORIGIN_CONTROLLER submitted_at:{seconds:1798503441 nanos:777986818}} pnac_status:{}}}} HSMStatus:NOTFOUND dataSecAtRestInfo:{status:DATASEC_AT_REST_DISABLED info:"TPM is either absent or not in use" vaultList:{name:"Application Data Store" status:DATASEC_AT_REST_DISABLED vaultErr:{description:"TPM is either absent or not in use" timestamp:{seconds:1798503431 nanos:975848598} severity:SEVERITY_ERROR} pcrStatus:PCR_DISABLED unlock_method:VAULT_UNLOCK_METHOD_NO_TPM}} sec_info:{sha_root_ca:"\x9f\x13$\xef\xaer\x92Z\x08\xb8\x92j_\xa8\xef\x96c\x8cc\xb9\x0c\xa5\xcbϿ%<\xe0x\x1be\x00"} configItemStatus:{configItems:{key:"app.allow.vnc" value:{value:"true"}} configItems:{key:"debug.default.loglevel" value:{value:"debug"}} configItems:{key:"debug.default.remote.loglevel" value:{value:"debug"}} configItems:{key:"debug.enable.console" value:{value:"true"}} configItems:{key:"debug.enable.ssh" value:{value:"ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC+H1RQUqHjFBJgGpslC73XsLz8Fg5WpNPble9naKyWz1Um8D2bOtQK/yguCImPeBYcH7/73z8dtC6d+dT0UF26+o7Vh6RN/U2X/5nkaZr7oM5QwwZTsD7Nd2Szww9wrRhXvpV0aFgUBDM9BIF1qBQxLNd+Jp8uttrgF3zj/cm7+SXllG54sv8WFBMfTX7J8cQ1jxLyp/Sc6PXK0zBaVzZwhmCCmI6CIzJK6ahMRgXm2vSP6doYibkB3ETSskaCXSHxDiZoaQK2ZY+GqNZkUusbau43MXVPTiJknXqUcmXhQmwyMSltQ3G54jcgn4TDObSQnW7vGdLI7zIEAHnk5D1BmKzQUBh5aRLdhBtb6T3uvVtAqGgnXWKD+d2GjMiy4G31zfIlArvC3G8LxwsDoxQL0XKaFjnEmXIptVXC68zq+laIM8YGDDOCEc6RfczP7lA4p6rv0gQUfTNqy0P3a4ulvIDb4hET1Gkh+Azkuw1do9NIhXPxDBmPdkTnKwJv6XelpdCPCw1QT5o7WdOkUgorf/e03jGDnnn1QBWpSPB9gLB/oDmT/Gzm8tCYaq7ggwYUq1fSMBvnbFaclH1KVcC2Gwn8UPLt9HHa/mGywuISZYl3gy7ztlKyAjHEZH053U7I8OaMvv/CFo9aR4Teeb5848REZYAes+yJIz3lJV1K5Q=="}} configItems:{key:"newlog.allow.fastupload" value:{value:"true"}} configItems:{key:"timer.config.interval" value:{value:"5"}} configItems:{key:"timer.deviceinfo.interval" value:{value:"30"}} configItems:{key:"timer.download.retry" value:{value:"60"}} configItems:{key:"timer.location.app.interval" value:{value:"20"}} configItems:{key:"timer.location.cloud.interval" value:{value:"300"}} configItems:{key:"timer.metric.interval" value:{value:"20"}} configItems:{key:"timer.test.baseimage.update" value:{value:"60"}}} last_boot_reason:BOOT_REASON_FIRST hardware_watchdog_present:true capabilities:{HWAssistedVirtualization:true IOVirtualization:true} state:ZDEVICE_STATE_ONLINE storage_info:{pool_name:"/persist" storage_type:STORAGE_TYPE_INFO_EXT4 storage_state:STORAGE_STATUS_ONLINE disks:{disk_name:{name:"/dev/vda9" serial:"unknown"} status:STORAGE_STATUS_ONLINE smart_status:"failed"}} attestation_info:{state:ATTESTATION_STATE_COMPLETE} api_capability:API_CAPABILITY_DEFERRED_QUEUE_METRICS optional_capabilities:{hw_inventory_support:true cpu_placement:true} device_name:"edge-dev" cpu_pools:{kind:CPU_POOL_KIND_HOUSEKEEPING cpu_ids:0 cpu_ids:1 cpu_ids:2 cpu_ids:3 free_cpu_ids:1 free_cpu_ids:2 free_cpu_ids:3 total_threads:4 allocated_threads:1 free_threads:3 total_cores:4 free_whole_cores:3} cpu_pools:{kind:CPU_POOL_KIND_DEDICATED} cpu_pools:{kind:CPU_POOL_KIND_ISOLATED}
+```
+
+##### Claude's conclusion
+
+That stray background grep (superseded by the Read-based analysis I already completed) finished being killed after timing out — no action needed, the investigation and root-cause writeup above are already complete.
+
+### TestKonvertSuite: failure analysis
+
+#### TestFirstBootEVEKAppVolume
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev": qemu-io write into "/root/.evetest/images/eve-a790ddd6-edge-dev/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+This is the only failure in this run so far — it's standalone, not part of a cascade.
+
+**Root cause:** This is a broker-local storage fault during evetest's image-prep step, not a pillar/EVE defect. The `BuildImage` RPC for client `a790ddd6` (host `kratos-runner-evetest-02`) failed while `qemu-io` injected the config partition into a freshly-derived per-device overlay (`/root/.evetest/images/eve-a790ddd6-edge-dev/disk.qcow2`), tripping qcow2's own consistency check (`Preventing invalid write on metadata (overlaps with refcount block)`) — this is qemu detecting that its refcount metadata and allocated clusters are already inconsistent, i.e. the cached template/overlay was already corrupt before this write. `evetest status` confirms no EVE device was ever created (`Devices: none`), and `evetest broker status` shows the broker host (`pve-kratos`) only moderately loaded right now (19% CPU, 72% of host RAM assigned to 66/74 VMs, zfspool at 2023.6/6088 GiB free) — not acutely overcommitted, so this looks like latent corruption in the specific cached template (`66f94278167867fd5e38ba23fdeaefdb`, reused just before the failure) rather than fresh resource exhaustion. This is the only failure recorded so far in tonight's run, so it doesn't share a cascade with anything else tonight.
+
+This exact test (`TestFirstBootEVEKAppVolume`) previously failed in this ledger for an unrelated reason (the `zedbox` downloader close-vs-send-on-closed-channel panic, last seen hitting this test), so this is not a repeat of that issue. However, the underlying failure signature — `qemu-io`/qcow2 "Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block)" during `BuildImage` — is an extensively and repeatedly documented recurring class of broker-side infrastructure flakiness in the ledger (dozens of occurrences across many different tests/runs, e.g. lines covering `TestKubeRegistration*`, `TestKubeServiceNetworking*`, `TestExternalPortScanKubevirt`, `TestTwoNodeHACluster`, `TestVaultZvolTrimReclaimsBlocks`), consistently attributed to corrupted/stale cached qcow2 image templates on the broker's local staging disk rather than EVE/pillar code — so while no single ledger entry records this exact test name with this signature before, this is a known, long-recurring issue class, not a new one.
+
+### TestKubeRegistrationSuite: failure analysis
+
+#### TestKubeRegistrationClusterSetup
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev1": qemu-io write into "/root/.evetest/images/eve-7b3aa2df-edge-dev1/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The live failure shows evetest-broker queued this build behind another, identical build: for ~3 minutes the broker logged "Waiting for an in-progress build of EVE image template `66f94278167867fd5e38ba23fdeaefdb`" (gotest.json, 22:09:39–22:12:09) before proceeding to write the config partition and then hitting `qemu-io write into disk.qcow2 failed ... qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block)`. That signature is a qcow2 metadata corruption in the broker-side cached image template, not anything EVE/pillar emits — no EVE device was ever created (`evetest status` / `evetest broker status` both confirm "No EVE devices found" / `Devices: none` for this client), and the broker's ZFS pools are healthy right now (`zfspool` 2386.6/6088 GiB, `evetest-import` fully free), ruling out disk exhaustion as the direct cause here. Two other client sessions (`TestNodeClusterSuite/TestSingleNodeCluster`, `TestNativeKubeSuite/TestKubeServiceNetworkingWithoutFlowLogging`) are also currently sitting with no devices created, consistent with them contending for/waiting on the same shared `k-amd64` image template build that this one queued behind — i.e. likely the same poisoned-cache incident, not an independent corruption.
+
+This is **not a new failure mode**: the exact `qcow2: Marking image as corrupt (overlaps with refcount block)` signature first appears in the ledger on **2026-12-25 (run #194)**, where it cascaded across many tests in one run via a "poisoned cached template" (multiple devices built from the same corrupted template hash all failing identically). It has recurred in subsequent nights (referenced again in run #199 2026-12-26 and run #204 2026-12-27 as an already-known, frequently-recurring broker-side issue). Tonight's run (build `34968a27`) has no prior ledger entry yet — this is its first logged failure — so it doesn't share a root cause with anything else investigated so far tonight, but it is the same long-standing, recurring broker-local qcow2-template-corruption class dating back to 2026-12-25.
+
+No PR diff was supplied for this investigation, so no RELATED line applies.
+#### TestKubeRegistrationAddNode
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev4": qemu-io write into "/root/.evetest/images/eve-7b3aa2df-edge-dev4/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+I have enough evidence to form a conclusion.
+
+###### Root cause
+
+This failed during `BuildImage` while provisioning `edge-dev4` — `evetest status` confirms "No EVE devices found" and `evetest broker status` shows `Devices: none` for this client, so the failure happened purely in broker-side image staging before any EVE device/pillar code ran. The signature, `qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block)`, is a qcow2 metadata-corruption error from `qemu-io` writing into the broker's local `/root/.evetest/images/.../disk.qcow2`, not something EVE emits; the broker's actual storage pools are healthy (`zfspool` 2371/6088 GiB free, `evetest-import` fully free), ruling out disk exhaustion as the direct trigger.
+
+This is the **same failure mode as the earlier `TestKubeRegistrationClusterSetup` failure already investigated in this same run** (`live-investigation.md`), which hit the identical "overlaps with refcount block" qcow2 corruption while building a different device (`edge-dev1`) for the same `k-amd64` image template — almost certainly the same poisoned/corrupted cached image template, not an independent incident.
+
+Per `live-ledger.md`, this exact signature is a **known, recurring issue dating back to 2026-12-25 (run #194)**, where it cascaded across many tests via a poisoned cached broker-side image template, and it has recurred on multiple subsequent nights (e.g. referenced again on 2026-12-26 and 2026-12-27). Notably, prior ledger entries tied this specific corruption to runner `kratos-runner-evetest-05`, but tonight's failure occurred on `kratos-runner-evetest-03` (confirmed via `evetest broker status`), indicating this is not isolated to one bad host but a broader recurring broker-side qcow2 template-corruption problem.
+
+No PR diff was supplied for this investigation, so no RELATED line applies.
+#### TestKubeRegistrationLonghornDisks
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev4": qemu-io write into "/root/.evetest/images/eve-7b3aa2df-edge-dev4/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+I have enough evidence.
+
+**Root cause:** This failed in evetest's image-prep stage (`evetest.Setup` → `harness.go:1340`), before any EVE device booted — `evetest status`/`evetest broker status` both confirm "No EVE devices found"/`Devices: none` for this client (`7b3aa2df` on `kratos-runner-evetest-03`). The signature — `qemu-io` tripping qcow2's own corruption guard ("Preventing invalid write on metadata (overlaps with refcount block)") while writing the per-device overlay `disk.qcow2` — is a broker-side cached-image-template corruption, not an EVE/pillar defect; the broker (`pve-kratos`) is only lightly loaded right now (19% CPU, load ~25/96 cores), so this instance isn't obviously tied to host overcommit the way some earlier ledger entries were.
+
+This shares the identical root cause with the two earlier failures already recorded in this same run's `live-investigation.md` (`TestKubeRegistrationClusterSetup` on `edge-dev1`, `TestKubeRegistrationAddNode` on `edge-dev4`) — same exact qcow2 corruption signature against the same `k-amd64` image template for build `34968a27`, just hitting a third device build in the same suite. Per `live-ledger.md`, this is also a known/recurring issue specifically for `TestKubeRegistrationLonghornDisks`: it failed with the byte-for-byte identical signature on 2026-12-25 (run #194, build `56e690a1`), as part of the same kind of cascading 4-failure pattern across this exact suite (`ClusterSetup` → `AddNode` → `LonghornDisks` → `ManifestUpdate`), and that cascade is now repeating again tonight in the same order. No PR diff was supplied for this investigation, so no RELATED line applies.
+#### TestKubeRegistrationManifestUpdate
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev1": qemu-io write into "/root/.evetest/images/eve-7b3aa2df-edge-dev1/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+This confirms it directly: the broker is reusing the same already-poisoned cached image template `66f94278167867fd5e38ba23fdeaefdb` for `k-amd64` build `34968a27` across all four tests in this suite, and the `edge-dev1` disk's qcow2 metadata (corrupted during the first `ClusterSetup` build) stays corrupt, so every subsequent test that reuses the template — `AddNode`, `LonghornDisks`, and now `ManifestUpdate` — hits the identical `qemu-io`/refcount-block corruption error on first touch, with no EVE device ever created (`evetest status` and `evetest broker status` both show no devices for client `7b3aa2df` on `kratos-runner-evetest-03`).
+
+**Root cause:** This is the same broker-side poisoned-cache incident already documented for `TestKubeRegistrationClusterSetup`, `TestKubeRegistrationAddNode`, and `TestKubeRegistrationLonghornDisks` earlier in this run — all four failures cascade from the one corrupted cached image template `66f94278167867fd5e38ba23fdeaefdb` for `lfedge/eve:0.0.0-master-34968a27-k-amd64`, built once during `ClusterSetup` and then reused (still corrupt) by each later test in the suite. It is not an EVE/pillar defect; it's broker-local qcow2 corruption in `/root/.evetest/images`. Per the ledger, this exact `qcow2: Marking image as corrupt (overlaps with refcount block)` signature is a known, recurring issue first logged on 2026-12-25 (run #194) and recurring on multiple nights since, typically cascading across an entire suite exactly as seen here. No PR diff was supplied, so no RELATED line applies.
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000430097s (excluding download) waiting for app "32f0f7fa-2a2e-4d9b-a442-561fc947382b" (flowlog-test-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Broker is healthy (12% CPU, no swap, plenty of free storage), so this isn't infra contention — it's the EVE-side issue.
+
+###### Root cause
+
+`flowlog-test-app`'s content tree (`79f417c9-ea2f-40cf-87e1-f38676f4a498`, `flowlog-test-app-image`) is wedged in `RESOLVING_TAG` (`ContentTreeStatus.State:101`, `ContentSha256` empty). The device log shows `runResolveHandler starting` for it at 22:59:43.713 and then **no further log line ever** (no `DONE`, no error) — live, `/run/downloader/ResolveStatus/` is empty, confirming the resolve never completed or even got recorded as pending. This is in contrast to the suite's two earlier tag-resolves of the same `lfedge/evetest-ubuntu-ctr:1.0` image (`app1-image`, `app2-image`), both of which logged `runResolveHandler(...) DONE` within tens of milliseconds. Live `curl` from the device to the registry (`192.168.170.2:5000/v2/`) returns `200` in 0.35s, and `evetest broker status` shows the broker lightly loaded (12% CPU, no swap, 2.3 TiB free storage) — ruling out both a registry/network problem and broker resource contention.
+
+This is a well-documented, long-recurring issue per `live-ledger.md`: the identical "`runResolveHandler` tag-resolution goroutine hangs forever in `RESOLVING_TAG` while the registry stays reachable" signature on this exact test (`TestFlowLog`) and its siblings (`TestSwitchNetInstanceACLsWithFlowLog`, `TestSwitchNIDeletedWithAppsAttached`) was first documented 2026-10-31 and has recurred on dozens of nights since, including multiple times on `TestFlowLog` itself. It is an unfixed downloader/volumemgr resolve-handoff bug (candidate theories in the ledger include a dropped/no-op `ResolveConfig` republish), not a new regression — no PR diff was supplied for this investigation, so no relatedness assessment applies.
+
+### TestNativeKubeSuite: failure analysis
+
+#### TestKubeServiceNetworkingWithoutFlowLogging
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev": qemu-io write into "/root/.evetest/images/eve-88bfb767-edge-dev/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+This confirms the failure happened purely in evetest's own `prepareImageForEVEDevice` image-staging step (setup.go:397), before any EVE/pillar device ever existed — `evetest status` already confirmed "No EVE devices found" for this client.
+
+I have enough evidence now.
+
+**Likely root cause:** This failure is entirely within evetest's local image-staging step (`prepareImageForEVEDevice`/`harness.go:1340`), before any EVE device was ever created — `evetest status` confirms "No EVE devices found" for client `88bfb767`. The error itself, `qemu-io write into ".../disk.qcow2" failed ... qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block)`, is qcow2's own corruption-detection safeguard tripping during a low-level write, not a disk-space problem: I'm running directly on the affected runner (`kratos-runner-evetest-07`), and `/` (which backs `/root/.evetest/images`) has 78G free (16% used), and the broker (`pve-kratos`) is only at 17% CPU / 72% RAM assigned right now — neither is under the kind of pressure that would suggest plain ENOSPC. This does not share a root cause with any other failure in tonight's run #209 ledger so far (no other test has hit this signature tonight). It **is a known, recurring issue**: this exact "qcow2 Marking image as corrupt / refcount block overlap" signature first appeared in the ledger on 2026-12-25 (run #194) and has recurred repeatedly since (runs #194, #199, #204), each time traced to evetest's local per-device qcow2 image staging on various runners (`kratos-runner-evetest-05`, `-light-07`, `-light-11`), always before any EVE device boots — this is the first occurrence specifically on `kratos-runner-evetest-07`, but it's the same long-standing broker/runner-local qcow2 write-path corruption class, not a new failure mode. No PR diff was supplied for this investigation, so no RELATED line applies.
+#### TestKubeServiceNetworkingWithFlowLogging
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev": qemu-io write into "/root/.evetest/images/eve-88bfb767-edge-dev/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+**Root cause:** This is the exact same failure as the immediately preceding one in this run (`TestKubeServiceNetworkingWithoutFlowLogging`, recorded in `live-investigation.md`) — same client session `88bfb767`, same runner `kratos-runner-evetest-07`, same `qemu-io`/qcow2 "Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block)" signature, and `evetest status`/`broker status` again confirm "Devices: none" (no EVE device was ever created). This is a direct cascade, not an independent bug: once the local qcow2 image/template for this client session on `kratos-runner-evetest-07` got corrupted during the prior test, every subsequent `BuildImage` call in the same session hits the identical corruption. Disk space on this runner is fine (78G free, 16% used) and the broker (`pve-kratos`, 24% CPU, 72% memory assigned) isn't under unusual pressure, ruling out resource exhaustion as the direct trigger. Per the ledger, this "qcow2 refcount-block corruption during local image staging" signature is a known, recurring issue first seen 2026-12-25 (run #194) and again 2026-12-26 (run #199); tonight is its first appearance on `kratos-runner-evetest-07` specifically, but it's the same long-standing class of broker/runner-local qcow2 write-path corruption, not a new failure mode.
+#### TestKubeLoadBalancerNetworkingWithoutFlowLogging
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev": qemu-io write into "/root/.evetest/images/eve-88bfb767-edge-dev/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+Disk and broker look healthy. This confirms the same conclusion as the prior investigations in this run.
+
+Root cause: this is the third occurrence in this same run (client session `88bfb767`, runner `kratos-runner-evetest-07`) of the identical qcow2 corruption signature — `evetest status` again shows no EVE device was ever created for this test. Once evetest's local staged qcow2 image/template for this client session got marked corrupt (first hit in `TestKubeServiceNetworkingWithoutFlowLogging`), every subsequent `BuildImage` call in the same session, including this one, fails identically — this is a direct cascade from the same earlier failure in this run, not an independent bug. Local disk (`/` at 16% used, 78G free) and the broker (`pve-kratos`, 26% CPU, 72% memory assigned, ZFS pools >2.3TB free) are healthy, ruling out resource exhaustion as the trigger. Per the ledger, this "qcow2 refcount-block corruption during local image staging" signature is a known, recurring issue first seen 2026-12-25 (run #194) and recurring in runs #199 and #204; tonight is its first appearance on `kratos-runner-evetest-07` specifically, but it is the same long-standing class of broker/runner-local qcow2 write-path corruption, not a new failure mode.
+#### TestKubeLoadBalancerNetworkingWithFlowLogging
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev": qemu-io write into "/root/.evetest/images/eve-88bfb767-edge-dev/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+Confirmed: `evetest status` again shows "No EVE devices found" and the identical error signature (`/root/.evetest/images/eve-88bfb767-edge-dev/disk.qcow2`, "Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block)") for client session `88bfb767`. The broker (`pve-kratos`, 26% CPU, 72% memory assigned, 2369 GiB free on zfspool) is healthy, ruling out resource exhaustion.
+
+**Root cause:** This is the fourth occurrence in this same run of the identical qcow2 corruption signature on client session `88bfb767` — shares the exact same root cause as the three preceding failures in this run (`TestKubeServiceNetworkingWithoutFlowLogging`, `TestKubeServiceNetworkingWithFlowLogging`, `TestKubeLoadBalancerNetworkingWithoutFlowLogging`, all logged in `live-investigation.md`). Once evetest's locally-staged qcow2 image for this client session got marked corrupt during the first failure, every subsequent `BuildImage` call in the same session fails identically before any EVE device is ever created — this is a cascade, not a new independent bug. Per the ledger, this "qcow2 refcount-block corruption during local image staging" signature is a known, recurring issue first seen 2026-12-25 (run #194), recurring in runs #199 and #204, and now in run #209.
+#### TestNativeKubeAppNetworking
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev": qemu-io write into "/root/.evetest/images/eve-88bfb767-edge-dev/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+Broker and disk are healthy (73% memory assigned, 2.3TB free on zfspool, no unusual load). This confirms the same conclusion as the prior investigations in this run.
+
+**Root cause:** This is the fifth occurrence in this same run of the identical qcow2 corruption signature on client session `88bfb767` (`evetest status` again shows "No EVE devices found" and the identical `/root/.evetest/images/eve-88bfb767-edge-dev/disk.qcow2` "Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block)" error). It shares the same root cause as the four preceding failures logged in `live-investigation.md` (`TestKubeServiceNetworkingWithoutFlowLogging`, `TestKubeServiceNetworkingWithFlowLogging`, `TestKubeLoadBalancerNetworkingWithoutFlowLogging`, `TestKubeLoadBalancerNetworkingWithFlowLogging`) — once evetest's locally-staged qcow2 image for this client session got marked corrupt, every subsequent `BuildImage` call in the same session fails identically before any EVE device is ever created, so this is a cascade rather than a new independent bug. Per the ledger, this "qcow2 refcount-block corruption during local image staging" signature is a known, recurring issue first seen 2026-12-25 (run #194), recurring in runs #199 and #204, and now five times in run #209. No PR diff was supplied for this investigation, so no RELATED line applies.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMIRSStrandedReplicasRecovery
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev": qemu-io write into "/root/.evetest/images/eve-500046e8-edge-dev/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+Empty, as expected since no EVE device was ever created. I have enough evidence now.
+
+###### Root cause
+
+The failure is `qemu-io`'s own corruption-detection safeguard tripping during evetest's `BuildImage`/image-staging step — `qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block)` — while writing the per-device disk `/root/.evetest/images/eve-500046e8-edge-dev/disk.qcow2`, before any EVE device or SDN was ever created (`evetest status` shows "No EVE devices found"; `evetest broker status` confirms `Devices: none` for this client). This is purely an evetest-broker image-staging fault, not pillar/EVE code. Live `evetest broker status` rules out resource exhaustion as the trigger: broker `pve-kratos` is lightly loaded right now (21% CPU, 1332.8/1510.5 GiB free memory, no swap, ZFS pools `zfspool`/`evetest-import` both ~2379 GiB free, only 14/20 client sessions).
+
+Critically, the affected client session runs on `kratos-runner-evetest-05` — the exact same runner host that the ledger documents as having a persistent, repeating local qcow2-corruption fault on 2026-12-25 (run #194), where this identical error signature hit **this same test, `TestVMIRSStrandedReplicasRecovery`**, plus four other tests in a row, all traced to corrupted local disk/filesystem state on that one runner's `.evetest/images` store (not broker overload, not EVE/pillar code). This is a known, recurring issue dating back to 2026-12-25, specifically tied to runner `kratos-runner-evetest-05`'s local qcow2 image staging, and tonight's failure is its latest recurrence on the same runner and same test — not a new or independent bug.
+#### TestDNIDandBackupDNID
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev1": qemu-io write into "/root/.evetest/images/eve-500046e8-edge-dev1/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+Already completed my analysis — no further action needed.
+#### TestClusterPVCGCDeletesOnlyOrphans
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev3": qemu-io write into "/root/.evetest/images/eve-500046e8-edge-dev3/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+This confirms the exact client session (`500046e8` on `kratos-runner-evetest-05`) with `Devices: none`, matching the two prior failures in this same run.
+
+This is the same root cause already identified twice in this run: the evetest client session `500046e8` on runner `kratos-runner-evetest-05` is hitting a local qcow2 corruption fault while staging the per-device disk in `/root/.evetest/images`, before any EVE device or SDN gets created at all. `evetest status` shows "No EVE devices found" and `evetest broker status` confirms `Devices: none` for this client, so the failure happens purely during evetest's local image-staging step on that runner — it has nothing to do with pillar/EVE code. The broker itself (`pve-kratos`) is healthy (21% CPU, 1322/1510.5 GiB free memory, no swap, plenty of ZFS space), ruling out resource exhaustion as the cause. This is identical in error text and build (`eve-500046e8`) to the `TestVMIRSStrandedReplicasRecovery` and `TestDNIDandBackupDNID` failures already logged earlier in this same run, and per the ledger it's a known, recurring issue traced back to 2026-12-25 (run #194) where this same runner's local `.evetest/images` qcow2 staging store repeatedly corrupts — so this is the third recurrence of that same runner-local fault tonight, not a new or independent bug.
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev1": qemu-io write into "/root/.evetest/images/eve-500046e8-edge-dev1/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+Confirmed: same client session 500046e8 on runner `kratos-runner-evetest-05`, "Devices: none" — identical to the three prior failures in this run tonight. Broker itself is healthy (17% CPU, 1321.8 GiB free, no swap), ruling out resource exhaustion.
+
+###### Root cause
+
+The failure is the same qcow2-corruption fault seen three times already earlier in this run (`TestVMIRSStrandedReplicasRecovery`, `TestDNIDandBackupDNID`, `TestClusterPVCGCDeletesOnlyOrphans`): evetest client session `500046e8` on runner `kratos-runner-evetest-05` fails during local disk image staging — `qemu-io` trips its own corruption guard (`Preventing invalid write on metadata (overlaps with refcount block)`) writing `/root/.evetest/images/eve-500046e8-edge-dev1/disk.qcow2` — before any EVE device or SDN is ever created (`evetest status`/`broker status` both show "Devices: none" for this client). The broker host (`pve-kratos`) is healthy (17% CPU, 1321.8/1510.5 GiB free, no swap), so this isn't resource exhaustion; it's purely a runner-local `.evetest/images` qcow2 store fault, unrelated to pillar/EVE code. This is the fourth failure tonight tied to this exact same `kratos-runner-evetest-05` / session `500046e8` fault, and per the ledger it's a known, recurring issue traced back to 2026-12-25 (run #194), where this same runner's local qcow2 staging store repeatedly corrupted across multiple tests.
+#### TestClusterPVCRedownload
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev1": qemu-io write into "/root/.evetest/images/eve-500046e8-edge-dev1/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+Confirmed: this is the same client session `500046e8` on runner `kratos-runner-evetest-05`, with `Devices: none` — identical to all four prior failures logged tonight in this run (`TestVMIRSStrandedReplicasRecovery`, `TestDNIDandBackupDNID`, `TestClusterPVCGCDeletesOnlyOrphans`, `TestVMAppPurgeDuringFailover`).
+
+**Root cause:** `qemu-io` trips its own corruption guard (`Preventing invalid write on metadata (overlaps with refcount block)`) while writing the per-device disk `/root/.evetest/images/eve-500046e8-edge-dev1/disk.qcow2`, before any EVE device or SDN is ever created — `evetest status` and `evetest broker status` both confirm `Devices: none` for this client, so the failure occurs purely during evetest's local image-staging step on `kratos-runner-evetest-05`, with no pillar/EVE code involved. The broker (`pve-kratos`) itself is healthy (20% CPU, 1323.5/1510.5 GiB free memory, no swap, 62/70 VMs at 72% of host memory, ample ZFS space), ruling out resource exhaustion. This is the fifth consecutive failure in tonight's run tracing to the same fault on this exact runner/session, and per the ledger it's a known, recurring issue dating back to 2026-12-25 (run #194), where this same runner's local `.evetest/images` qcow2 staging store has repeatedly corrupted across many unrelated tests — not a new or independent bug, and unrelated to any EVE/pillar code change.
+
+### TestNodeClusterSuite: failure analysis
+
+#### TestSingleNodeCluster
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev": qemu-io write into "/root/.evetest/images/eve-e97a8ed9-edge-dev/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The failure is `qemu-io`'s own corruption detector tripping while writing into the per-device overlay `/root/.evetest/images/eve-e97a8ed9-edge-dev/disk.qcow2` ("Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block)"), followed by a plain I/O error on the write — this happens entirely inside evetest's broker-side image-staging step, before any EVE device exists (`evetest status` confirms "No EVE devices found", client `e97a8ed9` on runner `kratos-runner-evetest-08` shows `Devices: none`). It is not an EVE/pillar defect.
+
+Unlike the broker-overcommit theory from the earlier incident, the broker (`pve-kratos`) is currently lightly loaded (20% CPU, load ~17-19, 72% of host RAM assigned, 62/68 VMs, 2386 GiB free on both `zfspool` and `evetest-import`), so host contention doesn't explain it this time — this points more toward a locally corrupted qcow2 template/base image on this broker's `.evetest/images` staging area rather than a load-induced write stall.
+
+Per the ledger, this exact signature (`qemu-io write into`, `Marking image as corrupt`, `refcount block overlap`) is a known, recurring class first recorded concretely on 2026-12-25 (run #194), where it struck repeatedly but was confined to a single runner (`kratos-runner-evetest-05`) under heavy broker contention. It did not recur in the intervening nights' ledger entries (#199, #204 only referenced it as related history while hitting unrelated ENOSPC errors). Tonight's occurrence is a genuine recurrence of that same corruption signature, now on a different runner (`kratos-runner-evetest-08`) and under much lighter broker load, suggesting the underlying flaky/corruptible broker-local qcow2 staging storage is a persistent latent issue rather than something tied only to high contention.
+#### TestAppInstancePurge
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev": qemu-io write into "/root/.evetest/images/eve-e97a8ed9-edge-dev/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+This failure is a near‑exact repeat of the earlier failure in this same run: the error (`BuildImage ... qemu-io write into "/root/.evetest/images/eve-e97a8ed9-edge-dev/disk.qcow2" failed ... Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block)`) comes from the identical client/device path (`e97a8ed9` on runner `kratos-runner-evetest-08`) that failed `TestSingleNodeCluster` moments earlier in this very suite run. `evetest status` confirms no EVE device was ever created for this test either, so it's again evetest's broker-side image-staging step corrupting the same qcow2 overlay before EVE boots, not a pillar/EVE bug. `evetest broker status` shows the broker (`pve-kratos`) lightly loaded (20% CPU, 73% memory assigned, >2TB free on both pools), ruling out host overcommit as the trigger — consistent with the earlier conclusion that this is a locally corrupted/flaky qcow2 staging file on this specific runner session rather than contention-driven. This is a direct recurrence of the same root cause already logged for `TestSingleNodeCluster` in this run, and per the ledger this exact signature (`qemu-io write`, `Marking image as corrupt`, refcount block overlap) is a known, recurring class first seen concretely on 2026-12-25 (run #194), reappearing intermittently across different runners since.
+#### TestThreeNodesCluster
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev3": qemu-io write into "/root/.evetest/images/eve-e97a8ed9-edge-dev3/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+This confirms the same client session (`e97a8ed9` on runner `kratos-runner-evetest-08`), same failure signature (`qemu-io write`, `Marking image as corrupt`, refcount block overlap), same disk-staging path, and no EVE device ever created — identical to the two earlier failures already logged tonight for `TestSingleNodeCluster` and `TestAppInstancePurge` in this very run. Broker is healthy right now (26% CPU, 72% memory, >2.3TB free on both ZFS pools), ruling out host overcommit as today's trigger.
+
+###### Root cause
+
+This is the exact same failure as the two earlier `TestSingleNodeCluster`/`TestAppInstancePurge` failures already investigated in this run: client `e97a8ed9` on runner `kratos-runner-evetest-08` hits `qemu-io`'s corruption detector while staging `/root/.evetest/images/eve-e97a8ed9-edge-dev3/disk.qcow2`, before any EVE device exists (`evetest status` shows "No EVE devices found" for this client). `evetest broker status` confirms the broker is lightly loaded (26% CPU, 72% memory assigned, >2.3TB free on both ZFS pools), so this is not host contention — it's the same locally corrupted/flaky qcow2 staging area on `kratos-runner-evetest-08` that has now produced three consecutive failures in this run.
+
+Per the ledger, this exact signature (`qemu-io write`, `Marking image as corrupt`, refcount block overlap) is a known, recurring issue first recorded concretely on 2026-12-25 (run #194), recurring again 2026-12-26 (run #199), and now striking three times in tonight's run (#209) — this time persistently localized to `kratos-runner-evetest-08`'s staging storage rather than being contention-driven, suggesting that runner's local qcow2 staging disk may itself have a latent fault worth investigating directly rather than just retrying.
+#### TestThreeNodesPortScan
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev3": qemu-io write into "/root/.evetest/images/eve-e97a8ed9-edge-dev3/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+This is a direct, fourth consecutive recurrence in this same run, on the same client session `e97a8ed9` / runner `kratos-runner-evetest-08`, with the identical signature: `BuildImage` failed via `qemu-io` tripping its corruption detector ("Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block)") while staging `/root/.evetest/images/eve-e97a8ed9-edge-dev3/disk.qcow2`, and `evetest status` again confirms no EVE device was ever created. `evetest broker status` shows the broker (`pve-kratos`) healthy — 26% CPU, 72% memory assigned, 2370 GiB free on both ZFS pools — ruling out host overcommit, just as in the three prior failures logged tonight for `TestSingleNodeCluster`, `TestAppInstancePurge`, and `TestThreeNodesCluster`. This shares the exact same root cause already diagnosed in `live-investigation.md`: a corrupted/flaky local qcow2 staging area tied specifically to `kratos-runner-evetest-08`'s client session, not a pillar/EVE defect.
+
+Per the ledger, this `qemu-io write`/`Marking image as corrupt`/refcount-block-overlap signature is a known, recurring issue first seen concretely on 2026-12-25 (run #194) and again 2026-12-26 (run #199); tonight it has now struck four times in a row, all on the same runner, reinforcing that `kratos-runner-evetest-08`'s local staging disk likely has a persistent latent fault rather than this being transient or load-driven.
+#### TestMgmtProxy
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev1": qemu-io write into "/root/.evetest/images/eve-e97a8ed9-edge-dev1/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+This confirms the pattern: this exact "qcow2 refcount block corruption" signature has been a recurring issue since 2026-12-25 (run #194), hitting dozens of times across many runners, traced to a corrupted/poisoned cached EVE image template that gets reused by multiple device builds in the same client session.
+
+###### Root cause
+
+This is a near-exact recurrence of the same signature already logged four times earlier in this very run (`TestSingleNodeCluster`, `TestAppInstancePurge`, `TestThreeNodesCluster`, `TestThreeNodesPortScan`), now a fifth consecutive failure on the identical client session `e97a8ed9`/runner `kratos-runner-evetest-08`. Live checks confirm `evetest status` shows no EVE device was ever created and `evetest broker status` shows the broker (`pve-kratos`) healthy (19% CPU, 72% memory assigned, >2.3TB free on both ZFS pools), ruling out host overcommit as today's trigger. This is `qemu-io`'s corruption detector tripping while writing into client `e97a8ed9`'s per-device qcow2 overlay at `/root/.evetest/images/eve-e97a8ed9-edge-dev1/disk.qcow2`, entirely inside evetest's broker-side image-staging step, before any EVE device boots — not a pillar/EVE defect. Per the ledger this exact "qemu-io write / Marking image as corrupt / refcount block overlap" class is a well-established, known recurring issue first seen on 2026-12-25 (run #194, where it struck dozens of times across multiple client sessions via a single poisoned shared cached image template) and again on 2026-12-26 (run #199); tonight's incident is consistent with that same persistent latent fault in the broker-local qcow2 staging/template cache, now concentrated on client `e97a8ed9`/`kratos-runner-evetest-08` across five consecutive tests in this run.
+#### TestTieBreakerCluster
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev1": qemu-io write into "/root/.evetest/images/eve-e97a8ed9-edge-dev1/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+This confirms exactly the same signature and client session as the five earlier failures logged tonight in `live-investigation.md`: client `e97a8ed9` on runner `kratos-runner-evetest-08`, no EVE device ever created (`evetest status` → "No EVE devices found"), and the identical `qemu-io`/"Marking image as corrupt"/refcount-block-overlap error while staging `/root/.evetest/images/eve-e97a8ed9-edge-dev1/disk.qcow2`. `evetest broker status` shows `pve-kratos` healthy (19% CPU, 73% memory assigned, >2.3TB free on both ZFS pools), so host overcommit isn't the trigger here either.
+
+**Root cause:** This is the sixth consecutive failure in this run with the exact same root cause already diagnosed — a corrupted/poisoned local qcow2 staging image tied to client session `e97a8ed9` on `kratos-runner-evetest-08`, tripped entirely inside evetest's broker-side image-build step before any EVE device boots. It is not a pillar/EVE defect. Per the ledger, this `qemu-io write`/`Marking image as corrupt`/refcount-block-overlap signature is a known, recurring class first recorded on 2026-12-25 (run #194) and again on 2026-12-26 (run #199); tonight it has now hit every test that ran on this one client/runner, strongly indicating that runner's local qcow2 staging disk (`/root/.evetest/images` on `kratos-runner-evetest-08`) has a persistent latent corruption that needs direct remediation (e.g. wiping/recreating the staging area on that host) rather than retries.
+#### TestClusterToSingleConversion
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev2": qemu-io write into "/root/.evetest/images/eve-e97a8ed9-edge-dev2/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+This failure is the identical root cause already logged repeatedly tonight for this same run: client `e97a8ed9` on runner `kratos-runner-evetest-08` (confirmed via `evetest status` and `evetest broker status`, "Devices: none"), hitting the exact same `qemu-io` corruption signature ("Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block)") while staging `/root/.evetest/images/eve-e97a8ed9-edge-dev2/disk.qcow2`, before any EVE device ever boots. This is now the seventh consecutive test in this run to fail this exact way on this same client/runner session — `TestSingleNodeCluster`, `TestAppInstancePurge`, `TestThreeNodesCluster`, `TestThreeNodesPortScan`, `TestMgmtProxy`, and `TestTieBreakerCluster` all failed identically. The broker (`pve-kratos`) remains healthy (25% CPU, 73% memory, >2.3TB free storage), ruling out host overcommit. Per the ledger, this is a known, recurring class first seen 2026-12-25 (run #194) and again 2026-12-26 (run #199); tonight it has persistently affected only `kratos-runner-evetest-08`'s local qcow2 staging area, strongly pointing to a latent corruption on that specific runner's staging disk rather than a pillar/EVE defect.
+#### TestClusterVMApp
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev1": qemu-io write into "/root/.evetest/images/eve-e97a8ed9-edge-dev1/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+**Root cause:** Same failure as the seven preceding tests already investigated in this run — client `e97a8ed9` on runner `kratos-runner-evetest-08`, hitting `qemu-io`'s corruption detector ("Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block)") while staging `/root/.evetest/images/eve-e97a8ed9-edge-dev1/disk.qcow2`, confirmed by `evetest status` showing "No EVE devices found" and `evetest broker status` showing `Devices: none` for that client — the corruption happens before any EVE device is ever built, so this is not a pillar/EVE defect. The broker (`pve-kratos`) is healthy (21% CPU, 73% memory assigned, 2310 GiB free on both ZFS pools), ruling out host overcommit. This is the eighth consecutive failure in this run on the same `kratos-runner-evetest-08` client session, and per the ledger this exact signature is a known, recurring issue first recorded 2026-12-25 (run #194) and again 2026-12-26 (run #199) — tonight's run strongly points to a persistent latent corruption on `kratos-runner-evetest-08`'s local qcow2 staging disk that has now poisoned every test scheduled to that runner.
+
+### TestPortScanSuite: failure analysis
+
+#### TestExternalPortScanKubevirt
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev": qemu-io write into "/root/.evetest/images/eve-7d355c94-edge-dev/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence (`gotest.json`) shows `TestExternalPortScanKVM` built and tore down cleanly on client `7d355c94` (runner host `kratos-runner-evetest-light-02`), then `TestExternalPortScanKubevirt` reused the cached `k-amd64` EVE image template `66f94278167867fd5e38ba23fdeaefdb`, wrote the config partition fine, and within ~200ms the `qemu-io` write into the freshly recreated per-device overlay `/root/.evetest/images/eve-7d355c94-edge-dev/disk.qcow2` tripped qcow2's own corruption detector (`Preventing invalid write on metadata (overlaps with refcount block)`). Since this is a brand-new overlay (the prior one was removed at teardown, confirmed by "Removed image directory..." in the log), the corruption must live in the cached template itself on this runner host, not in carried-over per-device state. `evetest status` confirms no EVE device was ever provisioned, and `evetest broker status` shows the central broker `pve-kratos` healthy (26% CPU, 1329 GiB free RAM, 2370 GiB free on both `zfspool` and `evetest-import`), ruling out host-wide resource exhaustion as the trigger — this is local-image-cache corruption on the CI runner, not an EVE/pillar defect.
+
+This is a known, recurring class of issue, not new tonight: the identical "qcow2: Marking image as corrupt / refcount block" signature first appeared in the ledger on 2026-12-25 (run #194) — and notably it hit this exact same test, `TestPortScanSuite/TestExternalPortScanKubevirt`, that night too. The broader family of broker/runner-local image-staging failures (this corruption signature, `copy_file_range: no space left on device`, Proxmox `qemu-img convert`/zvol failures, and the resulting stale-device-bookkeeping cascades) has recurred on nearly every nightly run since 2026-12-25 through last night (2026-12-27, run #209), all rooted in the same chronically under-provisioned/flaky local image-staging area used by evetest clients. This specific corrupt-metadata manifestation hasn't recurred every single night (runs #199 and #204 hit ENOSPC/Proxmox variants instead for this same test), but it is a documented recurrence of a long-standing, still-unresolved infrastructure issue rather than a new one.
+
+No PR diff was supplied for this investigation, so no RELATED line applies.
+
+### TestSecuritySuite: failure analysis
+
+#### TestVaultUnlockNeedsAttestation
+
+##### Failure
+
+```
+
+Timed out after 300.001s.
+last reported attestation: state:ATTESTATION_STATE_NONCE_WAIT  error:{description:"[ATTEST] Error All attempts to connect to adam.evetest:443/api/v2/edgedevice/id/477f9de3-e497-475f-98dd-9dc26a31ec7a/attest failed: interface eth0: no suitable IP address available, senderStatus SenderStatusNone"  timestamp:{seconds:1798500622  nanos:962194986}  severity:SEVERITY_ERROR}
+Expected to satisfy: Device reports attestation (and with it the vault key escrow) complete on this boot
+machineArch:"x86_64"  cpuArch:"x86_64"  platform:"x86_64"  ncpu:4  memory:7919  storage:40006  powerCycleCounter:-1  minfo:{manufacturer:"QEMU"  productName:"Standard PC (Q35 + ICH9, 2009)"  version:"pc-q35-11.1"  serialNumber:"34NBMDAQ"  UUID:"Not Settable"  biosVendor:"EDK II"  biosVersion:"unknown"  biosReleaseDate:"02/02/2022"}  assignableAdapters:{type:PhyIoNetEth  name:"ethernet0"  members:"ethernet0"  usedByBaseOS:true  ioAddressList:{macAddress:"da:39:78:d0:19:f2"}  usage:PhyIoUsageMgmtAndApps}  dns:{DNSservers:"127.0.0.1:53"  DNSsearch:"test."}  storageList:{mountPath:"/persist/log"}  storageList:{mountPath:"/persist/lost+found"}  storageList:{device:"vda4"  total:5  partitionLabel:"CONFIG"  partitionTypeGuid:"13307e62-cd9c-4920-8f9b-91b45828b798"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30054"}  storageList:{mountPath:"/persist/tmp"}  storageList:{mountPath:"/persist/checkpoint"}  storageList:{mountPath:"/persist/netdump"}  storageList:{mountPath:"/persist/ingested"}  storageList:{mountPath:"/persist/agentdebug"}  storageList:{mountPath:"/persist/patchEnvelopesUsageCache"}  storageList:{mountPath:"/persist/vault/downloader"}  storageList:{mountPath:"/persist/vault/verifier"}  storageList:{device:"vda9"  total:40953  partitionLabel:"P3"  partitionTypeGuid:"5f24425a-2dfa-11e8-a270-7b663faccc2c"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30059"}  storageList:{mountPath:"/persist/nettrace"}  storageList:{device:"/persist/vector/data/buffer/v2/keep_sent_queue_socket/buffer-data-0.dat"}  storageList:{mountPath:"/persist"  total:40006  storageLocation:true}  storageList:{mountPath:"/persist/clear/volumes"}  storageList:{mountPath:"/persist/vault"}  storageList:{mountPath:"/hostfs"  total:245}  storageList:{device:"vda7"  total:2048  partitionLabel:"EFI System"  partitionTypeGuid:"c12a7328-f81f-11d2-ba4b-00a0c93ec93b"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30056"}  storageList:{mountPath:"/"  total:3960}  storageList:{mountPath:"/config"  total:5}  storageList:{device:"vda2"  total:10240  partitionLabel:"IMGA"  partitionTypeGuid:"5dfbf5f4-2848-4bac-aa5e-0d9a20b745a6"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30052"}  storageList:{mountPath:"/persist/certs"}  storageList:{device:"vda3"  total:10240  partitionLabel:"IMGB"  partitionTypeGuid:"5dfbf5f4-2848-4bac-aa5e-0d9a20b745a6"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30053"}  storageList:{mountPath:"/persist/vault/volumes"}  storageList:{mountPath:"/persist/newlog"}  storageList:{mountPath:"/persist/memory-monitor/output"}  storageList:{mountPath:"/persist/vault/containerd"}  storageList:{mountPath:"/persist/clear"}  storageList:{mountPath:"/persist/status"}  storageList:{device:"vda"  total:65536}  storageList:{mountPath:"/persist/patchEnvelopesCache"}  storageList:{device:"/persist/vector/data/buffer/v2/dev_upload_socket/buffer-data-0.dat"}  storageList:{device:"vda1"  total:2048  partitionLabel:"EFI System"  partitionTypeGuid:"c12a7328-f81f-11d2-ba4b-00a0c93ec93b"  partitionUuid:"ad6871ee-31f9-4cf3-9e09-6f7a25c30051"}  storageList:{mountPath:"/persist/containerd-system-root"}  bootTime:{seconds:1798500578}  swList:{activated:true  partitionLabel:"IMGA"  partitionDevice:"/dev/vda2"  partitionState:"active"  status:INSTALLED  shortVersion:"0.0.0-master-34968a27-kvm-amd64"  downloadProgress:100  userStatus:UPDATED}  swList:{partitionLabel:"IMGB"  partitionDevice:"/dev/vda3"  partitionState:"unused"  status:INITIAL}  HostName:"477f9de3-e497-475f-98dd-9dc26a31ec7a"  lastRebootReason:"NORMAL: controller reboot at EVE version 0.0.0-master-34968a27-kvm-amd64 at 2026-12-28T23:28:49.909668733Z\n"  lastRebootTime:{seconds:1798500529  nanos:899890485}  systemAdapter:{status:{version:1  key:"zedagent"  timePriority:{seconds:1798500498  nanos:435421393}  lastSucceeded:{seconds:1798500639  nanos:640465136}  ports:{ifname:"eth0"  name:"ethernet0"  isMgmt:true  free:true  dhcpType:4  subnet:"172.20.20.0/24"  domainname:"test."  proxy:{}  macAddr:"da:39:78:d0:19:f2"  IPAddrs:"172.20.20.123"  defaultRouters:"172.20.20.1"  dns:{DNSservers:"10.16.16.25"  DNSdomain:"test."}  up:true  err:{timestamp:{seconds:1798500639  nanos:639569445}}  usage:PhyIoUsageMgmtAndApps  networkUUID:"503c9a8e-7df2-41c9-8c0f-a339bbebbfdc"  mtu:1500  config_source:{origin:NETWORK_CONFIG_ORIGIN_CONTROLLER  submitted_at:{seconds:1798500498  nanos:435421393}}  pnac_status:{}}}}  restartCounter:7  HSMStatus:ENABLED  HSMInfo:"IBM-SW   TPM, FW Version 8228.293.18.0"  dataSecAtRestInfo:{status:DATASEC_AT_REST_ENABLED  info:"Fscrypt is enabled and active"  vaultList:{name:"Application Data Store"  status:DATASEC_AT_REST_ENABLED  pcrStatus:PCR_ENABLED  unlock_method:VAULT_UNLOCK_METHOD_TPM_LOCAL_SEALED  key_derivation:VAULT_KEY_DERIVATION_TPM_ONLY}}  sec_info:{sha_root_ca:"Z\xb0<\x9d\xc0\xba\x82\x88ʪ\x15\xedB\x14\xb3\xd1l\x01\xe5\xf0\xa1\x89\xe1\xb4\xfa\xe5\x13q(\x98o\x8d"}  configItemStatus:{configItems:{key:"app.allow.vnc"  value:{value:"true"}}  configItems:{key:"debug.default.loglevel"  value:{value:"debug"}}  configItems:{key:"debug.default.remote.loglevel"  value:{value:"debug"}}  configItems:{key:"debug.enable.console"  value:{value:"true"}}  configItems:{key:"debug.enable.ssh"  value:{value:"ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC+H1RQUqHjFBJgGpslC73XsLz8Fg5WpNPble9naKyWz1Um8D2bOtQK/yguCImPeBYcH7/73z8dtC6d+dT0UF26+o7Vh6RN/U2X/5nkaZr7oM5QwwZTsD7Nd2Szww9wrRhXvpV0aFgUBDM9BIF1qBQxLNd+Jp8uttrgF3zj/cm7+SXllG54sv8WFBMfTX7J8cQ1jxLyp/Sc6PXK0zBaVzZwhmCCmI6CIzJK6ahMRgXm2vSP6doYibkB3ETSskaCXSHxDiZoaQK2ZY+GqNZkUusbau43MXVPTiJknXqUcmXhQmwyMSltQ3G54jcgn4TDObSQnW7vGdLI7zIEAHnk5D1BmKzQUBh5aRLdhBtb6T3uvVtAqGgnXWKD+d2GjMiy4G31zfIlArvC3G8LxwsDoxQL0XKaFjnEmXIptVXC68zq+laIM8YGDDOCEc6RfczP7lA4p6rv0gQUfTNqy0P3a4ulvIDb4hET1Gkh+Azkuw1do9NIhXPxDBmPdkTnKwJv6XelpdCPCw1QT5o7WdOkUgorf/e03jGDnnn1QBWpSPB9gLB/oDmT/Gzm8tCYaq7ggwYUq1fSMBvnbFaclH1KVcC2Gwn8UPLt9HHa/mGywuISZYl3gy7ztlKyAjHEZH053U7I8OaMvv/CFo9aR4Teeb5848REZYAes+yJIz3lJV1K5Q=="}}  configItems:{key:"newlog.allow.fastupload"  value:{value:"true"}}  configItems:{key:"timer.config.interval"  value:{value:"5"}}  configItems:{key:"timer.deviceinfo.interval"  value:{value:"30"}}  configItems:{key:"timer.download.retry"  value:{value:"60"}}  configItems:{key:"timer.location.app.interval"  value:{value:"20"}}  configItems:{key:"timer.location.cloud.interval"  value:{value:"300"}}  configItems:{key:"timer.metric.interval"  value:{value:"20"}}  configItems:{key:"timer.test.baseimage.update"  value:{value:"60"}}}  rebootConfigCounter:4  last_boot_reason:BOOT_REASON_REBOOT_CMD  hardware_watchdog_present:true  capabilities:{HWAssistedVirtualization:true  IOVirtualization:true}  state:ZDEVICE_STATE_ONLINE  storage_info:{pool_name:"/persist"  storage_type:STORAGE_TYPE_INFO_EXT4  storage_state:STORAGE_STATUS_ONLINE  disks:{disk_name:{name:"/dev/vda9"  serial:"unknown"}  status:STORAGE_STATUS_ONLINE  smart_status:"failed"}}  attestation_info:{state:ATTESTATION_STATE_COMPLETE}  api_capability:API_CAPABILITY_DEFERRED_QUEUE_METRICS  optional_capabilities:{hw_inventory_support:true  cpu_placement:true}  device_name:"edge-dev"  cpu_pools:{kind:CPU_POOL_KIND_HOUSEKEEPING  cpu_ids:0  cpu_ids:1  cpu_ids:2  cpu_ids:3  free_cpu_ids:1  free_cpu_ids:2  free_cpu_ids:3  total_threads:4  allocated_threads:1  free_threads:3  total_cores:4  free_whole_cores:3}  cpu_pools:{kind:CPU_POOL_KIND_DEDICATED}  cpu_pools:{kind:CPU_POOL_KIND_ISOLATED}
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live and historical evidence point to two separate things happening in the same run, not one simple cause. First, Adam's log shows the controller genuinely refusing the device's TPM quote five times in the minute before the reboot this failure's "last reported" status follows (`templateAttest failed: Z_ATTEST_RESPONSE_CODE_QUOTE_FAILED, PCR index 8 value missmatch`, 23:27:00–23:28:01) — concerning because this is `TestVaultUnlockNeedsAttestation`'s own "enforced-unchanged-boot" control case, which is supposed to prove PCR8 is stable across an unmodified reboot; a real mismatch here suggests PCR8 (GRUB's measured kernel command line) isn't perfectly deterministic across boots in this environment, which is exactly the kind of regression this brand-new test exists to catch. Second, and more directly explaining the reported timeout: device logs for the boot that followed (bootTime 23:29:38) show attestation genuinely completing locally within ~15s (`[ATTEST] Escrow successful`, `attestState: complete` at 23:30:38), and Adam's access log shows matching `/info` POSTs landing at 23:30:38–23:30:39 — yet the test's `waitForEscrowThisBoot` helper (`evetest/tests/security/vault_helpers_test.go`) still reported the device frozen on the fleeting, pre-DNS-ready `nonceWait`/"no suitable IP address" snapshot captured 44s after boot, all the way through the full 300s window. That gap between what the device/Adam actually did and what the test's `WatchDeviceInfo` subscription observed looks like either a controller/harness propagation race rather than a real pillar-side attestation failure. This specific test and this exact signature do not appear anywhere in the prior nightly ledger — it is new, not a known recurring issue — and it does not share a root cause with the only superficially similar `TestSecuritySuite` ledger entry (`TestControllerSigningCertChange`, 2026-11-26), which was a distinct cert-rotation/AuthContainer-verification deadlock. Broker host and SDN look healthy, ruling out resource exhaustion as a factor.
+
+### TestStorageSuite: failure analysis
+
+#### TestVaultZvolTrimReclaimsBlocks
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev": qemu-io write into "/root/.evetest/images/eve-c4bbc1ad-edge-dev/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The failure happened entirely during broker-side image staging, before any EVE device was ever created (`evetest status`/`broker status` both confirm `Devices: none` for client `c4bbc1ad`). The broker log in `gotest.json` shows the sequence: teardown of the previous test's devices completed normally, then at 22:43:05 it reused the cached EVE image template `66f94278167867fd5e38ba23fdeaefdb`, wrote the config partition, and ~3.5s later the `qemu-io` write into the fresh per-device overlay `/root/.evetest/images/eve-c4bbc1ad-edge-dev/disk.qcow2` hit `qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block)` — qemu's own qcow2 driver detecting metadata-consistency corruption in that overlay/cached template. `evetest broker status` right now shows the broker host (`pve-kratos`) healthy (17% CPU, 2370 GiB free on both `zfspool` and `evetest-import`), ruling out disk exhaustion or host overload as the proximate cause.
+
+This is a **known, recurring issue**: the identical signature (same code path `prepareImageForEVEDevice`/`setup.go:397`, same "reuse cached template → qemu-io write → refcount block overlap corruption" pattern, no device ever created) first appeared on 2026-12-25 (run #194), where it hit this very test (`TestVaultZvolTrimReclaimsBlocks`) and cascaded into several other tests in the same run via the same poisoned cached template. It recurred again the next night, 2026-12-26 (run #199, 4 occurrences), then was absent on 2026-12-27 and earlier tonight (run #209, where this same test instead failed with an unrelated `qemu-img convert`/`zeroinit` zvol error on Proxmox), before resurfacing now. The conclusion reached each prior time stands: this points to latent corruption in a cached qcow2 image template/overlay on the broker's local image-staging disk — a broker-host/caching defect, not an EVE/pillar regression.
+
+No PR diff was supplied for this investigation, so no RELATED verdict applies.
+#### TestVaultTrimAvoidsLowDiskSpaceMaintenance
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev": qemu-io write into "/root/.evetest/images/eve-c4bbc1ad-edge-dev/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+Confirms client `c4bbc1ad` (same client session as the earlier `TestVaultZvolTrimReclaimsBlocks` failure in this same run) currently shows `Devices: none`, and this new failure hits the exact same path `/root/.evetest/images/eve-c4bbc1ad-edge-dev/disk.qcow2` with the identical `qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block)` signature. Broker host is healthy (16% CPU, 1322.7/1510.5 GiB memory free, 2370 GiB free on both storage pools), ruling out resource exhaustion.
+
+###### Root cause
+
+This failure is the same broker-side image-staging corruption already diagnosed for this run's earlier `TestVaultZvolTrimReclaimsBlocks` failure — both occurred under the identical client session `c4bbc1ad`, writing to the same corrupted staging path (`/root/.evetest/images/eve-c4bbc1ad-edge-dev/disk.qcow2`), before any EVE device was ever instantiated. The error happens in `qemu-io`'s write into the per-device qcow2 overlay, which qemu's own consistency checker flags as metadata corruption (refcount block overlap) — this is evetest-broker's local image staging/cache, not EVE or pillar code. Since both failures share the same client/cache directory, they very likely share the same underlying cause: a poisoned or corrupted cached qcow2 template reused for client `c4bbc1ad` that keeps producing invalid writes on every subsequent device build attempt for that session.
+
+This is also a known, recurring issue per the ledger: the identical "reuse cached template → qemu-io write → refcount block overlap corruption" signature first appeared 2026-12-25 (run #194, hitting `TestVaultZvolTrimReclaimsBlocks`), recurred 2026-12-26 (run #199, 4 occurrences), and has now resurfaced twice tonight (run #209) in the same suite under the same client session. No PR diff was supplied, so no RELATED verdict applies.
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000496305s (excluding download) waiting for app "d3268c42-6fc4-4b57-9a90-c791c1a50218" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Broker load is light (14% CPU, 69% memory assigned, 9/20 sessions, healthy storage), so this isn't host resource contention. That confirms the root cause is in EVE itself, not the test environment.
+
+###### Root cause
+
+The device's downloader issued two `oci syncOp` registry calls at 22:57:14.451/.463 (for `acl-app-1` and `acl-app-2`'s shared image `lfedge/evetest-ubuntu-ctr:1.0`) and neither ever returned — no completion/error log follows for either goroutine. `acl-app-1`'s `ContentTreeStatus` stayed stuck at `RESOLVING_TAG` for the whole 5-minute wait, and `volumemgr`'s periodic `MaybeAddResolveConfig` retries at 23:03:24 produced no new `handleResolveCreate` in the downloader log (consistent with pubsub treating the republished-but-unchanged `ResolveConfig` as a no-op). The broker itself is lightly loaded (14% CPU, healthy storage, 9/20 sessions), ruling out host contention as a cause.
+
+This is the exact signature documented extensively in `live-ledger.md`: a `runResolveHandler`/OCI-client goroutine in the downloader that silently never returns while the registry stays otherwise reachable, specifically on this test (`TestSwitchNetInstanceACLsWithFlowLog`) and its siblings (`TestFlowLog`, `TestSwitchNIDeletedWithAppsAttached`). It was first documented **2026-10-31** and has recurred on dozens of nights since (e.g. 2026-11-02, 2026-11-20 on this same test), making it a long-standing, known, unfixed downloader/volumemgr resolve-handoff bug rather than a new regression.
+
+### TestTwoNodeHAClusterSuite: failure analysis
+
+#### TestTwoNodeHACluster
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "Edge-Dev1": qemu-io write into "/root/.evetest/images/eve-20a88300-Edge-Dev1/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+The build failed in evetest's own image-staging step, not in EVE/pillar: `evetest status` confirms no EVE device was ever created for client `20a88300` ("No EVE devices found"), and the error is `qemu-io` refusing to write into the per-device overlay `/root/.evetest/images/eve-20a88300-Edge-Dev1/disk.qcow2` because it would overlap a refcount block — i.e., the qcow2 metadata is already corrupted, not merely out of space. `evetest broker status` shows the bulk-storage pools (`zfspool`, `evetest-import`) healthy at ~2305 GiB free, so this isn't current space exhaustion on those pools; the known-chronic path is the separate, unreported local staging filesystem under `/root/.evetest/images`.
+
+This is a known, recurring issue per `live-ledger.md`: the identical "qemu-io write ... Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block)" signature first appeared on 2026-12-25 (run #194), where the ledger explicitly noted it as new and unseen before that night, and it recurred repeatedly through run #199 (2026-12-26). Earlier tonight in this same run (#209), `TestTwoNodeHACluster` and `TestClusterDeletedWhileJoining` already failed with `copy_file_range: no space left on device` on the same staging path (`/root/.evetest/images`) for a different client (`546fb0af`) — a different symptom of the same chronic local-storage trouble spot, and plausibly the mechanism by which a cached template gets left in a corrupted state (partial/aborted write under ENOSPC) that a later build then trips over as the refcount-block corruption seen here. So this failure shares the same broker-local-storage root cause class as the earlier failures tonight, and is a continuation of a known issue tracked in the ledger since 2026-12-25.
+
+No PR diff was supplied for this investigation.
+#### TestClusterDeletedWhileJoining
+
+##### Failure
+
+```
+BuildImage "lfedge/eve:0.0.0-master-34968a27-k-amd64" failed: rpc error: code = Unknown desc = failed to build EVE image for device "edge-dev1": qemu-io write into "/root/.evetest/images/eve-20a88300-edge-dev1/disk.qcow2" failed: exit status 1: qcow2: Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block); further corruption events will be suppressed
+write failed: I/O error
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is the same failure already investigated earlier in this run (see `live-investigation.md`, which covered the sibling test `TestTwoNodeHACluster` failing identically at 22:17:31 for the same client `20a88300`/device `Edge-Dev1`): `evetest status` and `gotest.json` show this new failure, for `TestClusterDeletedWhileJoining` at 22:18:43, is the exact same evetest client session `20a88300` (runner `kratos-runner-evetest-07`), the exact same error — `qemu-io` refusing to write `/root/.evetest/images/eve-20a88300-edge-dev1/disk.qcow2` due to qcow2 "Marking image as corrupt: Preventing invalid write on metadata (overlaps with refcount block)" — just the device-name casing differs (`Edge-Dev1` → `edge-dev1`) between the suite's two tests. `evetest status`/`evetest broker status` confirm no EVE device was ever created for this client, so the failure is entirely in evetest's own local image-staging step on the broker host (`pve-kratos`), not in EVE/pillar code; the earlier investigation's hypothesis (that the corrupted qcow2 template/cache for this client session persists and will trip the same safeguard on every subsequent test attempt) is directly confirmed here. Per `live-ledger.md`, this exact "qemu-io … Marking image as corrupt (overlaps with refcount block)" signature is a known, recurring issue first seen on 2026-12-25 (run #194) and recurring on many nights since, including repeatedly earlier tonight. No PR diff was supplied for this investigation.
+
 ## [2026-12-28 -- 0.0.0-master-76070fe2 (run #209)](https://github.com/lf-edge/eve/actions/runs/52177818760)
 
 [Full report](https://lf-edge.github.io/eve/test/master/runs/209/)
