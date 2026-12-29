@@ -864,7 +864,8 @@ func TestAddLoader(t *testing.T) {
 	g.Expect(spec1.AddLoader(tmpdir)).ToNot(HaveOccurred())
 	g.Expect(spec1.Root).To(Equal(&specs.Root{Path: "rootfs", Readonly: false}))
 	g.Expect(spec1.Linux.CgroupsPath).To(Equal("/foo/bar/baz"))
-	g.Expect(spec1.Mounts[10]).To(Equal(specs.Mount{Destination: "/mnt/rootfs/test", Type: "bind", Source: "/test", Options: []string{"ro"}}))
+	// Without a root filesystem of its own the domain has nothing to mount into.
+	g.Expect(spec1.Mounts).ToNot(ContainElement(HaveField("Destination", "/mnt/rootfs/test")))
 	g.Expect(spec1.Mounts[1]).To(Equal(specs.Mount{Destination: "/dev", Type: "bind", Source: "/dev", Options: []string{"rw", "rbind", "rshared"}}))
 
 	spec2 := specTemplate(client)
