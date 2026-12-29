@@ -2,6 +2,41 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-29 -- 0.0.0-13.4-stable-b1df551f (run #218)](https://github.com/lf-edge/eve/actions/runs/52452976037)
+
+[Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/218/)
+
+### TestSecuritySuite: failure analysis
+
+#### TestAppVTPM
+
+##### Failure
+
+```
+
+Timed out after 120.000s.
+The function passed to Eventually failed at /evetest/tests/security/vtpm_test.go:187 with:
+no SWTPM process for app 2eae25ab-e7bc-4c2f-a4b5-473eb0501ee0 found on the host: SWTPM_OWNER=none
+STATE_ENCRYPTED=false
+
+Expected
+    <string>: SWTPM_OWNER=none
+    STATE_ENCRYPTED=false
+    
+not to contain substring
+    <string>: SWTPM_OWNER=none
+```
+
+##### Claude's conclusion
+
+Confirmed: identical mechanism to the recurring issue — the `vtpm` container (pid 2946) has no `/config` directory in its mount namespace, so `evetpm.IsTpmEnabled()` always reports the TPM disabled there, regardless of the real TPM state reported elsewhere (e.g. by `vaultmgr`).
+
+**Root cause**: This is the same known regression as before — `vtpm`'s file-existence check for `/config/device.cert.pem` can never succeed inside its own container, so it reports `SHA-256 PCR bank supported: false (TPM enabled: false)` and `domainmgr` refuses to launch SWTPM for the app, producing exactly the observed `SWTPM_OWNER=none`. It's not an infra issue — `evetest broker status`/live device state show nothing abnormal, and nothing in the recent commits (`6fa27fa9d`, `2375faaca`, `cf0d045c1`, `702803088`, `b1df551f9` — all `vtpm`/`evetpm`/zedcloud-TLS related) touches the `/config` mount for the `vtpm` container itself.
+
+**Known/recurring**: Per `live-ledger.md`, this is the identical `TestAppVTPM`/`SWTPM_OWNER=none` failure recurring every nightly run since **2026-12-19 (run #168)**, through #173, #178, #183, #188, #193, #198, #203, #208, and yesterday's #213 (2026-12-28) — now at least ten consecutive days unfixed, same mechanism confirmed live again today.
+
+No PR diff was supplied for this investigation, so no relatedness judgment applies.
+
 ## [2026-12-28 -- 0.0.0-13.4-stable-b1df551f (run #213)](https://github.com/lf-edge/eve/actions/runs/52228169046)
 
 [Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/213/)
