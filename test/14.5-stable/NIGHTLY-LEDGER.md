@@ -2,6 +2,64 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-29 -- 0.0.0-14.5-stable-08dcec0a (run #217)](https://github.com/lf-edge/eve/actions/runs/52445270830)
+
+[Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/217/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+
+Timed out after 180.001s.
+EVE should get device metrics through to the controller via the app-routed management path (mgmt path migrated to the gateway app)
+Expected
+    <<-chan *metrics.DeviceMetric | len:0, cap:100>: 0x3f2901771180
+to receive something.
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is the same long‑standing, recurring `TestMgmtTrafficRoutedViaApp` DPC‑reconciler‑vs‑180s‑timeout race that has appeared in the ledger continuously since 2026‑11‑20 (run #29) and on nearly every subsequent night, including 2026‑12‑25 through 2026‑12‑28 — tonight is at least its 7th+ consecutive occurrence with the identical "mgmt path migrated to the gateway app" signature.
+
+Live evidence reproduces the exact mechanism: `evetest eve config` shows the migrated config (eth1 → static `10.60.20.5/24`, gateway `10.60.20.150` via the gateway app, DNS `10.16.16.25`) was applied with `configTimestamp: 2026-12-29T06:02:03Z`, and the test's 180s wait timed out at `06:05:03` per `gotest.json`. A live `DeviceNetworkStatus` pull taken right after the pause shows eth1's DPC only converged at `LastSucceeded: 06:05:38` (with a `LastFailed: 06:05:28` just before it) — i.e. nim's reconciler finished promoting the new static config roughly 35 seconds *after* the test's deadline had already expired, exactly the long‑documented pattern. `evetest broker status` shows the host lightly loaded (11% CPU, no swap, 67% memory assigned to VMs), ruling out resource contention as a contributing factor.
+
+This does not appear to share a root cause with any other failure collected so far in this run (only this test's artifacts are present). No PR diff was supplied for this investigation, so no relatedness verdict applies.
+
+### TestSecuritySuite: failure analysis
+
+#### TestAppVTPM
+
+##### Failure
+
+```
+
+Timed out after 120.028s.
+The function passed to Eventually failed at /evetest/tests/security/vtpm_test.go:187 with:
+no SWTPM process for app 53becf00-5a5f-4960-bec6-1324afed3b90 found on the host: SWTPM_OWNER=none
+STATE_ENCRYPTED=false
+
+Expected
+    <string>: SWTPM_OWNER=none
+    STATE_ENCRYPTED=false
+    
+not to contain substring
+    <string>: SWTPM_OWNER=none
+```
+
+##### Claude's conclusion
+
+Host is lightly loaded (11% CPU, no swap), ruling out resource contention. HEAD is unchanged from yesterday's run (`08dcec0a6`), with no vtpm/vaultmgr-related commits since.
+
+**Root cause:** This is the same known, recurring `TestAppVTPM` regression, first documented in the ledger on 2026-12-19 (run #167) and present every single night since through 2026-12-28 — today, 2026-12-29, is at least its **eleventh** consecutive nightly occurrence. Live device logs reproduce the identical mechanism exactly: `vtpm` logged `"SHA-256 PCR bank supported: false (TPM enabled: false)"` at 05:04:44.944 for app `53becf00-5a5f-4960-bec6-1324afed3b90`, immediately causing `domainmgr` to log `"Failed to setup vTPM ... refusing the legacy disk key: the TPM reports no SHA-256 PCR bank but holds a sealed disk key"` at 05:04:45.032 — the intentional fail-closed path (`3f1d28aad`, "vtpm: fail a launch when the PCR bank probe fails"). No SWTPM process was ever launched, matching the test's assertion precisely. `evetest broker status` shows the host lightly loaded (11% CPU, no swap), ruling out resource contention. HEAD (`08dcec0a6`) is unchanged since yesterday's occurrence with no vtpm/vaultmgr-related commits in between (the `47164c8a7`/`c74b66cad`/`8a69b242c` retry/fail-closed work predates the 2026-12-19 regression start and has not resolved it), so this remains the persistent TPM-probe-reliability/transient-read issue rather than a new regression. It does not share a root cause with any other failure in this run's artifacts.
+
+No PR diff was supplied for this investigation, so no relatedness verdict applies.
+
 ## [2026-12-28 -- 0.0.0-14.5-stable-08dcec0a (run #212)](https://github.com/lf-edge/eve/actions/runs/52220864311)
 
 [Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/212/)
