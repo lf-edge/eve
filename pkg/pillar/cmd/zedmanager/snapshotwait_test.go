@@ -269,6 +269,26 @@ func TestSnapshotAnswerResumesTheApp(t *testing.T) {
 	}
 }
 
+// A snapshot is not deleted on the word of the saved config, which can be
+// older than the snapshot. That the config is the one of the controller is
+// told by zedagent after the config itself, so the apps have to be looked at
+// again then.
+func TestSnapshotThatTheControllerDroppedGoesOnceItsConfigIsKnown(t *testing.T) {
+	app := uuid.Must(uuid.FromString("11111111-1111-1111-1111-111111111111"))
+	listed, unlisted := existingSnapshot(rollbackTestSnapshot, app), existingSnapshot("s2", app)
+	ctx, appConfig := newIdleAppTestContext(t, kept(listed, unlisted),
+		[]types.VolumesSnapshotStatus{listed, unlisted})
+
+	updateAIStatusUUID(ctx, appConfig.Key())
+	assert.NotNil(t, snapshotConfig(ctx, "s2"), "the config could be the saved one")
+
+	handleZedAgentStatusImpl(ctx, "zedagent", types.ZedAgentStatus{ConfigGetStatus: types.ConfigGetReadSaved})
+	assert.NotNil(t, snapshotConfig(ctx, "s2"))
+
+	handleZedAgentStatusImpl(ctx, "zedagent", types.ZedAgentStatus{ConfigGetStatus: types.ConfigGetSuccess})
+	assert.Nil(t, snapshotConfig(ctx, "s2"), "the deletion is asked for by taking the config away")
+}
+
 // The wait also has to hold for an operation that the same call started.
 func TestAppWaitsForTheSnapshotOperationItStarts(t *testing.T) {
 	app := uuid.Must(uuid.FromString("11111111-1111-1111-1111-111111111111"))

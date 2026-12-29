@@ -1732,8 +1732,14 @@ func handleZedAgentStatusImpl(ctxArg interface{}, key string,
 	if status.ConfigGetStatus == types.ConfigGetSuccess || status.ConfigGetStatus == types.ConfigGetReadSaved {
 		ensureDelayBaseTime(ctxPtr)
 	}
-	if status.ConfigGetStatus == types.ConfigGetSuccess {
+	if status.ConfigGetStatus == types.ConfigGetSuccess && !ctxPtr.configFromController {
 		ctxPtr.configFromController = true
+		// zedagent publishes the app configs before this status. So a
+		// snapshot that the config of the controller no longer lists was
+		// kept when that config came: it could have been the saved one.
+		for _, st := range ctxPtr.pubAppInstanceStatus.GetAll() {
+			updateAIStatusUUID(ctxPtr, st.(types.AppInstanceStatus).Key())
+		}
 	}
 
 	if ctxPtr.currentProfile != status.CurrentProfile {
