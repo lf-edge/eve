@@ -217,6 +217,80 @@ func TestRollbackGoesOnWhereItWasCutOff(t *testing.T) {
 	}
 }
 
+// What can fail of a rollback is done first, and the volume is what it was
+// until Rollback: a rollback of several volumes that cannot be done on one of
+// them is not begun on any.
+func TestRollbackIsPreparedBeforeTheVolumeChanges(t *testing.T) {
+	volume := newImage(t, "qcow2")
+	write(t, volume, 0, 'a')
+	one := create(t, volume, "one")
+	write(t, volume, 1, 'b')
+
+	if err := PrepareRollback(testLog, one); err != nil {
+		t.Fatal(err)
+	}
+	if got := content(t, volume); got != "ab.." {
+		t.Errorf("after the preparation the volume has %q", got)
+	}
+	if got := files(t, volume); got != "base.qcow2 one.qcow2 one.qcow2.new" {
+		t.Errorf("the layer directory has %q", got)
+	}
+	CancelRollback(one)
+	if got := files(t, volume); got != "base.qcow2 one.qcow2" {
+		t.Errorf("after the cancel the layer directory has %q", got)
+	}
+	if got := content(t, volume); got != "ab.." {
+		t.Errorf("after the cancel the volume has %q", got)
+	}
+
+	if err := PrepareRollback(testLog, filepath.Join(filepath.Dir(one), "gone.qcow2")); err == nil {
+		t.Error("PrepareRollback() to a layer that the volume does not have")
+	}
+	if got := content(t, volume); got != "ab.." {
+		t.Errorf("after the preparation that failed the volume has %q", got)
+	}
+
+	if err := PrepareRollback(testLog, one); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := os.Stat(one + ".new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Rollback(testLog, one); err != nil {
+		t.Fatal(err)
+	}
+	if now, err := os.Stat(one); err != nil || !os.SameFile(prepared, now) {
+		t.Errorf("Rollback() did not use the layer that was prepared: %v", err)
+	}
+	if got := content(t, volume); got != "a..." {
+		t.Errorf("after the rollback the volume has %q", got)
+	}
+}
+
+// A rollback that was cut off has the volume on the new layer. Preparing it
+// again or cancelling it must leave that layer alone.
+func TestVolumeOnAPreparedLayerKeepsIt(t *testing.T) {
+	volume := newImage(t, "qcow2")
+	write(t, volume, 0, 'a')
+	one := create(t, volume, "one")
+	if err := PrepareRollback(testLog, one); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := moveVolumePath(volume, one+".new"); err != nil {
+		t.Fatal(err)
+	}
+	write(t, volume, 2, 'c')
+
+	CancelRollback(one)
+	if err := PrepareRollback(testLog, one); err != nil {
+		t.Fatal(err)
+	}
+	if got := content(t, volume); got != "a.c." {
+		t.Errorf("the volume has %q", got)
+	}
+}
+
 // What a creation leaves that failed before the volume path moved.
 func TestDeleteRemovesALayerThatNothingUses(t *testing.T) {
 	volume := newImage(t, "qcow2")

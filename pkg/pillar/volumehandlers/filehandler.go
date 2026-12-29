@@ -313,6 +313,24 @@ func snapshotName(snapshotMeta interface{}) (name string, internal bool, err err
 	return name, !filepath.IsAbs(name), nil
 }
 
+// PrepareRollback does what can fail of a rollback to the snapshot and
+// leaves the volume as it is. CancelRollback takes it back. A snapshot inside
+// the image has no such step.
+func (handler *volumeHandlerFile) PrepareRollback(snapshotMeta interface{}) error {
+	name, internal, err := snapshotName(snapshotMeta)
+	if err != nil || internal {
+		return err
+	}
+	return handler.layerError(layers.PrepareRollback(handler.log, name))
+}
+
+// CancelRollback removes what PrepareRollback left.
+func (handler *volumeHandlerFile) CancelRollback(snapshotMeta interface{}) {
+	if name, internal, err := snapshotName(snapshotMeta); err == nil && !internal {
+		layers.CancelRollback(name)
+	}
+}
+
 func (handler *volumeHandlerFile) RollbackToSnapshot(snapshotMeta interface{}) error {
 	name, internal, err := snapshotName(snapshotMeta)
 	switch {

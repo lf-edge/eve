@@ -52,6 +52,12 @@ func TestFileSnapshotOfARawVolume(t *testing.T) {
 	assert.Equal(t, layers.LayerPath(volume, "one"), meta)
 	assert.NoError(t, handler.VerifyImage(), "a raw image has nothing to check")
 
+	assert.NoError(t, handler.PrepareRollback(meta))
+	assert.FileExists(t, meta.(string)+".new", "what can fail of a rollback is done")
+	handler.CancelRollback(meta)
+	assert.NoFileExists(t, meta.(string)+".new")
+	assert.Error(t, handler.PrepareRollback(layers.LayerPath(volume, "none")))
+
 	before, err := os.Stat(meta.(string))
 	assert.NoError(t, err)
 	assert.NoError(t, handler.RollbackToSnapshot(meta))

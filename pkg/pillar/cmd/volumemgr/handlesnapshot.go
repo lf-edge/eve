@@ -69,6 +69,24 @@ type snapshotNamer interface {
 	SnapshotMeta(snapshotID string) interface{}
 }
 
+// rollbackPreparer is a volume handler that can do what may fail of a
+// rollback before the volume changes, and take it back.
+type rollbackPreparer interface {
+	PrepareRollback(snapshotMeta interface{}) error
+	CancelRollback(snapshotMeta interface{})
+}
+
+// A rollback that left some volumes on the snapshot and others not is tried
+// again, here and at the next boot. Its status says so in the retry
+// condition of its error, which is also what tells of it after a reboot and
+// while the next attempt waits for its turn.
+const rollbackRetryCondition = "The rollback is tried again when the device boots, or when it is asked for again"
+
+var (
+	rollbackTries      = 3
+	rollbackRetryPause = 5 * time.Second
+)
+
 func (action snapshotAction) String() string {
 	switch action {
 	case snapshotCreate:
@@ -98,6 +116,9 @@ type snapshotWork struct {
 	// with the error.
 	sound    []string
 	unusable map[string]string
+	// mix is set if a rollback has, or may have, left some volumes on the
+	// snapshot and others not.
+	mix bool
 	// freeze tells how the freeze of the guest went, for a creation that
 	// found the app running.
 	freeze hypervisor.GuestFreezeResult
@@ -195,9 +216,15 @@ func restoreSnapshotState(status *types.VolumesSnapshotStatus) {
 		status.Verifying = true
 	case types.VolumesSnapshotStateCreated:
 	case types.VolumesSnapshotStateRollingBack:
-		// Without an error it was cut off, and goes on once zedmanager
-		// has published the config again.
-		status.Verifying = status.HasError()
+		if status.HasError() && status.ErrorRetryCondition == "" {
+			// It changed no volume.
+			status.Verifying = true
+			break
+		}
+		// Cut off, or some volumes are on the snapshot and others not. It
+		// goes on once zedmanager has published the config again.
+		status.ClearErrorWithSource()
+		status.ErrorRetryCondition = rollbackRetryCondition
 	case types.VolumesSnapshotStateDeleting:
 		// Cut off, or failed and due for another attempt.
 		status.ClearErrorWithSource()
@@ -210,7 +237,8 @@ func restoreSnapshotState(status *types.VolumesSnapshotStatus) {
 }
 
 func snapshotError(status *types.VolumesSnapshotStatus, format string, args ...interface{}) {
-	errDesc := types.ErrorDescription{}
+	// See rollbackRetryCondition for what it tells.
+	errDesc := types.ErrorDescription{ErrorRetryCondition: status.ErrorRetryCondition}
 	errDesc.Error = fmt.Sprintf(format, args...)
 	log.Error(errDesc.Error)
 	status.SetErrorWithSourceAndDescription(errDesc, types.VolumesSnapshotStatus{})
@@ -386,8 +414,13 @@ func reconcileSnapshot(ctx *volumemgrContext, snapshotID string) {
 		return
 	}
 	// What is left of an earlier action is not the outcome of this one.
+	// That a rollback has left the volumes in a mix stays until one works.
+	mix := action == snapshotRollback && status.ErrorRetryCondition != ""
 	status.Verifying = false
 	status.ClearErrorWithSource()
+	if mix {
+		status.ErrorRetryCondition = rollbackRetryCondition
+	}
 	if err := publishVolumesSnapshotStatus(ctx, status); err != nil {
 		// A reboot would not know what was begun.
 		snapshotError(status, "Failed to save the record of snapshot %s, %s", snapshotID, err)
@@ -457,7 +490,13 @@ func snapshotVolumes(ctx *volumemgrContext, status *types.VolumesSnapshotStatus,
 			metas[volumeID] = snapMeta
 		}
 	}
-	for volumeID, snapMeta := range metas {
+	volumeIDs := make([]string, 0, len(metas))
+	for volumeID := range metas {
+		volumeIDs = append(volumeIDs, volumeID)
+	}
+	sort.Strings(volumeIDs)
+	for _, volumeID := range volumeIDs {
+		snapMeta := metas[volumeID]
 		volumeStatus := lookupSnapshotVolume(ctx, volumeID)
 		// A volume that is not created has no image, unless an error is
 		// what kept volumemgr from taking it up. It is not waited for:
@@ -516,6 +555,7 @@ func startSnapshotAction(ctx *volumemgrContext, status *types.VolumesSnapshotSta
 		return
 	}
 	if err != nil {
+		failRollbackClean(status, action)
 		snapshotError(status, "Failed to %s snapshot %s: %s", action, status.SnapshotID, err)
 		_ = publishVolumesSnapshotStatus(ctx, status)
 		return
@@ -541,6 +581,7 @@ func startSnapshotAction(ctx *volumemgrContext, status *types.VolumesSnapshotSta
 			ctx.snapshotsWaiting[status.SnapshotID] = true
 			return
 		}
+		failRollbackClean(status, action)
 		snapshotError(status, "Failed to %s snapshot %s: %s", action, status.SnapshotID, err)
 		_ = publishVolumesSnapshotStatus(ctx, status)
 		return
@@ -693,10 +734,14 @@ func snapshotWorker(ctxPtr interface{}, w worker.Work) worker.WorkResult {
 	defer lock.Unlock()
 	vm, domainName := runningVM(d.appUUID)
 	var failures []string
-	if vm != nil && d.action == snapshotRollback {
-		failures = []string{"the app, which has to be down"}
-	} else {
+	switch {
+	case d.action != snapshotRollback:
 		failures = runSnapshotAction(ctx, &d, vm)
+	case vm != nil:
+		failures = []string{"the app, which has to be down"}
+		failRollbackClean(&d.status, d.action)
+	default:
+		failures = rollBack(ctx, &d)
 	}
 	if d.action == snapshotCreate {
 		d.status.Consistency = types.SnapshotConsistencyOffline
@@ -714,6 +759,85 @@ func snapshotWorker(ctxPtr interface{}, w worker.Work) worker.WorkResult {
 		}
 	}
 	return worker.WorkResult{Key: w.Key, Description: d}
+}
+
+// failRollbackClean is for a rollback that fails without a change to a
+// volume: the snapshot is what it was before. Not if an earlier rollback has
+// left the volumes in a mix.
+func failRollbackClean(status *types.VolumesSnapshotStatus, action snapshotAction) {
+	if action == snapshotRollback && status.ErrorRetryCondition == "" {
+		status.State = types.VolumesSnapshotStateCreated
+	}
+}
+
+// rollBack rolls all volumes back or none, as far as it can: what may fail
+// is done on every volume first, where the handler can do that. A rollback
+// that fails after a volume has changed leaves some volumes on the snapshot
+// and others not. It is tried again, and if that does not help, no volume of
+// the snapshot is to be used: the error on them keeps the app down. Returns
+// what failed.
+func rollBack(ctx *volumemgrContext, d *snapshotWork) []string {
+	d.mix = d.status.ErrorRetryCondition != ""
+	var failures []string
+	for try := 1; try <= rollbackTries; try++ {
+		d.sound, d.unusable = nil, nil
+		if failure := prepareRollback(ctx, d); failure != "" {
+			failures = []string{failure}
+		} else {
+			failures = runSnapshotAction(ctx, d, nil)
+		}
+		if len(failures) == 0 {
+			d.status.ErrorRetryCondition = ""
+			return nil
+		}
+		if !d.mix {
+			// An image that cannot be used is checked again at boot, which
+			// goes by the state.
+			if len(d.unusable) == 0 {
+				failRollbackClean(&d.status, d.action)
+			}
+			return failures
+		}
+		if try < rollbackTries {
+			log.Warnf("rollBack: snapshot %s, attempt %d: %s", d.status.SnapshotID, try, strings.Join(failures, "; "))
+			time.Sleep(rollbackRetryPause)
+		}
+	}
+	if d.unusable == nil {
+		d.unusable = make(map[string]string)
+	}
+	for _, volume := range d.volumes {
+		if _, noted := d.unusable[volume.status.Key()]; !noted {
+			d.unusable[volume.status.Key()] = fmt.Sprintf(
+				"The rollback to snapshot %s did not get to all volumes of the app", d.status.SnapshotID)
+		}
+	}
+	d.status.ErrorRetryCondition = rollbackRetryCondition
+	return failures
+}
+
+// prepareRollback does on every volume what may fail of the rollback and
+// changes none. It takes that back and returns what failed if it fails on
+// one.
+func prepareRollback(ctx *volumemgrContext, d *snapshotWork) string {
+	for i, volume := range d.volumes {
+		preparer, ok := snapshotVolumeHandler(ctx, &volume.status, nil).(rollbackPreparer)
+		if !ok {
+			continue
+		}
+		err := preparer.PrepareRollback(volume.meta)
+		if err == nil {
+			continue
+		}
+		d.noteUnusable(&volume.status, err)
+		for _, prepared := range d.volumes[:i] {
+			if preparer, ok := snapshotVolumeHandler(ctx, &prepared.status, nil).(rollbackPreparer); ok {
+				preparer.CancelRollback(prepared.meta)
+			}
+		}
+		return fmt.Sprintf("volume %s, %s", volume.status.VolumeID, err)
+	}
+	return ""
 }
 
 // runSnapshotAction does the action on one volume after the other and returns
@@ -764,8 +888,14 @@ func runSnapshotAction(ctx *volumemgrContext, d *snapshotWork, vm *layers.VM) []
 		}
 		d.noteUnusable(&volume.status, err)
 		failure := fmt.Sprintf("volume %s, %s", volumeID, err)
-		if d.action == snapshotRollback && i > 0 {
-			failure += fmt.Sprintf(" (%d of %d volumes are rolled back)", i, len(d.volumes))
+		if d.action == snapshotRollback {
+			// A handler that prepares the rollback has changed the volume
+			// if what comes after that fails.
+			_, prepared := volumeHandler.(rollbackPreparer)
+			d.mix = d.mix || i > 0 || prepared
+			if i > 0 {
+				failure += fmt.Sprintf(" (%d of %d volumes are rolled back)", i, len(d.volumes))
+			}
 		}
 		failures = append(failures, failure)
 		if d.action != snapshotDelete {

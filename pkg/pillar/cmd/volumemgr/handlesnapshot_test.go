@@ -72,6 +72,11 @@ type fakeSnapshotVolumes struct {
 	// layers makes the meta of a snapshot the name of a file, as that of a
 	// snapshot in a layer is
 	layers bool
+	// prepares makes the handlers prepare a rollback, as that of a file
+	// volume does
+	prepares bool
+	// failOnce has the calls that fail the first time
+	failOnce map[string]bool
 }
 
 func (f *fakeSnapshotVolumes) meta(volume *types.VolumeStatus) string {
@@ -95,6 +100,10 @@ func (f *fakeSnapshotVolumes) call(action string, volume *types.VolumeStatus) er
 	defer f.Unlock()
 	name := action + " " + volume.DisplayName
 	f.calls = append(f.calls, name)
+	if f.failOnce[name] {
+		delete(f.failOnce, name)
+		return errors.New("failed once")
+	}
 	return f.fail[name]
 }
 
@@ -144,6 +153,20 @@ func (h fakeSnapshotHandler) DeleteSnapshot(interface{}) error {
 
 func (h fakeSnapshotHandler) VerifyImage() error {
 	return h.fake.call("verify", h.volume)
+}
+
+// fakePreparingHandler is the handler of a volume whose rollback has a step
+// that changes nothing yet.
+type fakePreparingHandler struct {
+	fakeSnapshotHandler
+}
+
+func (h *fakePreparingHandler) PrepareRollback(interface{}) error {
+	return h.fake.call("prepare", h.volume)
+}
+
+func (h *fakePreparingHandler) CancelRollback(interface{}) {
+	_ = h.fake.call("cancel", h.volume)
 }
 
 // newSnapshotTestContext returns a volumemgr that runs: zedagent has published
@@ -205,8 +228,14 @@ func newSnapshotTestContext(t *testing.T) (*volumemgrContext, pubsub.Publication
 	ctx.pubVolumesSnapStatus.(*recordedPublication).fake = fake
 	savedHandler, savedSave, savedRemove := getSnapshotVolumeHandler, saveVolumesSnapshotStatus, removeVolumesSnapshotStatus
 	getSnapshotVolumeHandler = func(_ *volumemgrContext, status *types.VolumeStatus) volumehandlers.VolumeHandler {
+		if fake.prepares {
+			return &fakePreparingHandler{fakeSnapshotHandler{fake: fake, volume: status}}
+		}
 		return &fakeSnapshotHandler{fake: fake, volume: status}
 	}
+	savedPause := rollbackRetryPause
+	rollbackRetryPause = 0
+	t.Cleanup(func() { rollbackRetryPause = savedPause })
 	saveVolumesSnapshotStatus = func(snapshotID string, status *types.VolumesSnapshotStatus) error {
 		if fake.saveFails[snapshotID] {
 			return errors.New("disk full")
@@ -559,7 +588,8 @@ func TestSnapshotRollback(t *testing.T) {
 		wantSnapshot(ctx, snapshotTestConfig("s1", ids, 1))
 		finishSnapshotWork(t, ctx)
 		status, _ := snapshotStatus(pub, "s1")
-		assert.Equal(t, types.VolumesSnapshotStateRollingBack, status.State)
+		assert.Equal(t, types.VolumesSnapshotStateCreated, status.State,
+			"no volume has changed, so the snapshot is what it was")
 		assert.Equal(t, 1, status.RollbackCount)
 		assert.Contains(t, status.Error, "qemu-img failed")
 		assert.False(t, status.Busy())
@@ -579,22 +609,129 @@ func TestSnapshotRollback(t *testing.T) {
 		assert.Equal(t, 2, status.RollbackCount)
 		assert.False(t, status.HasError())
 	})
-	t.Run("fails half way", func(t *testing.T) {
+	// A handler that can do so does what may fail on every volume before
+	// one of them changes.
+	t.Run("is prepared on all volumes first", func(t *testing.T) {
+		ctx, pub, fake := newSnapshotTestContext(t)
+		fake.prepares = true
+		ids := snapshotTestVolumes(t, ctx, "a", "b")
+		existingSnapshot(ctx, "s1", ids)
+		wantSnapshot(ctx, snapshotTestConfig("s1", ids, 1))
+		finishSnapshotWork(t, ctx)
+
+		assert.Equal(t, []string{"prepare a", "prepare b", "rollback a", "rollback b"}, fake.made())
+		status, _ := snapshotStatus(pub, "s1")
+		assert.Equal(t, types.VolumesSnapshotStateCreated, status.State)
+		assert.False(t, status.HasError())
+	})
+	t.Run("that cannot be prepared changes no volume", func(t *testing.T) {
+		ctx, pub, fake := newSnapshotTestContext(t)
+		fake.prepares = true
+		ids := snapshotTestVolumes(t, ctx, "a", "b")
+		existingSnapshot(ctx, "s1", ids)
+		fake.fail["prepare b"] = errors.New("no space left on device")
+		wantSnapshot(ctx, snapshotTestConfig("s1", ids, 1))
+		finishSnapshotWork(t, ctx)
+
+		assert.Equal(t, []string{"prepare a", "prepare b", "cancel a"}, fake.made())
+		status, _ := snapshotStatus(pub, "s1")
+		assert.Equal(t, types.VolumesSnapshotStateCreated, status.State, "the snapshot is what it was")
+		assert.Contains(t, status.Error, "no space left on device")
+		assert.Empty(t, status.ErrorRetryCondition)
+		for _, id := range ids {
+			assert.False(t, ctx.lookupVolumeStatusByUUID(id.String()).HasError(), "the app can go on as it was")
+		}
+	})
+	// What fails after a volume has changed leaves the app with some volumes
+	// on the snapshot and others not.
+	t.Run("that fails after a volume has changed is tried again", func(t *testing.T) {
+		ctx, pub, fake := newSnapshotTestContext(t)
+		fake.prepares = true
+		ids := snapshotTestVolumes(t, ctx, "a", "b")
+		existingSnapshot(ctx, "s1", ids)
+		fake.failOnce = map[string]bool{"rollback b": true}
+		wantSnapshot(ctx, snapshotTestConfig("s1", ids, 1))
+		finishSnapshotWork(t, ctx)
+
+		assert.Equal(t, []string{"prepare a", "prepare b", "rollback a", "rollback b",
+			"prepare a", "prepare b", "rollback a", "rollback b"}, fake.made())
+		status, _ := snapshotStatus(pub, "s1")
+		assert.Equal(t, types.VolumesSnapshotStateCreated, status.State)
+		assert.False(t, status.HasError())
+		assert.Empty(t, status.ErrorRetryCondition)
+		for _, id := range ids {
+			assert.False(t, ctx.lookupVolumeStatusByUUID(id.String()).HasError())
+		}
+	})
+	// A volume whose rollback was prepared may be on the snapshot when the
+	// step after that fails, also if it is the first volume.
+	t.Run("that fails after its preparation may have changed the volume", func(t *testing.T) {
+		ctx, pub, fake := newSnapshotTestContext(t)
+		fake.prepares = true
+		ids := snapshotTestVolumes(t, ctx, "a", "b")
+		existingSnapshot(ctx, "s1", ids)
+		fake.fail["rollback a"] = errors.New("I/O error")
+		wantSnapshot(ctx, snapshotTestConfig("s1", ids, 1))
+		finishSnapshotWork(t, ctx)
+
+		status, _ := snapshotStatus(pub, "s1")
+		assert.Equal(t, types.VolumesSnapshotStateRollingBack, status.State)
+		assert.Equal(t, rollbackRetryCondition, status.ErrorRetryCondition)
+		assert.Len(t, fake.made(), 3*rollbackTries, "it was tried again")
+		assert.True(t, ctx.lookupVolumeStatusByUUID(ids[1].String()).HasError())
+	})
+	t.Run("that cannot get to all volumes keeps the app off them", func(t *testing.T) {
 		ctx, pub, fake := newSnapshotTestContext(t)
 		ids := snapshotTestVolumes(t, ctx, "a", "b")
 		existingSnapshot(ctx, "s1", ids)
-		fake.fail["rollback a"] = errors.New("qemu-img failed")
-		fake.fail["rollback b"] = errors.New("qemu-img failed")
+		// The first volume fails: none has changed, and nothing is tried
+		// again.
+		fake.fail["rollback a"] = errors.New("I/O error")
 		wantSnapshot(ctx, snapshotTestConfig("s1", ids, 1))
 		finishSnapshotWork(t, ctx)
-		assert.Len(t, fake.made(), 1, "the volumes after the failing one are left alone")
+		assert.Equal(t, []string{"rollback a"}, fake.made(), "the volumes after the failing one are left alone")
+		status, _ := snapshotStatus(pub, "s1")
+		assert.Equal(t, types.VolumesSnapshotStateCreated, status.State)
 
-		delete(fake.fail, fake.made()[0])
+		// The second one fails: the first is rolled back.
+		fake.fail = map[string]error{"rollback b": errors.New("I/O error")}
 		wantSnapshot(ctx, snapshotTestConfig("s1", ids, 2))
 		finishSnapshotWork(t, ctx)
-		status, _ := snapshotStatus(pub, "s1")
-		if len(fake.made()) == 3 {
-			assert.Contains(t, status.Error, "1 of 2 volumes are rolled back")
+
+		status, _ = snapshotStatus(pub, "s1")
+		assert.Equal(t, types.VolumesSnapshotStateRollingBack, status.State)
+		assert.Contains(t, status.Error, "1 of 2 volumes are rolled back")
+		assert.Equal(t, rollbackRetryCondition, status.ErrorRetryCondition)
+		assert.Equal(t, rollbackRetryCondition, fake.records["s1"].ErrorRetryCondition, "a reboot has to know")
+		assert.Len(t, fake.made(), 1+2*rollbackTries, "it was tried again")
+		assert.Len(t, status.ErrorEntities, 2, "zedmanager waits for the errors of the volumes")
+		for _, id := range ids {
+			assert.Contains(t, ctx.lookupVolumeStatusByUUID(id.String()).Error, "did not get to all volumes")
+		}
+
+		// Another attempt that cannot even begin leaves it at that.
+		fake.prepares = true
+		fake.fail["prepare a"] = errors.New("no space left on device")
+		fake.fail["prepare b"] = errors.New("no space left on device")
+		wantSnapshot(ctx, snapshotTestConfig("s1", ids, 3))
+		status, _ = snapshotStatus(pub, "s1")
+		assert.Equal(t, rollbackRetryCondition, status.ErrorRetryCondition, "also while the attempt waits or runs")
+		finishSnapshotWork(t, ctx)
+		status, _ = snapshotStatus(pub, "s1")
+		assert.Equal(t, types.VolumesSnapshotStateRollingBack, status.State)
+		assert.Equal(t, rollbackRetryCondition, status.ErrorRetryCondition)
+		assert.True(t, ctx.lookupVolumeStatusByUUID(ids[0].String()).HasError())
+
+		// One that works ends it.
+		fake.fail = map[string]error{}
+		wantSnapshot(ctx, snapshotTestConfig("s1", ids, 4))
+		finishSnapshotWork(t, ctx)
+		status, _ = snapshotStatus(pub, "s1")
+		assert.Equal(t, types.VolumesSnapshotStateCreated, status.State)
+		assert.False(t, status.HasError())
+		assert.Empty(t, status.ErrorRetryCondition)
+		for _, id := range ids {
+			assert.False(t, ctx.lookupVolumeStatusByUUID(id.String()).HasError(), "the app can start")
 		}
 	})
 	t.Run("unknown volume", func(t *testing.T) {
@@ -602,7 +739,7 @@ func TestSnapshotRollback(t *testing.T) {
 		existingSnapshot(ctx, "s1", []uuid.UUID{uuid.Must(uuid.NewV4())})
 		wantSnapshot(ctx, snapshotTestConfig("s1", nil, 1))
 		status, _ := snapshotStatus(pub, "s1")
-		assert.Equal(t, types.VolumesSnapshotStateRollingBack, status.State)
+		assert.Equal(t, types.VolumesSnapshotStateCreated, status.State)
 		assert.Equal(t, 1, status.RollbackCount, "the request is answered")
 		assert.Contains(t, status.Error, "not found")
 		assert.Empty(t, fake.made())
@@ -1143,6 +1280,41 @@ func TestSnapshotsAfterAReboot(t *testing.T) {
 		assert.Equal(t, created, status.State)
 		assert.Equal(t, 3, status.RollbackCount)
 		assert.Equal(t, []string{"rollback a"}, fake.made())
+	})
+	// Until it gets to all volumes the app must not start, also not after a
+	// reboot. A boot is a moment to try: the app is down.
+	t.Run("a rollback that did not get to all volumes", func(t *testing.T) {
+		mix := record(rollingBack, true)
+		mix.ErrorRetryCondition = rollbackRetryCondition
+		ctx, pub, fake := rebooted(t, mix)
+		status, _ := snapshotStatus(pub, "s1")
+		assert.True(t, status.Busy(), "zedmanager has to keep the app down")
+		assert.False(t, status.HasError())
+
+		wantSnapshot(ctx, snapshotTestConfig("s1", nil, 3))
+		ids := snapshotTestVolumes(t, ctx, "a")
+		ctx.signalledRestartedStatus = true
+		fake.fail["rollback a"] = errors.New("I/O error")
+		driveSnapshots(ctx)
+		finishSnapshotWork(t, ctx)
+		status, _ = snapshotStatus(pub, "s1")
+		assert.Equal(t, rollingBack, status.State)
+		assert.Contains(t, status.Error, "I/O error")
+		assert.Equal(t, rollbackRetryCondition, status.ErrorRetryCondition)
+		assert.True(t, ctx.lookupVolumeStatusByUUID(ids[0].String()).HasError(),
+			"a rollback that failed on the first volume is still one that did not get to all")
+		assert.Len(t, fake.made(), rollbackTries)
+	})
+	t.Run("a rollback that had failed and changed no volume is not tried again", func(t *testing.T) {
+		ctx, pub, fake := rebooted(t, record(rollingBack, true))
+		wantSnapshot(ctx, snapshotTestConfig("s1", nil, 3))
+		snapshotTestVolumes(t, ctx, "a")
+		ctx.signalledRestartedStatus = true
+		driveSnapshots(ctx)
+		finishSnapshotWork(t, ctx)
+		assert.Equal(t, []string{"verify a"}, fake.made())
+		status, _ := snapshotStatus(pub, "s1")
+		assert.Contains(t, status.Error, "qemu-img failed")
 	})
 	t.Run("a deletion that was cut off or that failed", func(t *testing.T) {
 		for _, failed := range []bool{false, true} {

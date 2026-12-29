@@ -320,27 +320,50 @@ func deleteLayer(log *base.LogObject, layer string, vm *VM) error {
 	return mergeErr
 }
 
-// Rollback puts the volume back to the snapshot of the layer: an empty layer
-// takes its place, and the layers above it are dropped. The volume path names
-// the old top until the new layer is ready and the snapshot from then on,
-// never a mix. The volume must not be in use. Rollback can be run again
-// after a crash at any point.
+// PrepareRollback does what can fail of a rollback to the snapshot of the
+// layer, and leaves the volume as it is: it makes the empty layer that is to
+// take the place of the layer. CancelRollback removes it again.
+func PrepareRollback(log *base.LogObject, layer string) error {
+	volumePath := volumeOfLayer(layer)
+	fresh := layer + ".new"
+	if Top(volumePath) == fresh {
+		// A rollback that was cut off has the volume on it.
+		return nil
+	}
+	chain, err := Chain(log, volumePath)
+	if err != nil {
+		return err
+	}
+	i := indexOf(chain, layer)
+	if i < 0 || i+1 == len(chain) {
+		return fmt.Errorf("volume %s has no layer %s", volumePath, layer)
+	}
+	_ = os.Remove(fresh)
+	return newLayer(log, fresh, chain[i+1])
+}
+
+// CancelRollback removes what PrepareRollback made, unless the volume is on
+// it.
+func CancelRollback(layer string) {
+	if fresh := layer + ".new"; Top(volumeOfLayer(layer)) != fresh {
+		_ = os.Remove(fresh)
+	}
+}
+
+// Rollback puts the volume back to the snapshot of the layer: the empty
+// layer of PrepareRollback takes its place, which Rollback makes if it is not
+// there, and the layers above it are dropped. The volume path names the old
+// top until then and the snapshot from then on, never a mix. The volume must
+// not be in use. Rollback can be run again after a crash at any point.
 func Rollback(log *base.LogObject, layer string) error {
 	volumePath := volumeOfLayer(layer)
 	dir := filepath.Dir(layer)
 	fresh := layer + ".new"
 	if Top(volumePath) != fresh {
-		chain, err := Chain(log, volumePath)
-		if err != nil {
-			return err
-		}
-		i := indexOf(chain, layer)
-		if i < 0 || i+1 == len(chain) {
-			return fmt.Errorf("volume %s has no layer %s", volumePath, layer)
-		}
-		_ = os.Remove(fresh)
-		if err := newLayer(log, fresh, chain[i+1]); err != nil {
-			return err
+		if _, err := os.Stat(fresh); err != nil {
+			if err := PrepareRollback(log, layer); err != nil {
+				return err
+			}
 		}
 		if _, err := moveVolumePath(volumePath, fresh); err != nil {
 			return err
