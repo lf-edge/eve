@@ -41,6 +41,9 @@ const (
 	// snapshotVerify checks the images of a snapshot whose action failed
 	// before a reboot, see restoreSnapshotState
 	snapshotVerify
+	// snapshotFree deletes from its other volumes a snapshot that has lost
+	// one, and keeps its status, see dropSnapshotsOf
+	snapshotFree
 )
 
 // imageVerifier is a volume handler whose volume has an image that a failed
@@ -99,6 +102,8 @@ func (action snapshotAction) String() string {
 		return "drop"
 	case snapshotVerify:
 		return "verify the images of"
+	case snapshotFree:
+		return "free the volumes of"
 	default:
 		return "do nothing to"
 	}
@@ -511,7 +516,7 @@ func snapshotVolumes(ctx *volumemgrContext, status *types.VolumesSnapshotStatus,
 		case volumeStatus == nil && !ctx.signalledRestartedStatus:
 			// zedagent has not published the volumes yet.
 			return nil, true, nil
-		case (gone || leaving) && action == snapshotDelete:
+		case (gone || leaving) && (action == snapshotDelete || action == snapshotFree):
 			// The snapshot goes with the image.
 			log.Noticef("snapshotVolumes: snapshot %s: volume %s is gone", status.SnapshotID, volumeID)
 			delete(status.VolumeSnapshotMeta, volumeID)
@@ -698,6 +703,48 @@ func deferDestroyForSnapshot(ctx *volumemgrContext, status *types.VolumeStatus) 
 	return true
 }
 
+// dropSnapshotsOf is for a volume that is about to be destroyed: a snapshot
+// that covers it goes with it, and what it has on the other volumes is
+// freed. Its status stays, like that of a creation that failed, with the
+// reason: so it is not reported as good, not rolled back to and not taken
+// again, until zedmanager does not want it any more.
+func dropSnapshotsOf(ctx *volumemgrContext, volume *types.VolumeStatus) {
+	volumeID := volume.VolumeID.String()
+	var snapshotIDs []string
+	for snapshotID, st := range ctx.pubVolumesSnapStatus.GetAll() {
+		if _, covers := st.(types.VolumesSnapshotStatus).VolumeSnapshotMeta[volumeID]; covers {
+			snapshotIDs = append(snapshotIDs, snapshotID)
+		}
+	}
+	sort.Strings(snapshotIDs)
+	for _, snapshotID := range snapshotIDs {
+		status := lookupVolumesSnapshotStatus(ctx, snapshotID)
+		// A layer names the generation of the volume that it is of.
+		if layer, ok := status.VolumeSnapshotMeta[volumeID].(string); ok && filepath.IsAbs(layer) &&
+			layer != layers.LayerPath(volume.PathName(), snapshotID) {
+			continue
+		}
+		if status.State == types.VolumesSnapshotStateDeleting ||
+			(lookupVolumesSnapshotConfig(ctx, snapshotID) == nil && ctx.snapshotConfigsComplete) {
+			// Its deletion finds the volume gone.
+			continue
+		}
+		delete(status.VolumeSnapshotMeta, volumeID)
+		status.State = types.VolumesSnapshotStateCreating
+		status.Verifying = false
+		// Not a rollback that waits for another attempt any more.
+		status.ErrorRetryCondition = ""
+		snapshotError(status, "Snapshot %s is gone: volume %s, which it covers, was replaced or removed",
+			snapshotID, volume.DisplayName)
+		if err := publishVolumesSnapshotStatus(ctx, status); err != nil {
+			continue
+		}
+		if len(status.VolumeSnapshotMeta) > 0 {
+			startSnapshotAction(ctx, status, snapshotFree, nil)
+		}
+	}
+}
+
 // destroyVolumesAfterSnapshot destroys the volumes that waited for the work
 // on the snapshot, unless something refers to them again.
 func destroyVolumesAfterSnapshot(ctx *volumemgrContext, snapshotID string) {
@@ -751,7 +798,12 @@ func snapshotWorker(ctxPtr interface{}, w worker.Work) worker.WorkResult {
 			}
 		}
 	}
-	if len(failures) > 0 && d.action != snapshotVerify {
+	if len(failures) > 0 && d.action == snapshotFree {
+		// The error that tells why the snapshot is gone stays. Its deletion
+		// gets to what is left.
+		log.Errorf("snapshotWorker: failed to %s snapshot %s for %s", d.action, snapshotID,
+			strings.Join(failures, "; "))
+	} else if len(failures) > 0 && d.action != snapshotVerify {
 		snapshotError(&d.status, "Failed to %s snapshot %s for %s",
 			d.action, snapshotID, strings.Join(failures, "; "))
 		if d.action == snapshotCreate {
@@ -865,7 +917,7 @@ func runSnapshotAction(ctx *volumemgrContext, d *snapshotWork, vm *layers.VM) []
 			}
 		case snapshotRollback:
 			err = volumeHandler.RollbackToSnapshot(volume.meta)
-		case snapshotDelete:
+		case snapshotDelete, snapshotFree:
 			err = volumeHandler.DeleteSnapshot(volume.meta)
 		case snapshotVerify:
 			if verifier, ok := volumeHandler.(imageVerifier); ok {
@@ -880,7 +932,7 @@ func runSnapshotAction(ctx *volumemgrContext, d *snapshotWork, vm *layers.VM) []
 		}
 		if err == nil {
 			log.Noticef("snapshotWorker: %s snapshot %s for volume %s done", d.action, snapshotID, volumeID)
-			if d.action == snapshotDelete {
+			if d.action == snapshotDelete || d.action == snapshotFree {
 				// Not every handler takes a second deletion.
 				delete(d.status.VolumeSnapshotMeta, volumeID)
 			}
@@ -898,7 +950,7 @@ func runSnapshotAction(ctx *volumemgrContext, d *snapshotWork, vm *layers.VM) []
 			}
 		}
 		failures = append(failures, failure)
-		if d.action != snapshotDelete {
+		if d.action != snapshotDelete && d.action != snapshotFree {
 			break
 		}
 		// Go on: every volume that loses the snapshot frees space.

@@ -1381,6 +1381,111 @@ func TestSnapshotsAfterAReboot(t *testing.T) {
 	})
 }
 
+// A snapshot covers a fixed set of volumes, and a rollback to it is all or
+// nothing. When one of them is replaced or removed, the snapshot goes with
+// it. What stays is its status with the reason, so that it is not reported as
+// good and zedmanager does not ask for it again under the same ID.
+func TestSnapshotGoesWithAVolumeThatIsDestroyed(t *testing.T) {
+	leave := func(ctx *volumemgrContext, id uuid.UUID) {
+		volume := ctx.lookupVolumeStatusByUUID(id.String())
+		volume.SubState = types.VolumeSubStateCreated
+		volume.RefCount = 0
+		maybeDeleteVolume(ctx, volume)
+	}
+	t.Run("and frees the other volumes at once", func(t *testing.T) {
+		ctx, pub, fake := newSnapshotTestContext(t)
+		ids := snapshotTestVolumes(t, ctx, "a", "b")
+		existingSnapshot(ctx, "s1", ids)
+
+		leave(ctx, ids[0])
+		status, _ := snapshotStatus(pub, "s1")
+		assert.Equal(t, types.VolumesSnapshotStateCreating, status.State, "it is not one to roll back to")
+		assert.Contains(t, status.Error, "is gone")
+		assert.False(t, status.Busy(), "the app does not wait for it")
+		assert.Contains(t, fake.records["s1"].Error, "is gone", "also after a reboot")
+		finishSnapshotWork(t, ctx)
+
+		assert.Equal(t, []string{"delete b"}, fake.made())
+		status, published := snapshotStatus(pub, "s1")
+		assert.True(t, published, "zedmanager would take it for one that is still to be taken")
+		assert.Contains(t, status.Error, "is gone")
+		assert.Empty(t, status.VolumeSnapshotMeta)
+
+		wantSnapshot(ctx, snapshotTestConfig("s1", ids, 1))
+		driveSnapshots(ctx)
+		assert.Len(t, fake.made(), 1, "it is not rolled back to")
+
+		unwantSnapshot(ctx, "s1")
+		finishSnapshotWork(t, ctx)
+		_, published = snapshotStatus(pub, "s1")
+		assert.False(t, published)
+		assert.NotContains(t, fake.records, "s1")
+	})
+	t.Run("and keeps the reason if another volume cannot be freed", func(t *testing.T) {
+		ctx, pub, fake := newSnapshotTestContext(t)
+		ids := snapshotTestVolumes(t, ctx, "a", "b")
+		existingSnapshot(ctx, "s1", ids)
+		fake.fail["delete b"] = errors.New("qemu-img failed")
+
+		leave(ctx, ids[0])
+		finishSnapshotWork(t, ctx)
+		status, _ := snapshotStatus(pub, "s1")
+		assert.Contains(t, status.Error, "is gone")
+		assert.Len(t, status.VolumeSnapshotMeta, 1, "its deletion gets to what is left")
+		driveSnapshots(ctx)
+		assert.Len(t, fake.made(), 1, "it is not tried over and over")
+	})
+	t.Run("also if another of its volumes is gone already", func(t *testing.T) {
+		ctx, pub, fake := newSnapshotTestContext(t)
+		ids := snapshotTestVolumes(t, ctx, "a", "b")
+		existingSnapshot(ctx, "s1", ids)
+		gone := ctx.lookupVolumeStatusByUUID(ids[1].String())
+		assert.NoError(t, ctx.pubVolumeStatus.Unpublish(gone.Key()))
+
+		leave(ctx, ids[0])
+		for len(ctx.snapshotOpInFlight) > 0 {
+			finishSnapshotWork(t, ctx)
+		}
+		status, _ := snapshotStatus(pub, "s1")
+		assert.Contains(t, status.Error, "is gone")
+		assert.NotContains(t, status.Error, "not found")
+		assert.Empty(t, status.VolumeSnapshotMeta)
+		assert.Empty(t, fake.made())
+	})
+	t.Run("unless it is on its way out", func(t *testing.T) {
+		ctx, pub, _ := newSnapshotTestContext(t)
+		ids := snapshotTestVolumes(t, ctx, "a")
+		existingSnapshot(ctx, "s1", ids)
+		delete(ctx.subVolumesSnapConfig.(*snapshotConfigs).items, "s1")
+
+		leave(ctx, ids[0])
+		status, _ := snapshotStatus(pub, "s1")
+		assert.False(t, status.HasError(), "its deletion finds the volume gone")
+	})
+	t.Run("if its layer is of the generation that goes", func(t *testing.T) {
+		ctx, pub, _ := newSnapshotTestContext(t)
+		ids := snapshotTestVolumes(t, ctx, "a")
+		volume := ctx.lookupVolumeStatusByUUID(ids[0].String())
+		layered := func(snapshotID, layer string) {
+			ctx.subVolumesSnapConfig.(*snapshotConfigs).items[snapshotID] = snapshotTestConfig(snapshotID, ids, 0)
+			_ = publishVolumesSnapshotStatus(ctx, &types.VolumesSnapshotStatus{
+				SnapshotID:         snapshotID,
+				AppUUID:            snapshotTestApp,
+				VolumeSnapshotMeta: map[string]interface{}{ids[0].String(): layer},
+				State:              types.VolumesSnapshotStateCreated,
+			})
+		}
+		layered("s1", layers.LayerPath(volume.PathName(), "s1"))
+		layered("s2", "/persist/vault/volumes-layers/"+ids[0].String()+"#7/s2.qcow2")
+
+		leave(ctx, ids[0])
+		status, _ := snapshotStatus(pub, "s1")
+		assert.Contains(t, status.Error, "is gone")
+		status, _ = snapshotStatus(pub, "s2")
+		assert.False(t, status.HasError(), "the layer is with the generation that stays")
+	})
+}
+
 // What is known of a snapshot after a reboot is its record, so the record
 // follows the status.
 // An app that is uninstalled takes its snapshots along. zedmanager takes the

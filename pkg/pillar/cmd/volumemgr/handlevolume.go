@@ -334,6 +334,7 @@ func maybeDeleteVolume(ctx *volumemgrContext, status *types.VolumeStatus) {
 		return
 	}
 	if status.SubState == types.VolumeSubStateCreated {
+		dropSnapshotsOf(ctx, status)
 		// we are not interested in result
 		_ = popVolumeWorkResult(ctx, status.Key())
 		status.SubState = types.VolumeSubStateDeleting

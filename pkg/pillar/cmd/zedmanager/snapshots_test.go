@@ -165,6 +165,11 @@ func TestWhichSnapshotsAreDeleted(t *testing.T) {
 		assert.Equal(t, []string{"in-layers"}, snapshotsToDelete(ctx, snapshotTestConfig(1), true))
 		assert.Equal(t, []string{"in-image", "in-layers"}, snapshotsToDelete(ctx, snapshotTestConfig(1), false))
 	})
+	// What is left of a snapshot whose volumes are gone is its status.
+	t.Run("of an app that runs, also one that is on no volume", func(t *testing.T) {
+		ctx := knownSnapshots(t, nil, failedSnapshot("gone", types.VolumesSnapshotStateCreating))
+		assert.Equal(t, []string{"gone"}, snapshotsToDelete(ctx, snapshotTestConfig(1), true))
+	})
 	t.Run("whatever state they are in, unless volumemgr is at it already", func(t *testing.T) {
 		ctx := knownSnapshots(t, nil,
 			beingCreated("creating"),

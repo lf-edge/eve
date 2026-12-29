@@ -220,7 +220,9 @@ func snapshotsToDelete(ctx *zedmanagerContext, config types.AppInstanceConfig, r
 		if st.State == types.VolumesSnapshotStateDeleting || isSnapshotPresentInConfig(config, id) {
 			continue
 		}
-		if running && !snapshotInLayers(st) {
+		// One that is on no volume, as its volumes are gone, can go at any
+		// time.
+		if running && len(st.VolumeSnapshotMeta) > 0 && !snapshotInLayers(st) {
 			continue
 		}
 		toDelete = append(toDelete, id)
