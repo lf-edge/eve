@@ -2,6 +2,105 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-29 -- 0.0.0-17.0-stable-ec6b7c80 (run #215)](https://github.com/lf-edge/eve/actions/runs/52421427059)
+
+[Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/215/)
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.002s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+This is exactly the identical deadlock signature documented last night. I have enough evidence now.
+
+**Root cause:** This is a continuation of the same long-standing `zedkube`/`zedmanager` failover-designation deadlock that has recurred in the ledger on nearly every nightly run since 2026-11-15/19 (including last night, 2026-12-28, run #210, with the identical symptom). Live logs on `edge-dev2` right now show the identical signature: `zedkube.checkAppsStatus` continuously reports the app (`30f38c4f-...`) as `IsDNidNode:false ScheduledOnThisNode:false AppKubeStatus:NotInCluster`, and `zedmanager.getKubeAppActivateStatus`/`publishAppInstanceStatus` loop "not designated"/"suppressed" unchanged across the entire 02:28–02:33 window observed. `edge-dev1` is in `EVE_DEVICE_STATE_SUSPECT` (the failover target), and `kubectl get vmi,vmirs,pods,pvc` confirms no VMI/VMIRS exists anywhere in `eve-kube-app` (only the PVC survives) — matching the exact "found []" VMIRS assertion. No surviving node ever gets handed the designation, so no replacement VMIRS is ever created. Since last night's live-ledger entry for this exact test cites the same root cause dating back to 2026-11-15/19 (most recently 2026-12-26/run #200), tonight's failure is a continuation of that same unfixed, ongoing bug — not a new regression.
+
+### TestStorageSuite: failure analysis
+
+#### TestVolumesOnZFS
+
+##### Failure
+
+```
+
+Timed out after 900.000s.
+Expected to satisfy: volume v-qcow2 is gone
+uuid:"51de301d-4496-4a81-89df-fcb195d30337"  displayName:"v-qcow2"  usage:{createTime:{seconds:1798508078  nanos:5327505}  lastRefcountChangeTime:{seconds:1798508329  nanos:206607824}}  resources:{maxSizeBytes:209715200  curSizeBytes:57344}  state:CREATED_VOLUME  progressPercentage:100  volumeErr:{description:"Error destroying zfs zvol at persist/vault/volumes/51de301d-4496-4a81-89df-fcb195d30337.0, error=dataset is busy"  timestamp:{seconds:1798508402  nanos:248343045}  severity:SEVERITY_ERROR}
+```
+
+##### Claude's conclusion
+
+Host is healthy (19% CPU, no swap, 73% VM memory) — this rules out broker-side resource contention as a factor.
+
+###### Root cause
+
+The failure is real and persistent, not a slow-poll timing issue: `TestVolumesOnZFS` deliberately controller-reboots `edge-dev` mid-test (to verify the standalone `v-qcow2` zvol volume survives and is re-detected after reboot — confirmed by the test's own checkpoint "volume v-qcow2 is created again after the reboot" at 01:34:42, right after a `RebootReason: NORMAL: controller reboot` at 01:32:50). When the test then purges the volume at 01:38:49, `volumemgr`'s `zfs destroy` on `persist/vault/volumes/51de301d-...0` fails with "dataset is busy" on all 12 retries (01:38:52–01:40:02) and **permanently gives up**, logging "leaving it published in Deleting with a terminal error" — so the remaining ~850s of the 900s wait was always going to time out, there was nothing left retrying. Live inspection shows the freshly-restarted user `containerd` daemon (PID 5279, started 01:34:32 as part of the post-reboot bring-up) still holds a read-only file descriptor open on `/dev/zd0`, the block device backing that zvol, with no app, LIO/iblock target, or containerd task referencing it anymore — this stale/leaked handle is what's blocking the ZFS destroy. This exact test and failure signature does not appear anywhere in `live-ledger.md`, so this is a newly-observed issue, not a known recurring one, and it shares no root cause with other failures in tonight's run (none of which involve `TestStorageSuite`).
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000368002s (excluding download) waiting for app "1c5d41fc-5b64-4deb-acf6-7d5709fe7d31" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Confirmed `zedbox` is alive (pid 2930), consistent with a silently-dropped publish rather than a crash. No PR diff was given in this request, so no relatedness verdict is needed.
+
+###### Root cause
+
+`acl-app-1`'s (and also `acl-app-2`'s) content tree is wedged permanently in `RESOLVING_TAG` (`ContentTreeStatus` `State:101`, `HasResolverRef:true`, empty `ContentSha256`, `RelativeURL:"lfedge/evetest-ubuntu-ctr:1.0"`) on the paused `edge-dev`. Live inspection shows `/run/downloader/ResolveStatus/` contains only a stale `restarted` marker — no actual `ResolveStatus` was ever published for either image, even though `zedbox` (pid 2930) is alive and not watchdog-tripped. This is the same known bug documented in `live-ledger.md`: `ResolveConfig.Key()` (`pkg/pillar/types/resolvertypes.go:26-28`) embeds the image name directly, which contains a `/` (`lfedge/evetest-ubuntu-ctr:1.0`), and `pubsub/socketdriver/publish.go:52` rejects slash-containing keys; `handleresolve.go:30`'s `publishResolveConfig()` discards the `pub.Publish()` error, so the resolve request is silently dropped.
+
+This is a known, long-recurring issue — first identified with this exact mechanism on 2026-11-28 (run #68), with earlier symptom-matches going back to 2026-11-15, and it recurred again just two nights ago (2026-12-26/27, run #200) hitting the sibling test `TestLocalNetInstanceACLsWithFlowLog` with the identical `RESOLVING_TAG`/stale-`restarted`-marker signature. Tonight's `TestSwitchNetInstanceACLsWithFlowLog` failure is a continuation of that same still-unfixed bug, not a new regression.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestThreeNodesUpgrade
+
+##### Failure
+
+```
+
+Timed out after 905.045s.
+The function passed to Eventually failed at /evetest/tests/upgrade/cluster_upgrade_test.go:191 with:
+Unexpected error:
+    <*fmt.wrapError | 0x299b058cd0e0>: 
+    unable to reach app "0f1bd062-1716-4abf-afa1-83b12d224ec6" SSH on device "edge-dev1": no reachable endpoint among [172.20.20.226:2222]
+    {
+        msg: "unable to reach app \"0f1bd062-1716-4abf-afa1-83b12d224ec6\" SSH on device \"edge-dev1\": no reachable endpoint among [172.20.20.226:2222]",
+        err: <*errors.errorString | 0x299b05232f40>{
+            s: "no reachable endpoint among [172.20.20.226:2222]",
+        },
+    }
+occurred
+```
+
+##### Claude's conclusion
+
+This is already enough evidence; no need to dig further into the harness source itself.
+
+###### Root cause
+
+This is the same known harness bug recorded twice before in the ledger for `TestThreeNodesUpgrade` (2026-11-27, run #63, and 2026-12-14, run #140): the evetest `FindDeviceHostingApp` logic uses a stale per-device cluster-info snapshot to decide which node to SSH the app through, rather than the node it's actually running on. Live inspection confirms the identical mechanism tonight: `kubectl get vmi/pods` shows `upgrade-app` (`0f1bd062-...`) actually running on **edge-dev3** (`virt-launcher-upgrade-app-0f1bd-04s4wx`, 20m uptime, Running), not **edge-dev1** as the test assumed. Edge-dev3 pings the app's network-instance IP `10.11.12.2` cleanly, while edge-dev1 shows 100% packet loss and an `INCOMPLETE` ARP entry for that same IP — edge-dev1 simply isn't hosting the app anymore (likely migrated off during edge-dev1's own upgrade reboot, as in the 2026-12-14 instance). The app itself is healthy; only the harness targeted the wrong node for SSH.
+
+This is a known, recurring test-harness gap (not an EVE/pillar bug) — first seen 2026-11-27, recurring 2026-12-14 and 2026-12-27, and now again tonight (2026-12-29), all with the identical "app migrated off edge-dev1, harness still SSHes to edge-dev1" signature.
+
 ## [2026-12-28 -- 0.0.0-17.0-stable-ec6b7c80 (run #210)](https://github.com/lf-edge/eve/actions/runs/52198954057)
 
 [Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/210/)
