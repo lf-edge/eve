@@ -2,6 +2,166 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-30 -- 0.0.0-17.0-stable-0dcca07b (run #220)](https://github.com/lf-edge/eve/actions/runs/52650666784)
+
+[Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/220/)
+
+### TestNativeKubeSuite: failure analysis
+
+#### TestKubeServiceNetworkingWithFlowLogging
+
+##### Failure
+
+```
+
+Told to stop trying after 18.630s.
+kubectl apply manifest:
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: svc-test
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: np-server
+  namespace: svc-test
+  labels:
+    app: np-server
+spec:
+  containers:
+  - name: np-server
+    image: lfedge/evetest-ubuntu-ctr:1.2
+    command: ["perl", "-e", "use IO::Socket::INET;\n$s = IO::Socket::INET->new(Listen=>20, LocalPort=>$ARGV[0], ReuseAddr=>1) or die $!;\nwhile ($c = $s->accept) {\n  while (defined($l = <$c>) && $l =~ /\\S/) {}\n  print $c \"HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n$ARGV[1]\\n\";\n  close $c;\n}", "8080", "nodeport-ok"]
+    ports:
+    - containerPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: np-server
+  namespace: svc-test
+spec:
+  type: NodePort
+  selector:
+    app: np-server
+  ports:
+  - port: 8080
+    targetPort: 8080
+    nodePort: 30080
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ing-server
+  namespace: svc-test
+  labels:
+    app: ing-server
+spec:
+  containers:
+  - name: ing-server
+    image: lfedge/evetest-ubuntu-ctr:1.2
+    command: ["perl", "-e", "use IO::Socket::INET;\n$s = IO::Socket::INET->new(Listen=>20, LocalPort=>$ARGV[0], ReuseAddr=>1) or die $!;\nwhile ($c = $s->accept) {\n  while (defined($l = <$c>) && $l =~ /\\S/) {}\n  print $c \"HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n$ARGV[1]\\n\";\n  close $c;\n}", "80", "ingress-ok"]
+    ports:
+    - containerPort: 80
+      hostPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ing-server
+  namespace: svc-test
+spec:
+  type: ClusterIP
+  selector:
+    app: ing-server
+  ports:
+  - port: 80
+    targetPort: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ing-server
+  namespace: svc-test
+spec:
+  rules:
+  - host: ingress.test
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: ing-server
+            port:
+              number: 80
+
+kubectl apply failed: failed to execute script over SSH for EVE device edge-dev: Process exited with status 1 (stderr: time="2026-12-30T01:13:36Z" level=warning msg="DEPRECATION: The support for cgroup v1 is deprecated since containerd v2.2 and will be removed by no later than May 2029. Upgrade the host to use cgroup v2."
+Error from server (Forbidden): error when creating "STDIN": pods "np-server" is forbidden: error looking up service account svc-test/default: serviceaccount "default" not found
+Error from server (Forbidden): error when creating "STDIN": pods "ing-server" is forbidden: error looking up service account svc-test/default: serviceaccount "default" not found
+)
+At one point, however, the function did return successfully.
+Yet, Eventually failed because the matcher was not satisfied:
+Expected success, but got an error:
+    <*fmt.wrapError | 0xe4c446079a0>: 
+    failed to execute script over SSH for EVE device edge-dev: Process exited with status 1 (stderr: time="2026-12-30T01:13:26Z" level=warning msg="DEPRECATION: The support for cgroup v1 is deprecated since containerd v2.2 and will be removed by no later than May 2029. Upgrade the host to use cgroup v2."
+    error: error validating "STDIN": error validating data: failed to download openapi: Get "https://127.0.0.1:6443/openapi/v2?timeout=32s": dial tcp 127.0.0.1:6443: connect: connection refused; if you choose to ignore these errors, turn validation off with --validate=false
+    )
+    {
+        msg: "failed to execute script over SSH for EVE device edge-dev: Process exited with status 1 (stderr: time=\"2026-12-30T01:13:26Z\" level=warning msg=\"DEPRECATION: The support for cgroup v1 is deprecated since containerd v2.2 and will be removed by no later than May 2029. Upgrade the host to use cgroup v2.\"\nerror: error validating \"STDIN\": error validating data: failed to download openapi: Get \"https://127.0.0.1:6443/openapi/v2?timeout=32s\": dial tcp 127.0.0.1:6443: connect: connection refused; if you choose to ignore these errors, turn validation off with --validate=false\n)",
+        err: <*ssh.ExitError | 0xe4c4481e140>{
+            Waitmsg: {status: 1, signal: "", msg: "", lang: ""},
+        },
+    }
+```
+
+##### Claude's conclusion
+
+Broker host is healthy (21% CPU, no swap, 74% VM memory assigned) — this rules out host-side contention as a factor; the slowness is contained within the single-node device VM itself.
+
+###### Root cause
+
+This is the known single-node `HV=k` cluster bring-up contention bug: `edge-dev` had booted only ~7 minutes before the test ran (`uptime` shows "up 7 min, load average: 6.04" on a 4-vCPU VM), and the test's `kubectl apply` (01:13:26–01:13:36) landed squarely in the k3s bootstrap window — live `zedkube` logs show repeated `apiserver not ready` errors (`getKubeNodes`, `GetAllKubeServices`, `publishNodeHealth`, leader-election) at 01:13:29–01:13:35, with the node still `admission_status:NODE_ADMISSION_JOINING` at that time. That explains both observed symptoms: the apiserver briefly refusing connections (`dial tcp 127.0.0.1:6443: connect: connection refused`) and, slightly earlier, the serviceaccount-token controller not yet having created `svc-test/default` (`serviceaccount "default" not found"). By the time I inspected the live device (~1 minute later), the apiserver was healthy and all CDI/KubeVirt/Longhorn control-plane pods were `Running`, confirming it was a transient bootstrap race, not a persistent failure. The broker host itself is not overcommitted (21% CPU, no swap), so this is VM-internal CPU contention during simultaneous k3s+kubevirt+CDI+longhorn convergence, not broker-side resource starvation.
+
+This is a known, recurring issue: the ledger documents the identical mechanism and even the identical symptom combination (serviceaccount-not-found + openapi/apiserver-unavailable) for this exact test, `TestKubeServiceNetworkingWithFlowLogging`, on 2026-12-24 (run #190), and the broader "single-node `HV=k` bring-up overwhelming a resource-constrained test VM" root-cause class goes back further still (first seen 2026-11-15/17, recurring across multiple tests/suites through at least 2026-12-28). No PR diff was supplied for this run, so no relatedness verdict applies.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+Timed out waiting for app "fc97e525-3b60-49af-bcbf-620244a8dfb0" to move off [edge-dev1] in cluster "purge-failover-cluster"
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence shows the app *did* fail over — just too slowly. `edge-dev1` was powered off at 02:08:47, but node1's `Ready` condition only transitioned to `Unknown` at 02:22:28 (14+ minutes of "kubelet stopped posting node status" before the node-lifecycle controller acted), and all of KubeVirt's HA control-plane pods (`virt-api`, `virt-controller`, `virt-operator`) were only recreated at ~02:27:30–02:27:57 with a reduced replica count ("applying custom number of infra replica") — i.e. `virt-operator` took ~19 minutes to notice the lost node and rescale its control-plane deployments down to the two surviving members. Only once the new `virt-api`/`virt-controller` were up and leader-elected could the VMIRS admit a replacement replica: the new VMI (`...-0qx5nw`) was created at 02:28:17–18, mere seconds before the test's 20‑minute `failoverRescheduleTimeout` fired at 02:28:47 (`edgecluster.go:302`, `evetest eve kubectl` confirms the app is now healthily `Running` on `edge-dev2`). The broker host itself is not overloaded (19% CPU, no swap), so this isn't infra contention.
+
+This matches exactly the "long tail… runs where virt-api had to come back first" scenario the test's own comments anticipate, but tonight's instance (~19.5 min) is far past the previously observed worst case (~10 min) and effectively exceeded the budget once info-reporting lag is added. It does **not** share the same mechanism as last night's (2026-12-29) failure of this identical test, which was a permanent `zedkube`/`zedmanager` designation deadlock with *no* VMI/VMIRS ever created — tonight's VMI/VMIRS did get recreated, just late. The broader theme (KubeVirt control-plane/virt-api slow to reconverge after a node disruption) is a long-recurring issue across many other tests in this ledger (e.g. `TestEVEUpgradeKubevirtToKubevirt`), but this specific "virt-operator HA-rescale takes ~19 minutes, starving `FindDeviceHostingApp`'s 20-minute budget" symptom for `TestVMAppPurgeDuringFailover` is not previously recorded in the ledger, so it's a new manifestation of that known class of issue rather than an exact-repeat.
+
+### TestNodeClusterSuite: failure analysis
+
+#### TestTieBreakerCluster
+
+##### Failure
+
+```
+Device "edge-dev3": expected 0 reboot(s) but observed 1
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence shows `edge-dev3` self-rebooted deliberately, not crashed: the serial console shows a clean shutdown sequence at 02:28:13 (`shim disconnected`, `Stop CRI service`, `The system is going down NOW!`, `reboot: Restarting system`), and the device confirms `lastRebootReason: BootReasonKubeTransition, Reboot after retry cluster transition attempt 1`. This traces to `pkg/kube/kube-init/monitor/transition.go`'s join watchdog (`CheckClusterTransitionDone`), which force-reboots a joining node once its single→cluster transition makes no forward progress for `joinStallTimeout` (5 min). Zedkube logs on `edge-dev3` from 02:21–02:27 show exactly that stall: `dial tcp 127.0.0.1:6443: connect: connection refused` → `apiserver not ready` → then, once reachable, a persistent `tls: failed to verify certificate: x509: certificate signed by unknown authority` against the local k3s apiserver recurring every minute through 02:27:29 — the k3s apiserver/cert on this node never stabilized during cluster bootstrap, so the join genuinely stalled past the 5-minute limit and the watchdog fired its by-design recovery reboot. `evetest broker status` shows the host healthy (22% CPU, no swap, 70% VM memory), ruling out infra contention as the cause of the stall.
+
+This does not match the ledger's prior `TestTieBreakerCluster` entries, which were all either a kernel softlockup panic (virtio-net/IOMMU `switchdev_deferred_process_work` signature) or an early-boot mdev/udev OOM-killer hard reset — this run shows neither (no panic text, no kcrash, no OOM storm in dmesg). The reboot text `"Reboot after retry cluster transition attempt 1"` does not appear anywhere in `live-ledger.md`, so this specific apiserver-cert-stall trigger for the join watchdog is not a previously logged/known recurrence — it's a new instance of a general "cluster bootstrap didn't converge in time" failure class, but with a distinct, not-previously-seen mechanism (x509 cert verification failure against the local k3s apiserver).
+
 ## [2026-12-29 -- 0.0.0-17.0-stable-ec6b7c80 (run #215)](https://github.com/lf-edge/eve/actions/runs/52421427059)
 
 [Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/215/)
