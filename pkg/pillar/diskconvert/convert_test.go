@@ -5,6 +5,10 @@ package diskconvert
 
 import (
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -200,5 +204,27 @@ func TestCheckOnlyError(t *testing.T) {
 	c := &Converter{Runner: f}
 	if _, err := c.CheckOnly("/dev/sda"); err == nil {
 		t.Fatal("expected CheckOnly to surface the check error")
+	}
+}
+
+func TestBinaryRunnerLogsStderrOnSuccess(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "storage-resizer")
+	script := "#!/bin/sh\necho 'backup: leaving out x' >&2\necho 'backed up 1 file(s)' >&2\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	b := BinaryRunner{Binary: bin, Logf: func(format string, args ...interface{}) {
+		got = append(got, fmt.Sprintf(format, args...))
+	}}
+	if err := b.Backup("1K"); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"storage-resizer: backup: leaving out x",
+		"storage-resizer: backed up 1 file(s)",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("logged %q, want %q", got, want)
 	}
 }

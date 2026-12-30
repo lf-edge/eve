@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"strings"
 )
 
 // Decisions reported by `storage-resizer check`.
@@ -229,6 +230,9 @@ type BinaryRunner struct {
 	Persist   string // override --persist (default in the binary: /persist)
 	BackupDir string // override --backup-dir
 	FlagFile  string // override --flag-file
+	// Logf, if set, receives each line a successful backup or grow-only arm
+	// writes to stderr.
+	Logf func(format string, args ...interface{})
 }
 
 func (b BinaryRunner) bin() string {
@@ -271,22 +275,30 @@ func (b BinaryRunner) Check(bootDisk string) (CheckResult, error) {
 // Backup runs `storage-resizer backup --target <target> [config flags]`.
 func (b BinaryRunner) Backup(target string) error {
 	args := append([]string{"backup", "--target", target}, b.configFlags()...)
-	return runQuiet(b.bin(), args...)
+	return b.runQuiet(args...)
 }
 
 // ArmGrow runs `storage-resizer backup --grow-only [config flags]`, which writes
 // the repartition flag with the grow-only sentinel and copies no backup. The
 // grow itself runs offline in storage-init after the reboot.
 func (b BinaryRunner) ArmGrow() error {
-	return runQuiet(b.bin(), append([]string{"backup", "--grow-only"}, b.configFlags()...)...)
+	return b.runQuiet(append([]string{"backup", "--grow-only"}, b.configFlags()...)...)
 }
 
-func runQuiet(name string, args ...string) error {
+// runQuiet runs the binary, returning its stderr in the error on failure and
+// passing it to Logf on success.
+func (b BinaryRunner) runQuiet(args ...string) error {
+	name := b.bin()
 	cmd := exec.Command(name, args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("%s %v: %w\n%s", name, args, err, stderr.String())
+	}
+	if out := strings.TrimSpace(stderr.String()); out != "" && b.Logf != nil {
+		for _, line := range strings.Split(out, "\n") {
+			b.Logf("storage-resizer: %s", line)
+		}
 	}
 	return nil
 }
