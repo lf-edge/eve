@@ -112,7 +112,7 @@ func (ta *tpmAttest) withTpm(ctx context.Context, fn func(rw io.ReadWriter) erro
 		return err
 	}
 	defer release()
-	rw, err := tpm2.OpenTPM(TPMDevicePath)
+	rw, err := etpm.OpenTPM(TPMDevicePath)
 	if err != nil {
 		return fmt.Errorf("opening TPM: %w", err)
 	}
