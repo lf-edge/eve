@@ -45,12 +45,42 @@ func qemuImg(t *testing.T, args ...string) string {
 // A raw volume could not have a snapshot before there were layers.
 func TestFileSnapshotOfARawVolume(t *testing.T) {
 	handler, volume := newFileVolume(t, zconfig.Format_RAW, "raw")
+	assert.Equal(t, layers.SizeToFreeze(volume), handler.SpaceToFreeze(), "the first snapshot replaces none")
 	meta, created, err := handler.CreateSnapshot("one")
 	assert.NoError(t, err)
 	assert.False(t, created.IsZero())
 	assert.Equal(t, handler.SnapshotMeta("one"), meta, "the record names the layer before it is made")
 	assert.Equal(t, layers.LayerPath(volume, "one"), meta)
 	assert.NoError(t, handler.VerifyImage(), "a raw image has nothing to check")
+
+	// The size of the volume on disk includes what the snapshot keeps.
+	frozen := layers.FrozenSize(volume)
+	assert.NotZero(t, frozen)
+	top, err := diskmetrics.GetImgInfo(handler.log, layers.VolumePath(volume))
+	assert.NoError(t, err)
+	handler.status.FileLocation = layers.VolumePath(volume)
+	onDisk, _, _, _, err := handler.GetVolumeDetails()
+	assert.NoError(t, err)
+	assert.Equal(t, top.ActualSize+frozen, onDisk)
+	// So does what volumemgr counts for it when it admits other volumes.
+	handler.volumeManager = &mockVolumeMgr{config: &types.VolumeConfig{}}
+	handler.status.MaxVolSize = 1 << 20
+	assert.Equal(t, uint64(1<<20)+frozen, handler.UsageFromStatus())
+	// The size of the volume is set aside for its newest file, so deleting
+	// this snapshot moves the small layer into the file below within that.
+	assert.Zero(t, handler.SpaceToMerge(meta))
+	assert.Zero(t, handler.SpaceToMerge("a snapshot inside the image"))
+	// Another snapshot freezes the layer, and merging it then needs room
+	// for its data next to it.
+	layer := layers.SizeToFreeze(volume)
+	assert.NotZero(t, layer)
+	assert.Equal(t, 2*layer, handler.SpaceToFreeze(),
+		"a new snapshot replaces this one, which is merged then")
+	// The file below cannot outgrow the size of the volume.
+	handler.status.MaxVolSize = layers.FrozenSize(volume) + 4096
+	assert.Equal(t, layer+4096, handler.SpaceToFreeze())
+	handler.status.MaxVolSize = 1 << 20
+	handler.status.FileLocation = volume
 
 	assert.NoError(t, handler.PrepareRollback(meta))
 	assert.FileExists(t, meta.(string)+".new", "what can fail of a rollback is done")

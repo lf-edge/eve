@@ -72,6 +72,13 @@ type snapshotNamer interface {
 	SnapshotMeta(snapshotID string) interface{}
 }
 
+// snapshotSpacer is a volume handler that can tell how much disk space a
+// snapshot action needs, see snapshotSpace.
+type snapshotSpacer interface {
+	SpaceToFreeze() uint64
+	SpaceToMerge(snapshotMeta interface{}) uint64
+}
+
 // rollbackPreparer is a volume handler that can do what may fail of a
 // rollback before the volume changes, and take it back.
 type rollbackPreparer interface {
@@ -151,6 +158,7 @@ var (
 	getSnapshotVolumeHandler = func(ctx *volumemgrContext, status *types.VolumeStatus) volumehandlers.VolumeHandler {
 		return volumehandlers.GetVolumeHandler(log, ctx, status)
 	}
+	remainingDiskSpace          = getRemainingDiskSpace
 	saveVolumesSnapshotStatus   = serializeVolumesSnapshotStatus
 	loadVolumesSnapshotStatus   = deserializeVolumesSnapshotStatus
 	snapshotRecordDir           = types.GetSnapshotDir
@@ -565,6 +573,23 @@ func startSnapshotAction(ctx *volumemgrContext, status *types.VolumesSnapshotSta
 		_ = publishVolumesSnapshotStatus(ctx, status)
 		return
 	}
+	need := snapshotSpace(ctx, status.AppUUID, action, volumes)
+	if need > 0 && !ctx.globalConfig.GlobalValueBool(types.IgnoreDiskCheckForApps) {
+		remaining, err := remainingDiskSpace(ctx)
+		switch {
+		case err != nil || remaining >= need:
+		case action == snapshotFree:
+			// The deletion of the snapshot gets to it.
+			log.Warnf("startSnapshotAction(%s): no room to %s it: %d bytes needed, %d remain",
+				status.SnapshotID, action, need, remaining)
+			return
+		default:
+			snapshotError(status, "Failed to %s snapshot %s: it needs %d bytes of disk space, %d remain",
+				action, status.SnapshotID, need, remaining)
+			_ = publishVolumesSnapshotStatus(ctx, status)
+			return
+		}
+	}
 	if action == snapshotCreate {
 		if err := nameSnapshotFiles(ctx, status, volumes); err != nil {
 			snapshotError(status, "Failed to %s snapshot %s: %s", action, status.SnapshotID, err)
@@ -598,6 +623,29 @@ func startSnapshotAction(ctx *volumemgrContext, status *types.VolumesSnapshotSta
 	for _, volume := range volumes {
 		ctx.snapshotVolumesInFlight[volume.status.Key()] = status.SnapshotID
 	}
+}
+
+// snapshotSpace returns how much disk space the action needs that volumemgr
+// does not count for the volumes yet. A creation takes the data that the
+// volumes have out of what the volumes can grow into, see UsageFromStatus of
+// the file handler. A deletion needs room for its merges while it runs.
+func snapshotSpace(ctx *volumemgrContext, appUUID uuid.UUID, action snapshotAction, volumes []snapshotVolume) uint64 {
+	var vm *layers.VM
+	if action == snapshotDelete || action == snapshotFree {
+		vm, _ = runningVM(appUUID)
+	}
+	var need uint64
+	for _, volume := range volumes {
+		spacer, ok := snapshotVolumeHandler(ctx, &volume.status, vm).(snapshotSpacer)
+		switch {
+		case !ok:
+		case action == snapshotCreate:
+			need += spacer.SpaceToFreeze()
+		case action == snapshotDelete || action == snapshotFree:
+			need += spacer.SpaceToMerge(volume.meta)
+		}
+	}
+	return need
 }
 
 // nameSnapshotFiles puts what the creation is going to make on the volumes

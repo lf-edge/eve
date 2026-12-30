@@ -50,8 +50,16 @@ func (handler *volumeHandlerFile) GetVolumeDetails() (uint64, uint64, string, bo
 			handler.status.FileLocation, err)
 		return 0, 0, "", false, errors.New(errStr)
 	}
-	return imgInfo.ActualSize, imgInfo.VirtualSize, imgInfo.Format,
-		imgInfo.DirtyFlag, nil
+	// The size on disk is that of all files of the volume: a snapshot
+	// leaves the data from before it in the files below the newest one.
+	return imgInfo.ActualSize + layers.FrozenSize(handler.status.FileLocation), imgInfo.VirtualSize,
+		imgInfo.Format, imgInfo.DirtyFlag, nil
+}
+
+// UsageFromStatus adds to what the volume itself can grow to the data of its
+// snapshots, which is in files that the guest no longer writes to.
+func (handler *volumeHandlerFile) UsageFromStatus() uint64 {
+	return handler.commonVolumeHandler.UsageFromStatus() + layers.FrozenSize(handler.status.FileLocation)
 }
 
 func (handler *volumeHandlerFile) CreateVolume() (string, error) {
@@ -311,6 +319,33 @@ func snapshotName(snapshotMeta interface{}) (name string, internal bool, err err
 		return "", false, errors.New("snapshotMeta is not a string")
 	}
 	return name, !filepath.IsAbs(name), nil
+}
+
+// SpaceToFreeze returns how much disk a snapshot of the volume takes out of
+// what volumemgr can give to others: the data that the volume has now. See
+// UsageFromStatus.
+func (handler *volumeHandlerFile) SpaceToFreeze() uint64 {
+	if !handler.layered() {
+		return 0
+	}
+	volume := handler.status.FileLocation
+	// A snapshot that the volume has is deleted once the new one is taken,
+	// and that merge needs its room then. Without it the old snapshot
+	// would stay.
+	room, _ := layers.ReplaceRoom(handler.log, volume, handler.status.MaxVolSize)
+	return layers.SizeToFreeze(volume) + room
+}
+
+// SpaceToMerge returns how much room on disk the deletion of the snapshot
+// needs while it runs. A snapshot inside the image needs none.
+func (handler *volumeHandlerFile) SpaceToMerge(snapshotMeta interface{}) uint64 {
+	name, internal, err := snapshotName(snapshotMeta)
+	if err != nil || internal {
+		return 0
+	}
+	// An error is for the deletion to tell.
+	room, _ := layers.MergeRoom(handler.log, name, handler.status.MaxVolSize, handler.vm != nil)
+	return room
 }
 
 // PrepareRollback does what can fail of a rollback to the snapshot and

@@ -22,9 +22,10 @@ const qemuImgTimeout = 24 * time.Hour
 
 // Image is one file of a volume, as "qemu-img info" reports it.
 type Image struct {
-	Filename  string `json:"filename"`
-	Format    string `json:"format"`
-	Snapshots []struct {
+	Filename    string `json:"filename"`
+	Format      string `json:"format"`
+	VirtualSize uint64 `json:"virtual-size"`
+	Snapshots   []struct {
 		Name string `json:"name"`
 	} `json:"snapshots"`
 }
@@ -246,7 +247,7 @@ func deleteLayer(log *base.LogObject, layer string, vm *VM) error {
 		}
 		live, merged := false, false
 		if vm != nil {
-			live, mergeErr = mergeLive(log, *vm, volumePath, layer, below.Filename)
+			live, mergeErr = mergeLive(log, *vm, volumePath, layer, below.Filename, chain[i].VirtualSize)
 			// The answers of the VM do not tell if the layer is merged:
 			// the files do.
 			now, err := Chain(log, volumePath)
@@ -318,6 +319,57 @@ func deleteLayer(log *base.LogObject, layer string, vm *VM) error {
 		return err
 	}
 	return mergeErr
+}
+
+// SizeToFreeze returns how much disk the newest file of the volume uses: what
+// a snapshot of the volume keeps from then on, next to a new file that can
+// grow to the size of the volume again.
+func SizeToFreeze(volumePath string) uint64 {
+	return sizeOnDisk(Top(volumePath))
+}
+
+// mergeSlack is how much a running guest may add to its newest layer while
+// that layer is merged.
+var mergeSlack uint64 = 1 << 30
+
+// MergeRoom returns how much room on disk the merge of the layer needs until
+// it is over, beyond what the volume has set aside: the image below grows by
+// the data of the layer that it lacks, before the layer goes. volumeSize is
+// the size of the disk that the guest sees, which an image does not outgrow
+// and which is set aside for the newest file. live is for a VM that has the
+// volume open: its guest goes on writing to the newest layer, see mergeLive.
+func MergeRoom(log *base.LogObject, layer string, volumeSize uint64, live bool) (uint64, error) {
+	return mergeRoom(log, layer, volumeSize, live, false)
+}
+
+// ReplaceRoom returns the room that the merge of the newest layer of the
+// volume needs once a new snapshot has made it a file that is kept as it is.
+func ReplaceRoom(log *base.LogObject, volumePath string, volumeSize uint64) (uint64, error) {
+	return mergeRoom(log, Top(volumePath), volumeSize, false, true)
+}
+
+func mergeRoom(log *base.LogObject, layer string, volumeSize uint64, live, kept bool) (uint64, error) {
+	chain, err := Chain(log, volumeOfLayer(layer))
+	if err != nil {
+		return 0, err
+	}
+	i := indexOf(chain, layer)
+	if i < 0 || i+1 == len(chain) {
+		return 0, nil
+	}
+	holds := sizeOnDisk(layer)
+	if live && i == 0 {
+		holds += mergeSlack
+	}
+	below := sizeOnDisk(chain[i+1].Filename)
+	if below >= volumeSize {
+		return 0, nil
+	}
+	room := min(holds, volumeSize-below)
+	if i == 0 && !kept {
+		room -= min(room, volumeSize-min(volumeSize, holds))
+	}
+	return room, nil
 }
 
 // PrepareRollback does what can fail of a rollback to the snapshot of the

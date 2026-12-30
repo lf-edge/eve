@@ -160,10 +160,19 @@ type qmpJob struct {
 	Error  string `json:"error"`
 }
 
+// ErrNoRoom tells that a merge was given up because the guest wrote more
+// than there was room for, see MergeRoom. It can be tried again.
+var ErrNoRoom = errors.New("the guest wrote more during the merge than there was room for")
+
 // waitJob waits until the job has the status, and returns the job. A job
-// that ended otherwise, or the deadline, is an error.
-func (vm VM) waitJob(id, status string, deadline time.Time) (qmpJob, error) {
+// that ended otherwise, the deadline, or an error of goOn is an error.
+func (vm VM) waitJob(id, status string, deadline time.Time, goOn ...func() error) (qmpJob, error) {
 	for {
+		for _, check := range goOn {
+			if err := check(); err != nil {
+				return qmpJob{}, err
+			}
+		}
 		var jobs []qmpJob
 		if err := vm.run("query-jobs", nil, &jobs); err != nil {
 			// A look that failed says nothing about the job.
@@ -389,7 +398,7 @@ func DropUnused(log *base.LogObject, vm VM, volumePath string) error {
 
 // mergeLive merges the layer into the image below it on the running VM, see
 // Delete. It tells if the VM had the layer open.
-func mergeLive(log *base.LogObject, vm VM, volumePath, layer, below string) (bool, error) {
+func mergeLive(log *base.LogObject, vm VM, volumePath, layer, below string, volumeSize uint64) (bool, error) {
 	device, files, err := vm.drive(layer)
 	if err != nil || device == "" {
 		return false, err
@@ -417,11 +426,21 @@ func mergeLive(log *base.LogObject, vm VM, volumePath, layer, below string) (boo
 		}
 		return true, err
 	}
+	// The guest goes on writing to the layer, and all of it goes into the
+	// image below as well. MergeRoom has room for the slack, and up to
+	// half of the volume the layer and its copy fit into what is set
+	// aside for the volume.
+	limit := max(sizeOnDisk(layer)+mergeSlack, volumeSize/2)
 	// Without base QEMU would merge down to the bottom.
 	args := map[string]interface{}{"device": device, "job-id": job, "base": below, "auto-dismiss": false}
 	err = vm.run("block-commit", args, nil)
 	if err == nil {
-		_, err = vm.waitJob(job, "ready", deadline)
+		_, err = vm.waitJob(job, "ready", deadline, func() error {
+			if sizeOnDisk(layer) > limit {
+				return ErrNoRoom
+			}
+			return nil
+		})
 	}
 	var was struct {
 		Running bool `json:"running"`

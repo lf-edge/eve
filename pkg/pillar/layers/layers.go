@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	zconfig "github.com/lf-edge/eve-api/go/config"
 	fileutils "github.com/lf-edge/eve/pkg/pillar/utils/file"
@@ -39,6 +40,32 @@ func VolumePath(volumePath string) string {
 		}
 	}
 	return volumePath
+}
+
+// FrozenSize returns how much disk the files of the volume below its newest
+// one use. They hold the data of its snapshots and do not grow, while the
+// newest file can grow to the size of the volume by itself.
+func FrozenSize(volumePath string) uint64 {
+	top := Top(volumePath)
+	dir := Dir(volumePath)
+	entries, _ := os.ReadDir(dir)
+	var size uint64
+	for _, entry := range entries {
+		if name := filepath.Join(dir, entry.Name()); name != top {
+			size += sizeOnDisk(name)
+		}
+	}
+	return size
+}
+
+// sizeOnDisk returns how much disk the file uses, 0 if it is not there. A
+// variable so that a test can make a file grow.
+var sizeOnDisk = func(file string) uint64 {
+	var st syscall.Stat_t
+	if syscall.Stat(file, &st) != nil {
+		return 0
+	}
+	return uint64(st.Blocks) * 512
 }
 
 // Disk returns the file and the format to start QEMU with, for a disk whose

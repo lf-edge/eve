@@ -77,6 +77,11 @@ type fakeSnapshotVolumes struct {
 	prepares bool
 	// failOnce has the calls that fail the first time
 	failOnce map[string]bool
+	// freezes and merges have, by the name of a volume, the disk space
+	// that a snapshot of it takes and that the deletion of one needs.
+	// remaining is what volumemgr has left to give.
+	freezes, merges map[string]uint64
+	remaining       uint64
 }
 
 func (f *fakeSnapshotVolumes) meta(volume *types.VolumeStatus) string {
@@ -153,6 +158,14 @@ func (h fakeSnapshotHandler) DeleteSnapshot(interface{}) error {
 
 func (h fakeSnapshotHandler) VerifyImage() error {
 	return h.fake.call("verify", h.volume)
+}
+
+func (h fakeSnapshotHandler) SpaceToFreeze() uint64 {
+	return h.fake.freezes[h.volume.DisplayName]
+}
+
+func (h fakeSnapshotHandler) SpaceToMerge(interface{}) uint64 {
+	return h.fake.merges[h.volume.DisplayName]
 }
 
 // fakePreparingHandler is the handler of a volume whose rollback has a step
@@ -233,9 +246,12 @@ func newSnapshotTestContext(t *testing.T) (*volumemgrContext, pubsub.Publication
 		}
 		return &fakeSnapshotHandler{fake: fake, volume: status}
 	}
-	savedPause := rollbackRetryPause
+	savedPause, savedRemaining := rollbackRetryPause, remainingDiskSpace
 	rollbackRetryPause = 0
-	t.Cleanup(func() { rollbackRetryPause = savedPause })
+	fake.remaining = 1 << 40
+	remainingDiskSpace = func(*volumemgrContext) (uint64, error) { return fake.remaining, nil }
+	ctx.globalConfig = types.DefaultConfigItemValueMap()
+	t.Cleanup(func() { rollbackRetryPause, remainingDiskSpace = savedPause, savedRemaining })
 	saveVolumesSnapshotStatus = func(snapshotID string, status *types.VolumesSnapshotStatus) error {
 		if fake.saveFails[snapshotID] {
 			return errors.New("disk full")
@@ -1378,6 +1394,74 @@ func TestSnapshotsAfterAReboot(t *testing.T) {
 			assert.Empty(t, fake.made())
 			assert.Empty(t, ctx.snapshotsWaiting)
 		}
+	})
+}
+
+// A snapshot leaves the data that a volume has in a file that stays, next to
+// a new one that can grow to the size of the volume again. So it takes that
+// much out of what volumemgr can give to other volumes, and is not taken if
+// that is not there. Deleting it needs room while it runs: the data moves
+// into the file below before the layer goes.
+func TestSnapshotActionNeedsItsDiskSpace(t *testing.T) {
+	t.Run("a creation, or it fails and touches no volume", func(t *testing.T) {
+		ctx, pub, fake := newSnapshotTestContext(t)
+		ids := snapshotTestVolumes(t, ctx, "a", "b")
+		fake.freezes = map[string]uint64{"a": 60, "b": 40}
+		fake.remaining = 99
+		wantSnapshot(ctx, snapshotTestConfig("s1", ids, 0))
+
+		status, _ := snapshotStatus(pub, "s1")
+		assert.Equal(t, types.VolumesSnapshotStateCreating, status.State)
+		assert.Contains(t, status.Error, "needs 100 bytes of disk space, 99 remain")
+		assert.Empty(t, fake.made())
+		assert.Empty(t, ctx.snapshotOpInFlight)
+
+		fake.remaining = 100
+		wantSnapshot(ctx, snapshotTestConfig("s2", ids, 0))
+		finishSnapshotWork(t, ctx)
+		status, _ = snapshotStatus(pub, "s2")
+		assert.Equal(t, types.VolumesSnapshotStateCreated, status.State)
+	})
+	t.Run("a deletion, or the snapshot stays", func(t *testing.T) {
+		ctx, pub, fake := newSnapshotTestContext(t)
+		ids := snapshotTestVolumes(t, ctx, "a")
+		existingSnapshot(ctx, "s1", ids)
+		fake.merges = map[string]uint64{"a": 100}
+		fake.remaining = 99
+		unwantSnapshot(ctx, "s1")
+
+		status, published := snapshotStatus(pub, "s1")
+		assert.True(t, published)
+		assert.Equal(t, types.VolumesSnapshotStateDeleting, status.State)
+		assert.Contains(t, status.Error, "needs 100 bytes of disk space, 99 remain")
+		assert.False(t, status.Busy(), "the app does not wait for it")
+		assert.Empty(t, fake.made())
+	})
+	t.Run("not if the check of disk space is turned off", func(t *testing.T) {
+		ctx, pub, fake := newSnapshotTestContext(t)
+		ids := snapshotTestVolumes(t, ctx, "a")
+		fake.freezes = map[string]uint64{"a": 100}
+		fake.remaining = 0
+		ctx.globalConfig.SetGlobalValueBool(types.IgnoreDiskCheckForApps, true)
+		wantSnapshot(ctx, snapshotTestConfig("s1", ids, 0))
+		finishSnapshotWork(t, ctx)
+		status, _ := snapshotStatus(pub, "s1")
+		assert.Equal(t, types.VolumesSnapshotStateCreated, status.State)
+	})
+	t.Run("what a snapshot that is gone has left waits for its deletion", func(t *testing.T) {
+		ctx, pub, fake := newSnapshotTestContext(t)
+		ids := snapshotTestVolumes(t, ctx, "a", "b")
+		existingSnapshot(ctx, "s1", ids)
+		fake.merges = map[string]uint64{"b": 100}
+		fake.remaining = 99
+		volume := ctx.lookupVolumeStatusByUUID(ids[0].String())
+		volume.SubState, volume.RefCount = types.VolumeSubStateCreated, 0
+		maybeDeleteVolume(ctx, volume)
+
+		status, _ := snapshotStatus(pub, "s1")
+		assert.Contains(t, status.Error, "is gone", "the reason stays")
+		assert.Len(t, status.VolumeSnapshotMeta, 1)
+		assert.Empty(t, fake.made())
 	})
 }
 

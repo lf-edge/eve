@@ -488,6 +488,56 @@ func TestMergeOfTheLayerInUseThatGoesWrong(t *testing.T) {
 			t.Fatalf("commands %v, volume %s, job %q", q.log, VolumePath(volume), q.job)
 		}
 	})
+	// All that the guest writes during the merge goes into the image
+	// below as well, and there is only so much room for that.
+	t.Run("guest that writes more than there is room for", func(t *testing.T) {
+		vm, q, volume := startFakeQEMU(t)
+		saved := sizeOnDisk
+		t.Cleanup(func() { sizeOnDisk = saved })
+		looks := 0
+		sizeOnDisk = func(file string) uint64 {
+			if file != q.layer {
+				return saved(file)
+			}
+			looks++
+			if looks == 1 {
+				return 100
+			}
+			return 100 + mergeSlack + 1
+		}
+		err := Delete(testLog, q.layer, &vm)
+		if !errors.Is(err, ErrNoRoom) {
+			t.Fatalf("Delete() = %v, want ErrNoRoom", err)
+		}
+		if q.made("block-job-cancel") != 1 || q.pivoted || VolumePath(volume) == volume {
+			t.Fatalf("commands %v, volume %s: the merge was not given up", q.log, VolumePath(volume))
+		}
+	})
+	// Half of a volume is set aside for what its newest layer may hold
+	// more, whatever the layer held when the merge began.
+	t.Run("guest that writes a lot to a layer of a big volume", func(t *testing.T) {
+		vm, q, volume := startFakeQEMU(t)
+		run(t, "/usr/bin/qemu-img", "resize", "-f", "qcow2", q.layer, "4G")
+		saved := sizeOnDisk
+		t.Cleanup(func() { sizeOnDisk = saved })
+		looks := 0
+		sizeOnDisk = func(file string) uint64 {
+			if file != q.layer {
+				return saved(file)
+			}
+			looks++
+			if looks == 1 {
+				return 100
+			}
+			return 100 + mergeSlack + 1
+		}
+		if err := Delete(testLog, q.layer, &vm); err != nil {
+			t.Fatalf("Delete() = %v", err)
+		}
+		if !q.pivoted || VolumePath(volume) != volume {
+			t.Fatalf("commands %v, volume %s: the merge was given up", q.log, VolumePath(volume))
+		}
+	})
 	t.Run("look at the job that fails once", func(t *testing.T) {
 		vm, q, volume := startFakeQEMU(t)
 		q.fail["query-jobs"] = 2

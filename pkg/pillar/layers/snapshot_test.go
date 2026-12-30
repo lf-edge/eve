@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	zconfig "github.com/lf-edge/eve-api/go/config"
@@ -214,6 +215,102 @@ func TestRollbackGoesOnWhereItWasCutOff(t *testing.T) {
 	}
 	if got := files(t, volume); got != "base.qcow2 one.qcow2" {
 		t.Errorf("the layer directory has %q", got)
+	}
+}
+
+// The guest writes to the newest file only, and that file can grow to the
+// size of the volume by itself. What a volume can use on disk is that plus
+// the files below it, which hold the data of its snapshots.
+func TestFrozenSizeIsWhatTheFilesBelowTheNewestHold(t *testing.T) {
+	volume := newImage(t, "qcow2")
+	write(t, volume, 0, 'a')
+	if got := FrozenSize(volume); got != 0 {
+		t.Errorf("a volume without a snapshot has %d frozen bytes", got)
+	}
+
+	one := create(t, volume, "one")
+	base, err := os.Stat(filepath.Join(Dir(volume), "base.qcow2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := uint64(base.Sys().(*syscall.Stat_t).Blocks) * 512
+	if got := FrozenSize(volume); got != want || got == 0 {
+		t.Errorf("FrozenSize() = %d, want the %d bytes of the file below the layer", got, want)
+	}
+	write(t, volume, 1, 'b')
+	if got := FrozenSize(volume); got != want {
+		t.Errorf("FrozenSize() = %d after a write of the guest, want %d as before", got, want)
+	}
+
+	if err := Delete(testLog, one, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := FrozenSize(volume); got != 0 {
+		t.Errorf("after the snapshot is deleted the volume has %d frozen bytes", got)
+	}
+}
+
+// A merge copies the data of the layer into the image below before the layer
+// goes, so for a while the volume needs room for the data that the image
+// below lacks. An image does not outgrow the size of the volume, and the
+// volume has its whole size set aside for its newest file.
+func TestMergeRoomIsWhatTheVolumeHasNotSetAside(t *testing.T) {
+	volume := newImage(t, "raw")
+	write(t, volume, 0, 'a')
+	one := create(t, volume, "one")
+	write(t, volume, 1, 'b')
+	if got := SizeToFreeze(volume); got != sizeOnDisk(one) || got == 0 {
+		t.Errorf("SizeToFreeze() = %d, want the %d bytes of the newest file", got, sizeOnDisk(one))
+	}
+	base := filepath.Join(Dir(volume), "base.raw")
+	saved := sizeOnDisk
+	t.Cleanup(func() { sizeOnDisk = saved })
+	sizes := map[string]uint64{}
+	sizeOnDisk = func(file string) uint64 { return sizes[file] }
+	room := func(layer string, volumeSize uint64, live bool) uint64 {
+		t.Helper()
+		got, err := MergeRoom(testLog, layer, volumeSize, live)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	// The image below grows to 900 next to the 600 of the layer: 1500,
+	// of which the volume has 1000 and the 300 of the image below.
+	sizes[one], sizes[base] = 600, 300
+	if got := room(one, 1000, false); got != 200 {
+		t.Errorf("MergeRoom() of a layer above half the volume = %d, want 200", got)
+	}
+	if got := room(one, 10000, false); got != 0 {
+		t.Errorf("MergeRoom() of a small layer = %d, want 0: the volume has it set aside", got)
+	}
+	if got := room(one, 300, false); got != 0 {
+		t.Errorf("MergeRoom() into an image that is full = %d, want 0", got)
+	}
+	// A guest that runs goes on writing to its newest layer.
+	sizes[one], sizes[base] = mergeSlack, mergeSlack/2
+	if got := room(one, 3*mergeSlack, false); got != 0 {
+		t.Errorf("MergeRoom() for a stopped guest = %d, want 0", got)
+	}
+	if got := room(one, 3*mergeSlack, true); got != mergeSlack {
+		t.Errorf("MergeRoom() for a running guest = %d, want %d", got, mergeSlack)
+	}
+
+	// An older layer is a file that is kept as it is: nothing is set
+	// aside for it but what it holds, and the guest does not write to it.
+	sizeOnDisk = saved
+	two := create(t, volume, "two")
+	sizeOnDisk = func(file string) uint64 { return sizes[file] }
+	sizes[one], sizes[base], sizes[two] = 600, 300, 50
+	if got := room(one, 10000, true); got != 600 {
+		t.Errorf("MergeRoom() of an older layer = %d, want 600", got)
+	}
+	if got := room(one, 310, true); got != 10 {
+		t.Errorf("MergeRoom() of an older layer into an image that is nearly full = %d, want 10", got)
+	}
+	if got := room(two+".gone", 10000, false); got != 0 {
+		t.Errorf("MergeRoom() of a layer that is not there = %d", got)
 	}
 }
 
