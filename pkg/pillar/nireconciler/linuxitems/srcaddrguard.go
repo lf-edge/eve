@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,9 +26,12 @@ import (
 // This stops an application from impersonating another one. The rules need no
 // bridge-nf-call-iptables.
 //
-// Rules occupy tc priorities 1-3 or 4-6 (alternating on every Modify, so that the
-// new rules are in place before the old ones are removed). Other ingress filters
-// of the same interface must use higher priority numbers.
+// Each protocol has one tc priority (1-3) holding a u32 hash table keyed on the
+// last octet of the address, so the cost per packet does not grow with the number
+// of denied addresses. Other ingress filters of the same interface must use higher
+// priority numbers and must not be u32 filters: u32 keeps a hash table allocated
+// while any u32 filter remains on the interface, which would make re-creating the
+// guard fail.
 type SrcAddrGuard struct {
 	// NetIf : application VIF.
 	NetIf genericitems.NetworkIf
@@ -86,18 +88,41 @@ func (g SrcAddrGuard) Dependencies() (deps []dg.Dependency) {
 	}
 }
 
-// Protocols filtered by the guard. A tc priority holds filters of one protocol
-// only, so each generation of rules takes one priority per protocol.
-var guardProtocols = []string{"arp", "ip", "ipv6"}
+// guardProto describes how the guard filters one protocol. A tc priority holds
+// filters of one protocol only, so each protocol has its own priority and hash
+// table, both numbered prio.
+type guardProto struct {
+	name string
+	prio int
+	// hashMask and hashOffset select the last octet of the address.
+	hashMask   string
+	hashOffset string
+}
 
-// The two generations of guard rules, identified by their first tc priority.
-const (
-	guardGenA = 1
-	guardGenB = 4
-)
+var guardProtocols = []guardProto{
+	// The ARP sender protocol address is at offset 14 of the ARP header
+	// (Ethernet + IPv4), where u32 starts for "protocol arp".
+	{name: "arp", prio: 1, hashMask: "0x00ff0000", hashOffset: "16"},
+	{name: "ip", prio: 2, hashMask: "0x000000ff", hashOffset: "12"},
+	{name: "ipv6", prio: 3, hashMask: "0x000000ff", hashOffset: "20"},
+}
 
-func guardPrio(gen int, protocol string) int {
-	return gen + slices.Index(guardProtocols, protocol)
+const guardBuckets = 256
+
+// guardEntry identifies one drop filter.
+type guardEntry struct {
+	proto guardProto
+	ip    string
+}
+
+// guardSlot is the position of a drop filter in the hash table of its protocol.
+type guardSlot struct {
+	bucket byte
+	item   int
+}
+
+func (s guardSlot) handle(proto guardProto) string {
+	return fmt.Sprintf("%x:%x:%x", proto.prio, s.bucket, s.item)
 }
 
 // SrcAddrGuardConfigurator implements Configurator interface (libs/reconciler)
@@ -106,10 +131,8 @@ type SrcAddrGuardConfigurator struct {
 	Log *base.LogObject
 
 	mu sync.Mutex
-	// liveGen remembers, per interface, the generation holding the current rules.
-	// After a failed removal of the previous rules both generations are populated,
-	// and only this record tells which of them is current.
-	liveGen map[string]int
+	// installed records, per interface, the drop filters present in the kernel.
+	installed map[string]map[guardEntry]guardSlot
 }
 
 // Create adds tc-filter rules dropping packets which use a denied address.
@@ -120,16 +143,12 @@ func (c *SrcAddrGuardConfigurator) Create(ctx context.Context, item dg.Item) err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := c.addRules(guard, guardGenA); err != nil {
-		return err
-	}
-	c.setLiveGen(guard.NetIf.IfName, guardGenA)
-	return nil
+	return c.create(guard)
 }
 
-// Modify installs the new set of rules in the idle generation, then removes the
-// previously used one. The rules in use are never removed before their
-// replacement is in place, so a failure leaves the interface guarded.
+// Modify adds the filters for newly denied addresses, then removes those for
+// addresses no longer denied. A filter which stays is never touched, and a
+// failure leaves the interface guarded.
 func (c *SrcAddrGuardConfigurator) Modify(ctx context.Context, oldItem, newItem dg.Item) error {
 	guard, isGuard := newItem.(SrcAddrGuard)
 	if !isGuard {
@@ -137,27 +156,10 @@ func (c *SrcAddrGuardConfigurator) Modify(ctx context.Context, oldItem, newItem 
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	ifName := guard.NetIf.IfName
-	oldGen, err := c.currentGen(ifName)
-	if err != nil {
-		return err
+	if _, known := c.installed[guard.NetIf.IfName]; !known {
+		return c.create(guard)
 	}
-	newGen := guardGenA
-	if oldGen == guardGenA {
-		newGen = guardGenB
-	}
-	// The idle generation may hold outdated rules left by a failed removal.
-	if err = c.delRules(ifName, newGen); err != nil {
-		return err
-	}
-	if err = c.addRules(guard, newGen); err != nil {
-		return err
-	}
-	c.setLiveGen(ifName, newGen)
-	if oldGen != 0 {
-		return c.delRules(ifName, oldGen)
-	}
-	return nil
+	return c.sync(guard)
 }
 
 // Delete removes all guard rules of the interface.
@@ -168,13 +170,7 @@ func (c *SrcAddrGuardConfigurator) Delete(ctx context.Context, item dg.Item) err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, gen := range []int{guardGenA, guardGenB} {
-		if err := c.delRules(guard.NetIf.IfName, gen); err != nil {
-			return err
-		}
-	}
-	delete(c.liveGen, guard.NetIf.IfName)
-	return nil
+	return c.delRules(guard.NetIf.IfName)
 }
 
 // NeedsRecreate returns true only if the interface changes.
@@ -199,9 +195,8 @@ func guardMatches(ip net.IP) map[string][]string {
 			"ipv6": {"match", "ip6", "src", ip.String() + "/128"},
 		}
 	}
-	// The ARP sender protocol address is at offset 14 of the ARP header
-	// (Ethernet + IPv4), where u32 starts for "protocol arp". u32 matches
-	// must be aligned to their size, hence two 16-bit halves.
+	// u32 matches must be aligned to their size, hence the ARP address is
+	// matched as two 16-bit halves.
 	return map[string][]string{
 		"arp": {"match", "u16", fmt.Sprintf("0x%04x", binary.BigEndian.Uint16(ip4[:2])),
 			"0xffff", "at", "14",
@@ -211,39 +206,110 @@ func guardMatches(ip net.IP) map[string][]string {
 	}
 }
 
-func (c *SrcAddrGuardConfigurator) addRules(guard SrcAddrGuard, gen int) error {
+// create replaces whatever guard rules the interface has.
+func (c *SrcAddrGuardConfigurator) create(guard SrcAddrGuard) error {
 	ifName := guard.NetIf.IfName
+	if err := c.delRules(ifName); err != nil {
+		return err
+	}
+	for _, proto := range guardProtocols {
+		table := fmt.Sprintf("%x:", proto.prio)
+		err := c.tc("add", ifName, proto, "handle", table,
+			"u32", "divisor", strconv.Itoa(guardBuckets))
+		if err == nil {
+			err = c.tc("add", ifName, proto, "u32", "link", table,
+				"hashkey", "mask", proto.hashMask, "at", proto.hashOffset,
+				"match", "u32", "0", "0")
+		}
+		if err != nil {
+			if delErr := c.delRules(ifName); delErr != nil {
+				c.Log.Error(delErr)
+			}
+			return err
+		}
+	}
+	if c.installed == nil {
+		c.installed = make(map[string]map[guardEntry]guardSlot)
+	}
+	c.installed[ifName] = make(map[guardEntry]guardSlot)
+	return c.sync(guard)
+}
+
+// sync brings the drop filters of the interface in line with the denied addresses.
+func (c *SrcAddrGuardConfigurator) sync(guard SrcAddrGuard) error {
+	ifName := guard.NetIf.IfName
+	installed := c.installed[ifName]
+	wanted := make(map[guardEntry]bool)
 	for _, ip := range guard.DeniedIPs {
 		matches := guardMatches(ip)
-		for _, protocol := range guardProtocols {
-			match, needed := matches[protocol]
+		for _, proto := range guardProtocols {
+			match, needed := matches[proto.name]
 			if !needed {
 				continue
 			}
-			args := []string{"filter", "add", "dev", ifName, "parent", "ffff:",
-				"protocol", protocol, "prio", strconv.Itoa(guardPrio(gen, protocol)), "u32"}
+			entry := guardEntry{proto: proto, ip: ip.String()}
+			wanted[entry] = true
+			if _, present := installed[entry]; present {
+				continue
+			}
+			slot := freeSlot(installed, proto, ip[len(ip)-1])
+			args := []string{"handle", slot.handle(proto), "u32",
+				"ht", fmt.Sprintf("%x:%x:", proto.prio, slot.bucket)}
 			args = append(args, match...)
 			args = append(args, "action", "drop")
-			output, err := exec.Command("tc", args...).CombinedOutput()
-			if err != nil {
-				err = fmt.Errorf("failed to add %s guard rule for %s on %s: %s (%w)",
-					protocol, ip, ifName, output, err)
-				c.Log.Error(err)
-				if delErr := c.delRules(ifName, gen); delErr != nil {
-					c.Log.Error(delErr)
-				}
+			if err := c.tc("add", ifName, proto, args...); err != nil {
 				return err
 			}
+			installed[entry] = slot
 		}
+	}
+	for entry, slot := range installed {
+		if wanted[entry] {
+			continue
+		}
+		err := c.tc("delete", ifName, entry.proto, "handle", slot.handle(entry.proto), "u32")
+		if err != nil {
+			return err
+		}
+		delete(installed, entry)
 	}
 	return nil
 }
 
-func (c *SrcAddrGuardConfigurator) delRules(ifName string, gen int) error {
-	for _, protocol := range guardProtocols {
-		prio := guardPrio(gen, protocol)
+// freeSlot returns the lowest unused item number of a bucket.
+func freeSlot(installed map[guardEntry]guardSlot, proto guardProto, bucket byte) guardSlot {
+	used := make(map[int]bool)
+	for entry, slot := range installed {
+		if entry.proto == proto && slot.bucket == bucket {
+			used[slot.item] = true
+		}
+	}
+	item := 1
+	for used[item] {
+		item++
+	}
+	return guardSlot{bucket: bucket, item: item}
+}
+
+func (c *SrcAddrGuardConfigurator) tc(op, ifName string, proto guardProto, spec ...string) error {
+	args := []string{"filter", op, "dev", ifName, "parent", "ffff:",
+		"protocol", proto.name, "prio", strconv.Itoa(proto.prio)}
+	args = append(args, spec...)
+	output, err := exec.Command("tc", args...).CombinedOutput()
+	if err != nil {
+		err = fmt.Errorf("tc %s failed: %s (%w)", strings.Join(args, " "), output, err)
+		c.Log.Error(err)
+		return err
+	}
+	return nil
+}
+
+// delRules removes the priorities of the guard together with their hash tables.
+func (c *SrcAddrGuardConfigurator) delRules(ifName string) error {
+	delete(c.installed, ifName)
+	for _, proto := range guardProtocols {
 		args := []string{"filter", "delete", "dev", ifName, "parent", "ffff:",
-			"protocol", protocol, "prio", strconv.Itoa(prio)}
+			"protocol", proto.name, "prio", strconv.Itoa(proto.prio)}
 		output, err := exec.Command("tc", args...).CombinedOutput()
 		if err == nil {
 			continue
@@ -255,52 +321,10 @@ func (c *SrcAddrGuardConfigurator) delRules(ifName string, gen int) error {
 			strings.Contains(out, "Cannot find specified filter chain") {
 			continue
 		}
-		err = fmt.Errorf("failed to delete %s guard rules (prio %d) from %s: %s (%w)",
-			protocol, prio, ifName, output, err)
+		err = fmt.Errorf("failed to delete %s guard rules from %s: %s (%w)",
+			proto.name, ifName, output, err)
 		c.Log.Error(err)
 		return err
 	}
 	return nil
-}
-
-func (c *SrcAddrGuardConfigurator) setLiveGen(ifName string, gen int) {
-	if c.liveGen == nil {
-		c.liveGen = make(map[string]int)
-	}
-	c.liveGen[ifName] = gen
-}
-
-// currentGen returns the generation holding the current rules of the interface,
-// or 0 if there are none.
-func (c *SrcAddrGuardConfigurator) currentGen(ifName string) (int, error) {
-	if gen, ok := c.liveGen[ifName]; ok {
-		return gen, nil
-	}
-	return c.usedGen(ifName)
-}
-
-// usedGen returns the generation under which guard rules of the interface are
-// currently installed, or 0 if there are none.
-func (c *SrcAddrGuardConfigurator) usedGen(ifName string) (int, error) {
-	// tc reports a missing qdisc on stderr with exit status 0.
-	output, err := exec.Command("tc", "filter", "show", "dev", ifName,
-		"parent", "ffff:").Output()
-	if err != nil {
-		err = fmt.Errorf("failed to list guard rules of %s: %w", ifName, err)
-		c.Log.Error(err)
-		return 0, err
-	}
-	fields := strings.Fields(string(output))
-	for _, gen := range []int{guardGenA, guardGenB} {
-		for i := 0; i+1 < len(fields); i++ {
-			if fields[i] != "pref" {
-				continue
-			}
-			prio, err := strconv.Atoi(fields[i+1])
-			if err == nil && prio >= gen && prio < gen+len(guardProtocols) {
-				return gen, nil
-			}
-		}
-	}
-	return 0, nil
 }

@@ -15,7 +15,8 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-func filters(t *testing.T, ifName, protocol, prio string) string {
+// showFilters returns the guard filters of one protocol.
+func showFilters(t *testing.T, ifName, protocol, prio string) string {
 	out, err := exec.Command("tc", "filter", "show", "dev", ifName, "parent", "ffff:",
 		"protocol", protocol, "prio", prio).Output()
 	if err != nil {
@@ -38,108 +39,6 @@ func TestSrcAddrGuardConfigurator(t *testing.T) {
 		"ingress").CombinedOutput(); err != nil {
 		t.Fatalf("tc qdisc add: %s %v", out, err)
 	}
-	logger := logrus.StandardLogger()
-	c := &SrcAddrGuardConfigurator{Log: base.NewSourceLogObject(logger, "test", 1)}
-	ctx := context.Background()
-	netIf := genericitems.NetworkIf{IfName: ifName}
-	guard1 := SrcAddrGuard{NetIf: netIf,
-		DeniedIPs: []net.IP{net.ParseIP("10.10.10.1"), net.ParseIP("10.10.10.3")}}
-	guard2 := SrcAddrGuard{NetIf: netIf,
-		DeniedIPs: []net.IP{net.ParseIP("192.168.1.254")}}
-
-	if err := c.Create(ctx, guard1); err != nil {
-		t.Fatal(err)
-	}
-	prio1 := filters(t, ifName, "arp", "1")
-	for _, match := range []string{"0a0a/0000ffff at 12", "0a010000/ffff0000 at 16",
-		"0a030000/ffff0000 at 16", "gact action drop"} {
-		if !strings.Contains(prio1, match) {
-			t.Errorf("prio 1 filters lack %q:\n%s", match, prio1)
-		}
-	}
-
-	// IP packets are dropped by source address, in the priority after the ARP one.
-	ip1 := filters(t, ifName, "ip", "2")
-	for _, match := range []string{"0a0a0a01/ffffffff at 12", "0a0a0a03/ffffffff at 12"} {
-		if !strings.Contains(ip1, match) {
-			t.Errorf("prio 2 filters lack %q:\n%s", match, ip1)
-		}
-	}
-	// An IPv6 address needs no ARP or IPv4 filter.
-	guard6 := SrcAddrGuard{NetIf: netIf, DeniedIPs: []net.IP{net.ParseIP("fd00::1")}}
-	if err := c.Modify(ctx, guard1, guard6); err != nil {
-		t.Fatal(err)
-	}
-	if out := filters(t, ifName, "ipv6", "6"); !strings.Contains(out, "fd000000/ffffffff at 8") {
-		t.Errorf("prio 6 filters not installed:\n%s", out)
-	}
-	// The fallback on kernel state recognizes a generation without ARP filters.
-	if gen, err := c.usedGen(ifName); err != nil || gen != guardGenB {
-		t.Errorf("usedGen = %d, %v", gen, err)
-	}
-	if err := c.Modify(ctx, guard6, guard1); err != nil {
-		t.Fatal(err)
-	}
-	if out := filters(t, ifName, "ipv6", "6"); strings.TrimSpace(out) != "" {
-		t.Errorf("prio 6 filters not removed:\n%s", out)
-	}
-
-	if err := c.Modify(ctx, guard1, guard2); err != nil {
-		t.Fatal(err)
-	}
-	if out := filters(t, ifName, "arp", "1"); strings.TrimSpace(out) != "" {
-		t.Errorf("prio 1 filters not removed:\n%s", out)
-	}
-	prio4 := filters(t, ifName, "arp", "4")
-	if !strings.Contains(prio4, "c0a8/0000ffff at 12") ||
-		!strings.Contains(prio4, "01fe0000/ffff0000 at 16") {
-		t.Errorf("unexpected prio 4 filters:\n%s", prio4)
-	}
-
-	if err := c.Modify(ctx, guard2, guard1); err != nil {
-		t.Fatal(err)
-	}
-	if out := filters(t, ifName, "arp", "4"); strings.TrimSpace(out) != "" {
-		t.Errorf("prio 4 filters not removed:\n%s", out)
-	}
-	if out := filters(t, ifName, "arp", "1"); !strings.Contains(out, "0a030000/ffff0000 at 16") {
-		t.Errorf("prio 1 filters not installed:\n%s", out)
-	}
-
-	if err := c.Delete(ctx, guard1); err != nil {
-		t.Fatal(err)
-	}
-	for _, prio := range []string{"1", "4"} {
-		if out := filters(t, ifName, "arp", prio); strings.TrimSpace(out) != "" {
-			t.Errorf("prio %s filters not removed:\n%s", prio, out)
-		}
-	}
-	// Deleting again, or without the qdisc, is not an error.
-	if err := c.Delete(ctx, guard1); err != nil {
-		t.Error(err)
-	}
-	exec.Command("tc", "qdisc", "del", "dev", ifName, "ingress").Run()
-	if err := c.Delete(ctx, guard1); err != nil {
-		t.Error(err)
-	}
-}
-
-// A failed removal of the previous rules leaves both priorities populated. The
-// next Modify must replace the stale set, keeping the current one until the new
-// rules are in place.
-func TestSrcAddrGuardConfiguratorStalePrio(t *testing.T) {
-	const ifName = "srcguard1"
-	if _, err := exec.LookPath("tc"); err != nil {
-		t.Skip("tc is not installed")
-	}
-	if err := exec.Command("ip", "link", "add", ifName, "type", "dummy").Run(); err != nil {
-		t.Skipf("cannot create a dummy interface (needs CAP_NET_ADMIN): %v", err)
-	}
-	defer exec.Command("ip", "link", "del", ifName).Run()
-	if out, err := exec.Command("tc", "qdisc", "add", "dev", ifName,
-		"ingress").CombinedOutput(); err != nil {
-		t.Fatalf("tc qdisc add: %s %v", out, err)
-	}
 	c := &SrcAddrGuardConfigurator{Log: base.NewSourceLogObject(logrus.StandardLogger(), "test", 1)}
 	ctx := context.Background()
 	netIf := genericitems.NetworkIf{IfName: ifName}
@@ -150,43 +49,88 @@ func TestSrcAddrGuardConfiguratorStalePrio(t *testing.T) {
 		}
 		return g
 	}
-	g1, g2, g3 := guard("10.10.10.1"), guard("10.10.10.2"), guard("10.10.10.3")
-
-	if err := c.Create(ctx, g1); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Modify(ctx, g1, g2); err != nil {
-		t.Fatal(err)
-	}
-	// g2 is live under prio 4. Simulate a failed removal of g1 (prio 1).
-	if err := c.addRules(g1, guardGenA); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Modify(ctx, g2, g3); err != nil {
-		t.Fatal(err)
-	}
-	if out := filters(t, ifName, "arp", "4"); strings.TrimSpace(out) != "" {
-		t.Errorf("prio 4 filters not removed:\n%s", out)
-	}
-	out := filters(t, ifName, "arp", "1")
-	if !strings.Contains(out, "0a030000/ffff0000 at 16") {
-		t.Errorf("new rules missing under prio 1:\n%s", out)
-	}
-	for _, stale := range []string{"0a010000/ffff0000 at 16", "0a020000/ffff0000 at 16"} {
-		if strings.Contains(out, stale) {
-			t.Errorf("stale rule %q survived under prio 1:\n%s", stale, out)
+	// expect checks the IPv4 addresses filtered for IP and ARP, given in hex.
+	expect := func(present, absent []string) {
+		t.Helper()
+		ip := showFilters(t, ifName, "ip", "2")
+		arp := showFilters(t, ifName, "arp", "1")
+		for _, want := range []bool{true, false} {
+			addrs := present
+			if !want {
+				addrs = absent
+			}
+			for _, a := range addrs {
+				if strings.Contains(ip, "match "+a+"/ffffffff at 12") != want {
+					t.Errorf("IP filter for %s present=%t:\n%s", a, !want, ip)
+				}
+				arpMatch := "match 0000" + a[:4] + "/0000ffff at 12\n" +
+					"  match " + a[4:] + "0000/ffff0000 at 16"
+				if strings.Contains(arp, arpMatch) != want {
+					t.Errorf("ARP filter for %s present=%t:\n%s", a, !want, arp)
+				}
+			}
 		}
 	}
 
-	// Without the in-memory record the configurator falls back to the kernel state.
-	c2 := &SrcAddrGuardConfigurator{Log: c.Log}
-	if err := c2.Modify(ctx, g3, g1); err != nil {
+	// 10.10.10.1 and 10.10.11.1 share a hash bucket.
+	g1 := guard("10.10.10.1", "10.10.11.1", "10.10.10.3")
+	if err := c.Create(ctx, g1); err != nil {
 		t.Fatal(err)
 	}
-	if out := filters(t, ifName, "arp", "1"); strings.TrimSpace(out) != "" {
-		t.Errorf("prio 1 filters not removed:\n%s", out)
+	expect([]string{"0a0a0a01", "0a0a0b01", "0a0a0a03"}, nil)
+	for _, bucket := range []string{"2:1:1 ", "2:1:2 ", "2:3:1 "} {
+		if out := showFilters(t, ifName, "ip", "2"); !strings.Contains(out, "fh "+bucket) {
+			t.Errorf("no filter at %s:\n%s", bucket, out)
+		}
 	}
-	if out := filters(t, ifName, "arp", "4"); !strings.Contains(out, "0a010000/ffff0000 at 16") {
-		t.Errorf("new rules missing under prio 4:\n%s", out)
+
+	g2 := guard("10.10.11.1", "192.168.1.254", "fd00::1")
+	if err := c.Modify(ctx, g1, g2); err != nil {
+		t.Fatal(err)
+	}
+	expect([]string{"0a0a0b01", "c0a801fe"}, []string{"0a0a0a01", "0a0a0a03"})
+	if out := showFilters(t, ifName, "ipv6", "3"); !strings.Contains(out, "fd000000/ffffffff at 8") {
+		t.Errorf("IPv6 filter not installed:\n%s", out)
+	}
+
+	// The freed item of the shared bucket is used again.
+	if err := c.Modify(ctx, g2, g1); err != nil {
+		t.Fatal(err)
+	}
+	expect([]string{"0a0a0a01", "0a0a0b01", "0a0a0a03"}, []string{"c0a801fe"})
+	if out := showFilters(t, ifName, "ipv6", "3"); strings.Contains(out, "fd000000") {
+		t.Errorf("IPv6 filter not removed:\n%s", out)
+	}
+
+	// Without the in-memory record the existing rules are replaced.
+	c2 := &SrcAddrGuardConfigurator{Log: c.Log}
+	if err := c2.Modify(ctx, g1, g2); err != nil {
+		t.Fatal(err)
+	}
+	expect([]string{"0a0a0b01", "c0a801fe"}, []string{"0a0a0a01", "0a0a0a03"})
+
+	if err := c2.Delete(ctx, g2); err != nil {
+		t.Fatal(err)
+	}
+	for proto, prio := range map[string]string{"arp": "1", "ip": "2", "ipv6": "3"} {
+		if out := showFilters(t, ifName, proto, prio); strings.TrimSpace(out) != "" {
+			t.Errorf("%s filters not removed:\n%s", proto, out)
+		}
+	}
+	// Re-creating after a deletion works, i.e. no hash table is left behind.
+	if err := c2.Create(ctx, g1); err != nil {
+		t.Fatal(err)
+	}
+	expect([]string{"0a0a0a01", "0a0a0b01", "0a0a0a03"}, nil)
+
+	// Deleting again, or without the qdisc, is not an error.
+	for i := 0; i < 2; i++ {
+		if err := c2.Delete(ctx, g1); err != nil {
+			t.Error(err)
+		}
+	}
+	exec.Command("tc", "qdisc", "del", "dev", ifName, "ingress").Run()
+	if err := c2.Delete(ctx, g1); err != nil {
+		t.Error(err)
 	}
 }
