@@ -92,7 +92,7 @@ type BaseOsStatus struct {
 	// EVE-kvm -> EVE-k flavor change (before the A/B install). zedagent maps it
 	// to DEVICE_STATE_CONVERTING; ConvertSubState carries the progress phase.
 	Converting      bool
-	ConvertSubState DeviceSubState
+	ConvertSubState info.BaseOsSubStatus
 	// error strings across all steps/StorageStatus
 	// ErrorAndTime provides SetErrorNow() and ClearError()
 	ErrorAndTime
@@ -605,23 +605,6 @@ const (
 	DEVICE_STATE_POWERING_OFF                   = 7
 	DEVICE_STATE_PREPARED_POWEROFF              = 8
 	DEVICE_STATE_CONVERTING                     = 9
-)
-
-//revive:enable:var-naming
-
-// DeviceSubState mirrors ZDeviceSubState in lf-edge/eve-api: the sub-state
-// reported alongside DEVICE_STATE_CONVERTING for the EVE-kvm -> EVE-k
-// boot-disk conversion.
-type DeviceSubState uint8
-
-// Integer values must match those in ZDeviceSubState in lf-edge/eve-api/proto/info/info.proto
-//
-//revive:disable:var-naming
-const (
-	DEVICE_SUBSTATE_UNSPECIFIED DeviceSubState = iota
-	DEVICE_SUBSTATE_CONVERT_REBOOTING_TO_RESIZE
-	DEVICE_SUBSTATE_CONVERT_INSTALLING
-	DEVICE_SUBSTATE_CONVERT_REBOOTING_TO_TARGET
 )
 
 //revive:enable:var-naming

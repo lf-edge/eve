@@ -699,6 +699,19 @@ type VolumeMgrStatus struct {
 	// without correlating agent logs.
 	UnmetCondition string
 	RemainingSpace uint64 // In bytes. Takes into account "reserved" for dom0
+	// AdmissionRemainingSpace is what new volumes and content trees are
+	// admitted against, in bytes. It differs from RemainingSpace (used for
+	// the MaintenanceMode decision) only by the blocks of a vault trim that
+	// RemainingSpace does not count as EVE overhead. Informational.
+	AdmissionRemainingSpace uint64
+	// TrimmableSpace estimates, in bytes, the blocks the vault filesystem
+	// has freed that a vault trim would release. 0 unless EVE-k on ZFS.
+	// Informational.
+	TrimmableSpace uint64
+	// ZFSPoolAvailable is the free space of the ZFS pool, in bytes, limiting
+	// how much of TrimmableSpace RemainingSpace gives back. 0 when
+	// TrimmableSpace is 0, since it is not looked up then. Informational.
+	ZFSPoolAvailable uint64
 }
 
 // StorageState is what VolumeMgrStatus reports about the storage app volumes
