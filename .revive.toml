@@ -18,7 +18,6 @@ warningCode = 0
 #[rule.package-comments]
 [rule.range]
 [rule.receiver-naming]
-[rule.time-naming]
 [rule.unexported-return]
 # FIXME [rule.indent-error-flow]
 [rule.errorf]
