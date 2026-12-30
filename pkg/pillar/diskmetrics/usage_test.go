@@ -444,3 +444,33 @@ func TestSizeFromDirCountsHardLinksOnceUnderKube(t *testing.T) {
 		})
 	}
 }
+
+// The top file of a volume with a snapshot has a name in the volumes
+// directory and one in its layer directory.
+func TestSizeFromDirCountsAVolumeFileOnce(t *testing.T) {
+	log := base.NewSourceLogObject(logrus.StandardLogger(), "test", 1234)
+	tmpdir := t.TempDir()
+	volumes := filepath.Join(tmpdir, "volumes")
+	layerDir := filepath.Join(tmpdir, "volumes-layers", "volume#0")
+	for _, dir := range []string{volumes, layerDir} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	top := filepath.Join(layerDir, "snapshot.qcow2")
+	if err := os.WriteFile(top, make([]byte, 1000), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(top, filepath.Join(volumes, "volume#0.qcow2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(layerDir, "base.qcow2"), make([]byte, 500), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for dir, want := range map[string]uint64{volumes: 1000, filepath.Dir(layerDir): 500} {
+		size, err := SizeFromDir(log, dir, nil)
+		if err != nil || size != want {
+			t.Errorf("SizeFromDir(%s) = %d, %v, want %d", dir, size, err, want)
+		}
+	}
+}

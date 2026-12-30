@@ -224,17 +224,22 @@ func (s *ociSpec) AddLoader(volume string) error {
 			Source:      "/lib/modules",
 			Destination: "/mnt/modules",
 			Options:     []string{"rbind", "ro", "rslave"}})
-	}
-	for _, mount := range s.Mounts {
-		// for now we're filtering anything that is not a bind-mount
-		// since those mountpoints will be dealt with inside of the
-		// launcher -- at some point we may need to be launcher specific
-		// (at least when it comes to tmpfs)
-		if mount.Type != "bind" {
-			continue
+
+		// The mounts are for the root filesystem that the guest gets from
+		// here. A domain without one has nothing that reads them, and a
+		// mount of an image file keeps the space of the file after a
+		// snapshot action has deleted it.
+		for _, mount := range s.Mounts {
+			// for now we're filtering anything that is not a bind-mount
+			// since those mountpoints will be dealt with inside of the
+			// launcher -- at some point we may need to be launcher specific
+			// (at least when it comes to tmpfs)
+			if mount.Type != "bind" {
+				continue
+			}
+			mount.Destination = "/mnt/rootfs" + mount.Destination
+			spec.Mounts = append(spec.Mounts, mount)
 		}
-		mount.Destination = "/mnt/rootfs" + mount.Destination
-		spec.Mounts = append(spec.Mounts, mount)
 	}
 
 	// delete unneeded annotation

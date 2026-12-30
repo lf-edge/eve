@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	zconfig "github.com/lf-edge/eve-api/go/config"
 	zcommon "github.com/lf-edge/eve-api/go/evecommon"
+	"github.com/lf-edge/eve/pkg/pillar/layers"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	. "github.com/onsi/gomega"
 	uuid "github.com/satori/go.uuid"
@@ -206,6 +208,17 @@ func TestCreateDomConfigOnlyCom1(t *testing.T) {
   chardev = "charserial0"
   name = "org.lfedge.eve.console.0"
 
+[chardev "charqga"]
+  backend = "socket"
+  path = "/run/hypervisor/kvm/%s/qga"
+  server = "on"
+  wait = "off"
+
+[device]
+  driver = "virtserialport"
+  chardev = "charqga"
+  name = "org.qemu.guest_agent.0"
+
 
 
 [device "pci.2"]
@@ -353,7 +366,7 @@ func TestCreateDomConfigOnlyCom1(t *testing.T) {
   driver = "vhost-vsock-pci"
   disable-legacy = "on"
   guest-cid = "3"
-`, DefaultDomainName, DefaultDomainName, DefaultDomainName)
+`, DefaultDomainName, DefaultDomainName, DefaultDomainName, DefaultDomainName)
 		if string(result) != expected {
 			t.Errorf("got an unexpected resulting config %s", string(result))
 		}
@@ -476,6 +489,17 @@ func TestCreateDomConfigOnlyCom1(t *testing.T) {
   chardev = "charserial0"
   name = "org.lfedge.eve.console.0"
 
+[chardev "charqga"]
+  backend = "socket"
+  path = "/run/hypervisor/kvm/%s/qga"
+  server = "on"
+  wait = "off"
+
+[device]
+  driver = "virtserialport"
+  chardev = "charqga"
+  name = "org.qemu.guest_agent.0"
+
 
 
 [device "pci.2"]
@@ -623,7 +647,7 @@ func TestCreateDomConfigOnlyCom1(t *testing.T) {
   driver = "vhost-vsock-pci"
   disable-legacy = "on"
   guest-cid = "3"
-`, DefaultUUID, DefaultDomainName, DefaultDomainName, DefaultDomainName)
+`, DefaultUUID, DefaultDomainName, DefaultDomainName, DefaultDomainName, DefaultDomainName)
 		if string(result) != expected {
 			t.Errorf("got an unexpected resulting config %s", string(result))
 		}
@@ -709,6 +733,17 @@ func TestCreateDomConfigOnlyCom1(t *testing.T) {
   driver = "virtconsole"
   chardev = "charserial0"
   name = "org.lfedge.eve.console.0"
+
+[chardev "charqga"]
+  backend = "socket"
+  path = "/run/hypervisor/kvm/%s/qga"
+  server = "on"
+  wait = "off"
+
+[device]
+  driver = "virtserialport"
+  chardev = "charqga"
+  name = "org.qemu.guest_agent.0"
 
 
 
@@ -862,7 +897,7 @@ func TestCreateDomConfigOnlyCom1(t *testing.T) {
   driver = "vhost-vsock-pci"
   disable-legacy = "on"
   guest-cid = "3"
-`, DefaultDomainName, DefaultDomainName, DefaultDomainName)
+`, DefaultDomainName, DefaultDomainName, DefaultDomainName, DefaultDomainName)
 		if string(result) != expected {
 			t.Errorf("got an unexpected resulting config %s", string(result))
 		}
@@ -894,6 +929,42 @@ func TestCreateDomConfigAmd64(t *testing.T) {
 	result = setStaticVsockCid(result)
 	if string(result) != domConfigAmd64() {
 		t.Errorf("got an unexpected resulting config %s", string(result))
+	}
+}
+
+func TestCreateDomConfigStartsQEMUOnTheLayerDirName(t *testing.T) {
+	t.Parallel()
+
+	volume := filepath.Join(t.TempDir(), "volumes", "v#0.qcow2")
+	if err := os.MkdirAll(filepath.Dir(volume), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(volume, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := layers.Ensure(volume); err != nil {
+		t.Fatal(err)
+	}
+	conf, err := os.CreateTemp(t.TempDir(), "config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	disks := []types.DiskStatus{{Format: zconfig.Format_QCOW2, FileLocation: volume, Devtype: "hdd"}}
+	config, aa := domainConfigAndAssignableAdapters(nil)
+	if err := kvmIntel.CreateDomConfig(DefaultDomainName, config, types.DomainStatus{},
+		disks, &aa, nil, swtpmCtrlSock, conf); err != nil {
+		t.Fatalf("CreateDomConfig failed %v", err)
+	}
+	result, err := os.ReadFile(conf.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("file = %q", filepath.Join(layers.Dir(volume), "base.qcow2"))
+	if !strings.Contains(string(result), want) {
+		t.Errorf("the config has no %s", want)
+	}
+	if strings.Contains(string(result), fmt.Sprintf("file = %q", volume)) {
+		t.Errorf("the config starts QEMU on the volume path %s", volume)
 	}
 }
 
@@ -1308,6 +1379,17 @@ func domConfigArm64() string {
   chardev = "charserial0"
   name = "org.lfedge.eve.console.0"
 
+[chardev "charqga"]
+  backend = "socket"
+  path = "/run/hypervisor/kvm/%s/qga"
+  server = "on"
+  wait = "off"
+
+[device]
+  driver = "virtserialport"
+  chardev = "charqga"
+  name = "org.qemu.guest_agent.0"
+
 
 
 [vnc "default"]
@@ -1496,7 +1578,7 @@ func domConfigArm64() string {
   driver = "vhost-vsock-pci"
   disable-legacy = "on"
   guest-cid = "3"
-`, DefaultDomainName, DefaultDomainName, DefaultDomainName)
+`, DefaultDomainName, DefaultDomainName, DefaultDomainName, DefaultDomainName)
 }
 
 func domConfigAmd64FML() string {
@@ -1600,6 +1682,17 @@ func domConfigAmd64FML() string {
   driver = "virtconsole"
   chardev = "charserial0"
   name = "org.lfedge.eve.console.0"
+
+[chardev "charqga"]
+  backend = "socket"
+  path = "/run/hypervisor/kvm/%s/qga"
+  server = "on"
+  wait = "off"
+
+[device]
+  driver = "virtserialport"
+  chardev = "charqga"
+  name = "org.qemu.guest_agent.0"
 
 
 
@@ -1800,7 +1893,7 @@ func domConfigAmd64FML() string {
   driver = "vhost-vsock-pci"
   disable-legacy = "on"
   guest-cid = "3"
-`, DefaultUUID, DefaultDomainName, DefaultDomainName, DefaultDomainName)
+`, DefaultUUID, DefaultDomainName, DefaultDomainName, DefaultDomainName, DefaultDomainName)
 }
 
 func domConfigAmd64Legacy() string {
@@ -1891,6 +1984,17 @@ func domConfigAmd64Legacy() string {
   driver = "virtconsole"
   chardev = "charserial0"
   name = "org.lfedge.eve.console.0"
+
+[chardev "charqga"]
+  backend = "socket"
+  path = "/run/hypervisor/kvm/%s/qga"
+  server = "on"
+  wait = "off"
+
+[device]
+  driver = "virtserialport"
+  chardev = "charqga"
+  name = "org.qemu.guest_agent.0"
 
 
 
@@ -2081,7 +2185,7 @@ func domConfigAmd64Legacy() string {
   driver = "vhost-vsock-pci"
   disable-legacy = "on"
   guest-cid = "3"
-`, DefaultDomainName, DefaultDomainName, DefaultDomainName)
+`, DefaultDomainName, DefaultDomainName, DefaultDomainName, DefaultDomainName)
 }
 
 func domConfigAmd64() string {
@@ -2172,6 +2276,17 @@ func domConfigAmd64() string {
   driver = "virtconsole"
   chardev = "charserial0"
   name = "org.lfedge.eve.console.0"
+
+[chardev "charqga"]
+  backend = "socket"
+  path = "/run/hypervisor/kvm/%s/qga"
+  server = "on"
+  wait = "off"
+
+[device]
+  driver = "virtserialport"
+  chardev = "charqga"
+  name = "org.qemu.guest_agent.0"
 
 
 
@@ -2358,7 +2473,7 @@ func domConfigAmd64() string {
   driver = "vhost-vsock-pci"
   disable-legacy = "on"
   guest-cid = "3"
-`, DefaultDomainName, DefaultDomainName, DefaultDomainName)
+`, DefaultDomainName, DefaultDomainName, DefaultDomainName, DefaultDomainName)
 }
 
 func domConfigContainerVNC() string {
@@ -3665,5 +3780,23 @@ func TestCreateDomConfigBlockIOThread(t *testing.T) {
 					hasObject, hasDevice, tt.want, got)
 			}
 		})
+	}
+}
+
+// zedmanager can hand over the name that a raw volume had while it had a
+// layer. The file is mounted into the container of QEMU by its name.
+func TestCurrentDisksHaveThePathOfTheVolumeAsItIsNow(t *testing.T) {
+	now := filepath.Join(t.TempDir(), "volume#0.raw")
+	if err := os.WriteFile(now, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	before := strings.TrimSuffix(now, "raw") + "qcow2"
+	disks := []types.DiskStatus{{FileLocation: before}, {FileLocation: "/dev/zvol/pool/volume"}}
+	current := currentDisks(disks)
+	if current[0].FileLocation != now || current[1].FileLocation != disks[1].FileLocation {
+		t.Errorf("currentDisks() = %s, %s", current[0].FileLocation, current[1].FileLocation)
+	}
+	if disks[0].FileLocation != before {
+		t.Error("currentDisks() changed the status of the caller")
 	}
 }

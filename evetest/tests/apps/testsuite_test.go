@@ -30,7 +30,9 @@
 //	                             through eve-tools/bpftrace-compiler
 //	<topic>_helpers_test.go      what one topic's tests build before they run,
 //	                             plus the assertions meaningless outside it;
-//	                             purge_helpers_test.go is the worked example
+//	                             purge_helpers_test.go is the worked example,
+//	                             snapshot_helpers_test.go holds the VM, its
+//	                             marker and the reported snapshot
 //
 // Reading a file, listing a directory, testing for a path and flushing caches
 // are NOT here: they are EdgeDevice methods in the framework
@@ -106,6 +108,16 @@ import (
 //   - TestAppRestart -- controller-requested restarts (restart counter
 //     bumps, no purge) bring the app back to RUNNING; regression test for
 //     a stale QMP handler quitting the re-created domain.
+//   - TestAppSnapshot -- a snapshot of a VM's volumes is taken, rolled back
+//     to, kept across a device reboot and deleted, checked against what the
+//     device reports and against what the volumes hold. Runs on ext4 here
+//     and on ZFS at the end of the suite.
+//   - TestAppSnapshotLive -- snapshots of a running VM: taken with the guest
+//     frozen and without, replaced, rolled back to and deleted, with only the
+//     rollback restarting the VM; shares TestAppSnapshot's device.
+//   - TestAppSnapshotHardReboot -- the device is reset in the middle of the
+//     creation, the deletion and the rollback of a snapshot, and comes back
+//     with the data of the VM intact; same device.
 //   - TestAppTeardownWithRemovedAdapter -- the app and the model entry of
 //     its assigned adapter are deleted in one configuration; the device
 //     must release the adapter without the entry and not reboot; regression
@@ -185,8 +197,9 @@ import (
 // the same combination a second time; a test that cannot say anything on the
 // hypervisor it was given skips instead.
 //
-// TestContainerdCPUs is the very last test: its boot options differ, so the
-// framework creates yet another device for it.
+// TestContainerdCPUs comes after them: its boot options differ, so the
+// framework creates yet another device for it. The ZFS variant of
+// TestAppSnapshot is the very last one, as no other test wants a ZFS device.
 func TestAppsSuite(test *testing.T) {
 	evetest.Init(test)
 	defer evetest.Close()
@@ -234,6 +247,15 @@ func TestAppsSuite(test *testing.T) {
 		},
 		evetest.TestCase{
 			Test: TestAppRestart,
+		},
+		evetest.TestCase{
+			Test: TestAppSnapshot,
+		},
+		evetest.TestCase{
+			Test: TestAppSnapshotLive,
+		},
+		evetest.TestCase{
+			Test: TestAppSnapshotHardReboot,
 		},
 		evetest.TestCase{
 			Test: TestAppTeardownWithRemovedAdapter,
@@ -303,6 +325,20 @@ func TestAppsSuite(test *testing.T) {
 		},
 		evetest.TestCase{
 			Test: TestContainerdCPUs,
+		},
+		evetest.TestCase{
+			Test: TestAppSnapshot,
+			Variants: []evetest.TestVariant{
+				{
+					Name: "TestAppSnapshotOnZFS",
+					Parameters: []evetest.TestParameterValue{
+						{
+							Key:   evetest.FilesystemParameterKey,
+							Value: evetest.FilesystemZFS,
+						},
+					},
+				},
+			},
 		},
 	)
 }

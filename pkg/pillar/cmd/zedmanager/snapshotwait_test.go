@@ -61,8 +61,15 @@ func newSnapshotWaitTestContext(t *testing.T, configs []types.VolumesSnapshotCon
 	assert.NoError(t, err)
 	assert.NoError(t, subDomainStatus.Activate())
 
+	pubDomainConfig, err := ps.NewPublication(pubsub.PublicationOptions{
+		AgentName: agentName,
+		TopicType: types.DomainConfig{},
+	})
+	assert.NoError(t, err)
+
 	return &zedmanagerContext{
 		snapshotsRestored:    true,
+		pubDomainConfig:      pubDomainConfig,
 		pubVolumesSnapConfig: pubSnapConfig,
 		subVolumesSnapStatus: subSnapStatus,
 		subDomainStatus:      subDomainStatus,
@@ -175,16 +182,14 @@ func TestDoUpdateWaitsForSnapshot(t *testing.T) {
 // A purge must not go past bringing the app down while a snapshot is in
 // flight; going on would end in RecreateVolumes.
 func TestRemoveAIStatusWaitsForSnapshot(t *testing.T) {
-	app := uuid.Must(uuid.FromString(appA))
+	app := uuid.Must(uuid.FromString("11111111-1111-1111-1111-111111111111"))
 	inFlight := []types.VolumesSnapshotConfig{
-		{SnapshotID: "s1", AppUUID: app},
+		{SnapshotID: "s2", AppUUID: app},
 	}
-	status := types.AppInstanceStatus{
-		UUIDandVersion:  types.UUIDandVersion{UUID: app, Version: "1"},
-		PurgeInprogress: types.BringDown,
-	}
-	ctx := newSnapshotWaitTestContext(t, inFlight, nil)
-	assert.NotPanics(t, func() { removeAIStatus(ctx, &status) })
+	ctx, appConfig := newIdleAppTestContext(t, inFlight, nil)
+	status := lookupAppInstanceStatus(ctx, appConfig.Key())
+	status.PurgeInprogress = types.BringDown
+	removeAIStatus(ctx, status)
 	assert.Equal(t, types.BringDown, status.PurgeInprogress)
 }
 
@@ -264,14 +269,35 @@ func TestSnapshotAnswerResumesTheApp(t *testing.T) {
 	}
 }
 
+// A snapshot is not deleted on the word of the saved config, which can be
+// older than the snapshot. That the config is the one of the controller is
+// told by zedagent after the config itself, so the apps have to be looked at
+// again then.
+func TestSnapshotThatTheControllerDroppedGoesOnceItsConfigIsKnown(t *testing.T) {
+	app := uuid.Must(uuid.FromString("11111111-1111-1111-1111-111111111111"))
+	listed, unlisted := existingSnapshot(rollbackTestSnapshot, app), existingSnapshot("s2", app)
+	ctx, appConfig := newIdleAppTestContext(t, kept(listed, unlisted),
+		[]types.VolumesSnapshotStatus{listed, unlisted})
+
+	updateAIStatusUUID(ctx, appConfig.Key())
+	assert.NotNil(t, snapshotConfig(ctx, "s2"), "the config could be the saved one")
+
+	handleZedAgentStatusImpl(ctx, "zedagent", types.ZedAgentStatus{ConfigGetStatus: types.ConfigGetReadSaved})
+	assert.NotNil(t, snapshotConfig(ctx, "s2"))
+
+	handleZedAgentStatusImpl(ctx, "zedagent", types.ZedAgentStatus{ConfigGetStatus: types.ConfigGetSuccess})
+	assert.Nil(t, snapshotConfig(ctx, "s2"), "the deletion is asked for by taking the config away")
+}
+
 // The wait also has to hold for an operation that the same call started.
 func TestAppWaitsForTheSnapshotOperationItStarts(t *testing.T) {
 	app := uuid.Must(uuid.FromString("11111111-1111-1111-1111-111111111111"))
 
 	t.Run("deletion in doUpdate", func(t *testing.T) {
-		// The config of the app does not list s2.
-		unlisted := existingSnapshot("s2", app)
-		ctx, appConfig := newIdleAppTestContext(t, kept(unlisted), []types.VolumesSnapshotStatus{unlisted})
+		// The config of the app does not list s2. The one it lists exists.
+		listed, unlisted := existingSnapshot(rollbackTestSnapshot, app), existingSnapshot("s2", app)
+		ctx, appConfig := newIdleAppTestContext(t, kept(listed, unlisted),
+			[]types.VolumesSnapshotStatus{listed, unlisted})
 		ctx.configFromController = true
 		status := lookupAppInstanceStatus(ctx, appConfig.Key())
 
@@ -279,20 +305,5 @@ func TestAppWaitsForTheSnapshotOperationItStarts(t *testing.T) {
 
 		assert.Nil(t, snapshotConfig(ctx, "s2"), "the deletion is asked for by taking the config away")
 		assert.Equal(t, types.RecreateVolumes, status.PurgeInprogress)
-	})
-	t.Run("creation in a purge", func(t *testing.T) {
-		config := types.VolumesSnapshotConfig{SnapshotID: "s2", AppUUID: app}
-		ctx, appConfig := newIdleAppTestContext(t, nil, nil)
-		status := lookupAppInstanceStatus(ctx, appConfig.Key())
-		useDomainStatus(t, ctx, types.DomainStatus{UUIDandVersion: status.UUIDandVersion})
-		status.PurgeInprogress = types.BringDown
-		status.SnapStatus.SnapshotTakenType = types.SnapshotImmediate
-		status.SnapStatus.PreparedVolumesSnapshotConfigs = []types.VolumesSnapshotConfig{config}
-
-		removeAIStatus(ctx, status)
-
-		assert.NotNil(t, snapshotConfig(ctx, "s2"), "the creation must be asked for")
-		assert.Empty(t, status.SnapStatus.PreparedVolumesSnapshotConfigs, "and only once")
-		assert.Equal(t, types.BringDown, status.PurgeInprogress)
 	})
 }

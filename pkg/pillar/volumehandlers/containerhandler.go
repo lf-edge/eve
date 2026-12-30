@@ -93,7 +93,7 @@ func (handler *volumeHandlerContainer) Populate() (bool, error) {
 	return false, nil
 }
 
-func (handler *volumeHandlerContainer) CreateSnapshot() (interface{}, time.Time, error) {
+func (handler *volumeHandlerContainer) CreateSnapshot(string) (interface{}, time.Time, error) {
 	//TODO implement me
 	errStr := fmt.Sprintf("CreateSnapshot not implemented for container volumes")
 	handler.log.Error(errStr)

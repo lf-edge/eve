@@ -7,7 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	zconfig "github.com/lf-edge/eve-api/go/config"
 	"github.com/lf-edge/eve/pkg/pillar/diskmetrics"
+	"github.com/lf-edge/eve/pkg/pillar/hypervisor"
+	"github.com/lf-edge/eve/pkg/pillar/layers"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	"github.com/lf-edge/eve/pkg/pillar/utils"
 	fileutils "github.com/lf-edge/eve/pkg/pillar/utils/file"
@@ -38,6 +41,9 @@ const (
 	// snapshotVerify checks the images of a snapshot whose action failed
 	// before a reboot, see restoreSnapshotState
 	snapshotVerify
+	// snapshotFree deletes from its other volumes a snapshot that has lost
+	// one, and keeps its status, see dropSnapshotsOf
+	snapshotFree
 )
 
 // imageVerifier is a volume handler whose volume has an image that a failed
@@ -45,6 +51,51 @@ const (
 type imageVerifier interface {
 	VerifyImage() error
 }
+
+// snapshotNamer is a volume handler that knows the meta of a snapshot before
+// it creates it.
+// vmUser is a volume handler that works on the images of a running VM
+// through that VM.
+type vmUser interface {
+	UseVM(vm *layers.VM)
+}
+
+func snapshotVolumeHandler(ctx *volumemgrContext, status *types.VolumeStatus, vm *layers.VM) volumehandlers.VolumeHandler {
+	handler := getSnapshotVolumeHandler(ctx, status)
+	if user, ok := handler.(vmUser); ok {
+		user.UseVM(vm)
+	}
+	return handler
+}
+
+type snapshotNamer interface {
+	SnapshotMeta(snapshotID string) interface{}
+}
+
+// snapshotSpacer is a volume handler that can tell how much disk space a
+// snapshot action needs, see snapshotSpace.
+type snapshotSpacer interface {
+	SpaceToFreeze() uint64
+	SpaceToMerge(snapshotMeta interface{}) uint64
+}
+
+// rollbackPreparer is a volume handler that can do what may fail of a
+// rollback before the volume changes, and take it back.
+type rollbackPreparer interface {
+	PrepareRollback(snapshotMeta interface{}) error
+	CancelRollback(snapshotMeta interface{})
+}
+
+// A rollback that left some volumes on the snapshot and others not is tried
+// again, here and at the next boot. Its status says so in the retry
+// condition of its error, which is also what tells of it after a reboot and
+// while the next attempt waits for its turn.
+const rollbackRetryCondition = "The rollback is tried again when the device boots, or when it is asked for again"
+
+var (
+	rollbackTries      = 3
+	rollbackRetryPause = 5 * time.Second
+)
 
 func (action snapshotAction) String() string {
 	switch action {
@@ -58,6 +109,8 @@ func (action snapshotAction) String() string {
 		return "drop"
 	case snapshotVerify:
 		return "verify the images of"
+	case snapshotFree:
+		return "free the volumes of"
 	default:
 		return "do nothing to"
 	}
@@ -75,6 +128,12 @@ type snapshotWork struct {
 	// with the error.
 	sound    []string
 	unusable map[string]string
+	// mix is set if a rollback has, or may have, left some volumes on the
+	// snapshot and others not.
+	mix bool
+	// freeze tells how the freeze of the guest went, for a creation that
+	// found the app running.
+	freeze hypervisor.GuestFreezeResult
 }
 
 func (d *snapshotWork) noteUnusable(volume *types.VolumeStatus, err error) {
@@ -99,6 +158,7 @@ var (
 	getSnapshotVolumeHandler = func(ctx *volumemgrContext, status *types.VolumeStatus) volumehandlers.VolumeHandler {
 		return volumehandlers.GetVolumeHandler(log, ctx, status)
 	}
+	remainingDiskSpace          = getRemainingDiskSpace
 	saveVolumesSnapshotStatus   = serializeVolumesSnapshotStatus
 	loadVolumesSnapshotStatus   = deserializeVolumesSnapshotStatus
 	snapshotRecordDir           = types.GetSnapshotDir
@@ -169,9 +229,15 @@ func restoreSnapshotState(status *types.VolumesSnapshotStatus) {
 		status.Verifying = true
 	case types.VolumesSnapshotStateCreated:
 	case types.VolumesSnapshotStateRollingBack:
-		// Without an error it was cut off, and goes on once zedmanager
-		// has published the config again.
-		status.Verifying = status.HasError()
+		if status.HasError() && status.ErrorRetryCondition == "" {
+			// It changed no volume.
+			status.Verifying = true
+			break
+		}
+		// Cut off, or some volumes are on the snapshot and others not. It
+		// goes on once zedmanager has published the config again.
+		status.ClearErrorWithSource()
+		status.ErrorRetryCondition = rollbackRetryCondition
 	case types.VolumesSnapshotStateDeleting:
 		// Cut off, or failed and due for another attempt.
 		status.ClearErrorWithSource()
@@ -184,7 +250,8 @@ func restoreSnapshotState(status *types.VolumesSnapshotStatus) {
 }
 
 func snapshotError(status *types.VolumesSnapshotStatus, format string, args ...interface{}) {
-	errDesc := types.ErrorDescription{}
+	// See rollbackRetryCondition for what it tells.
+	errDesc := types.ErrorDescription{ErrorRetryCondition: status.ErrorRetryCondition}
 	errDesc.Error = fmt.Sprintf(format, args...)
 	log.Error(errDesc.Error)
 	status.SetErrorWithSourceAndDescription(errDesc, types.VolumesSnapshotStatus{})
@@ -360,9 +427,19 @@ func reconcileSnapshot(ctx *volumemgrContext, snapshotID string) {
 		return
 	}
 	// What is left of an earlier action is not the outcome of this one.
+	// That a rollback has left the volumes in a mix stays until one works.
+	mix := action == snapshotRollback && status.ErrorRetryCondition != ""
 	status.Verifying = false
 	status.ClearErrorWithSource()
-	_ = publishVolumesSnapshotStatus(ctx, status)
+	if mix {
+		status.ErrorRetryCondition = rollbackRetryCondition
+	}
+	if err := publishVolumesSnapshotStatus(ctx, status); err != nil {
+		// A reboot would not know what was begun.
+		snapshotError(status, "Failed to save the record of snapshot %s, %s", snapshotID, err)
+		_ = publishVolumesSnapshotStatus(ctx, status)
+		return
+	}
 	if !taken {
 		retrySnapshotDeletions(ctx, status.AppUUID, snapshotID)
 	}
@@ -426,7 +503,13 @@ func snapshotVolumes(ctx *volumemgrContext, status *types.VolumesSnapshotStatus,
 			metas[volumeID] = snapMeta
 		}
 	}
-	for volumeID, snapMeta := range metas {
+	volumeIDs := make([]string, 0, len(metas))
+	for volumeID := range metas {
+		volumeIDs = append(volumeIDs, volumeID)
+	}
+	sort.Strings(volumeIDs)
+	for _, volumeID := range volumeIDs {
+		snapMeta := metas[volumeID]
 		volumeStatus := lookupSnapshotVolume(ctx, volumeID)
 		// A volume that is not created has no image, unless an error is
 		// what kept volumemgr from taking it up. It is not waited for:
@@ -441,7 +524,7 @@ func snapshotVolumes(ctx *volumemgrContext, status *types.VolumesSnapshotStatus,
 		case volumeStatus == nil && !ctx.signalledRestartedStatus:
 			// zedagent has not published the volumes yet.
 			return nil, true, nil
-		case (gone || leaving) && action == snapshotDelete:
+		case (gone || leaving) && (action == snapshotDelete || action == snapshotFree):
 			// The snapshot goes with the image.
 			log.Noticef("snapshotVolumes: snapshot %s: volume %s is gone", status.SnapshotID, volumeID)
 			delete(status.VolumeSnapshotMeta, volumeID)
@@ -473,7 +556,7 @@ func startSnapshotAction(ctx *volumemgrContext, status *types.VolumesSnapshotSta
 		return
 	}
 	if snapshotID, busy := ctx.snapshotOpInFlight[status.AppUUID]; busy {
-		log.Noticef("startSnapshotAction(%s) %s waits for snapshot %s of the app",
+		log.Noticef("startSnapshotAction(%s) %s waits for the worker on the app (snapshot %q)",
 			status.SnapshotID, action, snapshotID)
 		ctx.snapshotsWaiting[status.SnapshotID] = true
 		return
@@ -485,9 +568,34 @@ func startSnapshotAction(ctx *volumemgrContext, status *types.VolumesSnapshotSta
 		return
 	}
 	if err != nil {
+		failRollbackClean(status, action)
 		snapshotError(status, "Failed to %s snapshot %s: %s", action, status.SnapshotID, err)
 		_ = publishVolumesSnapshotStatus(ctx, status)
 		return
+	}
+	need := snapshotSpace(ctx, status.AppUUID, action, volumes)
+	if need > 0 && !ctx.globalConfig.GlobalValueBool(types.IgnoreDiskCheckForApps) {
+		remaining, err := remainingDiskSpace(ctx)
+		switch {
+		case err != nil || remaining >= need:
+		case action == snapshotFree:
+			// The deletion of the snapshot gets to it.
+			log.Warnf("startSnapshotAction(%s): no room to %s it: %d bytes needed, %d remain",
+				status.SnapshotID, action, need, remaining)
+			return
+		default:
+			snapshotError(status, "Failed to %s snapshot %s: it needs %d bytes of disk space, %d remain",
+				action, status.SnapshotID, need, remaining)
+			_ = publishVolumesSnapshotStatus(ctx, status)
+			return
+		}
+	}
+	if action == snapshotCreate {
+		if err := nameSnapshotFiles(ctx, status, volumes); err != nil {
+			snapshotError(status, "Failed to %s snapshot %s: %s", action, status.SnapshotID, err)
+			_ = publishVolumesSnapshotStatus(ctx, status)
+			return
+		}
 	}
 	work := snapshotWork{action: action, appUUID: status.AppUUID, status: *status, volumes: volumes}
 	// The worker counts a job as pending a moment longer than it takes to
@@ -503,6 +611,7 @@ func startSnapshotAction(ctx *volumemgrContext, status *types.VolumesSnapshotSta
 			ctx.snapshotsWaiting[status.SnapshotID] = true
 			return
 		}
+		failRollbackClean(status, action)
 		snapshotError(status, "Failed to %s snapshot %s: %s", action, status.SnapshotID, err)
 		_ = publishVolumesSnapshotStatus(ctx, status)
 		return
@@ -513,6 +622,79 @@ func startSnapshotAction(ctx *volumemgrContext, status *types.VolumesSnapshotSta
 	}
 	for _, volume := range volumes {
 		ctx.snapshotVolumesInFlight[volume.status.Key()] = status.SnapshotID
+	}
+}
+
+// snapshotSpace returns how much disk space the action needs that volumemgr
+// does not count for the volumes yet. A creation takes the data that the
+// volumes have out of what the volumes can grow into, see UsageFromStatus of
+// the file handler. A deletion needs room for its merges while it runs.
+func snapshotSpace(ctx *volumemgrContext, appUUID uuid.UUID, action snapshotAction, volumes []snapshotVolume) uint64 {
+	var vm *layers.VM
+	if action == snapshotDelete || action == snapshotFree {
+		vm, _ = runningVM(appUUID)
+	}
+	var need uint64
+	for _, volume := range volumes {
+		spacer, ok := snapshotVolumeHandler(ctx, &volume.status, vm).(snapshotSpacer)
+		switch {
+		case !ok:
+		case action == snapshotCreate:
+			need += spacer.SpaceToFreeze()
+		case action == snapshotDelete || action == snapshotFree:
+			need += spacer.SpaceToMerge(volume.meta)
+		}
+	}
+	return need
+}
+
+// nameSnapshotFiles puts what the creation is going to make on the volumes
+// into the record. A creation that a reboot cuts off cannot do that any more,
+// and the deletion of the snapshot removes what the record names. So the
+// creation must not start without this record.
+func nameSnapshotFiles(ctx *volumemgrContext, status *types.VolumesSnapshotStatus, volumes []snapshotVolume) error {
+	named := false
+	for _, volume := range volumes {
+		namer, ok := getSnapshotVolumeHandler(ctx, &volume.status).(snapshotNamer)
+		if !ok {
+			continue
+		}
+		if meta := namer.SnapshotMeta(status.SnapshotID); meta != nil {
+			status.VolumeSnapshotMeta[volume.status.VolumeID.String()] = meta
+			named = true
+		}
+	}
+	if !named {
+		return nil
+	}
+	return publishVolumesSnapshotStatus(ctx, status)
+}
+
+// refreshVolumePaths publishes the volumes whose path a snapshot action has
+// changed: a raw volume has a qcow2 name while it has a layer.
+func refreshVolumePaths(ctx *volumemgrContext, d *snapshotWork) {
+	for _, volume := range d.volumes {
+		vs := ctx.LookupVolumeStatus(volume.status.Key())
+		if vs == nil {
+			continue
+		}
+		path := layers.VolumePath(vs.FileLocation)
+		if path == vs.FileLocation {
+			continue
+		}
+		log.Noticef("refreshVolumePaths: volume %s is at %s now", vs.Key(), path)
+		// The disk metric of a volume is known by its path.
+		if metric := lookupAppDiskMetric(ctx, vs.FileLocation); metric != nil {
+			unpublishAppDiskMetrics(ctx, metric)
+		}
+		vs.FileLocation = path
+		vs.ContentFormat = zconfig.Format_QCOW2
+		if filepath.Ext(path) == ".raw" {
+			vs.ContentFormat = zconfig.Format_RAW
+		}
+		publishVolumeStatus(ctx, vs)
+		updateVolumeRefStatus(ctx, vs)
+		_ = createOrUpdateAppDiskMetrics(ctx, agentName, vs)
 	}
 }
 
@@ -569,6 +751,48 @@ func deferDestroyForSnapshot(ctx *volumemgrContext, status *types.VolumeStatus) 
 	return true
 }
 
+// dropSnapshotsOf is for a volume that is about to be destroyed: a snapshot
+// that covers it goes with it, and what it has on the other volumes is
+// freed. Its status stays, like that of a creation that failed, with the
+// reason: so it is not reported as good, not rolled back to and not taken
+// again, until zedmanager does not want it any more.
+func dropSnapshotsOf(ctx *volumemgrContext, volume *types.VolumeStatus) {
+	volumeID := volume.VolumeID.String()
+	var snapshotIDs []string
+	for snapshotID, st := range ctx.pubVolumesSnapStatus.GetAll() {
+		if _, covers := st.(types.VolumesSnapshotStatus).VolumeSnapshotMeta[volumeID]; covers {
+			snapshotIDs = append(snapshotIDs, snapshotID)
+		}
+	}
+	sort.Strings(snapshotIDs)
+	for _, snapshotID := range snapshotIDs {
+		status := lookupVolumesSnapshotStatus(ctx, snapshotID)
+		// A layer names the generation of the volume that it is of.
+		if layer, ok := status.VolumeSnapshotMeta[volumeID].(string); ok && filepath.IsAbs(layer) &&
+			layer != layers.LayerPath(volume.PathName(), snapshotID) {
+			continue
+		}
+		if status.State == types.VolumesSnapshotStateDeleting ||
+			(lookupVolumesSnapshotConfig(ctx, snapshotID) == nil && ctx.snapshotConfigsComplete) {
+			// Its deletion finds the volume gone.
+			continue
+		}
+		delete(status.VolumeSnapshotMeta, volumeID)
+		status.State = types.VolumesSnapshotStateCreating
+		status.Verifying = false
+		// Not a rollback that waits for another attempt any more.
+		status.ErrorRetryCondition = ""
+		snapshotError(status, "Snapshot %s is gone: volume %s, which it covers, was replaced or removed",
+			snapshotID, volume.DisplayName)
+		if err := publishVolumesSnapshotStatus(ctx, status); err != nil {
+			continue
+		}
+		if len(status.VolumeSnapshotMeta) > 0 {
+			startSnapshotAction(ctx, status, snapshotFree, nil)
+		}
+	}
+}
+
 // destroyVolumesAfterSnapshot destroys the volumes that waited for the work
 // on the snapshot, unless something refers to them again.
 func destroyVolumesAfterSnapshot(ctx *volumemgrContext, snapshotID string) {
@@ -598,17 +822,139 @@ func snapshotWorker(ctxPtr interface{}, w worker.Work) worker.WorkResult {
 	ctx := ctxPtr.(*volumemgrContext)
 	d := w.Description.(snapshotWork)
 	snapshotID := d.status.SnapshotID
+	// domainmgr holds the lock while it starts the app: under it the app
+	// either runs or does not for the whole action.
+	lock := layers.AppLock(d.appUUID.String())
+	lock.Lock()
+	defer lock.Unlock()
+	vm, domainName := runningVM(d.appUUID)
+	var failures []string
+	switch {
+	case d.action != snapshotRollback:
+		failures = runSnapshotAction(ctx, &d, vm)
+	case vm != nil:
+		failures = []string{"the app, which has to be down"}
+		failRollbackClean(&d.status, d.action)
+	default:
+		failures = rollBack(ctx, &d)
+	}
+	if d.action == snapshotCreate {
+		d.status.Consistency = types.SnapshotConsistencyOffline
+		if vm != nil && len(failures) == 0 {
+			if err := switchToSnapshot(&d, vm, domainName); err != nil {
+				failures = []string{"the running app, " + err.Error()}
+			}
+		}
+	}
+	if len(failures) > 0 && d.action == snapshotFree {
+		// The error that tells why the snapshot is gone stays. Its deletion
+		// gets to what is left.
+		log.Errorf("snapshotWorker: failed to %s snapshot %s for %s", d.action, snapshotID,
+			strings.Join(failures, "; "))
+	} else if len(failures) > 0 && d.action != snapshotVerify {
+		snapshotError(&d.status, "Failed to %s snapshot %s for %s",
+			d.action, snapshotID, strings.Join(failures, "; "))
+		if d.action == snapshotCreate {
+			removePartialSnapshot(ctx, &d, vm)
+		}
+	}
+	return worker.WorkResult{Key: w.Key, Description: d}
+}
+
+// failRollbackClean is for a rollback that fails without a change to a
+// volume: the snapshot is what it was before. Not if an earlier rollback has
+// left the volumes in a mix.
+func failRollbackClean(status *types.VolumesSnapshotStatus, action snapshotAction) {
+	if action == snapshotRollback && status.ErrorRetryCondition == "" {
+		status.State = types.VolumesSnapshotStateCreated
+	}
+}
+
+// rollBack rolls all volumes back or none, as far as it can: what may fail
+// is done on every volume first, where the handler can do that. A rollback
+// that fails after a volume has changed leaves some volumes on the snapshot
+// and others not. It is tried again, and if that does not help, no volume of
+// the snapshot is to be used: the error on them keeps the app down. Returns
+// what failed.
+func rollBack(ctx *volumemgrContext, d *snapshotWork) []string {
+	d.mix = d.status.ErrorRetryCondition != ""
+	var failures []string
+	for try := 1; try <= rollbackTries; try++ {
+		d.sound, d.unusable = nil, nil
+		if failure := prepareRollback(ctx, d); failure != "" {
+			failures = []string{failure}
+		} else {
+			failures = runSnapshotAction(ctx, d, nil)
+		}
+		if len(failures) == 0 {
+			d.status.ErrorRetryCondition = ""
+			return nil
+		}
+		if !d.mix {
+			// An image that cannot be used is checked again at boot, which
+			// goes by the state.
+			if len(d.unusable) == 0 {
+				failRollbackClean(&d.status, d.action)
+			}
+			return failures
+		}
+		if try < rollbackTries {
+			log.Warnf("rollBack: snapshot %s, attempt %d: %s", d.status.SnapshotID, try, strings.Join(failures, "; "))
+			time.Sleep(rollbackRetryPause)
+		}
+	}
+	if d.unusable == nil {
+		d.unusable = make(map[string]string)
+	}
+	for _, volume := range d.volumes {
+		if _, noted := d.unusable[volume.status.Key()]; !noted {
+			d.unusable[volume.status.Key()] = fmt.Sprintf(
+				"The rollback to snapshot %s did not get to all volumes of the app", d.status.SnapshotID)
+		}
+	}
+	d.status.ErrorRetryCondition = rollbackRetryCondition
+	return failures
+}
+
+// prepareRollback does on every volume what may fail of the rollback and
+// changes none. It takes that back and returns what failed if it fails on
+// one.
+func prepareRollback(ctx *volumemgrContext, d *snapshotWork) string {
+	for i, volume := range d.volumes {
+		preparer, ok := snapshotVolumeHandler(ctx, &volume.status, nil).(rollbackPreparer)
+		if !ok {
+			continue
+		}
+		err := preparer.PrepareRollback(volume.meta)
+		if err == nil {
+			continue
+		}
+		d.noteUnusable(&volume.status, err)
+		for _, prepared := range d.volumes[:i] {
+			if preparer, ok := snapshotVolumeHandler(ctx, &prepared.status, nil).(rollbackPreparer); ok {
+				preparer.CancelRollback(prepared.meta)
+			}
+		}
+		return fmt.Sprintf("volume %s, %s", volume.status.VolumeID, err)
+	}
+	return ""
+}
+
+// runSnapshotAction does the action on one volume after the other and returns
+// what failed.
+func runSnapshotAction(ctx *volumemgrContext, d *snapshotWork, vm *layers.VM) []string {
+	snapshotID := d.status.SnapshotID
 	var failures []string
 	for i, volume := range d.volumes {
 		volumeID := volume.status.VolumeID.String()
-		volumeHandler := getSnapshotVolumeHandler(ctx, &volume.status)
+		volumeHandler := snapshotVolumeHandler(ctx, &volume.status, vm)
 		log.Noticef("snapshotWorker: %s snapshot %s for volume %s", d.action, snapshotID, volumeID)
 		var err error
 		switch d.action {
 		case snapshotCreate:
 			var snapshotMeta interface{}
 			var timeCreated time.Time
-			snapshotMeta, timeCreated, err = volumeHandler.CreateSnapshot()
+			snapshotMeta, timeCreated, err = volumeHandler.CreateSnapshot(snapshotID)
 			if err == nil {
 				d.status.TimeCreated = timeCreated
 			}
@@ -619,7 +965,7 @@ func snapshotWorker(ctxPtr interface{}, w worker.Work) worker.WorkResult {
 			}
 		case snapshotRollback:
 			err = volumeHandler.RollbackToSnapshot(volume.meta)
-		case snapshotDelete:
+		case snapshotDelete, snapshotFree:
 			err = volumeHandler.DeleteSnapshot(volume.meta)
 		case snapshotVerify:
 			if verifier, ok := volumeHandler.(imageVerifier); ok {
@@ -634,7 +980,7 @@ func snapshotWorker(ctxPtr interface{}, w worker.Work) worker.WorkResult {
 		}
 		if err == nil {
 			log.Noticef("snapshotWorker: %s snapshot %s for volume %s done", d.action, snapshotID, volumeID)
-			if d.action == snapshotDelete {
+			if d.action == snapshotDelete || d.action == snapshotFree {
 				// Not every handler takes a second deletion.
 				delete(d.status.VolumeSnapshotMeta, volumeID)
 			}
@@ -642,28 +988,27 @@ func snapshotWorker(ctxPtr interface{}, w worker.Work) worker.WorkResult {
 		}
 		d.noteUnusable(&volume.status, err)
 		failure := fmt.Sprintf("volume %s, %s", volumeID, err)
-		if d.action == snapshotRollback && i > 0 {
-			failure += fmt.Sprintf(" (%d of %d volumes are rolled back)", i, len(d.volumes))
+		if d.action == snapshotRollback {
+			// A handler that prepares the rollback has changed the volume
+			// if what comes after that fails.
+			_, prepared := volumeHandler.(rollbackPreparer)
+			d.mix = d.mix || i > 0 || prepared
+			if i > 0 {
+				failure += fmt.Sprintf(" (%d of %d volumes are rolled back)", i, len(d.volumes))
+			}
 		}
 		failures = append(failures, failure)
-		if d.action != snapshotDelete {
+		if d.action != snapshotDelete && d.action != snapshotFree {
 			break
 		}
 		// Go on: every volume that loses the snapshot frees space.
 	}
-	if len(failures) > 0 && d.action != snapshotVerify {
-		snapshotError(&d.status, "Failed to %s snapshot %s for %s",
-			d.action, snapshotID, strings.Join(failures, "; "))
-		if d.action == snapshotCreate {
-			removePartialSnapshot(ctx, &d)
-		}
-	}
-	return worker.WorkResult{Key: w.Key, Description: d}
+	return failures
 }
 
 // removePartialSnapshot deletes what a failed creation left on the volumes:
 // nothing is going to refer to it.
-func removePartialSnapshot(ctx *volumemgrContext, d *snapshotWork) {
+func removePartialSnapshot(ctx *volumemgrContext, d *snapshotWork, vm *layers.VM) {
 	for _, volume := range d.volumes {
 		volumeID := volume.status.VolumeID.String()
 		meta, ok := d.status.VolumeSnapshotMeta[volumeID]
@@ -675,7 +1020,7 @@ func removePartialSnapshot(ctx *volumemgrContext, d *snapshotWork) {
 			// snapshot gets to it.
 			continue
 		}
-		if err := getSnapshotVolumeHandler(ctx, &volume.status).DeleteSnapshot(meta); err != nil {
+		if err := snapshotVolumeHandler(ctx, &volume.status, vm).DeleteSnapshot(meta); err != nil {
 			log.Errorf("removePartialSnapshot: snapshot %s stays on volume %s: %s",
 				d.status.SnapshotID, volumeID, err)
 			d.noteUnusable(&volume.status, err)
@@ -694,9 +1039,11 @@ func processSnapshotResult(ctxPtr interface{}, res worker.WorkResult) error {
 	d := res.Description.(snapshotWork)
 	snapshotID := d.status.SnapshotID
 	delete(ctx.snapshotOpInFlight, d.appUUID)
+	refreshVolumePaths(ctx, &d)
 	destroyVolumesAfterSnapshot(ctx, snapshotID)
 	applyVolumeErrors(ctx, &d)
 	finishSnapshotAction(ctx, &d.status, d.action)
+	noteGuestThaw(ctx, &d)
 	// The config can have changed while the worker was busy.
 	reconcileSnapshot(ctx, snapshotID)
 	driveSnapshots(ctx)
@@ -871,17 +1218,21 @@ func lookupVolumesSnapshotConfig(ctx *volumemgrContext, key string) *types.Volum
 	return &config
 }
 
-// publishVolumesSnapshotStatus publishes the status and saves it as the
-// record of the snapshot, which is what is known of it after a reboot.
+// publishVolumesSnapshotStatus saves the status as the record of the
+// snapshot, which is what is known of it after a reboot, and publishes it.
+// zedmanager acts on what is published, so a status that could not be saved
+// is published only if it tells of an error.
 func publishVolumesSnapshotStatus(ctx *volumemgrContext, status *types.VolumesSnapshotStatus) error {
 	key := status.Key()
 	log.Functionf("publishVolumesSnapshotStatus(%s)", key)
-	pub := ctx.pubVolumesSnapStatus
-	_ = pub.Publish(key, *status)
 	err := saveVolumesSnapshotStatus(key, status)
 	if err != nil {
 		log.Errorf("publishVolumesSnapshotStatus(%s): no record: %s", key, err)
+		if !status.HasError() {
+			return err
+		}
 	}
+	_ = ctx.pubVolumesSnapStatus.Publish(key, *status)
 	return err
 }
 

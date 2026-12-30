@@ -57,6 +57,37 @@ expected. Therefore, it is essential to consider the current state of the node
 and the availability of resources when planning to use application snapshots for
 rollback.
 
+### Snapshot of a Running Application
+
+Whether an application keeps running while a snapshot is taken or deleted
+depends on its volumes:
+
+* A VM whose volumes are raw or qcow2 files, which is what a device with an
+  ext4 persist partition has, keeps running. A snapshot that is requested for
+  it is taken at once, and a snapshot that is no longer wanted is deleted
+  while the VM runs.
+* A VM with volumes on ZFS is stopped for the snapshot and started again.
+* A rollback always stops the application, as it replaces the content of its
+  disks.
+
+If the guest of a running VM runs the QEMU guest agent, EVE asks it to freeze
+the filesystems for the moment of the snapshot, so that the snapshot holds
+filesystems in a consistent state. Without the agent the snapshot holds the
+disks as a power cut at that moment would leave them, which is called
+crash-consistent. A guest that does not thaw its filesystems afterwards is
+restarted by EVE.
+
+A snapshot that comes with an update of the application is taken when the
+application is down for that update.
+
+No snapshot is taken while an update of EVE itself is being tested. A snapshot
+that is requested in that time is taken once the update is confirmed, and an
+update of the application that comes with it waits as well.
+
+A container, and a volume of another format than raw or qcow2 on an ext4
+persist partition, cannot have a snapshot. A snapshot of an application with
+such a volume fails with an error that says so.
+
 ## EVE-Controller Application Snapshot API
 
 This section describes how the controller interacts with the device to manage
@@ -233,9 +264,9 @@ snapshot deletion process.
 As of now, EVE supports a maximum of only one snapshot, as set by the
 controller. EVE automatically manages the number of snapshots to ensure it
 doesn't exceed this limit. If a new snapshot is requested when one already
-exists, EVE will delete the older snapshot to make room for the new one. This
+exists, EVE will delete the older snapshot once the new one is taken. This
 ensures that you always have the most recent snapshot available for backup and
-recovery.
+recovery, and that the application is never without a snapshot in between.
 
 ## Snapshot Storage
 
@@ -252,6 +283,20 @@ means that new snapshots don't immediately take up a lot of storage space.
 Instead, they grow over time as changes are made to the system. This approach is
 storage-efficient and minimizes the immediate impact on available storage
 capacity.
+
+### Space That a Snapshot Takes
+
+A snapshot keeps the data that a volume holds when it is taken. From then on
+the volume can use up to its maximum size in addition to that data, as the
+application can overwrite all of it. EVE counts that when it decides whether a
+new volume fits on the device, and reports it in the size of the volume.
+
+EVE refuses a snapshot if the data of the volumes does not fit into the space
+that is left for volumes on the device, with an error that names both sizes.
+That can happen on a disk with much free space, if the maximum sizes of the
+volumes add up to the size of the disk. Replacing a snapshot needs that space
+twice for a short time, and deleting one can need space as well. A snapshot
+that cannot be deleted for lack of space stays, with an error.
 
 ### Handling Purgeable Volumes in EVE
 

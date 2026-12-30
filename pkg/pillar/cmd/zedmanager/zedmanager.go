@@ -56,7 +56,10 @@ type zedmanagerContext struct {
 	snapshotsRestored bool
 	// configFromController is set once zedagent got a config from the
 	// controller, as opposed to the saved one. See snapshotsToDelete.
-	configFromController  bool
+	configFromController bool
+	// updateTestOver is set once nodeagent has told that no update of EVE
+	// is on trial. See snapshotWaitsForUpdateTest.
+	updateTestOver        bool
 	pubAppNetworkConfig   pubsub.Publication
 	subAppNetworkStatus   pubsub.Subscription
 	subAppRuntimeStatus   pubsub.Subscription
@@ -70,6 +73,7 @@ type zedmanagerContext struct {
 	subEdgeNodeInfo       pubsub.Subscription
 	pubVolumesSnapConfig  pubsub.Publication
 	subVolumesSnapStatus  pubsub.Subscription
+	subGuestFrozenStatus  pubsub.Subscription
 	subAssignableAdapters pubsub.Subscription
 	globalConfig          *types.ConfigItemValueMap
 	appToPurgeCounterMap  objtonum.Map
@@ -399,6 +403,21 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 	ctx.subZedAgentStatus = subZedAgentStatus
 	subZedAgentStatus.Activate()
 
+	subNodeAgentStatus, err := ps.NewSubscription(pubsub.SubscriptionOptions{
+		AgentName:     "nodeagent",
+		MyAgentName:   agentName,
+		TopicImpl:     types.NodeAgentStatus{},
+		Activate:      true,
+		Ctx:           &ctx,
+		CreateHandler: handleNodeAgentStatusCreate,
+		ModifyHandler: handleNodeAgentStatusModify,
+		WarningTime:   warningTime,
+		ErrorTime:     errorTime,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	// subscribe to zedmanager(myself) to get AppInstancestatus events
 	subAppInstanceStatus, err := ps.NewSubscription(pubsub.SubscriptionOptions{
 		AgentName:     "zedmanager",
@@ -436,6 +455,23 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 	}
 	ctx.subVolumesSnapStatus = subVolumesSnapshotStatus
 	_ = subVolumesSnapshotStatus.Activate()
+
+	subGuestFrozenStatus, err := ps.NewSubscription(pubsub.SubscriptionOptions{
+		AgentName:     "volumemgr",
+		MyAgentName:   agentName,
+		TopicImpl:     types.GuestFrozenStatus{},
+		Activate:      false,
+		Ctx:           &ctx,
+		CreateHandler: handleGuestFrozenStatusImpl,
+		ModifyHandler: handleGuestFrozenStatusModify,
+		WarningTime:   warningTime,
+		ErrorTime:     errorTime,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	ctx.subGuestFrozenStatus = subGuestFrozenStatus
+	_ = subGuestFrozenStatus.Activate()
 
 	subENClusterAppStatus, err := ps.NewSubscription(pubsub.SubscriptionOptions{
 		AgentName:     "zedkube",
@@ -589,6 +625,9 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 		case change := <-subZedAgentStatus.MsgChan():
 			subZedAgentStatus.ProcessChange(change)
 
+		case change := <-subNodeAgentStatus.MsgChan():
+			subNodeAgentStatus.ProcessChange(change)
+
 		case change := <-subAppInstanceStatus.MsgChan():
 			subAppInstanceStatus.ProcessChange(change)
 			// A high-priority app may have just reached a running state; this
@@ -598,6 +637,9 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 
 		case change := <-subVolumesSnapshotStatus.MsgChan():
 			subVolumesSnapshotStatus.ProcessChange(change)
+
+		case change := <-subGuestFrozenStatus.MsgChan():
+			subGuestFrozenStatus.ProcessChange(change)
 
 		case change := <-subENClusterAppStatus.MsgChan():
 			subENClusterAppStatus.ProcessChange(change)
@@ -1275,32 +1317,7 @@ func handleModify(ctxArg interface{}, key string,
 			oldConfig.FixedResources.BootOrder, config.FixedResources.BootOrder)
 	}
 
-	// A snapshot is deemed necessary whenever the application requires a restart, as this typically
-	// indicates a significant change in the application, such as an upgrade.
-	if status.SnapStatus.SnapshotTakenType == types.SnapshotImmediate ||
-		(status.SnapStatus.SnapshotTakenType == types.SnapshotOnUpgrade && (needRestart || needPurge)) {
-		// Save the list of the volumes that need to be backed up. We will use this list to create the snapshot when
-		// it's triggered. We cannot trigger the snapshot creation here immediately, as the VM
-		// should be stopped first. But we still need to save the list of volumes that are known only at this point.
-		status.SnapStatus.PreparedVolumesSnapshotConfigs = prepareVolumesSnapshotConfigs(ctx, oldConfig, config)
-		err := saveAppInstanceConfigForSnapshot(status, oldConfig)
-		if err != nil {
-			log.Errorf("handleModify(%v) for %s: error saving old config for snapshots: %v",
-				config.UUIDandVersion, config.DisplayName, err)
-			// Do not report it to the controller, as the controller do not expect snapshot-creation related errors
-		}
-	}
-
-	if status.SnapStatus.SnapshotTakenType == types.SnapshotImmediate {
-		// this is okay as a clash with updated volumes is prevented later by
-		// "Need purge due to %s but not a purgeCmd", so if the user
-		// updates the volumes but does not set the purgeCmd but does
-		// an immediate snapshot, the immediate snapshot will not trigger
-		// an update of the volumes as the purgeCmd is missing
-		status.PurgeInprogress = types.DownloadAndVerify
-		status.PurgeStartedAt = time.Now()
-		restartReason = "Restart to create immediate snapshot"
-	}
+	keepConfigForNewSnapshots(oldConfig, config)
 
 	// Check if we need to roll back to a snapshot, and if so, mark the application
 	// as in purge state. We can apply snapshot only when the application is halted.
@@ -1675,6 +1692,27 @@ func handleGlobalConfigDelete(ctxArg interface{}, key string,
 	log.Functionf("handleGlobalConfigDelete done for %s", key)
 }
 
+func handleNodeAgentStatusCreate(ctxArg interface{}, key string, statusArg interface{}) {
+	handleNodeAgentStatusModify(ctxArg, key, statusArg, nil)
+}
+
+// handleNodeAgentStatusModify takes every app up again when the trial of an
+// update of EVE is over: snapshots waited for that, see takeSnapshots.
+func handleNodeAgentStatusModify(ctxArg interface{}, _ string, statusArg interface{}, _ interface{}) {
+	ctx := ctxArg.(*zedmanagerContext)
+	over := !statusArg.(types.NodeAgentStatus).UpdateInprogress
+	if over == ctx.updateTestOver {
+		return
+	}
+	ctx.updateTestOver = over
+	if !over {
+		return
+	}
+	for _, st := range ctx.pubAppInstanceStatus.GetAll() {
+		updateAIStatusUUID(ctx, st.(types.AppInstanceStatus).Key())
+	}
+}
+
 func handleZedAgentStatusCreate(ctxArg interface{}, key string,
 	statusArg interface{}) {
 	handleZedAgentStatusImpl(ctxArg, key, statusArg)
@@ -1694,8 +1732,14 @@ func handleZedAgentStatusImpl(ctxArg interface{}, key string,
 	if status.ConfigGetStatus == types.ConfigGetSuccess || status.ConfigGetStatus == types.ConfigGetReadSaved {
 		ensureDelayBaseTime(ctxPtr)
 	}
-	if status.ConfigGetStatus == types.ConfigGetSuccess {
+	if status.ConfigGetStatus == types.ConfigGetSuccess && !ctxPtr.configFromController {
 		ctxPtr.configFromController = true
+		// zedagent publishes the app configs before this status. So a
+		// snapshot that the config of the controller no longer lists was
+		// kept when that config came: it could have been the saved one.
+		for _, st := range ctxPtr.pubAppInstanceStatus.GetAll() {
+			updateAIStatusUUID(ctxPtr, st.(types.AppInstanceStatus).Key())
+		}
 	}
 
 	if ctxPtr.currentProfile != status.CurrentProfile {

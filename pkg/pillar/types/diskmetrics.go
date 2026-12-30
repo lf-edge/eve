@@ -71,6 +71,9 @@ var ReportDirPaths = []string{
 var AppPersistPaths = []string{
 	VolumeEncryptedDirName,
 	VolumeClearDirName,
+	// The image files below the top one of a volume with a snapshot
+	VolumeEncryptedDirName + "-layers",
+	VolumeClearDirName + "-layers",
 	DownloaderDir,
 	VerifierDir,
 	ContainerdDir,

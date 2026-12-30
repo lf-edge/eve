@@ -26,6 +26,7 @@ import (
 	"github.com/lf-edge/eve/pkg/pillar/controllerconn"
 	"github.com/lf-edge/eve/pkg/pillar/flextimer"
 	"github.com/lf-edge/eve/pkg/pillar/hardware"
+	"github.com/lf-edge/eve/pkg/pillar/layers"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	"github.com/lf-edge/eve/pkg/pillar/utils"
 	"github.com/lf-edge/eve/pkg/pillar/utils/persist"
@@ -903,11 +904,15 @@ func getCellularMetrics(ctx *zedagentContext) (cellularMetrics []*metrics.Cellul
 }
 
 func getDiskInfo(ctx *zedagentContext, vrs types.VolumeRefStatus, appDiskDetails *metrics.AppDiskMetric) error {
-	appDiskMetric := lookupAppDiskMetric(ctx, vrs.ActiveFileLocation)
+	// zedmanager can have the name that a raw volume had before a snapshot
+	// gave it a layer or took its last one away. The metric is under the
+	// name that the volume has now.
+	disk := layers.VolumePath(vrs.ActiveFileLocation)
+	appDiskMetric := lookupAppDiskMetric(ctx, disk)
 	if appDiskMetric == nil {
-		return fmt.Errorf("getDiskInfo: No AppDiskMetric found for %s", vrs.ActiveFileLocation)
+		return fmt.Errorf("getDiskInfo: No AppDiskMetric found for %s", disk)
 	}
-	appDiskDetails.Disk = vrs.ActiveFileLocation
+	appDiskDetails.Disk = disk
 	appDiskDetails.Used = base.RoundToMbytes(appDiskMetric.UsedBytes)
 	appDiskDetails.Provisioned = base.RoundToMbytes(appDiskMetric.ProvisionedBytes)
 	appDiskDetails.DiskType = appDiskMetric.DiskType
@@ -1168,8 +1173,8 @@ func encodeProxyStatus(proxyConfig *types.ProxyConfig) *info.ProxyStatus {
 	return status
 }
 
-// appErrors returns the lifecycle and runtime errors of aiStatus, skipping unset
-// ones so that no empty entry is reported.
+// appErrors returns the lifecycle, runtime and frozen-guest errors of aiStatus,
+// skipping unset ones so that no empty entry is reported.
 func appErrors(aiStatus *types.AppInstanceStatus) []*info.ErrorInfo {
 	var errs []*info.ErrorInfo
 	if !aiStatus.ErrorTime.IsZero() {

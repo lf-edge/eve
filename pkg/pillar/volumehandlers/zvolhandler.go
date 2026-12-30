@@ -280,7 +280,7 @@ func (handler *volumeHandlerZVol) getVolumeFilePath() (string, error) {
 	return pathToFile, nil
 }
 
-func (handler *volumeHandlerZVol) CreateSnapshot() (interface{}, time.Time, error) {
+func (handler *volumeHandlerZVol) CreateSnapshot(string) (interface{}, time.Time, error) {
 	handler.log.Noticef("CreateSnapshot for ZFS-based volume %s", handler.status.Key())
 	snapshotName, err := zfs.CreateSnapshot(handler.status.ZVolName())
 	if err != nil {

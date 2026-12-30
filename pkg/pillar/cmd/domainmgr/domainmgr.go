@@ -44,6 +44,7 @@ import (
 	"github.com/lf-edge/eve/pkg/pillar/hypervisor"
 	"github.com/lf-edge/eve/pkg/pillar/kernelcmdline"
 	"github.com/lf-edge/eve/pkg/pillar/kubeapi"
+	"github.com/lf-edge/eve/pkg/pillar/layers"
 	"github.com/lf-edge/eve/pkg/pillar/pubsub"
 	"github.com/lf-edge/eve/pkg/pillar/qemudump"
 	"github.com/lf-edge/eve/pkg/pillar/sema"
@@ -1555,6 +1556,10 @@ func maybeRetryBoot(ctx *domainContext, status *types.DomainStatus) {
 		status.ClearError()
 	}
 
+	// As in doActivate.
+	lock := layers.AppLock(status.UUIDandVersion.UUID.String())
+	lock.Lock()
+	defer lock.Unlock()
 	filename := domCfgFilename(config.AppNum)
 	file, err := os.Create(filename)
 	if err != nil {
@@ -2054,6 +2059,11 @@ func doActivate(ctx *domainContext, config types.DomainConfig,
 		adaptersFailed(ctx, config, status, *errDescription)
 		return
 	}
+	// volumemgr holds this lock while it changes which files the volumes of
+	// the app consist of. The start runs on one set of them.
+	lock := layers.AppLock(status.UUIDandVersion.UUID.String())
+	lock.Lock()
+	defer lock.Unlock()
 	if err := checkDiskFormats(status.DiskStatusList); err != nil {
 		log.Errorf("Failed to check disk format: %v", err.Error())
 		// The disk format can still be settling. DiskConfig carries
@@ -2319,14 +2329,17 @@ func checkDiskFormats(disks []types.DiskStatus) error {
 		if ds.Format == zconfig.Format_FmtUnknown || ds.Format == zconfig.Format_CONTAINER {
 			continue
 		}
-		format, err := utils.GetVolumeFormat(log, ds.FileLocation)
+		// The config can have the name and the format that the volume
+		// had before a snapshot.
+		file, expected := layers.Disk(ds.FileLocation, ds.Format)
+		format, err := utils.GetVolumeFormat(log, file)
 		if err != nil {
 			return err
 		}
-		if format != ds.Format {
+		if format != expected {
 			return fmt.Errorf("Disk format mismatch, format in config %v and output of qemu-img/zfs get %v\n"+
 				"Note: Format mismatch may be because of disk corruption also.",
-				ds.Format, format)
+				expected, format)
 		}
 	}
 	return nil

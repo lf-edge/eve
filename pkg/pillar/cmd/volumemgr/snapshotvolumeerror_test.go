@@ -57,7 +57,8 @@ func TestUnusableImagePutsAnErrorOnTheVolume(t *testing.T) {
 		assert.Contains(t, refError(ctx, ids[0]), "qemu-img check failed", "zedmanager looks at the VolumeRefStatus")
 		assert.Empty(t, volumeError(ctx, ids[1]))
 		status, _ := snapshotStatus(pub, "s1")
-		assert.Equal(t, types.VolumesSnapshotStateRollingBack, status.State)
+		assert.Equal(t, types.VolumesSnapshotStateRollingBack, status.State,
+			"the state makes a boot check the image again")
 		assert.Equal(t, []string{volumeKey(ids[0])}, named(status))
 	})
 	t.Run("action that fails on an image that is consistent", func(t *testing.T) {

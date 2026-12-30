@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/lf-edge/eve/pkg/pillar/base"
+	"github.com/lf-edge/eve/pkg/pillar/pubsub"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
@@ -23,7 +24,14 @@ func newStartDelayTestContext(t *testing.T) *zedmanagerContext {
 	if !timer.Stop() {
 		<-timer.C
 	}
-	return &zedmanagerContext{priorityStartTimer: timer}
+	// No app has a status: the handlers find none to update.
+	ps := pubsub.New(pubsub.NewMemoryDriver(), logrus.StandardLogger(), log)
+	pub, err := ps.NewPublication(pubsub.PublicationOptions{
+		AgentName: agentName,
+		TopicType: types.AppInstanceStatus{},
+	})
+	assert.NoError(t, err)
+	return &zedmanagerContext{priorityStartTimer: timer, pubAppInstanceStatus: pub}
 }
 
 // TestAppStartTimeConfigBeforeZedAgentStatus covers the ordering where an

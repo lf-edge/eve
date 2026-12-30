@@ -93,6 +93,7 @@ func newRollbackTestContext(t *testing.T) (*zedmanagerContext, types.AppInstance
 		pubVolumeRefConfig:        newPub(agentName, types.VolumeRefConfig{}),
 		subAppNetworkStatus:       newSub("zedrouter", types.AppNetworkStatus{}),
 		subAppRuntimeStatus:       newSub("zedrouter", types.AppRuntimeStatus{}),
+		subGuestFrozenStatus:      newSub("volumemgr", types.GuestFrozenStatus{}),
 	}
 	mapPublisher, err := objtonum.NewObjNumPublisher(log, ps, agentName, false, &types.UuidToNum{})
 	assert.NoError(t, err)
@@ -355,6 +356,21 @@ func TestRollbackWaitsForTheDomainToBeDown(t *testing.T) {
 		status := lookupAppInstanceStatus(ctx, config.Key())
 		status.SnapStatus.HasRollbackRequest = true
 		useDomainStatus(t, ctx, types.DomainStatus{UUIDandVersion: status.UUIDandVersion, Activated: true})
+
+		doUpdate(ctx, config, status)
+
+		assert.Zero(t, snapshotConfig(ctx, rollbackTestSnapshot).RollbackCount)
+		assert.True(t, status.SnapStatus.HasRollbackRequest)
+	})
+	// domainmgr starts a domain at a time of its own, also again after a
+	// boot that failed, and says BOOTING only once it is at it.
+	t.Run("domainmgr was asked to start the domain", func(t *testing.T) {
+		ctx, config := newRollbackTestContext(t)
+		status := lookupAppInstanceStatus(ctx, config.Key())
+		status.SnapStatus.HasRollbackRequest = true
+		useDomainStatus(t, ctx, types.DomainStatus{UUIDandVersion: status.UUIDandVersion, State: types.HALTED})
+		assert.NoError(t, ctx.pubDomainConfig.Publish(config.Key(),
+			types.DomainConfig{UUIDandVersion: status.UUIDandVersion, Activate: true}))
 
 		doUpdate(ctx, config, status)
 
