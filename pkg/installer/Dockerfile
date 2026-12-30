@@ -28,7 +28,7 @@ RUN cargo sbom > sbom.spdx.json
 
 RUN cp "/usr/local/my-installer/target/$CARGO_BUILD_TARGET/release/installer" /usr/local/my-installer/target/installer
 
-FROM lfedge/eve-debug:baa66a7dd442ddeca2c4498e7a92346525d3b1f2 AS debug
+FROM lfedge/eve-debug:e5600c333c22bb79eaaf25cd4c5af7d6fa918534 AS debug
 
 # Dockerfile to build installer img initrd
 FROM lfedge/eve-alpine:baaf760745e9195ab7785673983a7d9d51586166 AS build

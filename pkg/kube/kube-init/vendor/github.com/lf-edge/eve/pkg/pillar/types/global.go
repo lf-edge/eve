@@ -249,6 +249,10 @@ const (
 	// zvol on EVE-k ZFS nodes. Empty string disables the timer.
 	// Standard 5-field cron syntax; cronValidator enforced.
 	VaultTrimCron GlobalSettingKey = "timer.vault.trim.cron"
+	// VaultTrimCreditMarginPercent is the share of the disk size that the
+	// free space of the ZFS pool must keep above the blocks volumemgr stops
+	// counting as EVE overhead because a vault trim would release them.
+	VaultTrimCreditMarginPercent GlobalSettingKey = "storage.vault.trim.credit.margin.percent"
 	// ZFSPoolTrimCron is the cron schedule for periodic zpool trim of the
 	// persist pool on EVE-k ZFS nodes. Empty string disables the timer.
 	ZFSPoolTrimCron GlobalSettingKey = "timer.zfs.pool.trim.cron"
@@ -487,6 +491,9 @@ const (
 	// unschedulable before deciding whether to skip pod eviction.  Increase this value if nodes
 	// fetch config at widely staggered intervals.  Min 1, Max 1000, default 2.
 	KubernetesDrainAllNodesConfigMultiple GlobalSettingKey = "kubernetes.drain.allnodes.config.multiple"
+	// KubernetesDrainQuorumWaitTimeout : how long in seconds a node drain waits in total for
+	// another node to take the workloads and for etcd to keep quorum without this node.
+	KubernetesDrainQuorumWaitTimeout GlobalSettingKey = "kubernetes.drain.quorum.wait.timeout"
 
 	// MemoryMonitorEnabled : Enable memory monitor
 	MemoryMonitorEnabled GlobalSettingKey = "memory-monitor.enabled"
@@ -1252,6 +1259,8 @@ func NewConfigItemSpecMap() ConfigItemSpecMap {
 	configItemSpecMap.AddIntItem(Dom0DiskUsageMaxBytes, 2*1024*1024*1024,
 		100*1024*1024, 0xFFFFFFFF)
 	configItemSpecMap.AddIntItem(StorageZfsReserved, 20, 1, 99)
+	// VaultTrimCreditMarginPercent: default 5%; 100 disables the credit
+	configItemSpecMap.AddIntItem(VaultTrimCreditMarginPercent, 5, 0, 100)
 	// LonghornDiskReservedGB - Default 2 GB. 0 = no reservation. LonghornDiskReservedGBDisabled = disable override.
 	configItemSpecMap.AddIntItem(LonghornDiskReservedGB, 2, 0, LonghornDiskReservedGBDisabled)
 	configItemSpecMap.AddIntItem(ForceFallbackCounter, 0, 0, 0xFFFFFFFF)
@@ -1293,6 +1302,7 @@ func NewConfigItemSpecMap() ConfigItemSpecMap {
 	configItemSpecMap.AddIntItem(KubernetesDrainTimeout, DefaultDrainTimeoutHours, 1, 0xFFFFFFFF)
 	configItemSpecMap.AddIntItem(DrainSkipK8sAPINotReachableTimeout, DefaultDrainSkipK8sAPINotReachableTimeoutSeconds, 1, 0xFFFFFFFF)
 	configItemSpecMap.AddIntItem(KubernetesDrainAllNodesConfigMultiple, DefaultClusterWideDetectWindowMultiple, 1, 1000)
+	configItemSpecMap.AddIntItem(KubernetesDrainQuorumWaitTimeout, DefaultDrainQuorumWaitTimeoutSeconds, 1, 0xFFFFFFFF)
 	// Internal Memory Monitoring section
 	configItemSpecMap.AddBoolItem(InternalMemoryMonitorStoreEnabled, true)
 	configItemSpecMap.AddBoolItem(InternalMemoryMonitorAnalyzeEnabled, true)

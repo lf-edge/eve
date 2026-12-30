@@ -444,7 +444,7 @@ type EdgeNodeClusterStatus struct {
 
 	// LBInterfaces - load balancer interface configurations.
 	// Only populated on the bootstrap node when LoadBalancerService is configured.
-	// IPPrefix strings are in CIDR notation consumed by cluster-init.sh via jq.
+	// IPPrefix strings are in CIDR notation consumed by kube-init.
 	LBInterfaces []LBInterfaceConfig
 
 	// LBIPPrefixes - LB CIDR pool strings populated on every cluster node
@@ -497,6 +497,16 @@ const (
 	// NodeDeviceNameAnnotation carries the device name, as the controller
 	// knows it, stamped by the device hosting the node.
 	NodeDeviceNameAnnotation = "device-name"
+)
+
+const (
+	// TieBreakerConfigAppliedLabel is the node label kube-init sets to
+	// TieBreakerConfigAppliedValue on every node once it has applied the
+	// tie-breaker config. Nodes upgraded from earlier releases already
+	// carry it, so neither string may change.
+	TieBreakerConfigAppliedLabel = "tie-breaker-config-applied"
+	// TieBreakerConfigAppliedValue is the value of TieBreakerConfigAppliedLabel.
+	TieBreakerConfigAppliedValue = "1"
 )
 
 // KubeQuorumRecoveryStatus is a device's progress against

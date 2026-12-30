@@ -30,7 +30,7 @@ require (
 	github.com/jackwakefield/gopac v1.0.2
 	github.com/k8snetworkplumbingwg/network-attachment-definition-client v1.5.0
 	github.com/lf-edge/edge-containers v0.0.0-20261115122227-84b20c8a4501
-	github.com/lf-edge/eve-api/go v0.0.0-20261104182329-7570235438d6
+	github.com/lf-edge/eve-api/go v0.0.0-20261230091539-a04516cb1a3c
 	github.com/lf-edge/eve-libs v0.0.0-20261116174020-38d6aaf3b5d9
 	github.com/lf-edge/eve/pkg/kube/cnirpc v0.0.0-20261015084011-20eade920485
 	github.com/lf-edge/go-qemu v0.0.0-20231121152149-4c467eda0c56
@@ -72,6 +72,7 @@ require (
 	k8s.io/utils v0.0.0-20251002143259-bc988d571ff4
 	kubevirt.io/api v1.8.4
 	kubevirt.io/client-go v1.8.4
+	sigs.k8s.io/yaml v1.6.0
 	tags.cncf.io/container-device-interface v0.8.1
 )
 
@@ -272,7 +273,6 @@ require (
 	sigs.k8s.io/kustomize/kyaml v0.20.1 // indirect
 	sigs.k8s.io/randfill v1.0.0 // indirect
 	sigs.k8s.io/structured-merge-diff/v6 v6.3.0 // indirect
-	sigs.k8s.io/yaml v1.6.0 // indirect
 	tags.cncf.io/container-device-interface/specs-go v0.8.0 // indirect
 )
 

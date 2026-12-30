@@ -6,7 +6,7 @@ require (
 	github.com/euank/go-kmsg-parser/v3 v3.0.1-0.20260828084355-cb9d397d28e3
 	github.com/golang/protobuf v1.5.4
 	github.com/google/go-cmp v0.7.0
-	github.com/lf-edge/eve-api/go v0.0.0-20261104182329-7570235438d6
+	github.com/lf-edge/eve-api/go v0.0.0-20261230091539-a04516cb1a3c
 	github.com/lf-edge/eve/pkg/pillar v0.0.0-20261213181819-04e6746304d9
 	github.com/onsi/gomega v1.36.1
 	github.com/sirupsen/logrus v1.10.2

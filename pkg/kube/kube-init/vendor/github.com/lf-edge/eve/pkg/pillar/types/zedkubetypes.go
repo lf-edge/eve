@@ -29,6 +29,9 @@ const (
 	// to derive the cluster-wide simultaneous-drain detection window.
 	// A value of 2 covers nodes that poll at opposite edges of their config fetch windows.
 	DefaultClusterWideDetectWindowMultiple = 2
+	// DefaultDrainQuorumWaitTimeoutSeconds is how long a node drain waits for
+	// the other nodes before it continues anyway
+	DefaultDrainQuorumWaitTimeoutSeconds = 3600
 )
 
 // KubeNodeStatus - Enum for the status of a Kubernetes node
