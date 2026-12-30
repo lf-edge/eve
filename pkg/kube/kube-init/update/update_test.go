@@ -17,6 +17,7 @@ import (
 
 	"github.com/lf-edge/eve/pkg/kube/kube-init/k3s"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/kcus"
+	"github.com/lf-edge/eve/pkg/kube/kube-init/nodeagentstatus"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/state"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 )
@@ -946,4 +947,73 @@ func TestUpdateK3sInstallsShippedBinary(t *testing.T) {
 	if _, err := os.Stat(called); err == nil {
 		t.Error("the shipped version was downloaded")
 	}
+}
+
+// TestCheckNodeComponentsWaitsForCommit: an installed k3s stays in place
+// while the EVE image is under test and is swapped once it is committed.
+// A first install does not wait.
+func TestCheckNodeComponentsWaitsForCommit(t *testing.T) {
+	const oldVersion = "v1.0.0+k3s1"
+	fakeK3s := func(version string) []byte {
+		return []byte("#!/bin/sh\necho 'k3s version " + version + " (abc)'\n")
+	}
+	dir := t.TempDir()
+	origBinDir, origMarker := k3sBinDir, k3sInstalledMarker
+	origShipped, origBin := k3s.ShippedBinaryPath, k3s.K3sBinaryPath
+	k3sBinDir = filepath.Join(dir, "bin")
+	k3sInstalledMarker = state.Marker(filepath.Join(dir, "k3s-installed"))
+	k3s.ShippedBinaryPath = filepath.Join(dir, "shipped-k3s")
+	k3s.K3sBinaryPath = filepath.Join(k3sBinDir, "k3s")
+	t.Cleanup(func() {
+		k3sBinDir, k3sInstalledMarker = origBinDir, origMarker
+		k3s.ShippedBinaryPath, k3s.K3sBinaryPath = origShipped, origBin
+		k3sSwapDeferred.Store(false)
+		nodeagentstatus.ResetForTest()
+	})
+	if err := os.WriteFile(k3s.ShippedBinaryPath, fakeK3s(k3s.K3sVersion), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(k3sBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(k3s.K3sBinaryPath, fakeK3s(oldVersion), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sup := &countingStopper{}
+	check := func(wantUpdated, wantDeferred bool, wantVersion string, wantStops int) {
+		t.Helper()
+		updated, err := CheckNodeComponents(context.Background(), sup)
+		if err != nil {
+			t.Fatalf("CheckNodeComponents: %v", err)
+		}
+		if updated != wantUpdated || K3sSwapDeferred() != wantDeferred {
+			t.Errorf("updated=%v deferred=%v, want %v %v",
+				updated, K3sSwapDeferred(), wantUpdated, wantDeferred)
+		}
+		if got := k3sGetVersion(); got != wantVersion {
+			t.Errorf("installed k3s = %s, want %s", got, wantVersion)
+		}
+		if sup.stops != wantStops {
+			t.Errorf("k3s stopped %d times, want %d", sup.stops, wantStops)
+		}
+	}
+
+	nodeagentstatus.SetForTest(nodeagentstatus.NodeAgentStatus{UpdateInprogress: true})
+	check(false, true, oldVersion, 0)
+
+	nodeagentstatus.SetForTest(nodeagentstatus.NodeAgentStatus{})
+	check(true, false, k3s.K3sVersion, 1)
+
+	if err := os.Remove(k3s.K3sBinaryPath); err != nil {
+		t.Fatal(err)
+	}
+	nodeagentstatus.SetForTest(nodeagentstatus.NodeAgentStatus{UpdateInprogress: true})
+	check(true, false, k3s.K3sVersion, 1)
+}
+
+type countingStopper struct{ stops int }
+
+func (s *countingStopper) Stop() error {
+	s.stops++
+	return nil
 }

@@ -16,10 +16,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 
 	"github.com/lf-edge/eve/pkg/kube/kube-init/k3s"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/kubeconfig"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/mgmtproxy"
+	"github.com/lf-edge/eve/pkg/kube/kube-init/nodeagentstatus"
 	"github.com/lf-edge/eve/pkg/kube/kube-init/state"
 )
 
@@ -115,11 +117,25 @@ func getDesiredK3sVersion() string {
 	return v
 }
 
+// k3sSwapDeferred is set while a k3s version change waits for the EVE
+// image to be committed.
+var k3sSwapDeferred atomic.Bool
+
+// K3sSwapDeferred reports whether CheckNodeComponents put off a k3s
+// version change that it has not made since.
+func K3sSwapDeferred() bool {
+	return k3sSwapDeferred.Load()
+}
+
 // CheckNodeComponents compares the running k3s version against the
 // desired version and performs an in-place binary swap when they
 // differ. Returns (true, nil) when a swap actually happened so the
 // caller knows it must restart the supervisor; (false, nil) when
 // the running version already matches; (false, err) on failure.
+//
+// An installed k3s is left alone, with (false, nil), while the EVE
+// image is not committed: until then EVE can fall back to the previous
+// release, which must find the k3s and datastore it can run.
 //
 // The supervisor must be stopped before the new binary is dropped
 // in: the supervisor will only pick up the new bytes by re-exec'ing
@@ -137,6 +153,14 @@ func CheckNodeComponents(ctx context.Context, sup Stopper) (bool, error) {
 		currentVersion, desiredVersion)
 
 	if currentVersion == desiredVersion {
+		k3sSwapDeferred.Store(false)
+		return false, nil
+	}
+
+	if currentVersion != k3sZeroVersion && nodeagentstatus.ImageUnderTest() {
+		log.Printf("update: k3s %s -> %s waits for the EVE image to be committed",
+			currentVersion, desiredVersion)
+		k3sSwapDeferred.Store(true)
 		return false, nil
 	}
 
@@ -172,6 +196,7 @@ func CheckNodeComponents(ctx context.Context, sup Stopper) (bool, error) {
 		return false, errors.New(errMsg)
 	}
 
+	k3sSwapDeferred.Store(false)
 	PublishUpdateStatus("k3s", StatusCompleted, "")
 	log.Printf("update: k3s updated to %s (verified)", desiredVersion)
 	return true, nil

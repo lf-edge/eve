@@ -98,7 +98,7 @@ func EnsureInstalled(ctx context.Context) error {
 		case verErr != nil:
 			log.Printf("read installed version failed (%v); re-installing", verErr)
 		default:
-			log.Printf("version mismatch installed=%s want=%s; re-installing",
+			log.Printf("installed k3s %s differs from this build's %s; unpacking the installed one again",
 				ver, K3sVersion)
 		}
 		if err := state.Unmark(state.K3sInstalledUnpacked); err != nil {
@@ -140,7 +140,12 @@ func EnsureInstalled(ctx context.Context) error {
 	if err := state.Mark(state.K3sInstalledUnpacked); err != nil {
 		return fmt.Errorf("mark install: %w", err)
 	}
-	log.Printf("k3s %s installed and unpacked", K3sVersion)
+	ver, err := GetInstalledVersion()
+	if err != nil {
+		log.Printf("WARNING: read the unpacked k3s version: %v", err)
+		ver = "of unknown version"
+	}
+	log.Printf("k3s %s unpacked", ver)
 	return nil
 }
 

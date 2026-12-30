@@ -170,7 +170,9 @@ configuration at all.
 The pass changes the components only on a node whose new EVE partition is
 committed. A node that falls back to the other partition during its test
 window therefore never leaves them half upgraded, which the other partition
-could not undo.
+could not undo. k3s itself is replaced under the same condition: while its
+image is under test a node keeps running the k3s it already has, whatever
+version the image ships, and takes the new one after the commit.
 
 In a cluster the pass waits until every node runs the new image and has
 committed it, so no node runs an older image against newer components, and no
