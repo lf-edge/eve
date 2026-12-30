@@ -263,6 +263,7 @@ func maybeConvert(ctx *baseOsMgrContext, status *types.BaseOsStatus) bool {
 				Binary:    convertResizerBinary,
 				BackupDir: filepath.Join(mountDir, "backup-persist"),
 				FlagFile:  filepath.Join(mountDir, "repartition-inprogress"),
+				Logf:      log.Noticef,
 			},
 			PersistLabel: "P3",
 		}

@@ -60,6 +60,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 // defaultBackupPatterns are globs relative to the persist root. They cover the
@@ -110,6 +111,15 @@ const repartitionGrowOnly = "grow-only"
 // would perturb the measure-config PCR — and restore skips it rather than
 // restoring it into /persist.
 const manifestName = ".sha256sums"
+
+// A .json.bak that does not parse is read this many times, this far apart, before
+// `backup` leaves it out.
+const bakReadAttempts = 3
+
+var bakRetryDelay = 100 * time.Millisecond
+
+// bakRetryWait is a variable so that a test can rewrite the file between reads.
+var bakRetryWait = func() { time.Sleep(bakRetryDelay) }
 
 // volatileBackupPatterns are the backed-up files EVE itself rewrites, matched
 // against the path relative to the persist root. The device keeps running
@@ -556,8 +566,9 @@ func restorePersistFiles(backupDir, persist string) (int, error) {
 //
 //   - certs/keys (*.pem): a valid file ends each block with a "-----END" marker,
 //     so its absence means a truncated/corrupt cert -> restore.
-//   - the DevicePortConfigList and VaultConfig (*.json): must parse as JSON;
-//     truncation always yields invalid JSON -> restore.
+//   - the pubsub files, DevicePortConfigList and VaultConfig (*.json and
+//     *.json.bak): must parse as JSON; truncation always yields invalid JSON ->
+//     restore.
 //   - the fscrypt policies and protectors: must parse as the protobuf fscrypt
 //     reads them as and pass fscrypt's own validity check (see
 //     validFscryptMetadata) -> restore otherwise.
@@ -596,7 +607,7 @@ func needsRestore(rel, dst, wantDigest string) (bool, error) {
 		if !bytes.Contains(data, []byte("-----END")) {
 			return true, nil
 		}
-	case strings.HasSuffix(rel, ".json"):
+	case strings.HasSuffix(rel, ".json"), strings.HasSuffix(rel, ".json.bak"):
 		if !json.Valid(data) {
 			return true, nil
 		}
@@ -628,6 +639,9 @@ func copyTree(src, dst string) (int, error) {
 		return 0, err
 	}
 	if !info.IsDir() {
+		if strings.HasSuffix(src, ".json.bak") {
+			return copyPubsubBak(src, dst)
+		}
 		return 1, copyFileAtomic(src, dst)
 	}
 	count := 0
@@ -649,6 +663,27 @@ func copyTree(src, dst string) (int, error) {
 		return nil
 	})
 	return count, err
+}
+
+// copyPubsubBak copies a pubsub .json.bak, which pubsub rewrites in place, so a
+// read can catch it partly written. A copy which still does not parse is left out
+// without failing the backup: the .json next to it is renamed into place and is
+// backed up on its own. Returns the number of files copied.
+func copyPubsubBak(src, dst string) (int, error) {
+	for attempt := 1; ; attempt++ {
+		data, err := os.ReadFile(src)
+		if err != nil {
+			return 0, err
+		}
+		if json.Valid(data) {
+			return 1, writeFileAtomic(dst, data)
+		}
+		if attempt == bakReadAttempts {
+			fmt.Fprintf(os.Stderr, "backup: leaving out %s: not valid JSON\n", src)
+			return 0, nil
+		}
+		bakRetryWait()
+	}
 }
 
 // copyFileAtomic copies src to dst durably. The backed-up files are small, so it

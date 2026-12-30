@@ -929,3 +929,67 @@ func TestCmdRestoreCleanupRemovesFlagFirstThenBackup(t *testing.T) {
 		t.Error("cleanup must remove the backup dir")
 	}
 }
+
+func TestBackupLeavesOutUnparsablePubsubBak(t *testing.T) {
+	persist := t.TempDir()
+	backup := filepath.Join(t.TempDir(), "backup-persist")
+	bak := "status/vaultmgr/VaultConfig/global.json.bak"
+	writePersist(t, persist, persistFixture)
+	mustWrite(t, filepath.Join(persist, bak), `{"TpmKey`)
+
+	n, err := backupPersistFiles(persist, backup, defaultBackupPatterns)
+	if err != nil {
+		t.Fatalf("backup: %v", err)
+	}
+	if n != len(backedUpRels) {
+		t.Errorf("backed up %d files, want %d", n, len(backedUpRels))
+	}
+	if _, err := os.Stat(filepath.Join(backup, bak)); !os.IsNotExist(err) {
+		t.Errorf("partial %s should not be in the backup (%v)", bak, err)
+	}
+}
+
+func TestBackupKeepsPubsubBakWhichParsesOnRetry(t *testing.T) {
+	persist := t.TempDir()
+	backup := filepath.Join(t.TempDir(), "backup-persist")
+	bak := "status/vaultmgr/VaultConfig/global.json.bak"
+	writePersist(t, persist, persistFixture)
+	mustWrite(t, filepath.Join(persist, bak), `{"TpmKey`)
+
+	wait := bakRetryWait
+	t.Cleanup(func() { bakRetryWait = wait })
+	waits := 0
+	bakRetryWait = func() {
+		waits++
+		mustWrite(t, filepath.Join(persist, bak), `{"TpmKeyOnly":true}`)
+	}
+
+	if _, err := backupPersistFiles(persist, backup, defaultBackupPatterns); err != nil {
+		t.Fatalf("backup: %v", err)
+	}
+	if waits != 1 {
+		t.Errorf("waited %d times, want 1", waits)
+	}
+	if got, _ := os.ReadFile(filepath.Join(backup, bak)); string(got) != `{"TpmKeyOnly":true}` {
+		t.Errorf("%s in the backup is %q", bak, got)
+	}
+}
+
+func TestRestoreRepairsTruncatedPubsubBak(t *testing.T) {
+	persist := t.TempDir()
+	backup := filepath.Join(t.TempDir(), "backup-persist")
+	bak := "status/nim/DevicePortConfigList/global.json.bak"
+	writePersist(t, persist, persistFixture)
+	mustWrite(t, filepath.Join(persist, bak), `{"dpc":[]}`)
+	if _, err := backupPersistFiles(persist, backup, defaultBackupPatterns); err != nil {
+		t.Fatalf("backup: %v", err)
+	}
+	mustWrite(t, filepath.Join(persist, bak), `{"dpc":`)
+
+	if _, err := restorePersistFiles(backup, persist); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(persist, bak)); string(got) != `{"dpc":[]}` {
+		t.Errorf("%s not restored, got %q", bak, got)
+	}
+}
