@@ -35,6 +35,12 @@ The snapshotting feature is implemented in several agents, including:
   installation, modification, and deletion.
 * **[volumemgr](../cmd/volumemgr)**: Handles the creation,
   modification, and deletion of volume snapshots.
+* **[domainmgr](../cmd/domainmgr)**: Starts QEMU on the file that a volume
+  has at that moment, and takes the lock of the application to do so.
+* **[layers](../layers)** Package: The layer files that hold the snapshots of
+  a file volume, and the QMP commands that change them on a running VM.
+* **[hypervisor](../hypervisor)** Package: The channel and the client for the
+  QEMU guest agent, which freezes the filesystems of a guest.
 * **[utils](../utils)** Package: Contains utility functions for
   serialization and deserialization of snapshot data structures.
 
@@ -122,8 +128,8 @@ This is the main data structure that manages and tracks all snapshot-related
 activities for an app instance. It is included in the AppInstanceStatus
 structure. Its `Snapshots` field lists the snapshots of the app instance, which
 is what zedagent reports to the controller. It also includes fields that track
-the state of snapshot-related actions, such as PreparedVolumesSnapshotConfigs,
-SnapshotTakenType, HasRollbackRequest, ActiveSnapshot, and RollbackInProgress.
+the state of snapshot-related actions, such as HasRollbackRequest,
+ActiveSnapshot, and RollbackInProgress.
 
 zedmanager does not decide anything by the `Snapshots` list. It rebuilds the
 list from what volumemgr publishes, see
@@ -183,9 +189,12 @@ in [types/volumetypes.go](../types/volumetypes.go).
 
 This structure is what volumemgr reports of a snapshot to zedmanager. Its
 fields are SnapshotID, VolumeSnapshotMeta, TimeCreated, AppUUID, State,
-RollbackCount, RollbackCountKnown and ErrorAndTimeWithSource. The states and
-the error are described in
+RollbackCount, RollbackCountKnown, Verifying, Consistency and
+ErrorAndTimeWithSource. The states and the error are described in
 [Volumemgr Worker and Snapshot State](#volumemgr-worker-and-snapshot-state).
+`Consistency` says in what condition the volumes were when the snapshot was
+taken: the application was down, it ran and its guest had frozen its
+filesystems, or it ran without that, which is a crash-consistent snapshot.
 The zedmanager uses this information to update the SnapshottingStatus structure
 in the AppInstanceStatus structure.
 
@@ -194,6 +203,17 @@ to have it after a device restart. As a result, special care should be taken
 when updating the struct definition in future EVE releases. Fields marked with
 the `mandatory:"true"` tag are essential and must be present in all versions of
 the struct to ensure backward compatibility.
+
+Defined
+in [types/volumetypes.go](../types/volumetypes.go).
+
+### GuestFrozenStatus
+
+Volumemgr publishes it for an application whose guest was frozen for a
+snapshot and did not confirm the thaw. The filesystems of such a guest may be
+frozen, so zedmanager restarts the application, see
+[Snapshot of a Running Application](#snapshot-of-a-running-application). The
+status goes away when the application is down or was booted after it.
 
 Defined
 in [types/volumetypes.go](../types/volumetypes.go).
@@ -214,9 +234,9 @@ does with a snapshot follows from three things that are published anyway:
 
 | Config lists it | Status | What zedmanager does |
 |-----------------|--------|----------------------|
-| yes | none | publishes the `VolumesSnapshotConfig` when the application is down (`pendingSnapshots`, `triggerSnapshots`) |
+| yes | none | publishes the `VolumesSnapshotConfig` when the snapshot can be taken (`snapshotsToTake`, `takeSnapshots`) |
 | yes | any | keeps the `VolumesSnapshotConfig`; a creation that failed is not tried again |
-| no | any but `Deleting` | takes the `VolumesSnapshotConfig` away when the application is down (`snapshotsToDelete`, `triggerSnapshotDeletion`) |
+| no | any but `Deleting` | takes the `VolumesSnapshotConfig` away when the snapshot can be deleted (`snapshotsToDelete`, `triggerSnapshotDeletion`) |
 | either | `Deleting` | nothing: volumemgr is deleting the snapshot |
 
 The functions are in [snapshots.go](../cmd/zedmanager/snapshots.go).
@@ -269,36 +289,41 @@ internally.
 
 #### Zedmanager Initial Handling, creation
 
-1. **Detecting a New Snapshot Request**: The process begins in the handleModify
-   function in zedmanager, where EVE detects a new request for a snapshot that
-   comes with the app configuration from the controller (already parsed by
-   zedagent). This is done within the updateSnapshotsInAIStatus function. If a
-   new snapshot is detected, EVE sets the state of the application so that the
-   next time it will be purged, it will also create a snapshot.
-2. **Preparing for Snapshot Creation**: Since a snapshot can only be initiated
-   post the application stoppage, and the volumes list within the configuration
-   might have already been modified by the time of application termination,
-   leading to inconsistencies, EVE prepares the volumesSnapshotConfig with the
-   volumes list that was used when the snapshot was requested. This is done in
-   the prepareVolumesSnapshotConfigs function.
-3. **Storing the App Instance Config**: After preparing the messages to the
-   volumemgr, EVE stores the app instance config. This is done in the
-   saveAppInstanceConfigForSnapshot function, where the config is serialized and
-   stored in a file. This is necessary so that EVE can use it to roll back to
-   the previous version if the upgrade fails.
-4. **Waiting for App Deactivation**: After the above steps, EVE is ready to
-   trigger snapshot creation at a lower level, but it has to wait until the app
-   is deactivated. The deactivation of the app happens as a result of the purge
-   command handling. Zedmanager "catches" an event of the app deactivation by
-   handling a status message from the domain manager. The functions involved in
-   this process are handleDomainStatusImpl, updateAIStatusUUID, and
-   removeAIStatus.
-5. **Triggering Snapshot Creation**: Within the removeAIStatus function,
-   zedmanager understands that it is now reacting to domain deactivation. In the
-   case where there is a pending snapshot request, zedmanager triggers a message
-   to volumemgr. This is done in the triggerSnapshots function, which publishes
-   the prepared VolumeSnapshotConfigs and empties the list. The app instance
-   status is then published.
+zedmanager looks in every pass over an application (`doUpdate`) for a snapshot
+that the config lists and that volumemgr knows nothing of (`snapshotsToTake`),
+and asks for it when it can be taken (`takeSnapshots`). Nothing is kept in
+memory for a snapshot that is still to be taken, so a reboot loses none.
+
+1. **Saving the App Instance Config**: A rollback restores the config that the
+   application had when the snapshot was taken. `handleModify` saves the config
+   from before the change that lists a new snapshot
+   (`keepConfigForNewSnapshots`), which is only known there. A snapshot without
+   a saved config gets the one that the application has when the snapshot is
+   first looked at. If the config cannot be saved, nothing is done for the
+   snapshot and the application gets a warning
+   (`warnOfUnsavedSnapshotConfig`): a rollback to it could not restore the
+   application.
+2. **When a Snapshot Is Asked For**: That follows from the type of the snapshot
+   and the state of the application.
+    * A snapshot to take at once (`SnapshotTypeImmediate`) is asked for when the
+      domain is down, or while the application runs if all its volumes keep
+      their snapshots in layers (`liveSnapshots`). Otherwise the application is
+      brought down for it and started again.
+    * A snapshot that comes with an update of the application
+      (`SnapshotTypeAppUpdate`) is asked for when the domain is down, which the
+      restart or the purge of the update sees to.
+    * An application with a volume that cannot have a snapshot
+      (`snapshotPossible`) is not stopped for one. The snapshot is asked for at
+      once, and volumemgr fails it with the reason.
+3. **Waiting**: No snapshot is asked for
+    * before the volumes of the application are created;
+    * while volumemgr works on another snapshot of the application;
+    * while an update of EVE is on trial, or before nodeagent has told whether
+      one is (`snapshotWaitsForUpdateTest`), see
+      [Layers and an Update of EVE](#layers-and-an-update-of-eve). A restart or
+      a purge that comes with the snapshot waits with it.
+4. **Asking Volumemgr**: `askForSnapshot` publishes the `VolumesSnapshotConfig`
+   with the volumes of the saved config.
 
 #### Volumemgr Reaction, creation
 
@@ -318,8 +343,8 @@ is missing. For a config without a status that is the creation.
    the volume status is obtained in the worker (see below) using the
    `GetVolumeHandler` function. The
    volume handler is an abstraction that helps to call handlers for any
-   filesystem-related action specific to a given filesystem. Currently, only the
-   handlers (snapshot ones) for ext4 are implemented.
+   filesystem-related action specific to a given filesystem. File volumes and
+   zvols have snapshot handlers.
 3. **Creating the Volume Snapshot**: In a worker (see below), the
    `CreateSnapshot` method of the volume handler is called to create a snapshot
    of the volume. This method returns the
@@ -328,8 +353,9 @@ is missing. For a config without a status that is the creation.
 4. **Storing Snapshot Metadata**: The snapshot metadata is saved in
    the `VolumeSnapshotMeta` map of the `VolumesSnapshotStatus` with the volume
    ID as the key. The time the snapshot was created is also saved in
-   the `VolumesSnapshotStatus`. In the case of the ext4 implementation, the
-   snapshot metadata is the snapshot name.
+   the `VolumesSnapshotStatus`. For a file volume the metadata is the path of
+   the layer file. A plain name is a snapshot inside the image, taken by an
+   older version.
 5. **Publishing and Saving the Snapshot Status**: `finishSnapshotAction` sets
    the state `Created` and publishes the status, which tells zedmanager that
    the snapshot exists. `publishVolumesSnapshotStatus` saves every status that
@@ -339,6 +365,17 @@ is missing. For a config without a status that is the creation.
 6. **Failure**: A creation that failed leaves the status in the state
    `Creating` with the error. It is not tried again, and is deleted when
    zedmanager takes the config away.
+
+Before the work starts, `startSnapshotAction` checks the disk space that the
+snapshot needs (`snapshotSpace`), see
+[Disk Space of Layers](#disk-space-of-layers), and `nameSnapshotFiles` saves
+the names of the layer files in the record, so that what a creation left
+behind when a reboot cut it off can be found and removed.
+
+If the application runs, the snapshot is not created volume by volume: the
+worker prepares a layer on every volume and then switches the VM onto all of
+them at once, see
+[Snapshot of a Running Application](#snapshot-of-a-running-application).
 
 #### Volumemgr Worker and Snapshot State
 
@@ -374,11 +411,11 @@ An action that failed is not repeated by itself. A creation is never tried
 again. A rollback is tried again when zedmanager asks for it with a higher
 `RollbackCount`. A deletion is tried again by `retrySnapshotDeletions` when
 volumemgr starts another action on a snapshot of the same application, and
-after a boot. Volumemgr cannot tell whether an application is down, which a
-deletion needs, but it is down at these two points. The deletions that are
-tried again run before the action that sets them off: zedmanager starts the
-application when that action is over. A volume whose deletion failed is
-treated alike: it stays published with its error and is tried again.
+after a boot. A deletion that needs the application down, as that of a
+snapshot inside an image, fails again if the application runs at that point.
+The deletions that are tried again run before the action that sets them off. A
+volume whose deletion failed is treated alike: it stays published with its
+error and is tried again.
 
 The status takes the `RollbackCount` of the config when volumemgr takes up the
 rollback. The rollback is over when the state is `Created` again, and has
@@ -406,8 +443,26 @@ worker was busy.
   not take up because of an error may still have its image, so any action on
   it fails and a deletion keeps what it knows of the snapshot.
 * A creation that fails on one volume deletes what the other volumes got.
-  A rollback that fails half way cannot be undone; its error says how many
-  volumes are rolled back.
+* A rollback changes all volumes of the snapshot or none. What can fail of it
+  on a file volume is prepared on every volume first (`prepareRollback`). If
+  that fails, nothing has changed, and the snapshot is `Created` again with
+  the error. What fails after a volume has changed is tried again a few times.
+  If that does not help, every volume of the snapshot gets an error, which
+  keeps the application from starting, and the status stays `RollingBack`
+  with a retry condition in its error. A boot runs such a rollback again
+  before the application starts.
+* A snapshot that loses one of its volumes, because a purge replaces the
+  volume or the volume is taken off the application, is of no use any more.
+  `dropSnapshotsOf` deletes what it has on the other volumes and turns its
+  status into that of a creation that failed, with the reason. The status
+  stays until zedmanager takes the config away: without it zedmanager would
+  ask for the snapshot again under the same ID.
+* The worker asks QEMU whether the application runs (`runningVM`), as the
+  status of the application and the request for the snapshot arrive in any
+  order. It holds the lock of the application (`layers.AppLock`) for the whole
+  action, and domainmgr takes the same lock to start QEMU, so that QEMU does
+  not start on a mix of old and new files.
+* The volumes of an action are worked on in a fixed order, by their ID.
 
 `publishVolumesSnapshotStatus` saves every status as the record of the
 snapshot, and `unpublishVolumesSnapshotStatus` removes the record with the
@@ -678,19 +733,21 @@ the next rollback to it.
    [Ensuring Maximum Snapshots Limit](#ensuring-maximum-snapshots-limit)).
    Nothing is stored for this. A config that lists the snapshot again before
    it was deleted keeps it.
-2. **Wait For Deferred Deactivation**: Snapshot removal requires the VM to be
-   down, and zedmanager does not bring it down for that. The deletion waits for
-   the next app deactivation:
+2. **When a Snapshot Is Deleted**: `deleteSnapshotsNow` and
+   `snapshotsToDelete` decide that in `doUpdate`.
 
-    1. **Regular App Reactivation**: In the `doUpdate` function, zedmanager
-       checks if the VM is already shut down. If it is, it triggers the
-       deletion.
-    2. **Handling of Purge**: In the removeAIStatus function, zedmanager handles
-       the case where an app is deactivated due to a purge command. It triggers
-       the deletion first, to ensure compliance with the maximum limit of
-       snapshots, and then the creation of the prepared snapshots.
+    1. **Not Before the New One Exists**: A snapshot that is not listed any
+       more goes only once every listed snapshot is created. With a limit of
+       one snapshot the application would otherwise be without any between
+       the two, and for good if the new one fails.
+    2. **Application Runs**: Only a snapshot in layers is deleted
+       (`snapshotInLayers`), and not while the application is about to be
+       restarted. A snapshot inside an image and a ZFS snapshot need the VM
+       down, and zedmanager does not bring it down for that: they wait for
+       the next time the application is down.
+    3. **Application Is Down**: Every snapshot that has to go is deleted.
 
-   In both cases, the `triggerSnapshotDeletion` function is called.
+   In all cases the `triggerSnapshotDeletion` function is called.
 3. **Asking Volumemgr**: For each snapshot to be deleted,
    `triggerSnapshotDeletion` takes its `VolumesSnapshotConfig` away. That is
    all zedmanager does: a deletion that failed is tried again by volumemgr.
@@ -750,9 +807,11 @@ dropped with the snapshot.
 
 ### Waiting for Volumemgr
 
-zedmanager does not start the application while volumemgr works on one of its
-snapshots, as `qemu-img` needs the disk images to itself. The
-`snapshotOpInProgress` function tells this from what is published:
+zedmanager takes up no change of an application while volumemgr works on one
+of its snapshots. It does not start the application, as `qemu-img` needs the
+disk images to itself, and it does not stop it, as a merge through its QEMU
+has to finish first. The `snapshotOpInProgress` function tells this from what
+is published:
 
 * volumemgr has not yet told which snapshots exist after a boot;
 * a `VolumesSnapshotConfig` without a `VolumesSnapshotStatus`: volumemgr has
@@ -778,70 +837,116 @@ and `handleVolumesSnapshotStatusDelete` call `updateAIStatusUUID`.
 
 ## Low-Level Snapshot Management for ext4
 
-In EVE, managing snapshots for ext4 file systems involves interactions with the
-application lifecycle and low-level operations using the `qemu-img` tool. Due to
-the nature of disk image snapshots, certain operations can only be performed
-when the application is not actively using the volume. This section explains how
-EVE handles snapshot operations in conjunction with the application lifecycle
-and the low-level details of snapshot management.
+On ext4 a volume is a raw or qcow2 file. Its snapshots are kept in qcow2
+layers on top of that file, see the [layers](../layers) package. A snapshot
+inside a qcow2 image, as older versions took them, can still be rolled back to
+and deleted, see [Snapshots Inside an Image](#snapshots-inside-an-image), but
+is not taken any more: making or deleting one holds up the I/O of a running
+guest, and a raw volume cannot have one.
 
-### Snapshot Creation for ext4
+### Layer Files
 
-When creating a new snapshot, EVE must stop the application to ensure that the
-volume is not in use. The need to stop the application arises from the fact that
-the snapshot request is now triggered during the handling of a purge command,
-and an application reboot is part of this handling process. After stopping the
-application, EVE performs the snapshot operation using the qemu-img tool with
-the command
+Every raw and qcow2 file volume has a layer directory next to the volumes
+directory:
 
-```bash
-qemu-img snapshot -c snapshot_name /path/to/base_image.qcow2
+```text
+/persist/vault/volumes/<uuid>#<generation>.qcow2         the volume path
+/persist/vault/volumes-layers/<uuid>#<generation>/
+    base.qcow2            the image of the volume
+    <snapshot ID>.qcow2   a layer: what was written after that snapshot
 ```
 
-The tool creates the snapshot implicitly, and the associated files are not
-exposed to EVE. EVE operates only with the snapshot IDs and stores them as
-metadata. Once the snapshot operation is complete, EVE explicitly reactivates
-the application. This process ensures that the snapshot is created in a
-consistent and safe manner.
+* A layer names the file below it in its header. The snapshot is the state of
+  the file below its layer, which does not change while the layer is there.
+* The volume path always names the newest file, the one that the guest writes
+  to. Without a snapshot `base` is a soft link to the volume file. With the
+  first snapshot the image gets the name `base`, and the volume path becomes a
+  hard link to the newest layer.
+* QEMU is started on the name in the layer directory (`layers.Top`), not on
+  the volume path: QEMU opens an image again by the name it was started with,
+  and the volume path moves with a snapshot. domainmgr and the QEMU setup take
+  the file and its format from the disk at every start (`layers.Disk`), as the
+  name they are handed can be from before the last snapshot action.
+* A volume has the file name of the format of its newest file. A raw volume
+  is called `.qcow2` while it has a layer and `.raw` again afterwards
+  (`layers.VolumePath`), and volumemgr publishes the name after every action.
+* The record of a snapshot holds the path of the layer of each volume.
 
-### Snapshot Rollback for ext4
+### Snapshot of a Stopped Application
 
-Similar to snapshot creation, performing a rollback to a previous snapshot
-requires stopping the application. But in this case, EVE triggers it explicitly.
-EVE uses the qemu-img tool with the command
+`layers.Create` puts a new empty layer on the newest file with `qemu-img
+create -b` and moves the volume path to it. `layers.Delete` merges the layer
+into the file below with `qemu-img commit` and removes it. For a layer below
+the newest one it then points the layer above to the file below with
+`qemu-img rebase -u`. `layers.Rollback` puts an empty layer in the place of
+the layer of the snapshot. A deletion and a rollback move the volume path
+before they remove a file, so they can be run again after a reboot cut them
+off.
 
-```bash
-qemu-img snapshot -a snapshot_name /path/to/base_image.qcow2
-```
+### Snapshot of a Running Application
 
-to apply the snapshot. After the rollback operation is complete, EVE reactivates
-the application.
+`qemu-img` cannot change images that QEMU has open, so volumemgr lets QEMU do
+the work over QMP, see [layers/live.go](../layers/live.go). The worker finds
+the QMP socket of the application by its UUID.
 
-### Snapshot Deletion for ext4
+* **Creation**: An empty layer is prepared on every volume while the guest
+  runs. `layers.Switch` then moves all drives of the VM onto their layers in
+  one QMP transaction, so that all volumes show the same moment.
+  `switchToSnapshot` freezes the filesystems of the guest for that one command
+  through the QEMU guest agent, if the guest runs one. The `Consistency` of
+  the status says which of the two it was.
+* **Deletion**: QEMU merges the layer with a `block-commit` job. For the layer
+  that the guest writes to, the guest is paused from the end of the merge
+  until the volume path names the image below. If that cannot be done, QEMU
+  is quit and the application starts anew: a crash in between would start it
+  on a layer that QEMU no longer writes to. A merge has a time limit, after
+  which the job is cancelled and the images stay in use as they are, since a
+  guest that writes faster than QEMU copies would never let it end.
+* **Rollback**: It is refused for a running application. zedmanager stops the
+  application for it.
+* A guest that does not confirm the thaw may have its filesystems frozen. The
+  worker tries the thaw again for a minute and then publishes a
+  `GuestFrozenStatus`, on which zedmanager restarts the application
+  (`handleGuestFrozenStatusImpl`).
+* Every command is a QMP session of its own with a deadline: QEMU serves one
+  session at a time, and domainmgr uses the same socket.
 
-Unlike snapshot creation and rollback, snapshot deletion does not require an
-immediate application reboot. When the controller stops listing a snapshot,
-the actual deletion of the snapshot and the associated files is deferred until
-the next time the application is down. This approach avoids disrupting the
-application's operation for snapshot deletion. EVE uses the qemu-img tool with
-the command
+### Disk Space of Layers
 
-```bash
-qemu-img snapshot -d snapshot_name /path/to/base_image.qcow2
-```
+A snapshot leaves the data of the volume in a file that stays, next to a new
+one that can again grow to the maximum size of the volume.
 
-to delete the snapshot. The snapshot stays in the report to the controller
-until it is deleted, with the error if the deletion failed.
+* The files below the newest one count as used by the volume
+  (`layers.FrozenSize`): in the sum that volumemgr admits new volumes against,
+  and in the size that is reported for the volume.
+* A snapshot is refused if what its volumes hold does not fit into the
+  remaining space, and so is the deletion of a snapshot whose merge has no
+  room (`SpaceToFreeze` and `SpaceToMerge` of the file handler). A snapshot
+  that replaces another one also asks for the room to merge the old one.
 
-EVE manages snapshots for ext4 file systems by coordinating snapshot operations
-with the application lifecycle and performing low-level snapshot operations
-using the qemu-img tool. Snapshot creation and rollback require stopping and
-reactivating the application to ensure data consistency. Snapshot deletion is
-deferred until the next time the application is down. This
-approach allows EVE to efficiently manage snapshots while minimizing disruptions
-to the application's operation.
+### Layers and an Update of EVE
+
+A version of EVE without layers knows a volume by its path only. After a
+fallback it would run an application on the layers that it finds, as the
+volume path names the newest file, but it could not roll back to such a
+snapshot or delete it. So no snapshot is taken while an update of EVE is on
+trial. The layer directory with its soft link is then all that such a version
+finds, and it leaves that alone.
+
+### Snapshots Inside an Image
+
+A record whose `VolumeSnapshotMeta` holds a plain name is a snapshot inside a
+qcow2 image, which an older version took with `qemu-img snapshot -c`. It is
+rolled back to with `qemu-img snapshot -a` and deleted with `qemu-img snapshot
+-d`, both with the application down. A layer that holds such a snapshot is
+not merged away.
 
 ### Time Limit, Repair and Check for ext4
+
+This section is about the `qemu-img snapshot` commands on a snapshot inside an
+image. The check at its end also follows an action on the layers of a stopped
+application. `qemu-img` cannot check an image that a VM has open, so an action
+on a running application ends without it.
 
 Applying and deleting a snapshot release every block that differs between the
 snapshot and the disk, so they take longer the more the disk has changed since
@@ -997,6 +1102,10 @@ at the time of the snapshot.
 When a snapshot of a purgeable volume is deleted, EVE removes any references to
 the original volume file associated with the snapshot ID.
 
+If a volume is destroyed while a snapshot still covers it, the snapshot goes
+with it, see
+[Volumemgr Worker and Snapshot State](#volumemgr-worker-and-snapshot-state).
+
 ## Serialization and Deserialization
 
 The snapshotting feature relies on robust serialization and deserialization
@@ -1086,8 +1195,10 @@ by the controller:
    no snapshot is created and none is deleted until a valid config arrives.
 3. `updateSnapshotsInAIStatus` sets a warning on the app instance that says so.
 
-EVE triggers the deletions before the creations, see
-[Snapshot Deletion Process](#snapshot-deletion-process).
+A snapshot that the config no longer lists is deleted only once every listed
+snapshot is created, see
+[Snapshot Deletion Process](#snapshot-deletion-process). For that time an
+application has one snapshot more than its limit.
 
 Currently, the controller only supports a maximum of 1 snapshot, so this
 functionality is not extensively tested. However, it is designed to handle
@@ -1117,12 +1228,24 @@ struct, error conditions, mandatory field logic, extra field in file, missing
 non-mandatory field in file, struct with anonymous field, nested structs, array
 of structs, and anonymous structs.
 
+The [layers](../layers) package is tested on real image files with `qemu-img`,
+and its part for a running VM against a real QEMU without a guest. These tests
+are skipped where the programs are missing. volumemgr and zedmanager have
+tests of the snapshot states that use fake volume handlers.
+
 ### Integration Tests
 
-The snapshot integration testing in EVE is currently performed manually. Each
-test case is executed step-by-step by a tester to verify the functionality of
-the snapshot feature. Automation of the test cases would streamline the testing
-process and enable more frequent and consistent testing.
+The tests that run on a device are in
+[evetest/tests/apps](../../../evetest/tests/apps), in the files that begin
+with `snapshot`. `TestAppSnapshot`, `TestAppSnapshotLive` and
+`TestAppSnapshotHardReboot` are part of the apps suite: the life of a snapshot
+with the application stopped, on ext4 and ZFS, the life of a snapshot of a
+running application, and a device that is reset in the middle of a snapshot
+action. The other tests there are run by hand, and so is
+`TestLayerDirFallback` in
+[evetest/tests/upgrade](../../../evetest/tests/upgrade).
+
+Before these tests existed, the feature was tested by hand as follows.
 
 #### Environment
 
