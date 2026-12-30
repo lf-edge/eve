@@ -144,6 +144,10 @@ encryption.
     reverse it.
   * `IsTpmEnabled` — lets the controller know whether to even bother
     storing a copy.
+
+  If the wrap fails, nothing is published and `vaultmgr` retries it with
+  a delay doubling from 5 seconds to 5 minutes. Attestation waits for
+  this publication before the controller can accept the device's key.
 * `VaultConfig` — internal, persistent. Records the key-derivation
   mode for the vault and is sticky once written. See
   [Appendix](#appendix-legacy-key-derivation-modes).

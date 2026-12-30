@@ -46,6 +46,16 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// encryptVaultKey is replaced by tests
+var encryptVaultKey = etpm.EncryptDecryptUsingTpm
+
+// vaultKeyRetryMin and vaultKeyRetryMax bound the backoff between attempts to
+// encrypt and publish the vault key
+const (
+	vaultKeyRetryMin = 5 * time.Second
+	vaultKeyRetryMax = 5 * time.Minute
+)
+
 type vaultMgrContext struct {
 	agentbase.AgentBase
 	pubVaultStatus            pubsub.Publication
@@ -67,9 +77,15 @@ type vaultMgrContext struct {
 	// PCRs that did not match on a failed local unseal; retained so it is still
 	// reported after the controller-key recovery re-seals.
 	lastMismatchingPCRs []int
-	ps                  *pubsub.PubSub
-	ucChan              chan struct{}
-	globalConfig        *types.ConfigItemValueMap
+	// The vault key whose encryption failed, kept until it is published so
+	// that it does not have to be unsealed again. vaultKeyRetry fires when the
+	// next attempt is due, and is nil when none is.
+	pendingVaultKey    []byte
+	vaultKeyRetry      <-chan time.Time
+	vaultKeyRetryDelay time.Duration
+	ps                 *pubsub.PubSub
+	ucChan             chan struct{}
+	globalConfig       *types.ConfigItemValueMap
 	// trimMu guards trimStatus and the cached trim schedule config
 	// (trimCron/trimMaxSecs), all of which are read/written across the main
 	// goroutine and the trim goroutines.
@@ -451,6 +467,11 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 			subVaultKeyFromController.ProcessChange(change)
 		case <-stillRunning.C:
 			ps.StillRunning(agentName, warningTime, errorTime)
+		case <-ctx.vaultKeyRetry:
+			if err := publishEncryptedVaultKey(&ctx, types.DefaultVaultName,
+				ctx.pendingVaultKey); err != nil {
+				log.Errorf("Failed to publish Vault Key, %v", err)
+			}
 		case <-ctx.ucChan:
 			log.Notice("upgradeconverter(post-vault) Completed")
 			ctx.vaultUCDone = true
@@ -695,40 +716,62 @@ func handleVaultKeyFromControllerImpl(ctxArg interface{}, key string,
 }
 
 func publishVaultKey(ctx *vaultMgrContext, vaultName string) error {
-	var encryptedVaultKey []byte
 	//we try to fill EncryptedVaultKey only in case of tpm enabled
 	//otherwise we leave it empty
-	isTpmEnabled := etpm.IsTpmEnabled()
-	if isTpmEnabled {
-		if !ctx.defaultVaultUnlocked {
-			log.Errorf("Vault is not yet unlocked, waiting for Controller key")
-			return nil
-		}
-		keyBytes, err := etpm.FetchSealedVaultKey(log)
-		if err != nil {
-			return fmt.Errorf("failed to retrieve key from TPM %w", err)
-		}
+	if !etpm.IsTpmEnabled() {
+		publishVaultKeyFromDevice(ctx, vaultName, nil, false)
+		return nil
+	}
+	if !ctx.defaultVaultUnlocked {
+		log.Errorf("Vault is not yet unlocked, waiting for Controller key")
+		return nil
+	}
+	keyBytes, err := etpm.FetchSealedVaultKey(log)
+	if err != nil {
+		return fmt.Errorf("failed to retrieve key from TPM %w", err)
+	}
+	return publishEncryptedVaultKey(ctx, vaultName, keyBytes)
+}
 
-		// if this fails, tpm manager signals the controller something is wrong with TPM
-		encryptedKey, err := etpm.EncryptDecryptUsingTpm(keyBytes, true)
-		if err != nil {
-			return fmt.Errorf("failed to encrypt vault key %w", err)
-		}
-
-		hash := sha256.New()
-		hash.Write(keyBytes)
-		digest256 := hash.Sum(nil)
-
-		keyData := &attest.AttestVolumeKeyData{
-			EncryptedKey: encryptedKey,
-			DigestSha256: digest256,
-		}
-		encryptedVaultKey, err = proto.Marshal(keyData)
-		if err != nil {
-			return fmt.Errorf("failed to Marshal keyData %w", err)
-		}
+// publishEncryptedVaultKey encrypts the vault key with the device key and
+// publishes it. If the TPM fails the encryption, it returns the error and arms
+// ctx.vaultKeyRetry, on which the caller's loop calls it again.
+func publishEncryptedVaultKey(ctx *vaultMgrContext, vaultName string, keyBytes []byte) error {
+	// if this fails, tpm manager signals the controller something is wrong with TPM
+	encryptedKey, err := encryptVaultKey(keyBytes, true)
+	if err != nil {
+		ctx.vaultKeyRetryDelay = min(max(2*ctx.vaultKeyRetryDelay, vaultKeyRetryMin),
+			vaultKeyRetryMax)
+		ctx.pendingVaultKey = keyBytes
+		ctx.vaultKeyRetry = time.After(ctx.vaultKeyRetryDelay)
+		return fmt.Errorf("failed to encrypt vault key, retrying in %v: %w",
+			ctx.vaultKeyRetryDelay, err)
 	}
 
+	hash := sha256.New()
+	hash.Write(keyBytes)
+	digest256 := hash.Sum(nil)
+
+	keyData := &attest.AttestVolumeKeyData{
+		EncryptedKey: encryptedKey,
+		DigestSha256: digest256,
+	}
+	encryptedVaultKey, err := proto.Marshal(keyData)
+	if err != nil {
+		return fmt.Errorf("failed to Marshal keyData %w", err)
+	}
+	if ctx.pendingVaultKey != nil {
+		log.Noticef("Publishing Vault Key after an earlier failure")
+	}
+	ctx.pendingVaultKey = nil
+	ctx.vaultKeyRetry = nil
+	ctx.vaultKeyRetryDelay = 0
+	publishVaultKeyFromDevice(ctx, vaultName, encryptedVaultKey, true)
+	return nil
+}
+
+func publishVaultKeyFromDevice(ctx *vaultMgrContext, vaultName string,
+	encryptedVaultKey []byte, isTpmEnabled bool) {
 	keyFromDevice := types.EncryptedVaultKeyFromDevice{}
 	keyFromDevice.Name = vaultName
 	keyFromDevice.EncryptedVaultKey = encryptedVaultKey
@@ -737,7 +780,6 @@ func publishVaultKey(ctx *vaultMgrContext, vaultName string) error {
 	log.Tracef("Publishing EncryptedVaultKeyFromDevice %s\n", key)
 	pub := ctx.pubVaultKeyFromDevice
 	pub.Publish(key, keyFromDevice)
-	return nil
 }
 
 // startPostVaultReconcile runs post-unlock vault reconciliation off the main
