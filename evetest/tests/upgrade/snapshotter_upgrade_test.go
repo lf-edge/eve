@@ -4,6 +4,7 @@
 package upgrade_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -27,6 +28,7 @@ const (
 	verifyRollbackParamKey     = "VERIFY_ROLLBACK"
 	upgradeAgainParamKey       = "UPGRADE_AGAIN"
 	revertBeforeCommitParamKey = "REVERT_BEFORE_COMMIT"
+	k3sDowngradeParamKey       = "K3S_DOWNGRADE_TO"
 
 	// appVirtModeNoHyper runs the container app as a plain k8s pod, whose
 	// image CRI resolves through the configured snapshotter.
@@ -235,6 +237,16 @@ func TestSnapshotterUpgrade(test *testing.T) {
 				Default: "false",
 			},
 		},
+		evetest.TestParameterDefinition{
+			Key:          k3sDowngradeParamKey,
+			DefaultValue: "",
+			Description: evetest.TestParameterDescription{
+				Summary: "After the upgrade checks, set the k3s.version override to " +
+					"this older k3s (for example v1.34.2+k3s1) and verify the node " +
+					"and the app recover on it. Empty: skip",
+				Default: "",
+			},
+		},
 	)
 
 	withTPM := evetest.GetTPMParameterValue()
@@ -248,6 +260,7 @@ func TestSnapshotterUpgrade(test *testing.T) {
 	verifyRollback := evetest.GetTestParameter[bool](verifyRollbackParamKey)
 	upgradeAgain := evetest.GetTestParameter[bool](upgradeAgainParamKey)
 	revertBeforeCommit := evetest.GetTestParameter[bool](revertBeforeCommitParamKey)
+	k3sDowngradeTo := evetest.GetTestParameter[string](k3sDowngradeParamKey)
 	log := evetest.Logger()
 
 	if upgradeAgain && !verifyRollback {
@@ -594,6 +607,11 @@ func TestSnapshotterUpgrade(test *testing.T) {
 		t.Expect(removeBallast(device)).To(Succeed())
 	}
 
+	if k3sDowngradeTo != "" {
+		k3sDowngradeAndVerify(t, device, devConfig, appUUID,
+			k3sDowngradeTo, expectAppAlive)
+	}
+
 	if verifyRollback {
 		forceRollbackAndVerify(t, device, devConfig, appUUID,
 			initialVersion, expectAppAlive)
@@ -836,4 +854,54 @@ func forceFallbackTo(t *WithT, device *evetest.EdgeDevice,
 		return activatedVersion(device)
 	}, 20*time.Minute, 15*time.Second).Should(ContainSubstring(wantVersion),
 		"the device must come back on %s after the forced fallback", wantVersion)
+}
+
+// k3sDowngradeAndVerify sets the k3s.version override to an older k3s than
+// the one the committed release installed, and verifies kube-init swaps it
+// in and that the node, the system pods and the app come back on it. The
+// override is accepted only at or above the node's first k3s version.
+//
+// Assumes the caller has already checked the upgrade.
+func k3sDowngradeAndVerify(t *WithT, device *evetest.EdgeDevice,
+	devConfig *evetest.EdgeDeviceConfig, appUUID uuid.UUID, version string,
+	expectAppAlive func(string, uuid.UUID)) {
+	log := evetest.Logger()
+
+	k3sVersion := func() string {
+		out, _, err := device.RunShellScript(
+			"eve exec kube /var/lib/k3s/bin/k3s --version", shellTimeout, 0)
+		if err != nil {
+			return ""
+		}
+		return out
+	}
+	log.Infof("k3s before the downgrade: %s", strings.TrimSpace(k3sVersion()))
+
+	cfgProps := pillartypes.NewConfigItemValueMap()
+	cfgProps.SetGlobalValueInt(pillartypes.MintimeUpdateSuccess,
+		uint32(commitWindow/time.Second))
+	cfgProps.SetGlobalValueString(pillartypes.K3sVersionOverride, version)
+	devConfig.SetConfigProperties(cfgProps)
+	clusterUpdates, stopClusterWatch := device.WatchClusterInfo()
+	defer stopClusterWatch()
+	device.ApplyConfig(devConfig, false, false)
+	evetest.Checkpoint("k3s-override-applied")
+
+	t.Eventually(k3sVersion, 20*time.Minute, 15*time.Second).Should(
+		ContainSubstring(version), "kube-init must swap in k3s %s", version)
+	log.Infof("k3s binary is now %s", strings.TrimSpace(k3sVersion()))
+
+	t.Eventually(clusterUpdates, 20*time.Minute).Should(Receive(
+		matchers.SatisfyPredicate("K3s node is ready", k3sNodeIsReady)))
+	t.Eventually(func() bool {
+		ready, podErr := allSystemPodsReady(device)
+		if podErr != nil {
+			log.Warnf("listing system pods: %v", podErr)
+		}
+		return ready
+	}, postUpgradeAppStartBudget, 15*time.Second).Should(BeTrue(),
+		"every pod in %v must be Ready on k3s %s", systemNamespaces, version)
+	device.WaitUntilAppIsRunning(appUUID, postUpgradeAppStartBudget)
+	expectAppAlive("after the k3s downgrade", appUUID)
+	evetest.Checkpoint("k3s-downgrade-verified")
 }
