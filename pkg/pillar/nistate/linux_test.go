@@ -190,7 +190,8 @@ func TestPCAPRetriesUntilStopped(t *testing.T) {
 	defer cancel()
 	var wg sync.WaitGroup
 	wg.Add(1)
-	go lc.sniffDNSandDHCP(ctx, &wg, br, types.NetworkInstanceTypeSwitch, true)
+	go lc.sniffDNSandDHCP(ctx, &wg, br, types.NetworkInstanceTypeSwitch,
+		pcapScope{dns: true, arp: true})
 
 	exited := make(chan struct{})
 	go func() {

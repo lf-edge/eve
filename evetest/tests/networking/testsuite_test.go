@@ -351,6 +351,9 @@ func TestLocalNetworkInstanceSuite(test *testing.T) {
 			Test: TestApplicationNTPConfig,
 		},
 		evetest.TestCase{
+			Test: TestLocalNIStaticIPWithoutDHCP,
+		},
+		evetest.TestCase{
 			Test: TestLocalNIUplinkFlap,
 		},
 	)
