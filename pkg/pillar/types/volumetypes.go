@@ -370,6 +370,8 @@ type VolumesSnapshotStatus struct {
 	// before it, until volumemgr has checked the images of its volumes: the
 	// errors of the volumes are not kept across a reboot.
 	Verifying bool
+	// Consistency tells in what condition the creation found the volumes
+	Consistency SnapshotConsistency
 	// ErrorAndTimeWithSource has the error of the action that the state
 	// names, if it failed
 	ErrorAndTimeWithSource
@@ -378,6 +380,38 @@ type VolumesSnapshotStatus struct {
 // Key returns unique key for the snapshot
 func (status VolumesSnapshotStatus) Key() string {
 	return status.SnapshotID
+}
+
+// SnapshotConsistency tells in what condition the volumes of an app were
+// when their snapshot was created.
+type SnapshotConsistency uint8
+
+const (
+	// SnapshotConsistencyUnknown is that of a record which does not say
+	SnapshotConsistencyUnknown SnapshotConsistency = iota
+	// SnapshotConsistencyOffline means the app was down
+	SnapshotConsistencyOffline
+	// SnapshotConsistencyFrozen means the app ran and its guest had frozen
+	// its filesystems
+	SnapshotConsistencyFrozen
+	// SnapshotConsistencyCrash is a crash-consistent snapshot: the app ran
+	// and its guest was not frozen, so the volumes are as a power cut would
+	// leave them
+	SnapshotConsistencyCrash
+)
+
+// GuestFrozenStatus is published by volumemgr for an app whose guest may have
+// its filesystems frozen: it was frozen for a snapshot and could not be seen
+// thawed afterwards. zedmanager restarts the app for it. It goes away when
+// the guest is gone.
+type GuestFrozenStatus struct {
+	AppUUID uuid.UUID
+	ErrorDescription
+}
+
+// Key returns the UUID of the app
+func (status GuestFrozenStatus) Key() string {
+	return status.AppUUID.String()
 }
 
 // Busy reports whether volumemgr works on the snapshot or is about to.

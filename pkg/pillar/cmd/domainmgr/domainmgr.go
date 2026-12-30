@@ -1556,6 +1556,10 @@ func maybeRetryBoot(ctx *domainContext, status *types.DomainStatus) {
 		status.ClearError()
 	}
 
+	// As in doActivate.
+	lock := layers.AppLock(status.UUIDandVersion.UUID.String())
+	lock.Lock()
+	defer lock.Unlock()
 	filename := domCfgFilename(config.AppNum)
 	file, err := os.Create(filename)
 	if err != nil {
@@ -2055,6 +2059,11 @@ func doActivate(ctx *domainContext, config types.DomainConfig,
 		adaptersFailed(ctx, config, status, *errDescription)
 		return
 	}
+	// volumemgr holds this lock while it changes which files the volumes of
+	// the app consist of. The start runs on one set of them.
+	lock := layers.AppLock(status.UUIDandVersion.UUID.String())
+	lock.Lock()
+	defer lock.Unlock()
 	if err := checkDiskFormats(status.DiskStatusList); err != nil {
 		log.Errorf("Failed to check disk format: %v", err.Error())
 		// The disk format can still be settling. DiskConfig carries

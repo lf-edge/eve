@@ -87,7 +87,7 @@ func GetVolumeHandler(log *base.LogObject, volumeManager VolumeMgr, status *type
 	if status.UseZVolDisk(persist.ReadPersistType()) {
 		return &volumeHandlerZVol{commonVolumeHandler: common, useVHost: useVhost(log, volumeManager)}
 	}
-	return &volumeHandlerFile{common}
+	return &volumeHandlerFile{commonVolumeHandler: common}
 }
 
 // GetZFSVolumeHandler returns a ZFS handler (if /persist is ZFS)

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	zconfig "github.com/lf-edge/eve-api/go/config"
 	"github.com/lf-edge/eve/pkg/pillar/diskmetrics"
+	"github.com/lf-edge/eve/pkg/pillar/hypervisor"
 	"github.com/lf-edge/eve/pkg/pillar/layers"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	"github.com/lf-edge/eve/pkg/pillar/utils"
@@ -50,6 +51,20 @@ type imageVerifier interface {
 
 // snapshotNamer is a volume handler that knows the meta of a snapshot before
 // it creates it.
+// vmUser is a volume handler that works on the images of a running VM
+// through that VM.
+type vmUser interface {
+	UseVM(vm *layers.VM)
+}
+
+func snapshotVolumeHandler(ctx *volumemgrContext, status *types.VolumeStatus, vm *layers.VM) volumehandlers.VolumeHandler {
+	handler := getSnapshotVolumeHandler(ctx, status)
+	if user, ok := handler.(vmUser); ok {
+		user.UseVM(vm)
+	}
+	return handler
+}
+
 type snapshotNamer interface {
 	SnapshotMeta(snapshotID string) interface{}
 }
@@ -83,6 +98,9 @@ type snapshotWork struct {
 	// with the error.
 	sound    []string
 	unusable map[string]string
+	// freeze tells how the freeze of the guest went, for a creation that
+	// found the app running.
+	freeze hypervisor.GuestFreezeResult
 }
 
 func (d *snapshotWork) noteUnusable(volume *types.VolumeStatus, err error) {
@@ -481,7 +499,7 @@ func startSnapshotAction(ctx *volumemgrContext, status *types.VolumesSnapshotSta
 		return
 	}
 	if snapshotID, busy := ctx.snapshotOpInFlight[status.AppUUID]; busy {
-		log.Noticef("startSnapshotAction(%s) %s waits for snapshot %s of the app",
+		log.Noticef("startSnapshotAction(%s) %s waits for the worker on the app (snapshot %q)",
 			status.SnapshotID, action, snapshotID)
 		ctx.snapshotsWaiting[status.SnapshotID] = true
 		return
@@ -663,10 +681,44 @@ func snapshotWorker(ctxPtr interface{}, w worker.Work) worker.WorkResult {
 	ctx := ctxPtr.(*volumemgrContext)
 	d := w.Description.(snapshotWork)
 	snapshotID := d.status.SnapshotID
+	// domainmgr holds the lock while it starts the app: under it the app
+	// either runs or does not for the whole action.
+	lock := layers.AppLock(d.appUUID.String())
+	lock.Lock()
+	defer lock.Unlock()
+	vm, domainName := runningVM(d.appUUID)
+	var failures []string
+	if vm != nil && d.action == snapshotRollback {
+		failures = []string{"the app, which has to be down"}
+	} else {
+		failures = runSnapshotAction(ctx, &d, vm)
+	}
+	if d.action == snapshotCreate {
+		d.status.Consistency = types.SnapshotConsistencyOffline
+		if vm != nil && len(failures) == 0 {
+			if err := switchToSnapshot(&d, vm, domainName); err != nil {
+				failures = []string{"the running app, " + err.Error()}
+			}
+		}
+	}
+	if len(failures) > 0 && d.action != snapshotVerify {
+		snapshotError(&d.status, "Failed to %s snapshot %s for %s",
+			d.action, snapshotID, strings.Join(failures, "; "))
+		if d.action == snapshotCreate {
+			removePartialSnapshot(ctx, &d, vm)
+		}
+	}
+	return worker.WorkResult{Key: w.Key, Description: d}
+}
+
+// runSnapshotAction does the action on one volume after the other and returns
+// what failed.
+func runSnapshotAction(ctx *volumemgrContext, d *snapshotWork, vm *layers.VM) []string {
+	snapshotID := d.status.SnapshotID
 	var failures []string
 	for i, volume := range d.volumes {
 		volumeID := volume.status.VolumeID.String()
-		volumeHandler := getSnapshotVolumeHandler(ctx, &volume.status)
+		volumeHandler := snapshotVolumeHandler(ctx, &volume.status, vm)
 		log.Noticef("snapshotWorker: %s snapshot %s for volume %s", d.action, snapshotID, volumeID)
 		var err error
 		switch d.action {
@@ -716,19 +768,12 @@ func snapshotWorker(ctxPtr interface{}, w worker.Work) worker.WorkResult {
 		}
 		// Go on: every volume that loses the snapshot frees space.
 	}
-	if len(failures) > 0 && d.action != snapshotVerify {
-		snapshotError(&d.status, "Failed to %s snapshot %s for %s",
-			d.action, snapshotID, strings.Join(failures, "; "))
-		if d.action == snapshotCreate {
-			removePartialSnapshot(ctx, &d)
-		}
-	}
-	return worker.WorkResult{Key: w.Key, Description: d}
+	return failures
 }
 
 // removePartialSnapshot deletes what a failed creation left on the volumes:
 // nothing is going to refer to it.
-func removePartialSnapshot(ctx *volumemgrContext, d *snapshotWork) {
+func removePartialSnapshot(ctx *volumemgrContext, d *snapshotWork, vm *layers.VM) {
 	for _, volume := range d.volumes {
 		volumeID := volume.status.VolumeID.String()
 		meta, ok := d.status.VolumeSnapshotMeta[volumeID]
@@ -740,7 +785,7 @@ func removePartialSnapshot(ctx *volumemgrContext, d *snapshotWork) {
 			// snapshot gets to it.
 			continue
 		}
-		if err := getSnapshotVolumeHandler(ctx, &volume.status).DeleteSnapshot(meta); err != nil {
+		if err := snapshotVolumeHandler(ctx, &volume.status, vm).DeleteSnapshot(meta); err != nil {
 			log.Errorf("removePartialSnapshot: snapshot %s stays on volume %s: %s",
 				d.status.SnapshotID, volumeID, err)
 			d.noteUnusable(&volume.status, err)
@@ -763,6 +808,7 @@ func processSnapshotResult(ctxPtr interface{}, res worker.WorkResult) error {
 	destroyVolumesAfterSnapshot(ctx, snapshotID)
 	applyVolumeErrors(ctx, &d)
 	finishSnapshotAction(ctx, &d.status, d.action)
+	noteGuestThaw(ctx, &d)
 	// The config can have changed while the worker was busy.
 	reconcileSnapshot(ctx, snapshotID)
 	driveSnapshots(ctx)

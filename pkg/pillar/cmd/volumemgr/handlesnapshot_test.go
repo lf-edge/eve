@@ -16,6 +16,7 @@ import (
 	zconfig "github.com/lf-edge/eve-api/go/config"
 	"github.com/lf-edge/eve/pkg/pillar/base"
 	"github.com/lf-edge/eve/pkg/pillar/diskmetrics"
+	"github.com/lf-edge/eve/pkg/pillar/layers"
 	"github.com/lf-edge/eve/pkg/pillar/pubsub"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	"github.com/lf-edge/eve/pkg/pillar/volumehandlers"
@@ -65,6 +66,22 @@ type fakeSnapshotVolumes struct {
 	block       chan struct{}
 	// names makes the handlers know the meta of a snapshot beforehand
 	names bool
+	// layers makes the meta of a snapshot the name of a file, as that of a
+	// snapshot in a layer is
+	layers bool
+}
+
+func (f *fakeSnapshotVolumes) meta(volume *types.VolumeStatus) string {
+	if f.layers {
+		return "/layer of " + volume.DisplayName
+	}
+	return "meta of " + volume.DisplayName
+}
+
+func (f *fakeSnapshotVolumes) note(call string) {
+	f.Lock()
+	defer f.Unlock()
+	f.calls = append(f.calls, call)
 }
 
 func (f *fakeSnapshotVolumes) call(action string, volume *types.VolumeStatus) error {
@@ -88,6 +105,11 @@ type fakeSnapshotHandler struct {
 	volumehandlers.VolumeHandler
 	fake   *fakeSnapshotVolumes
 	volume *types.VolumeStatus
+	vm     *layers.VM
+}
+
+func (h *fakeSnapshotHandler) UseVM(vm *layers.VM) {
+	h.vm = vm
 }
 
 func (h fakeSnapshotHandler) CreateSnapshot(string) (interface{}, time.Time, error) {
@@ -96,14 +118,14 @@ func (h fakeSnapshotHandler) CreateSnapshot(string) (interface{}, time.Time, err
 	if err != nil && !errors.Is(err, diskmetrics.ErrImageNotVerified) && !errors.As(err, &sound) {
 		return "", time.Time{}, err
 	}
-	return "meta of " + h.volume.DisplayName, time.Unix(1, 0), err
+	return h.fake.meta(h.volume), time.Unix(1, 0), err
 }
 
 func (h fakeSnapshotHandler) SnapshotMeta(string) interface{} {
 	if !h.fake.names {
 		return nil
 	}
-	return "meta of " + h.volume.DisplayName
+	return h.fake.meta(h.volume)
 }
 
 func (h fakeSnapshotHandler) RollbackToSnapshot(interface{}) error {
@@ -111,6 +133,9 @@ func (h fakeSnapshotHandler) RollbackToSnapshot(interface{}) error {
 }
 
 func (h fakeSnapshotHandler) DeleteSnapshot(interface{}) error {
+	if h.vm != nil {
+		return h.fake.call("delete through the VM", h.volume)
+	}
 	return h.fake.call("delete", h.volume)
 }
 
@@ -143,7 +168,9 @@ func newSnapshotTestContext(t *testing.T) (*volumemgrContext, pubsub.Publication
 		pubVolumeRefStatus:       newPub(types.VolumeRefStatus{}),
 		subVolumeRefConfig:       &snapshotConfigs{items: map[string]interface{}{}},
 		subVolumeConfig:          &snapshotConfigs{items: map[string]interface{}{}},
+		subAppInstanceStatus:     &snapshotConfigs{items: map[string]interface{}{}},
 		pubContentTreeStatus:     newPub(types.ContentTreeStatus{}),
+		pubGuestFrozenStatus:     newPub(types.GuestFrozenStatus{}),
 		snapshotOpInFlight:       make(map[uuid.UUID]string),
 		snapshotsWaiting:         make(map[string]bool),
 		snapshotDeletionRetries:  make(map[string]bool),
@@ -174,7 +201,7 @@ func newSnapshotTestContext(t *testing.T) (*volumemgrContext, pubsub.Publication
 	}
 	savedHandler, savedSave, savedRemove := getSnapshotVolumeHandler, saveVolumesSnapshotStatus, removeVolumesSnapshotStatus
 	getSnapshotVolumeHandler = func(_ *volumemgrContext, status *types.VolumeStatus) volumehandlers.VolumeHandler {
-		return fakeSnapshotHandler{fake: fake, volume: status}
+		return &fakeSnapshotHandler{fake: fake, volume: status}
 	}
 	saveVolumesSnapshotStatus = func(snapshotID string, status *types.VolumesSnapshotStatus) error {
 		if fake.saveFails[snapshotID] {

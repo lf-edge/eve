@@ -21,6 +21,14 @@ import (
 
 type volumeHandlerFile struct {
 	commonVolumeHandler
+	// vm has the volume in use, if set
+	vm *layers.VM
+}
+
+// UseVM tells the handler that this VM has the volume in use, so that the
+// handler works through the VM where it has to.
+func (handler *volumeHandlerFile) UseVM(vm *layers.VM) {
+	handler.vm = vm
 }
 
 func (handler *volumeHandlerFile) HandlePrepared() (bool, error) { return true, nil }
@@ -241,6 +249,13 @@ func (handler *volumeHandlerFile) CreateSnapshot(snapshotID string) (interface{}
 	if !handler.layered() {
 		return "", time.Time{}, fmt.Errorf("CreateSnapshot: unsupported format %s", handler.status.ContentFormat.String())
 	}
+	if handler.vm != nil {
+		// What an earlier creation left must not stop this one.
+		if err := layers.DropUnused(handler.log, *handler.vm, handler.status.FileLocation); err != nil {
+			handler.log.Errorf("CreateSnapshot: %s", err)
+			return "", time.Time{}, handler.layerError(err)
+		}
+	}
 	layer, err := layers.Create(handler.log, handler.status.FileLocation, snapshotID)
 	if err != nil {
 		handler.log.Errorf("CreateSnapshot: %s", err)
@@ -255,6 +270,11 @@ func (handler *volumeHandlerFile) CreateSnapshot(snapshotID string) (interface{}
 func (handler *volumeHandlerFile) layerError(err error) error {
 	if err == nil {
 		return nil
+	}
+	if handler.vm != nil {
+		// qemu-img cannot check what a VM has open, and the VM goes on
+		// with the images as it has them.
+		return &diskmetrics.SoundImageError{Err: err}
 	}
 	if verifyErr := handler.VerifyImage(); verifyErr != nil {
 		return fmt.Errorf("%w; after: %s", verifyErr, err)
@@ -318,10 +338,14 @@ func (handler *volumeHandlerFile) DeleteSnapshot(snapshotMeta interface{}) error
 	name, internal, err := snapshotName(snapshotMeta)
 	switch {
 	case err != nil:
+	case internal && handler.vm != nil:
+		// Not through the VM: this is the deletion that holds up a guest.
+		err = &diskmetrics.SoundImageError{Err: fmt.Errorf(
+			"snapshot %s is inside an image that the app has in use", name)}
 	case internal:
 		err = handler.deleteInternalSnapshot(name)
 	default:
-		err = handler.layerError(layers.Delete(handler.log, name, nil))
+		err = handler.layerError(layers.Delete(handler.log, name, handler.vm))
 	}
 	if err != nil {
 		handler.log.Errorf("DeleteSnapshot: %s", err)

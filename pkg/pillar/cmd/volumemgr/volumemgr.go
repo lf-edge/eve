@@ -93,6 +93,8 @@ type volumemgrContext struct {
 	pubVolumeCreatePending  pubsub.Publication
 	subVolumesSnapConfig    pubsub.Subscription
 	pubVolumesSnapStatus    pubsub.Publication
+	pubGuestFrozenStatus    pubsub.Publication
+	subAppInstanceStatus    pubsub.Subscription
 	pubVolumeMgrStatus      pubsub.Publication
 	diskMetricsTickerHandle interface{}
 	statusTickerHandle      interface{}
@@ -101,7 +103,8 @@ type volumemgrContext struct {
 
 	worker worker.Worker // For background work
 	// snapshotOpInFlight has the snapshot a worker is creating, rolling back
-	// to or deleting for each app. Main loop only.
+	// to or deleting for each app, or "" while a worker thaws the guest of
+	// the app. Main loop only.
 	snapshotOpInFlight map[uuid.UUID]string
 	snapshotWorkCount  int
 	// snapshotsWaiting are the snapshots whose action could not start yet.
@@ -895,6 +898,29 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 	ctx.pubVolumesSnapStatus = pubVolumesSnapshotStatus
 	restoreVolumesSnapshotStatuses(&ctx)
 
+	ctx.pubGuestFrozenStatus, err = ps.NewPublication(
+		pubsub.PublicationOptions{
+			AgentName: agentName,
+			TopicType: types.GuestFrozenStatus{},
+		},
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// For the domain of an app, and whether the app is up
+	ctx.subAppInstanceStatus, err = ps.NewSubscription(pubsub.SubscriptionOptions{
+		WarningTime: warningTime,
+		ErrorTime:   errorTime,
+		AgentName:   "zedmanager",
+		TopicImpl:   types.AppInstanceStatus{},
+		Ctx:         &ctx,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	ctx.subAppInstanceStatus.Activate()
+
 	if ctx.casClient, err = cas.NewCAS(casClientType); err != nil {
 		err = fmt.Errorf("Run: exception while initializing CAS client: %s", err.Error())
 		log.Fatal(err)
@@ -961,6 +987,9 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 	// Create ticker; set when we get the global config
 	ctx.deferDelete = time.NewTicker(time.Hour)
 	ctx.deferDelete.Stop()
+
+	guestThawTicker := time.NewTicker(guestFrozenCheckInterval)
+	defer guestThawTicker.Stop()
 
 	// start the metrics reporting task
 	diskMetricsTickerHandle := make(chan interface{})
@@ -1029,6 +1058,12 @@ func Run(ps *pubsub.PubSub, loggerArg *logrus.Logger, logArg *base.LogObject, ar
 
 		case change := <-ctx.subVolumesSnapConfig.MsgChan():
 			ctx.subVolumesSnapConfig.ProcessChange(change)
+
+		case change := <-ctx.subAppInstanceStatus.MsgChan():
+			ctx.subAppInstanceStatus.ProcessChange(change)
+
+		case <-guestThawTicker.C:
+			forgetFrozenGuests(&ctx)
 
 		case <-ctx.gc.C:
 			start := time.Now()

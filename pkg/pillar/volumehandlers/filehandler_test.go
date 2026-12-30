@@ -32,7 +32,7 @@ func newFileVolume(t *testing.T, format zconfig.Format, ext string) (*volumeHand
 	assert.NoError(t, layers.Ensure(volume))
 	log := base.NewSourceLogObject(logrus.StandardLogger(), "test", os.Getpid())
 	status := &types.VolumeStatus{FileLocation: volume, ContentFormat: format}
-	return &volumeHandlerFile{commonVolumeHandler{status: status, log: log}}, volume
+	return &volumeHandlerFile{commonVolumeHandler: commonVolumeHandler{status: status, log: log}}, volume
 }
 
 func qemuImg(t *testing.T, args ...string) string {
@@ -103,4 +103,25 @@ func TestFileSnapshotFailureTellsIfTheVolumeCanBeUsed(t *testing.T) {
 	assert.ErrorIs(t, handler.VerifyImage(), diskmetrics.ErrImageNotVerified)
 	assert.ErrorIs(t, handler.DeleteSnapshot(meta), diskmetrics.ErrImageNotVerified)
 	assert.ErrorIs(t, handler.RollbackToSnapshot(meta), diskmetrics.ErrImageNotVerified)
+}
+
+// A VM that has the volume in use has its images open: qemu-img can neither
+// check them nor delete a snapshot inside one, and the VM goes on with them.
+func TestFileSnapshotFailureOnAVolumeThatAVMUses(t *testing.T) {
+	handler, volume := newFileVolume(t, zconfig.Format_QCOW2, "qcow2")
+	qemuImg(t, "snapshot", "-c", "old", volume)
+	// Nothing listens there: what has to work does not get as far as the VM.
+	handler.UseVM(&layers.VM{Socket: filepath.Join(t.TempDir(), "qmp")})
+
+	var sound *diskmetrics.SoundImageError
+	assert.ErrorAs(t, handler.DeleteSnapshot("old"), &sound)
+	assert.Contains(t, qemuImg(t, "snapshot", "-l", volume), "old")
+
+	meta, _, err := handler.CreateSnapshot("one")
+	assert.NoError(t, err)
+	// The layer names an image below it that is gone: no check gets to it.
+	assert.NoError(t, os.Remove(filepath.Join(layers.Dir(volume), "base.qcow2")))
+	err = handler.DeleteSnapshot(meta)
+	assert.ErrorAs(t, err, &sound)
+	assert.NotErrorIs(t, err, diskmetrics.ErrImageNotVerified)
 }
