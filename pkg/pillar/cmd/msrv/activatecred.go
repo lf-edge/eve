@@ -43,7 +43,7 @@ type ActivateCredActivated struct {
 // handles the GET request /tmp/activate-credential/, this is used to get the
 // TPM's EK public key, AIK public key and AIK name.
 func getActivateCredentialParams() ([]byte, []byte, []byte, error) {
-	rw, err := tpm2.OpenTPM(TPMDevicePath)
+	rw, err := etpm.OpenTPM(TPMDevicePath)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to open TPM: %w", err)
 	}
@@ -81,7 +81,7 @@ func getActivateCredentialParams() ([]byte, []byte, []byte, error) {
 // handles the POST request /tmp/activate-credential/, this is used to activate
 // the credential (decrypt the secret) using EK and AIK.
 func activateCredential(jsonData []byte) ([]byte, []byte, error) {
-	rw, err := tpm2.OpenTPM(TPMDevicePath)
+	rw, err := etpm.OpenTPM(TPMDevicePath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to open TPM: %w", err)
 	}

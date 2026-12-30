@@ -89,7 +89,7 @@ var (
 )
 
 func createDeviceKey() (crypto.PublicKey, error) {
-	rw, err := tpm2.OpenTPM(etpm.TpmDevicePath)
+	rw, err := etpm.OpenTPM(etpm.TpmDevicePath)
 	if err != nil {
 		log.Errorln(err)
 		return nil, err
@@ -130,7 +130,7 @@ func createDeviceKey() (crypto.PublicKey, error) {
 
 func writeDeviceCert() error {
 
-	rw, err := tpm2.OpenTPM(etpm.TpmDevicePath)
+	rw, err := etpm.OpenTPM(etpm.TpmDevicePath)
 	if err != nil {
 		return err
 	}
@@ -174,7 +174,7 @@ func writeDeviceCert() error {
 
 func readDeviceCert() error {
 
-	rw, err := tpm2.OpenTPM(etpm.TpmDevicePath)
+	rw, err := etpm.OpenTPM(etpm.TpmDevicePath)
 	if err != nil {
 		return err
 	}
@@ -224,7 +224,7 @@ func genCredentials() error {
 
 func writeCredentials() error {
 
-	rw, err := tpm2.OpenTPM(etpm.TpmDevicePath)
+	rw, err := etpm.OpenTPM(etpm.TpmDevicePath)
 	if err != nil {
 		return err
 	}
@@ -267,7 +267,7 @@ func writeCredentials() error {
 
 func readCredentials() error {
 
-	rw, err := tpm2.OpenTPM(etpm.TpmDevicePath)
+	rw, err := etpm.OpenTPM(etpm.TpmDevicePath)
 	if err != nil {
 		return err
 	}
@@ -314,7 +314,7 @@ func getQuote(nonce []byte) ([]byte, []byte, []types.PCRValue, error) {
 		return nil, nil, nil, fmt.Errorf("invalid nonce length %d", len(nonce))
 	}
 
-	rw, err := tpm2.OpenTPM(etpm.TpmDevicePath)
+	rw, err := etpm.OpenTPM(etpm.TpmDevicePath)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("unable to open TPM device handle (%v), returning empty quote/PCRs", err)
 	}
@@ -374,7 +374,7 @@ func printPCRs() {
 }
 
 func testTpmEcdhSupport() error {
-	rw, err := tpm2.OpenTPM(etpm.TpmDevicePath)
+	rw, err := etpm.OpenTPM(etpm.TpmDevicePath)
 	if err != nil {
 		log.Errorln(err)
 		return err
@@ -519,7 +519,7 @@ func createEkCertOnTpm() error {
 	//Check if we already have the certificate
 	if !fileutils.FileExists(log, EkCertFile) {
 		//Cert is not present, generate new one
-		rw, err := tpm2.OpenTPM(etpm.TpmDevicePath)
+		rw, err := etpm.OpenTPM(etpm.TpmDevicePath)
 		if err != nil {
 			return err
 		}
@@ -617,7 +617,7 @@ func createDeviceCertOnTpm(pubkey crypto.PublicKey) error {
 	}
 
 	//Cert is not present, generate new one
-	rw, err := tpm2.OpenTPM(etpm.TpmDevicePath)
+	rw, err := etpm.OpenTPM(etpm.TpmDevicePath)
 	if err != nil {
 		return err
 	}
@@ -776,7 +776,7 @@ func createQuoteCertOnTpm() error {
 	//Check if we already have the certificate
 	if !fileutils.FileExists(log, quoteCertFile) {
 		//Cert is not present, generate new one
-		rw, err := tpm2.OpenTPM(etpm.TpmDevicePath)
+		rw, err := etpm.OpenTPM(etpm.TpmDevicePath)
 		if err != nil {
 			return err
 		}
@@ -970,7 +970,7 @@ func createEcdhCertOnTpm() error {
 	//Check if we already have the certificate
 	if !fileutils.FileExists(log, ecdhCertFile) {
 		//Cert is not present, generate new one
-		rw, err := tpm2.OpenTPM(etpm.TpmDevicePath)
+		rw, err := etpm.OpenTPM(etpm.TpmDevicePath)
 		if err != nil {
 			return err
 		}
@@ -1194,7 +1194,7 @@ func publishEdgeNodeCertToController(ctx *tpmMgrContext, certFile string, certTy
 }
 
 func getEkCertMetaData() ([]types.CertMetaData, error) {
-	rw, err := tpm2.OpenTPM(etpm.TpmDevicePath)
+	rw, err := etpm.OpenTPM(etpm.TpmDevicePath)
 	if err != nil {
 		return nil, fmt.Errorf("Unable to open TPM device: %v", err)
 	}

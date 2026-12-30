@@ -23,7 +23,7 @@ func tpmReadNV(index tpmutil.Handle) ([]byte, error) {
 		return nil, err
 	}
 
-	rw, err := tpm2.OpenTPM(tpmDevicePath)
+	rw, err := etpm.OpenTPM(tpmDevicePath)
 	if err != nil {
 		return nil, fmt.Errorf("unable to open TPM: %w", err)
 	}
@@ -44,7 +44,7 @@ func tpmReadNV(index tpmutil.Handle) ([]byte, error) {
 
 // tpmGetPub gets the public key of the key at the given index.
 func tpmGetPub(handle tpmutil.Handle) (*tpm2.Public, error) {
-	rw, err := tpm2.OpenTPM(tpmDevicePath)
+	rw, err := etpm.OpenTPM(tpmDevicePath)
 	if err != nil {
 		return nil, fmt.Errorf("unable to open TPM: %w", err)
 	}
@@ -71,7 +71,7 @@ func tpmSign(index tpmutil.Handle, data []byte) (*tpm2.Signature, error) {
 		return nil, err
 	}
 
-	rw, err := tpm2.OpenTPM(tpmDevicePath)
+	rw, err := etpm.OpenTPM(tpmDevicePath)
 	if err != nil {
 		return nil, fmt.Errorf("unable to open TPM: %w", err)
 	}
@@ -135,7 +135,7 @@ func tpmSign(index tpmutil.Handle, data []byte) (*tpm2.Signature, error) {
 // tpmGetActivateCredentialParams gets TPM EK public key, AIK public key and AIK name,
 // all are returned in TPM wire format.
 func tpmGetActivateCredentialParams(index tpmutil.Handle) ([]byte, []byte, []byte, error) {
-	rw, err := tpm2.OpenTPM(tpmDevicePath)
+	rw, err := etpm.OpenTPM(tpmDevicePath)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to open TPM: %w", err)
 	}
@@ -172,7 +172,7 @@ func tpmGetActivateCredentialParams(index tpmutil.Handle) ([]byte, []byte, []byt
 
 // tpmActivateCredential activates the credential (decrypting the secret) using EK and AIK.
 func tpmActivateCredential(index tpmutil.Handle, cred, secret []byte) ([]byte, error) {
-	rw, err := tpm2.OpenTPM(tpmDevicePath)
+	rw, err := etpm.OpenTPM(tpmDevicePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open TPM: %w", err)
 	}
@@ -206,7 +206,7 @@ func tpmCertifyKeyWithAik(index tpmutil.Handle) (*tpm2.Public, []byte, []byte, e
 		return nil, nil, nil, err
 	}
 
-	rw, err := tpm2.OpenTPM(tpmDevicePath)
+	rw, err := etpm.OpenTPM(tpmDevicePath)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("unable to open TPM: %w", err)
 	}

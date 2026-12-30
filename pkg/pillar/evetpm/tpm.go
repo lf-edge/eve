@@ -304,7 +304,7 @@ var (
 // getDiskKeyAuthDigest reads the public area of the sealed disk key and
 // returns the auth policy digest.
 func getDiskKeyAuthDigest(tpmPath string, handle tpmutil.Handle) ([]byte, error) {
-	rwc, err := tpm2.OpenTPM(tpmPath)
+	rwc, err := OpenTPM(tpmPath)
 	if err != nil {
 		return nil, err
 	}
@@ -398,7 +398,7 @@ func computePolicyPCRAuthDigest(pcrValues map[int][]byte, pcrIndices []int) ([]b
 
 // getRuntimePCRValues reads the current PCR values from TPM for the given PCR indexes.
 func getRuntimePCRValues(tpmPath string, pcrIndices []int) (map[int][]byte, error) {
-	rwc, err := tpm2.OpenTPM(tpmPath)
+	rwc, err := OpenTPM(tpmPath)
 	if err != nil {
 		return nil, err
 	}
@@ -679,7 +679,7 @@ func (s TpmPrivateKey) Sign(r io.Reader, digest []byte, opts crypto.SignerOpts) 
 // CreateKey helps creating various keys, according to the supplied template, and hierarchy,
 // we pass TPM path here because in some places we pass socket rather than char device.
 func CreateKey(log *base.LogObject, TpmPath string, keyHandle, ownerHandle tpmutil.Handle, template tpm2.Public, overwrite bool) error {
-	rw, err := tpm2.OpenTPM(TpmPath)
+	rw, err := OpenTPM(TpmPath)
 	if err != nil {
 		log.Errorln(err)
 		return err
@@ -737,7 +737,7 @@ func ReadOwnerCrdl() (string, error) {
 // TpmSign is used by external packages to get a digest signed by
 // device key in TPM
 func TpmSign(digest []byte) (*big.Int, *big.Int, error) {
-	rw, err := tpm2.OpenTPM(TpmDevicePath)
+	rw, err := OpenTPM(TpmDevicePath)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -803,7 +803,7 @@ func GetFirmwareVersion(v1 uint32, v2 uint32) string {
 
 // GetTpmProperty fetches a given property id, and returns it as uint32
 func GetTpmProperty(propID tpm2.TPMProp) (uint32, error) {
-	rw, err := tpm2.OpenTPM(TpmDevicePath)
+	rw, err := OpenTPM(TpmDevicePath)
 	if err != nil {
 		return 0, err
 	}
@@ -958,7 +958,7 @@ func FetchVaultKey(log *base.LogObject) ([]byte, error) {
 }
 
 func writeDiskKey(key []byte) error {
-	rw, err := tpm2.OpenTPM(TpmDevicePath)
+	rw, err := OpenTPM(TpmDevicePath)
 	if err != nil {
 		return err
 	}
@@ -1005,7 +1005,7 @@ func FetchLegacyVaultKey(log *base.LogObject) ([]byte, error) {
 }
 
 func readDiskKey() ([]byte, error) {
-	rw, err := tpm2.OpenTPM(TpmDevicePath)
+	rw, err := OpenTPM(TpmDevicePath)
 	if err != nil {
 		return nil, err
 	}
@@ -1137,7 +1137,7 @@ func FetchSealedVaultKey(log *base.LogObject) ([]byte, error) {
 // sealDiskKeyLegacy seals key into TPM using the legacy go-tpm API without
 // parameter encryption. Used as fallback when the TPM does not support AES-128-CFB.
 func sealDiskKeyLegacy(log *base.LogObject, key []byte, pcrSel tpm2.PCRSelection) error {
-	rw, err := tpm2.OpenTPM(TpmDevicePath)
+	rw, err := OpenTPM(TpmDevicePath)
 	if err != nil {
 		return err
 	}
@@ -1287,7 +1287,7 @@ func diskKeyPresent(log *base.LogObject, handle tpmutil.Handle, kind string) (bo
 // never written (a seal cut between define and write), yields false; every
 // other failure is returned.
 func nvIndexWritten(handle tpmutil.Handle) (bool, error) {
-	rw, err := tpm2.OpenTPM(TpmDevicePath)
+	rw, err := OpenTPM(TpmDevicePath)
 	if err != nil {
 		return false, fmt.Errorf("OpenTPM failed: %w", err)
 	}
@@ -1307,7 +1307,7 @@ func nvIndexWritten(handle tpmutil.Handle) (bool, error) {
 // unsealDiskKeyLegacy unseals key from TPM using the legacy go-tpm API without
 // parameter encryption. Used as fallback when the TPM does not support AES-128-CFB.
 func unsealDiskKeyLegacy(pcrSel tpm2.PCRSelection) ([]byte, error) {
-	rw, err := tpm2.OpenTPM(TpmDevicePath)
+	rw, err := OpenTPM(TpmDevicePath)
 	if err != nil {
 		return nil, err
 	}
@@ -1543,7 +1543,7 @@ func CompareLegacyandSealedKey(log *base.LogObject) SealedKeyType {
 // WipeOutStaleSealedKeyIfAny checks and deletes
 // sealed vault key
 func WipeOutStaleSealedKeyIfAny() error {
-	rw, err := tpm2.OpenTPM(TpmDevicePath)
+	rw, err := OpenTPM(TpmDevicePath)
 	if err != nil {
 		return err
 	}
@@ -1685,7 +1685,7 @@ func firmwarePCRsMeasured(log *base.LogObject) (bool, error) {
 // the same answer to every retry; both mean the bank is absent. Any other
 // failure is returned as an error.
 func probePCRBankSHA256() (bool, error) {
-	rw, err := tpm2.OpenTPM(TpmDevicePath)
+	rw, err := OpenTPM(TpmDevicePath)
 	if err != nil {
 		return false, err
 	}
@@ -1720,7 +1720,7 @@ func isLegacyFmt1TPMError(err error) bool {
 // ExitBootServices. Sealing to such a PCR provides no tamper protection
 // (TPM Carte Blanche attack).
 func unextendedCriticalPCRs() ([]int, error) {
-	rw, err := tpm2.OpenTPM(TpmDevicePath)
+	rw, err := OpenTPM(TpmDevicePath)
 	if err != nil {
 		return nil, err
 	}
@@ -1834,7 +1834,7 @@ func saveBootVariables(destPath string) error {
 }
 
 func saveDiskKeySealingPCRs() error {
-	trw, err := tpm2.OpenTPM(TpmDevicePath)
+	trw, err := OpenTPM(TpmDevicePath)
 	if err != nil {
 		return err
 	}
@@ -1897,7 +1897,7 @@ func FindMismatchingPCRs() ([]int, error) {
 }
 
 func readDiskKeySealingPCRs() (map[int][]byte, error) {
-	rw, err := tpm2.OpenTPM(TpmDevicePath)
+	rw, err := OpenTPM(TpmDevicePath)
 	if err != nil {
 		return nil, err
 	}
