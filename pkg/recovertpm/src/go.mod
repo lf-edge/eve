@@ -4,7 +4,7 @@ go 1.26.8
 
 require (
 	github.com/google/go-tpm v0.9.1
-	github.com/lf-edge/eve-api/go v0.0.0-20261104182329-7570235438d6
+	github.com/lf-edge/eve-api/go v0.0.0-20261230091539-a04516cb1a3c
 	github.com/lf-edge/eve/pkg/pillar v0.0.0-20261213181819-04e6746304d9
 	github.com/schollz/progressbar/v3 v3.14.2
 	google.golang.org/protobuf v1.36.12

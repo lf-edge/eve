@@ -14,7 +14,7 @@ require (
 	github.com/google/go-containerregistry v0.22.1
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
-	github.com/lf-edge/eve-api/go v0.0.0-20261104182329-7570235438d6
+	github.com/lf-edge/eve-api/go v0.0.0-20261230091539-a04516cb1a3c
 	github.com/lf-edge/eve/pkg/pillar v0.0.0-20261213181819-04e6746304d9
 	github.com/luthermonson/go-proxmox v0.8.0
 	github.com/moby/moby/api v1.55.0
