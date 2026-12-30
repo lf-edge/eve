@@ -1292,7 +1292,8 @@ This is the default mode when `EVETEST_BROKER_ADDRESS` is not set.
 make evetest NAME=TestDHCPIPv4Only
 ```
 
-The container is started with `NET_ADMIN` capability and access to the Docker socket.
+The container is started with `NET_ADMIN` capability and access to the Docker socket
+(the one `DOCKER_HOST` names when it is a `unix://` address, else `/var/run/docker.sock`).
 `/dev/kvm` is passed through when available (on Linux with KVM support; not available
 on macOS, where Docker Desktop's Linux VM does not support nested virtualization).
 Without KVM, QEMU falls back to TCG software emulation.

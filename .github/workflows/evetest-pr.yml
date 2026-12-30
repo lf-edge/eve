@@ -230,14 +230,24 @@ jobs:
       # the secrets. They are master's for the pull requests into every branch,
       # so they stay in step with this workflow, and need only work with the
       # evetest of every branch (make targets, CLI, environment, output).
-      - name: Take evetest-run-suite from this workflow's commit
+      #
+      # The same goes for the evetest Makefile used to list the tests below: this
+      # job holds secrets, so it never runs the PR's Makefile. The list targets
+      # only parse the PR's tests/ (bind-mounted into the image) with go/parser.
+      - name: Clear the path of the trusted checkout
+        if: steps.dedupe.outputs.skip_run == 'false'
+        run: rm -rf .evetest-base
+
+      - name: Take evetest-run-suite and the evetest sources from this workflow's commit
         if: steps.dedupe.outputs.skip_run == 'false'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
           repository: ${{ github.repository }}
           ref: ${{ github.sha }}
           path: .evetest-base
-          sparse-checkout: .github/actions/evetest-run-suite
+          sparse-checkout: |
+            .github/actions/evetest-run-suite
+            evetest
           persist-credentials: false
 
       - name: Replace the PR's evetest-run-suite with this workflow's
@@ -245,7 +255,6 @@ jobs:
         run: |
           rm -rf .github/actions/evetest-run-suite
           mv .evetest-base/.github/actions/evetest-run-suite .github/actions/evetest-run-suite
-          rm -rf .evetest-base
 
       # The CI settings of the base branch (see tools/branch-config.sh) say
       # which EVE flavors its suites test; relay-eve-images copies only those.
@@ -278,11 +287,11 @@ jobs:
         if: steps.dedupe.outputs.skip_run == 'false'
         run: |
           # One suite per line: its name, then its tags in <angle brackets>, if any.
-          LISTING=$(make -C evetest list-test-suites | grep -E '^Test[A-Za-z0-9_]+( +<[^>]+>)?$' || :)
+          LISTING=$(make -C .evetest-base/evetest REPO_ROOT="$PWD" list-test-suites | grep -E '^Test[A-Za-z0-9_]+( +<[^>]+>)?$' || :)
           SUITES_JSON=$(echo "$LISTING" | awk '{print $1}' \
               | jq -R -s -c 'split("\n") | map(select(length > 0))')
           if [ "$SUITES_JSON" = "[]" ]; then
-            echo "::error::no test suites discovered; check the raw 'make -C evetest list-test-suites' output above"
+            echo "::error::no test suites discovered; check the raw 'make list-test-suites' output above"
             exit 1
           fi
           # Suites tagged "heavy" (evetest.WithTags) need a runner labelled
@@ -295,12 +304,16 @@ jobs:
           echo "suites=$SUITES_JSON" >> "$GITHUB_OUTPUT"
           echo "heavy-suites=$HEAVY_JSON" >> "$GITHUB_OUTPUT"
 
-      - name: List every evetest test/variant name for Claude
-        if: steps.dedupe.outputs.skip_run == 'false' && steps.context.outputs.run-mode == 'claude'
+      - name: List every evetest test/variant name
+        if: steps.dedupe.outputs.skip_run == 'false' && steps.context.outputs.run-mode != 'all'
         run: |
           mkdir -p .evetest-skip
-          make -C evetest list-tests > .evetest-skip/all-tests.txt
+          make -C .evetest-base/evetest REPO_ROOT="$PWD" list-tests > .evetest-skip/all-tests.txt
           echo "Listed $(wc -l < .evetest-skip/all-tests.txt) lines of test/variant names"
+
+      - name: Drop the evetest sources of the base branch
+        if: steps.dedupe.outputs.skip_run == 'false'
+        run: rm -rf .evetest-base
 
       # The diff is computed with git, not `gh pr diff`: the API refuses PRs
       # touching more than 300 files, which vendor bumps easily exceed. Vendored
@@ -470,8 +483,7 @@ jobs:
             RUN="$ALL_SUITES"
             SKIP_SUITES="[]"
           elif [ "${{ steps.context.outputs.run-mode }}" = "select" ]; then
-            make -C evetest list-tests > all-tests.txt
-            if ! .github/actions/evetest-run-suite/select-tests.sh all-tests.txt "$REQUESTED_TESTS" > selection.json; then
+            if ! .github/actions/evetest-run-suite/select-tests.sh .evetest-skip/all-tests.txt "$REQUESTED_TESTS" > selection.json; then
               exit 1
             fi
             SKIP=$(jq -r '.skip | join(",")' selection.json)
@@ -796,20 +808,30 @@ jobs:
       # the secrets. They are master's for the pull requests into every branch,
       # so they stay in step with this workflow, and need only work with the
       # evetest of every branch (make targets, CLI, environment, output).
-      - name: Take evetest-run-suite from this workflow's commit
+      #
+      # The evetest CLI runs with the Anthropic key in its environment (live
+      # failure investigation), so it is built from this checkout too, never
+      # from the PR. It stays in .evetest-base for the action to build.
+      - name: Clear the path of the trusted checkout
+        run: rm -rf .evetest-base
+
+      - name: Take evetest-run-suite and the evetest sources from this workflow's commit
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
           repository: ${{ github.repository }}
           ref: ${{ github.sha }}
           path: .evetest-base
-          sparse-checkout: .github/actions/evetest-run-suite
+          sparse-checkout: |
+            .github/actions/evetest-run-suite
+            evetest
+            mk/linuxkit.mk
+            tools/github-askpass.sh
           persist-credentials: false
 
       - name: Replace the PR's evetest-run-suite with this workflow's
         run: |
           rm -rf .github/actions/evetest-run-suite
           mv .evetest-base/.github/actions/evetest-run-suite .github/actions/evetest-run-suite
-          rm -rf .evetest-base
 
       - uses: ./.github/actions/evetest-run-suite
         with:
@@ -824,6 +846,7 @@ jobs:
           anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
           pr-number: ${{ needs.discover-suites.outputs.pr-number }}
           ledger-branch: ${{ needs.discover-suites.outputs.base-branch }}
+          cli-source-dir: .evetest-base
 
   # The suite action posts the final status itself, but only from jobs that got a
   # runner. After a cancel (e.g. a newer push superseding this run), a timeout or

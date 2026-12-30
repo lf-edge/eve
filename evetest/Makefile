@@ -37,6 +37,9 @@ LINUXKIT_SECRET_OPTS := $(if $(LINUXKIT_PINNED),$(BUILD_SECRET_OPTS))
 
 EVETEST_IMAGE := $(EVETEST_ORG)/evetest:$(EVETEST_VERSION)
 EVETEST_API_PORT ?= 50021
+# Socket of the Docker daemon that the evetest containers talk to: the one
+# DOCKER_HOST names (a rootless daemon, say), else the default.
+DOCKER_SOCK := $(if $(filter unix://%,$(DOCKER_HOST)),$(patsubst unix://%,%,$(DOCKER_HOST)),/var/run/docker.sock)
 SDN_IMAGE := $(EVETEST_ORG)/evetest-sdn:$(SDN_VERSION)
 
 PROTOC_VERSION ?= 31.1
@@ -234,7 +237,7 @@ endif
 		-v $(call shq,$(REPO_ROOT)/evetest/tests:/evetest/tests) \
 		-v $(call shq,$(REPO_ROOT)/evetest/netmodels:/evetest/netmodels) \
 		-v $(call shq,$(REPO_ROOT)/evetest/matchers:/evetest/matchers) \
-		-v /var/run/docker.sock:/var/run/docker.sock \
+		-v $(call shq,$(DOCKER_SOCK)):/var/run/docker.sock \
 		--cap-add=NET_ADMIN \
 		--sysctl net.ipv6.conf.all.disable_ipv6=0 \
 		--sysctl net.ipv6.conf.default.disable_ipv6=0 \
@@ -293,7 +296,7 @@ endif
 		docker run --rm $$ORCH_IT \
 			--name evetest-orchestrator-$$RUN_ID \
 			--network host \
-			-v /var/run/docker.sock:/var/run/docker.sock \
+			-v $(call shq,$(DOCKER_SOCK)):/var/run/docker.sock \
 			-v $(call shq,$(REPO_ROOT)/evetest/tests:/evetest/tests) \
 			$(EVETEST_HOME_MOUNT) \
 			$(if $(EVETEST_COLLECT_ARTIFACTS),-v $(call shq,$(EVETEST_COLLECT_ARTIFACTS):$(EVETEST_COLLECT_ARTIFACTS))) \

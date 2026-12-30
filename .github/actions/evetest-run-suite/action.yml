@@ -82,6 +82,26 @@ inputs:
     description: Anthropic API key. Required when analyze-failures is 'true'.
     required: false
     default: ''
+  cli-source-dir:
+    description: >-
+      Directory holding a trusted checkout of the repository (with evetest/) to
+      build the evetest CLI from. Set it whenever the workspace is a pull
+      request's code and analyze-failures is 'true': the CLI then runs with the
+      Anthropic key in its environment, which code from the PR must not. When
+      empty, the CLI is built from the workspace.
+    required: false
+    default: ''
+  sandbox:
+    description: >-
+      Whether to run the workspace's evetest in the unprivileged sandbox of
+      the runner (the evetest user and its rootless Docker daemon, see
+      gh-runner-installer.sh) instead of as the runner user, who has sudo and
+      the root Docker daemon. 'true' fails when the runner has no sandbox or
+      the workspace's evetest cannot use it (its Makefile mounts a fixed Docker
+      socket), 'auto' then falls back to running as the runner user with a
+      warning, 'false' never uses it.
+    required: false
+    default: 'auto'
   pr-number:
     description: >-
       PR number this suite ran against, if any. When set (and
@@ -173,8 +193,71 @@ runs:
 
     - name: Install evetest CLI
       shell: bash
+      env:
+        CLI_SOURCE_DIR: ${{ inputs.cli-source-dir }}
       run: |
-        "${GITHUB_ACTION_PATH}/retry.sh" make -C evetest install-cli
+        if [ -z "$CLI_SOURCE_DIR" ]; then
+          "${GITHUB_ACTION_PATH}/retry.sh" make -C evetest install-cli
+          exit 0
+        fi
+        # Built from a trusted checkout, never from the PR whose code runs next
+        # to the secrets.
+        GOWORK=off GOFLAGS= "${GITHUB_ACTION_PATH}/retry.sh" \
+          make -C "${CLI_SOURCE_DIR}/evetest" install-cli
+
+    # The evetest of the workspace then runs as the evetest user with a clean
+    # home, a clean environment and its own Docker daemon: it cannot read
+    # what the runner user holds, such as the secrets of the live failure
+    # investigation below. It gets a copy of the parts of the checkout that it
+    # needs and collects its artifacts in a directory outside of its home, so
+    # that the runner user can read them.
+    - name: Prepare the evetest sandbox
+      id: sandbox
+      shell: bash
+      env:
+        SANDBOX: ${{ inputs.sandbox }}
+        CLI_SOURCE_DIR: ${{ inputs.cli-source-dir }}
+      run: |
+        # Whether the Makefile can use the sandbox's Docker daemon is read from
+        # the trusted copy, since a PR could otherwise drop DOCKER_SOCK from its
+        # own Makefile to opt out of the sandbox.
+        MAKEFILE="${CLI_SOURCE_DIR:-.}/evetest/Makefile"
+        enabled=false
+        if [ "$SANDBOX" != false ]; then
+          if [ ! -x /usr/local/bin/evetest-run ] || [ ! -x /usr/local/bin/evetest-reset ]; then
+            why="This runner has no evetest sandbox (/usr/local/bin/evetest-run)"
+          elif ! grep -q DOCKER_SOCK "$MAKEFILE"; then
+            why="The evetest Makefile of this checkout cannot use the Docker daemon of the sandbox"
+          else
+            enabled=true
+          fi
+          if [ "$enabled" = false ]; then
+            if [ "$SANDBOX" = true ]; then
+              echo "::error::$why"
+              exit 1
+            fi
+            echo "::warning::$why; evetest runs as the runner user"
+          fi
+        fi
+        echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
+        [ "$enabled" = true ] || exit 0
+
+        sudo -n /usr/local/bin/evetest-reset
+        paths=()
+        for p in evetest eve-tools/bpftrace-compiler; do
+          git cat-file -e "HEAD:$p" 2>/dev/null && paths+=("$p")
+        done
+        # The copy is a git repository with a commit: the hash of the evetest
+        # images is computed from its files, and linuxkit names the SDN package
+        # after the commit.
+        git archive HEAD -- "${paths[@]}" | sudo -n -u evetest /usr/local/bin/evetest-run \
+          bash -c 'mkdir -p ~/work/eve && cd ~/work/eve && tar -x && git init -q &&
+            git add -A && git -c user.name=evetest -c user.email=evetest@localhost commit -qm sandbox'
+        if [ -n "$CLI_SOURCE_DIR" ]; then
+          tar -c -C "$CLI_SOURCE_DIR" evetest/Makefile evetest/sdn/Makefile | sudo -n -u evetest \
+            /usr/local/bin/evetest-run bash -c 'mkdir -p ~/work/base && tar -x -C ~/work/base'
+        fi
+        echo "EVETEST_SANDBOX_ARTIFACTS=/var/lib/evetest-artifacts" >> "$GITHUB_ENV"
 
     - name: Point evetest at the EVE images
       if: inputs.eve-version != ''
@@ -207,20 +290,25 @@ runs:
       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
       with:
         name: evetest-artifacts-${{ inputs.test-suite }}
-        path: /tmp/prev-attempt
+        path: ${{ runner.temp }}/prev-attempt
 
     - name: Restore previous attempt's artifacts
       if: ${{ github.run_attempt > 1 }}
       shell: bash
       run: |
         echo "EVETEST_RESTART_ONLY_FAILED=true" >> "$GITHUB_ENV"
-        TARBALL="/tmp/prev-attempt/${{ inputs.test-suite }}.tar.gz"
+        TARBALL="${RUNNER_TEMP}/prev-attempt/${{ inputs.test-suite }}.tar.gz"
         if [ ! -f "$TARBALL" ]; then
           echo "No previous attempt artifact found at $TARBALL; running the full suite."
         elif ! gzip -t "$TARBALL"; then
           echo "::warning::The previous attempt's artifact is truncated or corrupt; running the full suite."
         else
-          tar xzf "$TARBALL" -C "$EVETEST_COLLECT_ARTIFACTS"
+          if [ "${{ steps.sandbox.outputs.enabled }}" = true ]; then
+            sudo -n -u evetest /usr/local/bin/evetest-run \
+              tar xzf - -C "$EVETEST_SANDBOX_ARTIFACTS" < "$TARBALL"
+          else
+            tar xzf "$TARBALL" -C "$EVETEST_COLLECT_ARTIFACTS"
+          fi
           echo "Restored previous attempt's artifacts from $TARBALL"
         fi
 
@@ -228,6 +316,93 @@ runs:
       if: inputs.test-suite == 'TestControllerFaultsSuite'
       shell: bash
       run: echo "EVETEST_CONTROLLER_FAULTS=true" >> "$GITHUB_ENV"
+
+    # With a trusted evetest checkout, the Makefile that starts the containers
+    # is that one, not the PR's. What the PR decides is only which images to
+    # use: the content hashes of its evetest and SDN sources, and the Adam
+    # version named in its Makefile. The hashes are computed by the trusted
+    # script from the PR's files, and the images pulled or, in the sandbox,
+    # built here, so that nothing of the PR runs outside of a container or the
+    # sandbox.
+    - name: Pin the evetest images
+      if: inputs.cli-source-dir != ''
+      shell: bash
+      env:
+        CLI_SOURCE_DIR: ${{ inputs.cli-source-dir }}
+        SANDBOX: ${{ steps.sandbox.outputs.enabled }}
+      run: |
+        TRUSTED="$PWD/$CLI_SOURCE_DIR/evetest"
+        pin() {
+          local v
+          v=$(CONTENT_HASH_DIR="$PWD/evetest" sh "$TRUSTED/content-hash.sh" "$1")
+          [[ "$v" =~ ^[0-9a-f]{16}$ ]] || { echo "::error::Unexpected $1 hash: $v" >&2; exit 1; }
+          echo "$v"
+        }
+        EVETEST_VERSION=$(pin framework)
+        SDN_VERSION=$(pin sdn)
+        ADAM_VERSION=$(sed -n 's/^EVETEST_ADAM_VERSION ?= *//p' evetest/Makefile | head -n1)
+        ADAM_REPO=$(sed -n 's/^EVETEST_ADAM_REPO ?= *//p' evetest/Makefile | head -n1)
+        if [ -n "$ADAM_VERSION" ] && ! [[ "$ADAM_VERSION" =~ ^[A-Za-z0-9._-]+$ ]]; then
+          echo "::error::Unexpected EVETEST_ADAM_VERSION: $ADAM_VERSION"; exit 1
+        fi
+        if [ -n "$ADAM_REPO" ] && ! [[ "$ADAM_REPO" =~ ^[a-z0-9._/-]+$ ]]; then
+          echo "::error::Unexpected EVETEST_ADAM_REPO: $ADAM_REPO"; exit 1
+        fi
+        {
+          echo "EVETEST_VERSION=$EVETEST_VERSION"
+          echo "SDN_VERSION=$SDN_VERSION"
+          [ -z "$ADAM_VERSION" ] || echo "EVETEST_ADAM_VERSION=$ADAM_VERSION"
+          [ -z "$ADAM_REPO" ] || echo "EVETEST_ADAM_REPO=$ADAM_REPO"
+        } >> "$GITHUB_ENV"
+
+        ORG=${EVETEST_ORG:-lfedge}
+        EVETEST_IMAGE="$ORG/evetest:$EVETEST_VERSION"
+        SDN_IMAGE="$ORG/evetest-sdn:$SDN_VERSION"
+        if [ "$SANDBOX" = true ]; then
+          D=(sudo -n -u evetest /usr/local/bin/evetest-run)
+          BASE_MK=/home/evetest/work/base/evetest/Makefile
+          PR_DIR=/home/evetest/work/eve/evetest
+        else
+          D=()
+          BASE_MK="$TRUSTED/Makefile"
+          PR_DIR="$PWD/evetest"
+        fi
+        # The PR's Dockerfile and sources, built by the trusted Makefile.
+        build_evetest() {
+          "${D[@]}" env "EVETEST_VERSION=$EVETEST_VERSION" "SDN_VERSION=$SDN_VERSION" \
+            ${ADAM_VERSION:+EVETEST_ADAM_VERSION=$ADAM_VERSION} \
+            ${ADAM_REPO:+EVETEST_ADAM_REPO=$ADAM_REPO} \
+            make -f "$BASE_MK" -C "$PR_DIR" build-container
+        }
+        # The PR's SDN sources, built by the trusted SDN Makefile with a linuxkit
+        # that is built from the trusted checkout too: the Makefile target of
+        # evetest would go through the root Makefile of the PR.
+        build_sdn() {
+          local bin="$RUNNER_TEMP/evetest-linuxkit"
+          mkdir -p "$bin"
+          (cd "$CLI_SOURCE_DIR" && make -f - linuxkit <<EOF
+        BUILDTOOLS_BIN := $bin
+        LINUXKIT := \$(BUILDTOOLS_BIN)/linuxkit
+        include mk/linuxkit.mk
+        EOF
+          )
+          "${D[@]}" bash -c 'mkdir -p ~/work/base && cat > ~/work/base/linuxkit && chmod 755 ~/work/base/linuxkit' \
+            < "$bin/linuxkit"
+          "${D[@]}" env "SDN_VERSION=$SDN_VERSION" LINUXKIT=/home/evetest/work/base/linuxkit \
+            make -f "$(dirname "$BASE_MK")/sdn/Makefile" -C "$PR_DIR/sdn" build
+        }
+        ensure() {
+          local image=$1 build=$2
+          "${D[@]}" docker image inspect "$image" >/dev/null 2>&1 && return 0
+          "${D[@]}" docker pull "$image" && return 0
+          if [ "$SANDBOX" != true ]; then
+            echo "::error::$image is not published; building it needs the sandbox"
+            exit 1
+          fi
+          "$build"
+        }
+        ensure "$EVETEST_IMAGE" build_evetest
+        ensure "$SDN_IMAGE" build_sdn
 
     - name: Run evetest
       id: run_evetest
@@ -243,12 +418,20 @@ runs:
         ANTHROPIC_API_KEY: ${{ inputs.analyze-failures == 'true' && inputs.anthropic-api-key || '' }}
         GH_TOKEN: ${{ inputs.analyze-failures == 'true' && github.token || '' }}
         GH_REPO: ${{ github.repository }}
+        CLI_SOURCE_DIR: ${{ inputs.cli-source-dir }}
       run: |
         set -o pipefail
 
         WATCHER_PID=""
         if [ "${{ inputs.analyze-failures }}" = "true" ]; then
-          "${GITHUB_ACTION_PATH}/live-investigation-watcher.sh" "${{ inputs.test-suite }}" "$$" &
+          # The sandbox registers its instance in its own home, which the CLI of
+          # the runner user does not see, so name the published port.
+          WATCHER_ENV=()
+          if [ "${{ steps.sandbox.outputs.enabled }}" = true ]; then
+            WATCHER_ENV=(EVETEST_API_ADDRESS=127.0.0.1)
+          fi
+          env "${WATCHER_ENV[@]}" "${GITHUB_ACTION_PATH}/live-investigation-watcher.sh" \
+            "${{ inputs.test-suite }}" "$$" &
           WATCHER_PID=$!
         fi
 
@@ -256,7 +439,26 @@ runs:
         # evetest, which run PR code, do not inherit them.
         unset ANTHROPIC_API_KEY GH_TOKEN
 
-        EVETEST_OUTPUT_FORMAT=json make -C evetest evetest NAME=${{ inputs.test-suite }} \
+        # In the sandbox only the EVETEST_* settings and what the Makefile
+        # passes on to the containers reach evetest.
+        MAKE=(make -C evetest)
+        if [ -n "$CLI_SOURCE_DIR" ]; then
+          MAKE=(make -f "$PWD/$CLI_SOURCE_DIR/evetest/Makefile" -C evetest)
+        fi
+        RUN=(env EVETEST_OUTPUT_FORMAT=json "${MAKE[@]}" evetest "NAME=${{ inputs.test-suite }}")
+        if [ "${{ steps.sandbox.outputs.enabled }}" = true ]; then
+          SANDBOX_MAKEFILE=/home/evetest/work/eve/evetest/Makefile
+          [ -z "$CLI_SOURCE_DIR" ] || SANDBOX_MAKEFILE=/home/evetest/work/base/evetest/Makefile
+          mapfile -t PASS < <(env | grep -E \
+            '^(EVETEST_|SDN_VERSION=|GITHUB_(SERVER_URL|REPOSITORY|RUN_ID|RUN_ATTEMPT|JOB)=|RUNNER_NAME=)' \
+            | grep -vE '^EVETEST_(COLLECT_ARTIFACTS|SANDBOX_ARTIFACTS)=')
+          PASS+=("EVETEST_COLLECT_ARTIFACTS=$EVETEST_SANDBOX_ARTIFACTS")
+          RUN=(sudo -n -u evetest /usr/local/bin/evetest-run "${PASS[@]}" EVETEST_OUTPUT_FORMAT=json \
+            make -f "$SANDBOX_MAKEFILE" -C /home/evetest/work/eve/evetest \
+            evetest "NAME=${{ inputs.test-suite }}")
+        fi
+
+        "${RUN[@]}" \
           | jq -Rrj --unbuffered '
               if startswith("{") then
                 try (fromjson | .Output // empty) catch (. + "\n")
@@ -276,7 +478,24 @@ runs:
     - name: Force-stop the evetest container
       if: always()
       shell: bash
-      run: docker rm -f "evetest-${EVETEST_API_PORT:-50021}" 2>/dev/null || true
+      run: |
+        NAME="evetest-${EVETEST_API_PORT:-50021}"
+        if [ "${{ steps.sandbox.outputs.enabled }}" = true ]; then
+          sudo -n -u evetest /usr/local/bin/evetest-run docker rm -f "$NAME" 2>/dev/null || true
+        else
+          docker rm -f "$NAME" 2>/dev/null || true
+        fi
+
+    # The sandbox's artifacts are copied into the runner's own artifact directory
+    # by a root helper that never follows a link of the sandbox, after the
+    # sandbox has been stopped; nothing the runner user does with them from here
+    # on reaches into a directory that the sandbox controls.
+    - name: Collect the sandbox's artifacts
+      if: always() && steps.sandbox.outputs.enabled == 'true'
+      shell: bash
+      run: |
+        mkdir -p "$EVETEST_COLLECT_ARTIFACTS"
+        sudo -n /usr/local/bin/evetest-collect --stop . "$EVETEST_COLLECT_ARTIFACTS"
 
     - name: Locate artifact directory
       if: always()
@@ -375,14 +594,14 @@ runs:
         fi
 
         "${GITHUB_ACTION_PATH}/merge-and-report-coverage.sh" \
-          /tmp/merged-coverage "### Coverage" "$COVER_DIRS"
+          "$RUNNER_TEMP/merged-coverage" "### Coverage" "$COVER_DIRS"
 
     - name: Upload coverage data
       if: ${{ always() && inputs.collect-coverage == 'true' }}
       uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f  # v7.0.0
       with:
         name: coverage-${{ inputs.test-suite }}
-        path: /tmp/merged-coverage/
+        path: ${{ runner.temp }}/merged-coverage/
         if-no-files-found: ignore
 
     - name: Build claude-analysis.md
@@ -480,8 +699,8 @@ runs:
       if: failure()
       shell: bash
       run: |
-        mkdir -p /tmp/upload
-        TARBALL="/tmp/upload/${{ inputs.test-suite }}.tar.gz"
+        mkdir -p "$RUNNER_TEMP/upload"
+        TARBALL="$RUNNER_TEMP/upload/${{ inputs.test-suite }}.tar.gz"
         # tar exits 1 when a file changed while it was read; the archive is
         # still complete.
         rc=0
@@ -498,7 +717,7 @@ runs:
       uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f  # v7.0.0
       with:
         name: evetest-artifacts-${{ inputs.test-suite }}
-        path: /tmp/upload/${{ inputs.test-suite }}.tar.gz
+        path: ${{ runner.temp }}/upload/${{ inputs.test-suite }}.tar.gz
         if-no-files-found: ignore
 
     - name: Clean up artifact directory
@@ -522,3 +741,8 @@ runs:
             description: state === 'success' ? 'Passed' : 'Failed',
             target_url: '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}',
           });
+
+    - name: Wipe the evetest sandbox
+      if: always() && steps.sandbox.outputs.enabled == 'true'
+      shell: bash
+      run: sudo -n /usr/local/bin/evetest-reset --no-start
