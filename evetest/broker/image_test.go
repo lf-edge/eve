@@ -10,8 +10,10 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"os"
@@ -231,5 +233,78 @@ func TestResizeDeviceDiskGrowsStandaloneCopy(t *testing.T) {
 	}
 	if info.BackingFile != "" {
 		t.Errorf("a standalone copy must have no backing file, got %q", info.BackingFile)
+	}
+}
+
+func TestCheckQcow2(t *testing.T) {
+	for _, tool := range []string{"qemu-img", "qemu-io"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not available", tool)
+		}
+	}
+	ctx := context.Background()
+	disk := filepath.Join(t.TempDir(), "disk.qcow2")
+	for _, args := range [][]string{
+		{"qemu-img", "create", "-f", "qcow2", disk, "64M"},
+		{"qemu-io", "-f", "qcow2", "-c", "write 0 8M", disk},
+	} {
+		if out, err := exec.CommandContext(ctx, args[0], args[1:]...).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %v: %s", args, err, out)
+		}
+	}
+	log := logrus.NewEntry(logrus.New())
+	if err := checkQcow2(ctx, log, disk); err != nil {
+		t.Fatalf("intact image rejected: %v", err)
+	}
+	leakCluster(t, disk)
+	var exitErr *exec.ExitError
+	err := exec.CommandContext(ctx, "qemu-img", "check", disk).Run()
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != qemuCheckLeaksOnly {
+		t.Fatalf("expected an image with leaks only, got %v", err)
+	}
+	if err := checkQcow2(ctx, log, disk); err != nil {
+		t.Fatalf("image with leaked clusters rejected: %v", err)
+	}
+	if err := os.Truncate(disk, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkQcow2(ctx, log, disk); err == nil {
+		t.Fatal("truncated image accepted")
+	}
+}
+
+// leakCluster appends a cluster to a QCOW2 image and marks it as used in the
+// first refcount block, without anything referring to it.
+func leakCluster(t *testing.T, disk string) {
+	t.Helper()
+	const clusterSize = 64 << 10
+	f, err := os.OpenFile(disk, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := f.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	readUint64 := func(offset int64) int64 {
+		var b [8]byte
+		if _, err := f.ReadAt(b[:], offset); err != nil {
+			t.Fatal(err)
+		}
+		return int64(binary.BigEndian.Uint64(b[:]))
+	}
+	// The header holds the refcount table offset at byte 48.
+	refcountBlock := readUint64(readUint64(48))
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cluster := (info.Size() + clusterSize - 1) / clusterSize
+	if _, err := f.WriteAt([]byte{0, 1}, refcountBlock+2*cluster); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate((cluster + 1) * clusterSize); err != nil {
+		t.Fatal(err)
 	}
 }

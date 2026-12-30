@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -553,6 +554,10 @@ func buildTemplateDisk(ctx context.Context, log *logrus.Entry,
 	if err := os.Rename(builtPath, diskPath); err != nil {
 		return none, fmt.Errorf("failed to rename %q to %q: %w", builtPath, diskPath, err)
 	}
+	// A damaged template would be copied to every later device.
+	if err := checkQcow2(ctx, log, diskPath); err != nil {
+		return none, err
+	}
 
 	head, err := readDiskHead(ctx, diskPath)
 	if err != nil {
@@ -574,6 +579,31 @@ func buildTemplateDisk(ctx context.Context, log *logrus.Entry,
 	log.Infof("EVE image template disk built: CONFIG partition at offset %d, length %d",
 		part.Offset, part.Length)
 	return part, nil
+}
+
+// qemuCheckLeaksOnly is the "qemu-img check" exit status for an image whose only
+// defect is leaked clusters, which waste space but leave the data intact.
+const qemuCheckLeaksOnly = 3
+
+// checkQcow2 verifies the metadata consistency of a QCOW2 image.
+func checkQcow2(ctx context.Context, log *logrus.Entry, diskPath string) error {
+	out, err := exec.CommandContext(ctx, "qemu-img", "check", "-q",
+		"-f", "qcow2", diskPath).CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	// A badly damaged image yields thousands of lines.
+	const maxOutputLen = 1024
+	output := string(out)
+	if len(output) > maxOutputLen {
+		output = "..." + strings.ToValidUTF8(output[len(output)-maxOutputLen:], "")
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == qemuCheckLeaksOnly {
+		log.Warnf("qemu-img check of %q found leaked clusters: %s", diskPath, output)
+		return nil
+	}
+	return fmt.Errorf("qemu-img check of %q failed: %w: %s", diskPath, err, output)
 }
 
 // makeDeviceImageParams groups the inputs to makeDeviceImage.
