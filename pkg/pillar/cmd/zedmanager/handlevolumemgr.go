@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/lf-edge/eve/pkg/pillar/activeapp"
 	"github.com/lf-edge/eve/pkg/pillar/base"
@@ -485,4 +486,27 @@ func unpublishVolumesSnapshotConfig(ctx *zedmanagerContext, t *types.VolumesSnap
 	log.Tracef("unpublishVolumesSnapshotConfig(%s)", key)
 	pub := ctx.pubVolumesSnapConfig
 	_ = pub.Unpublish(key)
+}
+
+func handleGuestFrozenStatusModify(ctxArg interface{}, key string, statusArg interface{}, _ interface{}) {
+	handleGuestFrozenStatusImpl(ctxArg, key, statusArg)
+}
+
+// handleGuestFrozenStatusImpl restarts the app whose guest may have its
+// filesystems frozen after a snapshot. Such a guest cannot work, and nothing
+// but a restart is left to end it: volumemgr has tried to thaw it.
+func handleGuestFrozenStatusImpl(ctxArg interface{}, key string, statusArg interface{}) {
+	ctx := ctxArg.(*zedmanagerContext)
+	status := lookupAppInstanceStatus(ctx, key)
+	config := lookupAppInstanceConfig(ctx, key, true)
+	if status == nil || config == nil || !status.Activated ||
+		status.RestartInprogress != types.NotInprogress || status.PurgeInprogress != types.NotInprogress {
+		// Down, or on its way down.
+		return
+	}
+	log.Errorf("Restarting %s: %s", key, statusArg.(types.GuestFrozenStatus).Error)
+	status.RestartInprogress = types.BringDown
+	status.RestartStartedAt = time.Now()
+	doUpdate(ctx, *config, status)
+	publishAppInstanceStatus(ctx, status)
 }

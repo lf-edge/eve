@@ -11,6 +11,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/lf-edge/eve/pkg/pillar/layers"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	"github.com/lf-edge/eve/pkg/pillar/utils"
 	uuid "github.com/satori/go.uuid"
@@ -25,14 +26,21 @@ import (
 //     snapshot is to exist.
 //
 // A snapshot that is listed and has no status is still to be created, and is
-// by publishing its config. One that has a status and is not listed is to be
-// deleted, and is by taking its config away. Both wait for the app to be
-// down.
+// by publishing its config, see takeSnapshots. One that has a status and is
+// not listed is to be deleted, and is by taking its config away, see
+// triggerSnapshotDeletion. Both are looked for in every pass over the app.
 
 // Variables so that tests can do without /persist.
 var (
-	loadSnapshotRecord  = deserializeSnapshotInstanceStatus
-	saveSnapshotRecord  = serializeSnapshotInstanceStatus
+	loadSnapshotRecord    = deserializeSnapshotInstanceStatus
+	saveSnapshotRecord    = serializeSnapshotInstanceStatus
+	saveSnapshotAppConfig = serializeAppInstanceConfigToSnapshot
+	loadSnapshotAppConfig = func(snapshotID string) *types.AppInstanceConfig {
+		if _, err := os.Stat(types.GetSnapshotAppInstanceConfigFile(snapshotID)); err != nil {
+			return nil
+		}
+		return deserializeAppInstanceConfigFromSnapshot(snapshotID)
+	}
 	loadVolumesSnapshot = func(snapshotID string) (*types.VolumesSnapshotStatus, error) {
 		var st types.VolumesSnapshotStatus
 		dir := types.GetSnapshotDir(snapshotID)
@@ -167,39 +175,60 @@ func snapshotsToTake(ctx *zedmanagerContext, config types.AppInstanceConfig) []t
 	return toTake
 }
 
-func snapshotRequestedType(ctx *zedmanagerContext, config types.AppInstanceConfig) types.SnapshotWhen {
-	ret := types.NoSnapshotTake
-	for _, snap := range snapshotsToTake(ctx, config) {
-		switch snap.SnapshotType {
-		case types.SnapshotTypeAppUpdate:
-			ret = types.SnapshotOnUpgrade
-		case types.SnapshotTypeImmediate:
-			// Immediate snapshots have precedence over snapshots on upgrade
-			return types.SnapshotImmediate
+// snapshotInLayers tells if the snapshot is kept in layers on top of the
+// volumes, which QEMU can merge away while the app runs. A snapshot inside
+// the images, or of another kind of volume, is not.
+func snapshotInLayers(st types.VolumesSnapshotStatus) bool {
+	for _, meta := range st.VolumeSnapshotMeta {
+		if file, ok := meta.(string); !ok || !filepath.IsAbs(file) {
+			return false
 		}
 	}
-	return ret
+	return len(st.VolumeSnapshotMeta) > 0
+}
+
+// liveSnapshots tells if a snapshot of the app can be taken and deleted
+// while the app runs: every volume is a file with a layer directory.
+func liveSnapshots(status *types.AppInstanceStatus) bool {
+	for _, vrs := range status.VolumeRefStatusList {
+		if vrs.ActiveFileLocation == "" || layers.Top(vrs.ActiveFileLocation) == vrs.ActiveFileLocation {
+			return false
+		}
+	}
+	return len(status.VolumeRefStatusList) > 0
 }
 
 // snapshotsToDelete returns the snapshots that volumemgr has and that have
 // to go: those the config does not list.
 // A config that was saved before a snapshot was created does not list it. So
 // a snapshot is only deleted once the controller sent a config.
-func snapshotsToDelete(ctx *zedmanagerContext, config types.AppInstanceConfig) []string {
+// None goes before every listed snapshot is created: with a limit of one,
+// the snapshot that goes is the only one the app has until then. Of an app
+// that runs, only a snapshot in layers goes.
+func snapshotsToDelete(ctx *zedmanagerContext, config types.AppInstanceConfig, running bool) []string {
 	if !ctx.snapshotsRestored || !ctx.configFromController || tooManySnapshots(config) {
 		return nil
 	}
-	var toDelete []string
-	for id, st := range snapshotStatuses(ctx, config.UUIDandVersion.UUID) {
-		if st.State != types.VolumesSnapshotStateDeleting && !isSnapshotPresentInConfig(config, id) {
-			toDelete = append(toDelete, id)
+	statuses := snapshotStatuses(ctx, config.UUIDandVersion.UUID)
+	for _, snap := range config.Snapshot.Snapshots {
+		if st, ok := statuses[snap.SnapshotID]; !ok || st.State != types.VolumesSnapshotStateCreated {
+			return nil
 		}
+	}
+	var toDelete []string
+	for id, st := range statuses {
+		if st.State == types.VolumesSnapshotStateDeleting || isSnapshotPresentInConfig(config, id) {
+			continue
+		}
+		if running && !snapshotInLayers(st) {
+			continue
+		}
+		toDelete = append(toDelete, id)
 	}
 	sort.Strings(toDelete)
 	return toDelete
 }
 
-// isSnapshotPresentInConfig checks if the snapshot is already present in the list of snapshots
 func isSnapshotPresentInConfig(config types.AppInstanceConfig, id string) bool {
 	for _, snapDesc := range config.Snapshot.Snapshots {
 		if snapDesc.SnapshotID == id {
@@ -214,15 +243,6 @@ func updateSnapshotsInAIStatus(ctx *zedmanagerContext, status *types.AppInstance
 	config types.AppInstanceConfig) {
 	snapState := &status.SnapStatus
 	snapState.MaxSnapshots = config.Snapshot.MaxSnapshots
-	// A snapshot that is not listed any more is not taken.
-	var prepared []types.VolumesSnapshotConfig
-	for _, request := range snapState.PreparedVolumesSnapshotConfigs {
-		if isSnapshotPresentInConfig(config, request.SnapshotID) {
-			prepared = append(prepared, request)
-		}
-	}
-	snapState.PreparedVolumesSnapshotConfigs = prepared
-	snapState.SnapshotTakenType = snapshotRequestedType(ctx, config)
 	if tooManySnapshots(config) {
 		errDesc := types.ErrorDescription{}
 		errDesc.Error = fmt.Sprintf("Too many snapshots requested, none is created or deleted. Max allowed: %d",
@@ -404,64 +424,153 @@ func rollbackAnswered(ctx *zedmanagerContext, st types.VolumesSnapshotStatus) bo
 	return request != nil && st.RollbackCount >= request.RollbackCount && !st.Busy()
 }
 
-// prepareVolumesSnapshotConfigs generates a 'volumesSnapshotConfig' for each snapshot that is to be taken.
-// Creating and immediately triggering the 'volumesSnapshotConfig' is not possible due to the following reasons:
-// - A snapshot can only be initiated post the application stoppage.
-// - Upon application termination, the volumes list within the configuration might have already been modified, leading to inconsistencies.
-// Hence, we need this function to prepare the 'volumesSnapshotConfig' with the volumes list that was used when the snapshot was requested.
-// oldConfig is the config that the snapshots keep.
-func prepareVolumesSnapshotConfigs(ctx *zedmanagerContext, oldConfig, config types.AppInstanceConfig) []types.VolumesSnapshotConfig {
-	var volumesSnapshotConfigList []types.VolumesSnapshotConfig
-	for _, snapshot := range snapshotsToTake(ctx, config) {
-		if snapshot.SnapshotType != types.SnapshotTypeAppUpdate && snapshot.SnapshotType != types.SnapshotTypeImmediate {
+// keepConfigForNewSnapshots saves the config from before a change with the
+// snapshots that the change lists: its volumes are the ones they are taken
+// of, and a rollback to them restores it. It is only known now.
+func keepConfigForNewSnapshots(oldConfig, config types.AppInstanceConfig) {
+	for _, snap := range config.Snapshot.Snapshots {
+		if isSnapshotPresentInConfig(oldConfig, snap.SnapshotID) || loadSnapshotAppConfig(snap.SnapshotID) != nil {
 			continue
 		}
-		log.Noticef("Creating volumesSnapshotConfig for snapshot %s", snapshot.SnapshotID)
-		volumesSnapshotConfig := types.VolumesSnapshotConfig{
-			SnapshotID:    snapshot.SnapshotID,
-			AppUUID:       config.UUIDandVersion.UUID,
-			SnapshotType:  snapshot.SnapshotType,
-			ConfigVersion: oldConfig.UUIDandVersion,
+		if err := saveSnapshotAppConfig(oldConfig, snap.SnapshotID); err != nil {
+			// takeSnapshots keeps the config that the app has by then.
+			log.Errorf("keepConfigForNewSnapshots(%s): snapshot %s: %s", config.Key(), snap.SnapshotID, err)
 		}
-		for _, volumeRefConfig := range oldConfig.VolumeRefConfigList {
-			log.Noticef("Adding volume %s to volumesSnapshotConfig", volumeRefConfig.VolumeID)
-			volumesSnapshotConfig.VolumeIDs = append(volumesSnapshotConfig.VolumeIDs, volumeRefConfig.VolumeID)
-		}
-		volumesSnapshotConfigList = append(volumesSnapshotConfigList, volumesSnapshotConfig)
 	}
-	return volumesSnapshotConfigList
 }
 
-// saveAppInstanceConfigForSnapshot saves the config for the snapshots for which the config has been prepared
-func saveAppInstanceConfigForSnapshot(status *types.AppInstanceStatus, config types.AppInstanceConfig) error {
-	for _, snapshot := range status.SnapStatus.PreparedVolumesSnapshotConfigs {
-		// Serialize the old config and store it in a file
-		err := serializeAppInstanceConfigToSnapshot(config, snapshot.SnapshotID)
-		if err != nil {
-			log.Errorf("Failed to serialize the old config for %s, error: %s", config.DisplayName, err)
-			return err
-		}
-	}
-	return nil
+// snapshotWaitsForUpdateTest tells if a snapshot of the app is wanted that
+// is not taken yet because an update of EVE is on trial: the EVE that the
+// device falls back to may not know what to do with it. A restart or a purge
+// of the app waits with it, as it would change what the snapshot is to keep.
+func snapshotWaitsForUpdateTest(ctx *zedmanagerContext, config types.AppInstanceConfig) bool {
+	return !ctx.updateTestOver && len(snapshotsToTake(ctx, config)) > 0
 }
 
-// triggerSnapshots asks volumemgr for the snapshots that were prepared. The
-// app has to be down.
-func triggerSnapshots(ctx *zedmanagerContext, status *types.AppInstanceStatus) {
-	log.Noticef("triggerSnapshots(%s)", status.Key())
-	for _, volumesSnapshotConfig := range status.SnapStatus.PreparedVolumesSnapshotConfigs {
-		log.Noticef("Triggering snapshot %s", volumesSnapshotConfig.SnapshotID)
-		publishVolumesSnapshotConfig(ctx, &volumesSnapshotConfig)
+// takeSnapshots asks volumemgr for the snapshots that the config lists and
+// that volumemgr knows nothing of, if they can be taken now. That follows
+// from the state of the app alone, so nothing of it is lost with a reboot:
+//   - one that is to be taken at once is, if the domain is down or if QEMU
+//     can do it while the app runs. Else the app is brought down for it, as
+//     for a purge.
+//   - one that comes with an update of the app is when the domain is down,
+//     which the restart or the purge of the update sees to.
+//
+// A rollback to a snapshot restores the app config that is saved with it,
+// which is the current one if none is. Nothing is done for a snapshot
+// without it, and the app tells why.
+//
+// Returns true if it asked for one. The app then waits for volumemgr.
+func takeSnapshots(ctx *zedmanagerContext, config types.AppInstanceConfig, status *types.AppInstanceStatus,
+	domainDown bool) bool {
+	if !ctx.updateTestOver {
+		return false
 	}
-	status.SnapStatus.PreparedVolumesSnapshotConfigs = nil
+	goingDown := status.RestartInprogress == types.BringDown ||
+		(status.PurgeInprogress != types.NotInprogress && status.PurgeInprogress != types.BringUp)
+	live := status.Activated && !goingDown && liveSnapshots(status)
+	asked, unsaved := false, false
+	for _, snap := range snapshotsToTake(ctx, config) {
+		immediate := snap.SnapshotType == types.SnapshotTypeImmediate
+		if !immediate && snap.SnapshotType != types.SnapshotTypeAppUpdate {
+			continue
+		}
+		kept := loadSnapshotAppConfig(snap.SnapshotID)
+		if kept == nil {
+			if err := saveSnapshotAppConfig(config, snap.SnapshotID); err != nil {
+				unsaved = true
+				warnOfUnsavedSnapshotConfig(ctx, status, snap.SnapshotID, err)
+				continue
+			}
+			kept = &config
+		}
+		switch {
+		case domainDown || (immediate && live):
+			asked = askForSnapshot(ctx, config, *kept, snap) || asked
+		case immediate && !goingDown:
+			log.Noticef("takeSnapshots(%s): bringing the app down for snapshot %s", status.Key(), snap.SnapshotID)
+			status.PurgeInprogress = types.DownloadAndVerify
+			status.PurgeStartedAt = time.Now()
+			publishAppInstanceStatus(ctx, status)
+			goingDown = true
+		}
+	}
+	if !unsaved && status.IsErrorSource(types.VolumesSnapshotConfig{}) {
+		status.ClearErrorWithSource()
+		publishAppInstanceStatus(ctx, status)
+	}
+	return asked
+}
+
+// warnOfUnsavedSnapshotConfig puts on the app why a snapshot is not taken.
+// Another error of the app stays.
+func warnOfUnsavedSnapshotConfig(ctx *zedmanagerContext, status *types.AppInstanceStatus, snapshotID string,
+	err error) {
+	errDesc := types.ErrorDescription{
+		Error:         fmt.Sprintf("Snapshot %s is not taken: failed to save the config of the app, %s", snapshotID, err),
+		ErrorTime:     time.Now(),
+		ErrorSeverity: types.ErrorSeverityWarning,
+	}
+	if status.Error == errDesc.Error {
+		return
+	}
+	log.Errorf("takeSnapshots(%s): %s", status.Key(), errDesc.Error)
+	if status.HasError() && !status.IsErrorSource(types.VolumesSnapshotConfig{}) {
+		return
+	}
+	status.SetErrorWithSourceAndDescription(errDesc, types.VolumesSnapshotConfig{})
 	publishAppInstanceStatus(ctx, status)
 }
 
+// askForSnapshot publishes the config of the snapshot, which is how volumemgr
+// is asked to take it, of the volumes of the app config that is kept with
+// the snapshot. Returns false if the snapshot has to wait: volumemgr fails a
+// snapshot of a volume that it has yet to create.
+func askForSnapshot(ctx *zedmanagerContext, config, kept types.AppInstanceConfig, snap types.SnapshotDesc) bool {
+	request := types.VolumesSnapshotConfig{
+		SnapshotID:    snap.SnapshotID,
+		AppUUID:       config.UUIDandVersion.UUID,
+		SnapshotType:  snap.SnapshotType,
+		ConfigVersion: kept.UUIDandVersion,
+	}
+	for _, vrc := range kept.VolumeRefConfigList {
+		vrs := lookupVolumeRefStatus(ctx, vrc.Key())
+		// A volume that the app no longer has is not waited for.
+		if (vrs == nil && hasVolume(config, vrc)) ||
+			(vrs != nil && vrs.State < types.CREATED_VOLUME && !vrs.HasError()) {
+			log.Functionf("askForSnapshot(%s): snapshot %s waits for volume %s",
+				config.Key(), snap.SnapshotID, vrc.VolumeID)
+			return false
+		}
+		request.VolumeIDs = append(request.VolumeIDs, vrc.VolumeID)
+	}
+	log.Noticef("askForSnapshot(%s): snapshot %s", config.Key(), snap.SnapshotID)
+	publishVolumesSnapshotConfig(ctx, &request)
+	return true
+}
+
+func hasVolume(config types.AppInstanceConfig, volume types.VolumeRefConfig) bool {
+	for _, vrc := range config.VolumeRefConfigList {
+		if vrc.Key() == volume.Key() {
+			return true
+		}
+	}
+	return false
+}
+
+// deleteSnapshotsNow tells if snapshots that the config no longer lists can
+// be deleted now: the app is down, or QEMU can do it while the app runs. An
+// app that is about to be restarted is restarted first: the merge would keep
+// its guest waiting, which may have frozen filesystems.
+func deleteSnapshotsNow(status *types.AppInstanceStatus, domainDown bool) bool {
+	return domainDown || liveSnapshots(status) && status.RestartInprogress == types.NotInprogress
+}
+
 // triggerSnapshotDeletion takes away the config of the snapshots that have
-// to go, which is how volumemgr is asked to delete them. The app has to be
-// down. A deletion that failed is tried again by volumemgr.
-func triggerSnapshotDeletion(ctx *zedmanagerContext, config types.AppInstanceConfig) {
-	for _, snapshotID := range snapshotsToDelete(ctx, config) {
+// to go, which is how volumemgr is asked to delete them. A deletion that
+// failed is tried again by volumemgr.
+func triggerSnapshotDeletion(ctx *zedmanagerContext, config types.AppInstanceConfig, running bool) {
+	for _, snapshotID := range snapshotsToDelete(ctx, config, running) {
 		if request := snapshotConfig(ctx, snapshotID); request != nil {
 			log.Noticef("Deleting snapshot %s", snapshotID)
 			unpublishVolumesSnapshotConfig(ctx, request)

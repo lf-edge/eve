@@ -703,8 +703,6 @@ func (s SnapshotInstanceStatus) Key() string  // SnapshotID
 type SnapshottingStatus struct {
     MaxSnapshots                   uint32
     Snapshots                      []SnapshotInstanceStatus
-    PreparedVolumesSnapshotConfigs []VolumesSnapshotConfig
-    SnapshotTakenType              SnapshotType
     HasRollbackRequest             bool
     ActiveSnapshot                 string
     RollbackInProgress             bool

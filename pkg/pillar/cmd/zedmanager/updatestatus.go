@@ -55,6 +55,11 @@ func activateAIStatusUUID(ctx *zedmanagerContext, uuidStr string) {
 		removeAIStatus(ctx, status)
 		return
 	}
+	// As in doUpdate: the answer of volumemgr takes the app up again.
+	if snapshotOpInProgress(ctx, status.UUIDandVersion.UUID) {
+		log.Noticef("activateAIStatusUUID(%s): waiting for snapshot", uuidStr)
+		return
+	}
 	doActivate(ctx, uuidStr, *config, status)
 
 	log.Functionf("activateAIStatusUUID status %d for %s",
@@ -82,16 +87,10 @@ func removeAIStatus(ctx *zedmanagerContext, status *types.AppInstanceStatus) {
 	uuidStr := status.Key()
 	uninstall := (status.PurgeInprogress != types.BringDown)
 
-	domainStatus := lookupDomainStatus(ctx, uuidStr)
-	// The VM has been just shutdown in a result of the purge&update command coming from the controller.
-	if !uninstall && domainStatus != nil && !domainStatus.Activated {
-		// We should do it before the doRemove is called, so that all the volumes are still available.
-		if status.SnapStatus.SnapshotTakenType != types.NoSnapshotTake && len(status.SnapStatus.PreparedVolumesSnapshotConfigs) > 0 {
-			// Check whether there are snapshots to be deleted first (not to exceed the maximum number of snapshots).
-			if config := lookupAppInstanceConfig(ctx, uuidStr, true); config != nil {
-				triggerSnapshotDeletion(ctx, *config)
-			}
-			triggerSnapshots(ctx, status)
+	// A purge has the domain down here and has not replaced the volumes yet.
+	if !uninstall && domainIsDown(ctx, status) {
+		if config := lookupAppInstanceConfig(ctx, uuidStr, true); config != nil {
+			takeSnapshots(ctx, *config, status, true)
 		}
 	}
 
@@ -150,6 +149,20 @@ func removeAIStatus(ctx *zedmanagerContext, status *types.AppInstanceStatus) {
 	}
 }
 
+// domainIsDown tells if QEMU does not have the volumes of the app open and
+// is not going to before zedmanager says so.
+func domainIsDown(ctx *zedmanagerContext, status *types.AppInstanceStatus) bool {
+	uuidStr := status.Key()
+	// An app that was not started since boot has no DomainStatus at all. A
+	// domain that domainmgr is starting is BOOTING and not yet Activated,
+	// but QEMU may have the disks open.
+	down := !status.Activated && !status.ActivateInprogress
+	if domainStatus := lookupDomainStatus(ctx, uuidStr); domainStatus != nil {
+		down = !domainStatus.Activated && domainStatus.State != types.BOOTING
+	}
+	return down
+}
+
 // doUpdate will set checkFreedResources in context if some resources
 // might have been freed up.
 func doUpdate(ctx *zedmanagerContext,
@@ -165,19 +178,19 @@ func doUpdate(ctx *zedmanagerContext,
 	// Manage events necessitating VM shutdown (such as snapshot removal, rollback).
 	// This is different from instances where the VM is deactivated due to a purge&update
 	// command from the controller, which is taken care of in the removeAIStatus function.
-	domainStatus := lookupDomainStatus(ctx, uuidStr)
-	// Is the VM already shutdown? An app that was not started since boot
-	// has no DomainStatus at all. A domain that domainmgr is starting is
-	// BOOTING and not yet Activated, but QEMU may have the disks open.
-	domainDown := !status.Activated && !status.ActivateInprogress
-	if domainStatus != nil {
-		domainDown = !domainStatus.Activated && domainStatus.State != types.BOOTING
+	domainDown := domainIsDown(ctx, status)
+	if takeSnapshots(ctx, config, status, domainDown) {
+		// handleVolumesSnapshotStatusImpl comes back here once volumemgr
+		// has it. A rollback comes after it.
+		return true
+	}
+	if ctx.snapshotsRestored && deleteSnapshotsNow(status, domainDown) {
+		// Trigger snapshot removal
+		// Note, that we do not restart the VM explicitly for the removal of a snapshot that needs the VM down,
+		// we just wait for the next restart, which ends in this line of code.
+		triggerSnapshotDeletion(ctx, config, !domainDown)
 	}
 	if domainDown && ctx.snapshotsRestored {
-		// Trigger snapshot removal
-		// Note, that we do not restart the VM explicitly for the snapshot removal, we just wait for the next restart,
-		// which ends in this line of code.
-		triggerSnapshotDeletion(ctx, config)
 
 		// Trigger the rollback process
 		if status.SnapStatus.HasRollbackRequest {
@@ -232,6 +245,11 @@ func doUpdate(ctx *zedmanagerContext,
 
 	// Are we doing a purge?
 	if status.PurgeInprogress == types.DownloadAndVerify {
+		if snapshotWaitsForUpdateTest(ctx, config) {
+			log.Noticef("PurgeInprogress(%s) waiting for the snapshot that the test of an EVE update holds back",
+				status.Key())
+			return changed
+		}
 		log.Functionf("PurgeInprogress(%s) volumemgr done",
 			status.Key())
 		changed = true
@@ -537,7 +555,10 @@ func doInstall(ctx *zedmanagerContext,
 	// app-level error is their bounded sum, not another full copy of each.
 	allErrors := types.JoinMaxErrorStrings(volumeErrors, "\n\n", types.MaxErrorLen)
 	if allErrors == "" {
-		status.ClearErrorWithSource()
+		// takeSnapshots sees to its own.
+		if !status.IsErrorSource(types.VolumesSnapshotConfig{}) {
+			status.ClearErrorWithSource()
+		}
 	} else if errorSource == nil {
 		status.SetError(allErrors, errorTime)
 	} else {
@@ -638,9 +659,12 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 	log.Functionf("doActivate for %s", uuidStr)
 	changed := false
 
+	// A restart waits like a purge for a snapshot that the test of an EVE
+	// update holds back.
+	holdRestart := snapshotWaitsForUpdateTest(ctx, config)
+
 	// Are we doing a restart and it came down?
-	switch status.RestartInprogress {
-	case types.BringDown:
+	if status.RestartInprogress == types.BringDown && !holdRestart {
 		// If !status.Activated e.g, due to error, then
 		// need to bring down first.
 		ds := lookupDomainStatus(ctx, config.Key())
@@ -909,7 +933,7 @@ func doActivate(ctx *zedmanagerContext, uuidStr string,
 		changed = true
 	}
 	// Are we doing a restart?
-	if status.RestartInprogress == types.BringDown {
+	if status.RestartInprogress == types.BringDown && !holdRestart {
 		if dc.Activate {
 			// Refresh RestartCounter from the current AppInstanceConfig
 			// before publishing. This BringDown does not go through

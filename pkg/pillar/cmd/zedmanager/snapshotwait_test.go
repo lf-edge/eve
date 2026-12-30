@@ -175,16 +175,14 @@ func TestDoUpdateWaitsForSnapshot(t *testing.T) {
 // A purge must not go past bringing the app down while a snapshot is in
 // flight; going on would end in RecreateVolumes.
 func TestRemoveAIStatusWaitsForSnapshot(t *testing.T) {
-	app := uuid.Must(uuid.FromString(appA))
+	app := uuid.Must(uuid.FromString("11111111-1111-1111-1111-111111111111"))
 	inFlight := []types.VolumesSnapshotConfig{
-		{SnapshotID: "s1", AppUUID: app},
+		{SnapshotID: "s2", AppUUID: app},
 	}
-	status := types.AppInstanceStatus{
-		UUIDandVersion:  types.UUIDandVersion{UUID: app, Version: "1"},
-		PurgeInprogress: types.BringDown,
-	}
-	ctx := newSnapshotWaitTestContext(t, inFlight, nil)
-	assert.NotPanics(t, func() { removeAIStatus(ctx, &status) })
+	ctx, appConfig := newIdleAppTestContext(t, inFlight, nil)
+	status := lookupAppInstanceStatus(ctx, appConfig.Key())
+	status.PurgeInprogress = types.BringDown
+	removeAIStatus(ctx, status)
 	assert.Equal(t, types.BringDown, status.PurgeInprogress)
 }
 
@@ -269,9 +267,10 @@ func TestAppWaitsForTheSnapshotOperationItStarts(t *testing.T) {
 	app := uuid.Must(uuid.FromString("11111111-1111-1111-1111-111111111111"))
 
 	t.Run("deletion in doUpdate", func(t *testing.T) {
-		// The config of the app does not list s2.
-		unlisted := existingSnapshot("s2", app)
-		ctx, appConfig := newIdleAppTestContext(t, kept(unlisted), []types.VolumesSnapshotStatus{unlisted})
+		// The config of the app does not list s2. The one it lists exists.
+		listed, unlisted := existingSnapshot(rollbackTestSnapshot, app), existingSnapshot("s2", app)
+		ctx, appConfig := newIdleAppTestContext(t, kept(listed, unlisted),
+			[]types.VolumesSnapshotStatus{listed, unlisted})
 		ctx.configFromController = true
 		status := lookupAppInstanceStatus(ctx, appConfig.Key())
 
@@ -279,20 +278,5 @@ func TestAppWaitsForTheSnapshotOperationItStarts(t *testing.T) {
 
 		assert.Nil(t, snapshotConfig(ctx, "s2"), "the deletion is asked for by taking the config away")
 		assert.Equal(t, types.RecreateVolumes, status.PurgeInprogress)
-	})
-	t.Run("creation in a purge", func(t *testing.T) {
-		config := types.VolumesSnapshotConfig{SnapshotID: "s2", AppUUID: app}
-		ctx, appConfig := newIdleAppTestContext(t, nil, nil)
-		status := lookupAppInstanceStatus(ctx, appConfig.Key())
-		useDomainStatus(t, ctx, types.DomainStatus{UUIDandVersion: status.UUIDandVersion})
-		status.PurgeInprogress = types.BringDown
-		status.SnapStatus.SnapshotTakenType = types.SnapshotImmediate
-		status.SnapStatus.PreparedVolumesSnapshotConfigs = []types.VolumesSnapshotConfig{config}
-
-		removeAIStatus(ctx, status)
-
-		assert.NotNil(t, snapshotConfig(ctx, "s2"), "the creation must be asked for")
-		assert.Empty(t, status.SnapStatus.PreparedVolumesSnapshotConfigs, "and only once")
-		assert.Equal(t, types.BringDown, status.PurgeInprogress)
 	})
 }

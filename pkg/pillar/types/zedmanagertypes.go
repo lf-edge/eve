@@ -281,18 +281,6 @@ func (config AppInstanceConfig) Key() string {
 	return config.UUIDandVersion.UUID.String()
 }
 
-// SnapshotWhen describes when a snapshot should be taken, see info below
-type SnapshotWhen uint8
-
-const (
-	// NoSnapshotTake indicated no snapshot should be taken, f.e. because it already exists.
-	NoSnapshotTake SnapshotWhen = iota
-	// SnapshotImmediate indicates whether a snapshot should be taken immediately.
-	SnapshotImmediate
-	// SnapshotOnUpgrade indicates whether a snapshot should be taken during the app instance update.
-	SnapshotOnUpgrade
-)
-
 // SnapshottingStatus contains the snapshot information for the app instance.
 type SnapshottingStatus struct {
 	// MaxSnapshots indicates the maximum number of snapshots to be kept for the app instance.
@@ -303,10 +291,6 @@ type SnapshottingStatus struct {
 	// snapshot whose creation or deletion failed is in it with the error;
 	// one that is still being created is not.
 	Snapshots []SnapshotInstanceStatus
-	// PreparedVolumesSnapshotConfigs contains the list of snapshots to be triggered for the app instance.
-	PreparedVolumesSnapshotConfigs []VolumesSnapshotConfig
-	// SnapshotTakenType indicates if and when a snapshot should be taken
-	SnapshotTakenType SnapshotWhen
 	// HasRollbackRequest indicates whether there are any rollback requests for the app instance.
 	// Set to true when a rollback is requested by controller, set to false when the rollback is triggered.
 	HasRollbackRequest bool

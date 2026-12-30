@@ -93,6 +93,7 @@ func newRollbackTestContext(t *testing.T) (*zedmanagerContext, types.AppInstance
 		pubVolumeRefConfig:        newPub(agentName, types.VolumeRefConfig{}),
 		subAppNetworkStatus:       newSub("zedrouter", types.AppNetworkStatus{}),
 		subAppRuntimeStatus:       newSub("zedrouter", types.AppRuntimeStatus{}),
+		subGuestFrozenStatus:      newSub("volumemgr", types.GuestFrozenStatus{}),
 	}
 	mapPublisher, err := objtonum.NewObjNumPublisher(log, ps, agentName, false, &types.UuidToNum{})
 	assert.NoError(t, err)

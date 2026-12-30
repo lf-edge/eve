@@ -1173,8 +1173,8 @@ func encodeProxyStatus(proxyConfig *types.ProxyConfig) *info.ProxyStatus {
 	return status
 }
 
-// appErrors returns the lifecycle and runtime errors of aiStatus, skipping unset
-// ones so that no empty entry is reported.
+// appErrors returns the lifecycle, runtime and frozen-guest errors of aiStatus,
+// skipping unset ones so that no empty entry is reported.
 func appErrors(aiStatus *types.AppInstanceStatus) []*info.ErrorInfo {
 	var errs []*info.ErrorInfo
 	if !aiStatus.ErrorTime.IsZero() {

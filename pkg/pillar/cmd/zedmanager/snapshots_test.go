@@ -5,9 +5,12 @@ package zedmanager
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/lf-edge/eve/pkg/pillar/layers"
 	"github.com/lf-edge/eve/pkg/pillar/pubsub"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	uuid "github.com/satori/go.uuid"
@@ -96,14 +99,12 @@ func TestWhichSnapshotsAreTaken(t *testing.T) {
 		ctx := knownSnapshots(t, nil, createdAt("s1", 1),
 			failedSnapshot("s2", types.VolumesSnapshotStateCreating))
 		assert.Equal(t, []string{"s3"}, ids(snapshotsToTake(ctx, config)))
-		assert.Equal(t, types.SnapshotImmediate, snapshotRequestedType(ctx, config))
 	})
 	t.Run("not those that were asked for", func(t *testing.T) {
 		ctx := knownSnapshots(t, []types.VolumesSnapshotConfig{creationOf("s2"), creationOf("s3")},
 			createdAt("s1", 1), beingCreated("s2"))
 		assert.Empty(t, snapshotsToTake(ctx, config))
 		assert.Equal(t, []string{"s3"}, ids(pendingSnapshots(ctx, config)))
-		assert.Equal(t, types.NoSnapshotTake, snapshotRequestedType(ctx, config))
 	})
 	t.Run("none before volumemgr has told what exists", func(t *testing.T) {
 		ctx := knownSnapshots(t, nil)
@@ -115,12 +116,6 @@ func TestWhichSnapshotsAreTaken(t *testing.T) {
 		assert.Empty(t, snapshotsToTake(ctx, snapshotTestConfig(2, "s1", "s2", "s3")))
 		assert.Equal(t, []string{"s1", "s2"}, ids(snapshotsToTake(ctx, snapshotTestConfig(2, "s1", "s2"))))
 	})
-	t.Run("on upgrade", func(t *testing.T) {
-		ctx := knownSnapshots(t, nil)
-		onUpgrade := snapshotTestConfig(1)
-		onUpgrade.Snapshot.Snapshots = []types.SnapshotDesc{snapshotDesc("s1", types.SnapshotTypeAppUpdate)}
-		assert.Equal(t, types.SnapshotOnUpgrade, snapshotRequestedType(ctx, onUpgrade))
-	})
 }
 
 // A snapshot is deleted if the config does not list it. A config that lists a
@@ -130,24 +125,45 @@ func TestWhichSnapshotsAreDeleted(t *testing.T) {
 	t.Run("those the config does not list", func(t *testing.T) {
 		ctx := knownSnapshots(t, nil, createdAt("s1", 1), createdAt("s2", 2),
 			existingSnapshot("of-another-app", uuid.Must(uuid.FromString(appB))))
-		assert.Equal(t, []string{"s1"}, snapshotsToDelete(ctx, snapshotTestConfig(2, "s2")))
-		assert.Empty(t, snapshotsToDelete(ctx, snapshotTestConfig(2, "s1", "s2")), "listed again")
+		assert.Equal(t, []string{"s1"}, snapshotsToDelete(ctx, snapshotTestConfig(2, "s2"), false))
+		assert.Empty(t, snapshotsToDelete(ctx, snapshotTestConfig(2, "s1", "s2"), false), "listed again")
 	})
 	t.Run("only if the config is from the controller", func(t *testing.T) {
 		// A saved config can be older than the snapshot.
 		ctx := knownSnapshots(t, nil, createdAt("s1", 1))
 		ctx.configFromController = false
-		assert.Empty(t, snapshotsToDelete(ctx, snapshotTestConfig(2)))
+		assert.Empty(t, snapshotsToDelete(ctx, snapshotTestConfig(2), false))
 	})
 	t.Run("none before volumemgr has told what exists", func(t *testing.T) {
 		ctx := knownSnapshots(t, nil, createdAt("s1", 1))
 		ctx.snapshotsRestored = false
-		assert.Empty(t, snapshotsToDelete(ctx, snapshotTestConfig(2)))
+		assert.Empty(t, snapshotsToDelete(ctx, snapshotTestConfig(2), false))
 	})
 	t.Run("none if the config lists more than the limit", func(t *testing.T) {
 		ctx := knownSnapshots(t, nil, createdAt("s0", 5), createdAt("s1", 10), createdAt("s2", 20))
-		assert.Empty(t, snapshotsToDelete(ctx, snapshotTestConfig(2, "s1", "s2", "s3")))
-		assert.Equal(t, []string{"s0"}, snapshotsToDelete(ctx, snapshotTestConfig(2, "s1", "s2")))
+		assert.Empty(t, snapshotsToDelete(ctx, snapshotTestConfig(2, "s1", "s2", "s3"), false))
+		assert.Equal(t, []string{"s0"}, snapshotsToDelete(ctx, snapshotTestConfig(2, "s1", "s2"), false))
+	})
+	// With a limit of one, the snapshot that goes is the only one the app
+	// has until the new one exists.
+	t.Run("none before every listed one is created", func(t *testing.T) {
+		config := snapshotTestConfig(1, "new")
+		assert.Empty(t, snapshotsToDelete(knownSnapshots(t, nil, createdAt("old", 1)), config, false))
+		assert.Empty(t, snapshotsToDelete(knownSnapshots(t, nil, createdAt("old", 1), beingCreated("new")), config, false))
+		assert.Empty(t, snapshotsToDelete(knownSnapshots(t, nil, createdAt("old", 1),
+			failedSnapshot("new", types.VolumesSnapshotStateCreating)), config, false), "the old one is all there is")
+		assert.Equal(t, []string{"old"},
+			snapshotsToDelete(knownSnapshots(t, nil, createdAt("old", 1), createdAt("new", 2)), config, false))
+	})
+	// QEMU merges a layer away while the app runs. A snapshot inside an
+	// image is deleted with qemu-img, which needs the app down.
+	t.Run("of an app that runs, only those in layers", func(t *testing.T) {
+		inImage, inLayers := createdAt("in-image", 1), createdAt("in-layers", 2)
+		inImage.VolumeSnapshotMeta = map[string]interface{}{"volume": "in-image"}
+		inLayers.VolumeSnapshotMeta = map[string]interface{}{"volume": "/persist/vault/volumes-layers/v#0/in-layers.qcow2"}
+		ctx := knownSnapshots(t, nil, inImage, inLayers)
+		assert.Equal(t, []string{"in-layers"}, snapshotsToDelete(ctx, snapshotTestConfig(1), true))
+		assert.Equal(t, []string{"in-image", "in-layers"}, snapshotsToDelete(ctx, snapshotTestConfig(1), false))
 	})
 	t.Run("whatever state they are in, unless volumemgr is at it already", func(t *testing.T) {
 		ctx := knownSnapshots(t, nil,
@@ -156,7 +172,7 @@ func TestWhichSnapshotsAreDeleted(t *testing.T) {
 			failedSnapshot("rollback-failed", types.VolumesSnapshotStateRollingBack),
 			failedSnapshot("delete-failed", types.VolumesSnapshotStateDeleting))
 		assert.Equal(t, []string{"create-failed", "creating", "rollback-failed"},
-			snapshotsToDelete(ctx, snapshotTestConfig(1)))
+			snapshotsToDelete(ctx, snapshotTestConfig(1), false))
 	})
 }
 
@@ -220,7 +236,7 @@ func TestSnapshotDeletionIsAskedForByTakingTheConfigAway(t *testing.T) {
 	deleteFailed := failedSnapshot("s3", types.VolumesSnapshotStateDeleting)
 	ctx := knownSnapshots(t, kept(unlisted, listed), unlisted, listed, deleteFailed)
 
-	triggerSnapshotDeletion(ctx, snapshotTestConfig(1, "s2"))
+	triggerSnapshotDeletion(ctx, snapshotTestConfig(1, "s2"), false)
 
 	assert.Nil(t, snapshotConfig(ctx, "s1"))
 	assert.NotNil(t, snapshotConfig(ctx, "s2"))
@@ -332,41 +348,6 @@ func TestSnapshotsAreReportedBeforeVolumemgrKnowsThem(t *testing.T) {
 		assert.Equal(t, "qemu-img failed", status.SnapStatus.Snapshots[2].Error.Error)
 		assert.Empty(t, status.SnapStatus.Snapshots[3].Error.Error)
 	}
-	assert.Equal(t, types.NoSnapshotTake, status.SnapStatus.SnapshotTakenType)
-}
-
-// A config that drops a snapshot before it was taken takes back the plan to
-// take it.
-func TestUnlistedSnapshotIsNotTaken(t *testing.T) {
-	ctx := knownSnapshots(t, nil)
-	status := types.AppInstanceStatus{UUIDandVersion: types.UUIDandVersion{UUID: snapshotTestApp}}
-	status.SnapStatus.PreparedVolumesSnapshotConfigs = []types.VolumesSnapshotConfig{creationOf("s1"), creationOf("s2")}
-
-	updateSnapshotsInAIStatus(ctx, &status, snapshotTestConfig(2, "s2"))
-
-	assert.Equal(t, []types.VolumesSnapshotConfig{creationOf("s2")}, status.SnapStatus.PreparedVolumesSnapshotConfigs)
-	assert.Equal(t, uint32(2), status.SnapStatus.MaxSnapshots)
-}
-
-// The snapshot keeps the volumes and the config that the app had before the
-// change that triggers it.
-func TestSnapshotIsPreparedFromTheConfigBeforeTheChange(t *testing.T) {
-	ctx := knownSnapshots(t, nil, createdAt("s1", 1))
-	oldConfig := snapshotTestConfig(2, "s1")
-	oldConfig.UUIDandVersion.Version = "1"
-	volume := uuid.Must(uuid.FromString("22222222-2222-2222-2222-222222222222"))
-	oldConfig.VolumeRefConfigList = []types.VolumeRefConfig{{VolumeID: volume}}
-	config := snapshotTestConfig(2, "s1", "s2")
-
-	prepared := prepareVolumesSnapshotConfigs(ctx, oldConfig, config)
-
-	assert.Equal(t, []types.VolumesSnapshotConfig{{
-		SnapshotID:    "s2",
-		AppUUID:       snapshotTestApp,
-		VolumeIDs:     []uuid.UUID{volume},
-		SnapshotType:  types.SnapshotTypeImmediate,
-		ConfigVersion: oldConfig.UUIDandVersion,
-	}}, prepared)
 }
 
 // Once volumemgr has told which snapshots exist, the apps that were created
@@ -525,4 +506,38 @@ func TestUninstallTakesTheSnapshotsAlong(t *testing.T) {
 	_, done = doRemove(ctx, status, true)
 	assert.True(t, done)
 	assert.Nil(t, snapshotConfig(ctx, rollbackTestSnapshot))
+}
+
+// A snapshot is taken and deleted while the app runs if every volume of the
+// app is a file with a layer directory, which is what QEMU can work on.
+func TestSnapshotsOfARunningAppNeedLayers(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "volumes")
+	assert.NoError(t, os.Mkdir(dir, 0700))
+	volume := func(name string, layered bool) types.VolumeRefStatus {
+		file := filepath.Join(dir, name)
+		assert.NoError(t, os.WriteFile(file, nil, 0600))
+		if layered {
+			assert.NoError(t, layers.Ensure(file))
+		}
+		return types.VolumeRefStatus{ActiveFileLocation: file}
+	}
+	layered, other := volume("a#0.qcow2", true), volume("b#0.raw", true)
+	plain := volume("c#0.qcow2", false)
+
+	status := &types.AppInstanceStatus{}
+	assert.False(t, liveSnapshots(status), "an app without a volume")
+	status.VolumeRefStatusList = []types.VolumeRefStatus{layered, other}
+	assert.True(t, liveSnapshots(status))
+	status.VolumeRefStatusList = []types.VolumeRefStatus{layered, plain}
+	assert.False(t, liveSnapshots(status))
+	status.VolumeRefStatusList = []types.VolumeRefStatus{layered, {}}
+	assert.False(t, liveSnapshots(status), "a volume that has no file yet")
+}
+
+// The restart comes first: the merge of a snapshot that is replaced would
+// keep the frozen guest waiting.
+func TestSnapshotOfARunningAppIsNotDeletedWhileTheAppIsRestarted(t *testing.T) {
+	status := types.AppInstanceStatus{RestartInprogress: types.BringDown}
+	assert.False(t, deleteSnapshotsNow(&status, false), "the app runs and is about to be restarted")
+	assert.True(t, deleteSnapshotsNow(&status, true), "the app is down")
 }
