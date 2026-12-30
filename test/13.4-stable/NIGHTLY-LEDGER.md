@@ -2,6 +2,57 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-30 -- 0.0.0-13.4-stable-b1df551f (run #223)](https://github.com/lf-edge/eve/actions/runs/52683191517)
+
+[Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/223/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestDNSFunctionality
+
+##### Failure
+
+```
+
+Timed out after 420.001s.
+When passed a matcher, ReceiveMatcher's channel *must* receive something.
+```
+
+##### Claude's conclusion
+
+Host is lightly loaded (11% CPU, no swap), ruling out infra contention.
+
+**Root cause**: This is the known `WatchDeviceInfo` subscribe-after-send race in `dns_test.go`. Live `evetest eve info -t` shows the device's `ZInfoDevice` already in the exact target end state (eth0/eth1/eth2 correct DNS, eth3 with the expected "no DNS server available" error), with `lastSucceeded` at `05:52:34Z` — essentially simultaneous with (just before) the `config-applied` checkpoint logged at `05:52:42Z`. `adam-stdout` confirms EVE POSTed `/info` three times at `05:52:35` right around that checkpoint, then only the normal ~60–70s heartbeat POSTs (`:53:43`, `:54:53`, `:55:53`) with no further ones afterward — i.e. the one qualifying `ZInfoDevice` was published and already consumed before the test's `WatchDeviceInfo()` subscription (which starts only after `config-applied`) came up, so the subsequent `Eventually(..., 420s).Should(Receive(...))` legitimately received nothing.
+
+This is the identical error text/mechanism (`ReceiveMatcher's channel *must* receive something`) as the `TestDNSFunctionality` failure on **run #203 (2026-12-26)**, and the ledger traces this same race back to run #35 (2026-11-21) — a known, long-recurring test-harness ordering bug, not a product or infra regression. No PR diff was supplied, so no relatedness judgment applies.
+
+### TestSecuritySuite: failure analysis
+
+#### TestAppVTPM
+
+##### Failure
+
+```
+
+Timed out after 120.001s.
+The function passed to Eventually failed at /evetest/tests/security/vtpm_test.go:187 with:
+no SWTPM process for app 1953ac8d-73d8-41de-a18e-7758cae3980e found on the host: SWTPM_OWNER=none
+STATE_ENCRYPTED=false
+
+Expected
+    <string>: SWTPM_OWNER=none
+    STATE_ENCRYPTED=false
+    
+not to contain substring
+    <string>: SWTPM_OWNER=none
+```
+
+##### Claude's conclusion
+
+Live logs confirm the exact same mechanism and error text as every prior occurrence.
+
+**Root cause**: This is the known `TestAppVTPM`/`SWTPM_OWNER=none` regression, recurring in every nightly run since 2026-12-19 (run #168), through #173, #178, #183, #188, #193, #198, #203, #208, #213, and #218 (2026-12-29) — at least eleven consecutive days unfixed, confirmed again today. Live SSH shows the `vtpm` container (pid 2952) has no `/config` directory in its mount namespace (`ls /proc/2952/root/config` → No such file or directory), so `evetpm.IsTpmEnabled()`'s file-existence check for `device.cert.pem` can never succeed inside that container. Device logs confirm `vtpm` logging `SHA-256 PCR bank supported: false (TPM enabled: false)` at `05:55:09Z`, immediately followed by `domainmgr` refusing to launch SWTPM for app `1953ac8d-73d8-41de-a18e-7758cae3980e` ("refusing the legacy disk key: the TPM reports no SHA-256 PCR bank but holds a sealed disk key") — exactly producing the observed `SWTPM_OWNER=none`. This is not an infra issue, and the recent commits on HEAD (`b1df551f9`, `702803088`, `cf0d045c1`, `2375faaca`, `6fa27fa9d`) are the same vtpm/evetpm/zedcloud-TLS commits the ledger has already attributed this long-standing regression to; no PR diff was supplied for this investigation, so no relatedness judgment applies.
+
 ## [2026-12-29 -- 0.0.0-13.4-stable-b1df551f (run #218)](https://github.com/lf-edge/eve/actions/runs/52452976037)
 
 [Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/218/)
