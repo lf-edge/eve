@@ -1,4 +1,4 @@
-KERNEL_COMMIT_amd64_v6.18.66_generic = e0435ff75ed9
+KERNEL_COMMIT_amd64_v6.18.66_generic = 81481d5cd63b
 KERNEL_COMMIT_arm64_v5.10.192_nvidia-jp5 = 235d695d1dcb
 KERNEL_COMMIT_arm64_v5.15.185_nvidia-jp6 = ef26cbab3bc1
 KERNEL_COMMIT_arm64_v6.1.155_generic = 1216a9e97ebd
