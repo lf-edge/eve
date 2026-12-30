@@ -217,7 +217,9 @@ func (d *EdgeDevice) ApplyConfig(config *EdgeDeviceConfig, waitUntilFetched bool
 	// counters from the previous config when the new config does not set
 	// them explicitly. This prevents a subsequent RequestReboot,
 	// PrepareShutdown, or Reboot/PurgeApplication call from re-issuing a
-	// command the device has already processed.
+	// command the device has already processed. The snapshots of an app are
+	// kept the same way: a config that lists none asks the device to delete
+	// them all.
 	if prevConfig != nil {
 		if newConfig.Reboot == nil {
 			newConfig.Reboot = prevConfig.GetReboot()
@@ -240,6 +242,9 @@ func (d *EdgeDevice) ApplyConfig(config *EdgeDeviceConfig, waitUntilFetched bool
 			}
 			if app.Purge == nil {
 				app.Purge = prev.GetPurge()
+			}
+			if app.Snapshot == nil {
+				app.Snapshot = prev.GetSnapshot()
 			}
 		}
 	}
@@ -2161,6 +2166,91 @@ func (d *EdgeDevice) DeactivateApplication(appUUID uuid.UUID, waitUntilDeactivat
 	}
 }
 
+// updateAppSnapshotConfig applies update to the snapshot config of the
+// application and sends the resulting device config.
+func (d *EdgeDevice) updateAppSnapshotConfig(appUUID uuid.UUID,
+	update func(snapshots *eveconfig.SnapshotConfig)) {
+	config := d.getConfig(true)
+	appUUIDStr := appUUID.String()
+	for _, app := range config.GetApps() {
+		if app.GetUuidandversion().GetUuid() != appUUIDStr {
+			continue
+		}
+		if app.Snapshot == nil {
+			app.Snapshot = &eveconfig.SnapshotConfig{}
+		}
+		update(app.Snapshot)
+		d.ApplyConfig(config, false, false)
+		return
+	}
+	d.th.t.Fatalf("App %q not found in device %q config", appUUID, d.devName)
+}
+
+// CreateAppSnapshot asks for an immediate snapshot of the application's
+// volumes and returns the ID of the snapshot. The device stops the
+// application, takes the snapshot and starts the application again; it
+// reports the snapshot in ZInfoApp.Snapshots once it exists.
+//
+// The snapshots the application already has are kept, unlike with a
+// controller that replaces them: the limit of the application is raised to
+// the number of snapshots when it is lower. Use SetAppSnapshotLimit to send
+// a limit that does not fit.
+func (d *EdgeDevice) CreateAppSnapshot(appUUID uuid.UUID) uuid.UUID {
+	snapshotID := d.th.newUUID("application snapshot")
+	d.updateAppSnapshotConfig(appUUID, func(snapshots *eveconfig.SnapshotConfig) {
+		snapshots.Snapshots = append(snapshots.Snapshots, &eveconfig.SnapshotDesc{
+			Id:   snapshotID.String(),
+			Type: eveconfig.SnapshotType_SNAPSHOT_TYPE_IMMEDIATE,
+		})
+		if count := uint32(len(snapshots.Snapshots)); snapshots.MaxSnapshots < count {
+			snapshots.MaxSnapshots = count
+		}
+	})
+	return snapshotID
+}
+
+// RollbackAppToSnapshot asks the device to roll the application's volumes
+// back to the snapshot: the snapshot becomes the active one and the rollback
+// counter is raised. The device stops the application for the rollback.
+func (d *EdgeDevice) RollbackAppToSnapshot(appUUID, snapshotID uuid.UUID) {
+	d.updateAppSnapshotConfig(appUUID, func(snapshots *eveconfig.SnapshotConfig) {
+		snapshots.ActiveSnapshot = snapshotID.String()
+		snapshots.RollbackCmd = &eveconfig.InstanceOpsCmd{
+			Counter: snapshots.GetRollbackCmd().GetCounter() + 1,
+		}
+	})
+}
+
+// DeleteAppSnapshot takes the snapshot off the list of the application's
+// snapshots, which asks the device to delete it. The device deletes a
+// snapshot when the application is down.
+func (d *EdgeDevice) DeleteAppSnapshot(appUUID, snapshotID uuid.UUID) {
+	d.updateAppSnapshotConfig(appUUID, func(snapshots *eveconfig.SnapshotConfig) {
+		kept := snapshots.Snapshots[:0]
+		for _, snapshot := range snapshots.Snapshots {
+			if snapshot.GetId() != snapshotID.String() {
+				kept = append(kept, snapshot)
+			}
+		}
+		if len(kept) == len(snapshots.Snapshots) {
+			d.th.t.Fatalf("Snapshot %q of app %q not found in device %q config",
+				snapshotID, appUUID, d.devName)
+		}
+		snapshots.Snapshots = kept
+		if snapshots.ActiveSnapshot == snapshotID.String() {
+			snapshots.ActiveSnapshot = ""
+		}
+	})
+}
+
+// SetAppSnapshotLimit sets the number of snapshots the application may have
+// (SnapshotConfig.MaxSnapshots).
+func (d *EdgeDevice) SetAppSnapshotLimit(appUUID uuid.UUID, limit uint32) {
+	d.updateAppSnapshotConfig(appUUID, func(snapshots *eveconfig.SnapshotConfig) {
+		snapshots.MaxSnapshots = limit
+	})
+}
+
 // RunShellScript executes the provided shell script on the device over SSH
 // and returns its standard output and standard error as strings.
 //
@@ -2438,6 +2528,43 @@ func (d *EdgeDevice) ListDirEntries(dir string) ([]string, error) {
 	}
 	sort.Strings(names)
 	return names, nil
+}
+
+// ListVolumeSnapshots returns the snapshots that the volumes of the device
+// hold: the internal snapshots of the qcow2 images, as "<image>: <tag>", the
+// layers of the file volumes, by file, and the ZFS snapshots of the volume
+// datasets, by name.
+//
+// This is what is on the disk, as opposed to what EVE knows or reports, so it
+// tells a snapshot that EVE has lost track of. An error means the listing
+// could not be run.
+func (d *EdgeDevice) ListVolumeSnapshots() ([]string, error) {
+	const script = `eve exec pillar sh -c '
+for f in /persist/clear/volumes/*.qcow2 /persist/vault/volumes/*.qcow2; do
+	[ -e "$f" ] || continue
+	qemu-img snapshot -l -U "$f" | tail -n +3 | while read -r id tag rest; do
+		echo "$f: $tag"
+	done
+done
+for f in /persist/clear/volumes-layers/*/*.qcow2 /persist/vault/volumes-layers/*/*.qcow2; do
+	[ -e "$f" ] || continue
+	[ "${f##*/}" = base.qcow2 ] || echo "$f"
+done'
+if [ "$(cat /run/eve.persist_type 2>/dev/null)" = zfs ]; then
+	eve exec pillar zfs list -H -t snapshot -o name -r persist/clear/volumes persist/vault/volumes
+fi`
+	stdout, stderr, err := d.RunShellScript(script, 30*time.Second, 0)
+	if err != nil {
+		return nil, fmt.Errorf("ListVolumeSnapshots: %w (stderr: %s)", err, stderr)
+	}
+	var snapshots []string
+	for _, line := range strings.Split(stdout, "\n") {
+		if snapshot := strings.TrimSpace(line); snapshot != "" {
+			snapshots = append(snapshots, snapshot)
+		}
+	}
+	sort.Strings(snapshots)
+	return snapshots, nil
 }
 
 // ReadFile reads the contents of a file from the device.
