@@ -2,6 +2,59 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-31 -- 0.0.0-16.0-stable-c114805c (run #226)](https://github.com/lf-edge/eve/actions/runs/52890451646)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/226/)
+
+### TestAppsSuite: failure analysis
+
+#### TestLayerDownloadErrorsBounded
+
+##### Failure
+
+```
+Device "edge-dev" failed to confirm the latest config (version 1): timed out waiting for LastProcessedConfig >= 2026-12-31 04:03:15.920301167 +0000 UTC
+```
+
+##### Claude's conclusion
+
+This is a well-documented recurring issue. Here's the summary:
+
+**Root cause:** The device correctly processed config version 1 — live `evetest eve metrics` shows `last_processed_config` matching the target timestamp (`2026-12-31 04:03:15.920301167`) exactly — but the harness never saw it in time. The device's logs show both management ports (eth0/eth1) hit DNS/connectivity failures right after the two-port config was applied (`no DNS server available`, connection test only passing at 04:03:54), and then zedagent's `/metrics` POST (which carries `LastProcessedConfig`) hung on `eth1` for the full 120s client timeout, failing with `context deadline exceeded` at **04:05:18.777** — the exact instant the test's 2-minute confirm deadline expired. The metrics POST succeeded moments later (04:05:54 port retest, metrics confirmed recovering by ~04:05:51), just after the harness had already given up.
+
+**Known/recurring:** Yes — this is a well-established recurring bug class per the ledger, not new. The identical signature (a stuck `/metrics` POST hanging the full 120s client timeout around a port/network reconfiguration, hiding an already-correct `LastProcessedConfig` from the controller until it clears right at or just past the 2-minute confirm deadline) has appeared repeatedly: `TestStaticIPv4Only` (2026-12-13, run #136), `TestSRIOVInterfaceOrder` (2026-12-16 run #151, recurring 2026-12-19), and `TestSwitchNIPortConfigRace` (2026-12-24). Tonight's occurrence on `TestLayerDownloadErrorsBounded` is a new test name hitting the same underlying zedagent/zedcloud metrics-path timing race during its initial two-port config apply, before the test even reached its layer-download logic.
+
+I'm omitting the RELATED line since no PR diff was provided for this investigation.
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000201225s (excluding download) waiting for app "c7111d3e-57aa-4f49-b19e-ae39d5c4b861" (flowlog-test-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Host is not overcommitted (17% CPU, 73% memory for VMs), ruling out broker contention as a trigger. The evidence is clear and consistent with the recurring pattern.
+
+**Likely root cause:** `flowlog-test-app`'s container image resolve (`lfedge/evetest-ubuntu-ctr:1.0` against the test registry `192.168.170.2:5000`) started at `03:20:36.604` (`downloader: handleResolveCreate` → `lookupResolveStatus(...) not found`) and then produced zero further resolve log lines for the rest of the 5-minute run, leaving the app stuck in `RESOLVING_TAG`. Live inspection confirms the device still holds a TCP connection to `192.168.170.2:5000` in `ESTABLISHED` state with unacked data in its send queue (tx_queue=0x166, 10 retransmits), while a brand-new `curl` to the same registry/port from the same device succeeds instantly (200 OK, 6ms) — the registry is reachable but this one resolve connection is silently black-holed. The broker host is not overcommitted (17% CPU, 73% VM memory), ruling out host contention. This is the **same known, recurring issue** documented repeatedly in the ledger for this exact test (first seen 2026-11-23, recurring 2026-11-26, 2026-11-29, 2026-11-30, 2026-12-03, 2026-12-04) — a TCP black-hole against the test registry combined with pillar's OCI resolve path (`objectMetadata()`/`manifestsDescImg` in `pkg/pillar/cmd/downloader`) having no end-to-end timeout, so a single stalled connection hangs the resolve forever instead of failing/retrying within a bounded time. No PR diff was provided for this investigation, so no RELATED line is given.
+#### TestLocalNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.002024244s (excluding download) waiting for app "31b3a31b-5dde-4df6-964a-e4753f3092bb" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Confirms app `acl-app-1` (`31b3a31b-...`) is still stuck in `RESOLVING_TAG` right now, with the registry resolve TCP connection to `192.168.170.2:5000` sitting `ESTABLISHED` with unacked data (`tx_queue=0x166`, 10 retransmits) — identical fingerprint to this very run's earlier `TestFlowLog` failure — while a fresh `curl` to the same registry from the device succeeds instantly (200 in 5ms), proving the registry is healthy and only this connection is black-holed.
+
+**Root cause:** This is the same TCP black-hole against the test registry (`192.168.170.2:5000`) combined with pillar's OCI resolve path having no end-to-end timeout, documented in the preceding `TestFlowLog` failure in this exact run (`live-investigation.md`) — it shares that root cause directly. Per `live-ledger.md`, this is also a known, long-recurring issue specifically for `TestLocalNetInstanceACLsWithFlowLog`/`TestSwitchNetInstanceACLsWithFlowLog`, first seen 2026-11-23 and recurring repeatedly since (2026-11-26, 2026-11-29, 2026-11-30, 2026-12-03, 2026-12-04, 2026-12-23, 2026-12-24, 2026-12-26, and others) with the same `RESOLVING_TAG`/black-holed-connection fingerprint each time. It is a pre-existing infrastructure/network flake, not a new product or test-logic bug.
+
 ## [2026-12-30 -- 0.0.0-16.0-stable-c114805c (run #221)](https://github.com/lf-edge/eve/actions/runs/52667297342)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/221/)
