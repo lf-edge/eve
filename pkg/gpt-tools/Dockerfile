@@ -1,4 +1,4 @@
-FROM lfedge/eve-alpine:cda433a7600c2486a9011c2de8b7e676483e25ac AS build
+FROM lfedge/eve-alpine:19b00d64718a631807e72925c722db3333c0ed7c AS build
 ENV BUILD_PKGS gcc make file patch libc-dev util-linux-dev linux-headers openssl-dev util-linux-dev util-linux-static g++ tar coreutils
 RUN eve-alpine-deploy.sh
 

@@ -62,7 +62,7 @@ RUN strip "/app/target/$CARGO_BUILD_TARGET/release/vector"
 RUN cargo sbom > sbom.spdx.json
 RUN cp "/app/target/$CARGO_BUILD_TARGET/release/vector" /app/target/
 
-FROM lfedge/eve-alpine:cda433a7600c2486a9011c2de8b7e676483e25ac AS runtime
+FROM lfedge/eve-alpine:19b00d64718a631807e72925c722db3333c0ed7c AS runtime
 ENV PKGS="inotify-tools"
 RUN eve-alpine-deploy.sh
 

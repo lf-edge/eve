@@ -1,6 +1,6 @@
-FROM lfedge/eve-alpine:cda433a7600c2486a9011c2de8b7e676483e25ac AS build-base
+FROM lfedge/eve-alpine:19b00d64718a631807e72925c722db3333c0ed7c AS build-base
 ENV BUILD_PKGS bash binutils-dev build-base bc bison flex openssl-dev python3 swig dtc
-ENV BUILD_PKGS_amd64 python3-dev py-pip
+ENV BUILD_PKGS_amd64 python3-dev py-pip py3-setuptools
 RUN eve-alpine-deploy.sh
 
 SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
