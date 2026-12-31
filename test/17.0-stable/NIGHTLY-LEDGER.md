@@ -2,6 +2,66 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-31 -- 0.0.0-17.0-stable-0dcca07b (run #225)](https://github.com/lf-edge/eve/actions/runs/52875002116)
+
+[Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/225/)
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.000s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+Broker is healthy (22% CPU, no swap), ruling out infra contention.
+
+**Root cause:** This is the same long-standing, known `zedkube`/`zedmanager` failover-designation deadlock documented extensively in the ledger for `TestVMAppPurgeDuringFailover`, first identified 2026-11-15/2026-11-19 and recurring on nearly every nightly run since (most recently as of the run captured earlier tonight in this very ledger). Live evidence confirms it exactly: `edge-dev1` (the DNID node) is `NotReady`/`EVE_DEVICE_STATE_SUSPECT` after being powered off to force failover, while `edge-dev2`/`edge-dev3` are `Ready`; `kubectl get vmirs,vmi,pods -n eve-kube-app` on `edge-dev3` returns "No resources found," exactly matching the test's `found []` assertion at `purge_during_failover_test.go:169`. `edge-dev3`'s `zedbox` logs are, right now, still looping the identical deadlock signature well past the 900s timeout: `zedkube.checkAppsStatus` permanently reports the app as `IsDNidNode:false ScheduledOnThisNode:false AppKubeStatus:NotInCluster`, with `zedmanager.getKubeAppActivateStatus`/`publishAppInstanceStatus` logging "not designated"/"suppressed" continuously — so no domain config is ever handed to `domainmgr` and no replacement VMIRS is ever created. The broker is healthy (22% CPU, no swap), ruling out environmental contention. This is a known, unfixed, recurring bug — not a new regression — and no PR diff was supplied for this investigation, so no RELATED verdict is given.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestThreeNodesUpgrade
+
+##### Failure
+
+```
+
+Timed out after 905.250s.
+The function passed to Eventually failed at /evetest/tests/upgrade/cluster_upgrade_test.go:191 with:
+Unexpected error:
+    <*fmt.wrapError | 0x3fe42996b2e0>: 
+    unable to reach app "e0f16ff9-a1c8-41be-a0c5-757d1b7d0aad" SSH on device "edge-dev1": no reachable endpoint among [172.20.20.226:2222]
+    {
+        msg: "unable to reach app \"e0f16ff9-a1c8-41be-a0c5-757d1b7d0aad\" SSH on device \"edge-dev1\": no reachable endpoint among [172.20.20.226:2222]",
+        err: <*errors.errorString | 0x3fe428a51960>{
+            s: "no reachable endpoint among [172.20.20.226:2222]",
+        },
+    }
+occurred
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+This is the exact same harness bug recorded in last night's ledger entry (2026-12-30, run #220) for this identical test — and that entry notes it was *already* seen twice before (2026-11-27 run #63, 2026-12-14 run #140), so this is a known, recurring issue dating back over a month.
+
+Live `evetest cluster info` snapshots confirm the identical mechanism: the test's upgrade app (UUID prefix `e0f16`, matching the failing app `e0f16ff9-a1c8-41be-a0c5-757d1b7d0aad`) was recreated multiple times as each node rebooted during the rolling cluster upgrade — `upgrade-app-e0f16-0m672j` on edge-dev1, then `upgrade-app-e0f16-0jj68h` on edge-dev1 again, and finally `upgrade-app-e0f16-0j5c6w`, which is currently `KUBE_VMI_STATUS_RUNNING`/`is_ready:true` on **edge-dev3** — not edge-dev1, which is where the test tried to SSH (`172.20.20.226:2222`, edge-dev1's IP). The harness's `FindDeviceHostingApp` logic (`cluster_upgrade_test.go:191`) is using a stale per-device cluster snapshot and keeps targeting the node the app *used to* run on rather than its current placement, so the SSH attempt times out against a node that no longer hosts the app.
+
+`evetest broker status` shows the host is not overloaded (15% CPU, no swap, memory headroom), ruling out broker-side contention as a contributing factor — this is purely the harness's stale-snapshot bug, same as the three prior occurrences.
+
+No PR diff was supplied for this investigation, so no relatedness verdict applies.
+
 ## [2026-12-30 -- 0.0.0-17.0-stable-0dcca07b (run #220)](https://github.com/lf-edge/eve/actions/runs/52650666784)
 
 [Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/220/)
