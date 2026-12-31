@@ -186,7 +186,7 @@ func TestAppContainerLogsPerContainer(t *testing.T) {
 	})
 	status := types.AppNetworkStatus{
 		UUIDandVersion: types.UUIDandVersion{UUID: uuid.Must(uuid.NewV4())}}
-	last := make(map[string]time.Time)
+	last := make(map[appContainerKey]time.Time)
 
 	z.getAppContainerLogs(status, last, cli, containerList("edgeAgent", "edgeHub", "idle"))
 
@@ -199,7 +199,43 @@ func TestAppContainerLogsPerContainer(t *testing.T) {
 	}
 	g.Expect(got).To(Equal([]string{"edgeAgent: from agent", "edgeHub: from hub"}))
 	g.Expect(last).To(HaveLen(2))
-	g.Expect(last).ToNot(HaveKey("idle"))
+	g.Expect(last).ToNot(HaveKey(
+		appContainerKey{appUUID: status.UUIDandVersion.UUID, containerName: "idle"}))
+}
+
+// TestAppContainerLogTimePerApp checks that polling one app does not change
+// from when the logs of another app are requested, also when both have a
+// container with the same name.
+func TestAppContainerLogTimePerApp(t *testing.T) {
+	g := NewWithT(t)
+
+	z := newAppLogCollector(io.Discard)
+	cliA, dockerA := fakeAppDocker(g, map[string]string{
+		"edgeAgent": "2026-01-01T10:00:05Z a\n",
+		"moduleA":   "2026-01-01T10:00:05Z a\n",
+	})
+	cliB, dockerB := fakeAppDocker(g, map[string]string{
+		"edgeAgent": "2026-01-01T10:00:01Z b\n",
+	})
+	statusA := types.AppNetworkStatus{
+		UUIDandVersion: types.UUIDandVersion{UUID: uuid.Must(uuid.NewV4())}}
+	statusB := types.AppNetworkStatus{
+		UUIDandVersion: types.UUIDandVersion{UUID: uuid.Must(uuid.NewV4())}}
+	last := make(map[appContainerKey]time.Time)
+
+	z.getAppContainerLogs(statusA, last, cliA, containerList("edgeAgent", "moduleA"))
+	z.getAppContainerLogs(statusB, last, cliB, containerList("edgeAgent"))
+	g.Expect(dockerB.since["edgeAgent"]).To(BeEmpty())
+
+	z.getAppContainerLogs(statusA, last, cliA, containerList("edgeAgent", "moduleA"))
+	g.Expect(dockerA.since["edgeAgent"]).ToNot(BeEmpty())
+	g.Expect(dockerA.since["moduleA"]).To(Equal(dockerA.since["edgeAgent"]))
+
+	// A removed container is forgotten, the other app is left alone.
+	z.getAppContainerLogs(statusA, last, cliA, containerList("edgeAgent"))
+	g.Expect(last).To(HaveLen(2))
+	g.Expect(last).ToNot(HaveKey(
+		appContainerKey{appUUID: statusA.UUIDandVersion.UUID, containerName: "moduleA"}))
 }
 
 func rtErr(desc string, sev info.Severity, ts *timestamppb.Timestamp) *nestedapp.RuntimeErrorInfo {

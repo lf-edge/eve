@@ -104,6 +104,13 @@ func (l *limitedReadCloser) Read(p []byte) (int, error) {
 
 func (l *limitedReadCloser) Close() error { return l.inner.Close() }
 
+// appContainerKey identifies a container on the device: container names are
+// unique only within one app (e.g. every IoT Edge app has an edgeAgent).
+type appContainerKey struct {
+	appUUID       uuid.UUID
+	containerName string
+}
+
 // check if we need to launch the goroutine to collect App container stats
 func (z *zedrouter) checkAppContainerStatsCollecting(config *types.AppNetworkConfig,
 	status *types.AppNetworkStatus) {
@@ -146,7 +153,7 @@ func (z *zedrouter) unpublishAppRuntimeStatus(key string) {
 func (z *zedrouter) collectAppContainerStats() {
 	z.log.Functionf("collectAppContainerStats: containerStats, started")
 	// cache the container last timestamp of log entries of the batch
-	lastLogTime := make(map[string]time.Time)
+	lastLogTime := make(map[appContainerKey]time.Time)
 	appStatsCollectTimer := time.NewTimer(
 		time.Duration(z.appContainerStatsInterval) * time.Second)
 	for {
@@ -155,6 +162,12 @@ func (z *zedrouter) collectAppContainerStats() {
 			items, stopped := z.maybeStopAppContainerStatsCollecting()
 			if stopped {
 				return
+			}
+			// forget the containers of deleted apps
+			for key := range lastLogTime {
+				if _, exists := items[key.appUUID.String()]; !exists {
+					delete(lastLogTime, key)
+				}
 			}
 
 			var acNum, numlogs int
@@ -306,14 +319,17 @@ func (z *zedrouter) processAppContainerStats(stats containertypes.StatsResponseR
 }
 
 func (z *zedrouter) getAppContainerLogs(status types.AppNetworkStatus,
-	last map[string]time.Time, cli *client.Client, containers []containertypes.Summary) int {
+	last map[appContainerKey]time.Time, cli *client.Client,
+	containers []containertypes.Summary) int {
 	var numlogs int
+	appUUID := status.UUIDandVersion.UUID
 
 	for _, container := range containers {
 		var buf bytes.Buffer
 		var lasttime, newtime, message string
 		containerName := strings.Trim(container.Names[0], "/")
-		if lt, ok := last[containerName]; ok {
+		key := appContainerKey{appUUID: appUUID, containerName: containerName}
+		if lt, ok := last[key]; ok {
 			lasttime = lt.Format(time.RFC3339Nano)
 		}
 		out, err := cli.ContainerLogs(context.Background(), container.ID,
@@ -368,16 +384,19 @@ func (z *zedrouter) getAppContainerLogs(status types.AppNetworkStatus,
 				t = time.Now()
 			}
 			// skip the last timestamp next round
-			last[containerName] = t.Add(2 * time.Nanosecond)
+			last[key] = t.Add(2 * time.Nanosecond)
 		}
 	}
 
 	// cleanup saved timestamp if container is removed
 	for key := range last {
+		if key.appUUID != appUUID {
+			continue
+		}
 		var found bool
 		for _, container := range containers {
 			containerName := strings.Trim(container.Names[0], "/")
-			if key == containerName {
+			if key.containerName == containerName {
 				found = true
 				break
 			}
@@ -421,7 +440,7 @@ func (z *zedrouter) getAppContainers(status types.AppNetworkStatus) (
 
 // getIotEdgeMetricsAndLogs collects the metrics and logs for IoT-Edge
 func (z *zedrouter) getIotEdgeMetricsAndLogs(status types.AppNetworkStatus,
-	collectTime time.Time, lastLogTime map[string]time.Time, acNum, numlogs *int) {
+	collectTime time.Time, lastLogTime map[appContainerKey]time.Time, acNum, numlogs *int) {
 	// get a list of containers and client handle
 	cli, containers, err := z.getAppContainers(status)
 	if err != nil {
