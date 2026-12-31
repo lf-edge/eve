@@ -2,6 +2,79 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2026-12-31 -- 0.0.0-13.4-stable-b1df551f (run #228)](https://github.com/lf-edge/eve/actions/runs/52905256082)
+
+[Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/228/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestDNSFunctionality
+
+##### Failure
+
+```
+
+Timed out after 420.001s.
+When passed a matcher, ReceiveMatcher's channel *must* receive something.
+```
+
+##### Claude's conclusion
+
+Host load is light (11% CPU, no swap), ruling out infra contention as a cause.
+
+**Root cause**: This is the known `WatchDeviceInfo` subscribe-after-send race in `dns_test.go`. Live `evetest eve info -t` shows the device's `ZInfoDevice` already in the exact target end state (correct DNS on eth0/eth1/eth2, eth3 with "no DNS server available"), with `lastSucceeded` at `05:27:27Z`. `adam-stdout` confirms EVE POSTed `/info` three times at `05:27:27–05:27:28`, right before the `config-applied` checkpoint logged at `05:27:30Z`, then only normal ~60–70s heartbeat POSTs follow (`05:28:37`, `05:30:47`, `05:31:57`) with no further qualifying update — the test's `WatchDeviceInfo()` subscription starts only after `config-applied`, so it missed the one update and the subsequent 420s `Eventually(...).Should(Receive(...))` legitimately received nothing. This is the identical error signature and mechanism as the `TestDNSFunctionality` failures recorded in the ledger for runs #203 (2026-12-26) and #223 (2026-12-30, yesterday), which traces this race back to run #35 (2026-11-21) — a known, long-recurring test-harness ordering bug, not a product or infra regression. No PR diff was supplied, so no relatedness judgment applies.
+#### TestMgmtTrafficRoutedViaApp
+
+##### Failure
+
+```
+
+Timed out after 180.001s.
+EVE should get device metrics through to the controller via the app-routed management path (firewall restricted, check 1/2)
+Expected
+    <<-chan *metrics.DeviceMetric | len:0, cap:100>: 0x6141226d960
+to receive something.
+```
+
+##### Claude's conclusion
+
+I have enough evidence now. This matches the exact same known mechanism as prior occurrences.
+
+###### Root cause
+
+This is the identical, long-recurring "DPC cutover race / stale-fallback-masking" mechanism documented for `TestMgmtTrafficRoutedViaApp`'s "firewall restricted, check 1/2" checkpoint. Live evidence: `adam-stdout` shows the `mgmt-via-app-active` checkpoint (06:01:40) was reached via traffic still from EVE's stale direct eth0 IP (`10.60.10.104`), not the app's NATed WAN VIF — eth0 was still up (`ip addr`/evetest status confirm it, with live traffic logged to the controller through 06:01:47 and then total silence once firewall rules restricting the controller to the app's WAN IP took effect). The live `/persist/status/nim/DevicePortConfigList/global.json` shows the real app-routed DPC (static `10.60.20.5`/gw `10.60.20.150` on eth1) still failing as of `06:04:16` with `context deadline exceeded`, `LastSucceeded: 0001-01-01` (never), well past the test's `06:04:40` timeout — so the genuine app-routed path simply hadn't converged in time. `evetest broker status` shows a healthy, lightly-loaded host (9% CPU, no swap), ruling out infra contention.
+
+Per `live-ledger.md`, this is a known, recurring issue at this exact checkpoint, dating back to at least run #35 (2026-11-21) and recurring repeatedly since (e.g. runs referencing the "doomed fallback attempt" / `routing_test.go:1453-1454`). It does not share a root cause with this run's earlier `TestDNSFunctionality` failure (a separate `WatchDeviceInfo` subscribe-after-send race) — that's an unrelated mechanism. No PR diff was supplied, so no relatedness judgment applies.
+
+### TestSecuritySuite: failure analysis
+
+#### TestAppVTPM
+
+##### Failure
+
+```
+
+Timed out after 120.002s.
+The function passed to Eventually failed at /evetest/tests/security/vtpm_test.go:187 with:
+no SWTPM process for app 1568f6d2-6598-4e46-ab26-33f5daa4238e found on the host: SWTPM_OWNER=none
+STATE_ENCRYPTED=false
+
+Expected
+    <string>: SWTPM_OWNER=none
+    STATE_ENCRYPTED=false
+    
+not to contain substring
+    <string>: SWTPM_OWNER=none
+```
+
+##### Claude's conclusion
+
+This matches exactly today's instance of the identical known regression. I have everything needed.
+
+###### Root cause
+
+This is the same known `TestAppVTPM`/`SWTPM_OWNER=none` regression recurring in every nightly run since 2026-12-19 (run #168), through #173, #178, #183, #188, #193, #198, #203, #208, #213, #218, and #223 (2026-12-30) — confirmed again live today (12+ consecutive days unfixed). Device logs show `vtpm` logging `SHA-256 PCR bank supported: false (TPM enabled: false)` at `05:09:40.451Z`, immediately followed by `domainmgr` failing to launch SWTPM for app `1568f6d2-6598-4e46-ab26-33f5daa4238e` with the identical message: `refusing the legacy disk key: the TPM reports no SHA-256 PCR bank but holds a sealed disk key`. Live SSH confirms the mechanism: the `vtpm` container (pid 2960) has no `/config` directory in its mount namespace (`ls /proc/2960/root/config` → No such file or directory), so `evetpm.IsTpmEnabled()`'s file-existence check for `device.cert.pem` can never succeed inside that container, regardless of the real TPM state. `evetest broker status` shows the host moderately loaded (11% CPU, no swap, 73% memory assigned to VMs) with nothing abnormal, ruling out infra contention. The recent HEAD commits (`b1df551f9`, `702803088`, `cf0d045c1`, `2375faaca`, `6fa27fa9d`) are the same vtpm/evetpm/zedcloud-TLS commits the ledger has already attributed this long-standing regression to; no PR diff was supplied, so no relatedness judgment applies.
+
 ## [2026-12-30 -- 0.0.0-13.4-stable-b1df551f (run #223)](https://github.com/lf-edge/eve/actions/runs/52683191517)
 
 [Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/223/)
