@@ -349,6 +349,7 @@ func queueInfoToDest(ctx *zedagentContext, dest destinationBitset,
 				WithNetTracing:   withNetTracing,
 				DiscardOnFailure: discardOnFailure,
 				SuppressLogs:     ctx.airgapMode,
+				DSCP:             ctx.mgmtDSCP(),
 			})
 	}
 	if dest&LOCDest != 0 && locURL != "" {
@@ -2745,6 +2746,12 @@ func handleVaultStatusDelete(ctxArg interface{}, key string,
 
 func appendError(allErrors string, prefix string, lasterr string) string {
 	return fmt.Sprintf("%s%s: %s\n\n", allErrors, prefix, lasterr)
+}
+
+// mgmtDSCP returns the DSCP value (network.mgmt.dscp) to set on connections
+// to the controller.
+func (zedagentCtx *zedagentContext) mgmtDSCP() uint8 {
+	return uint8(zedagentCtx.globalConfig.GlobalValueInt(types.NetworkMgmtDSCP))
 }
 
 func handleGlobalConfigCreate(ctxArg interface{}, key string,

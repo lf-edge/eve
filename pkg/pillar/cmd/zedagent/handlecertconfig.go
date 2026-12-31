@@ -358,6 +358,7 @@ func requestCertsByURL(ctx *zedagentContext, certURL string, desc string,
 		BailOnHTTPErr:  false,
 		Iteration:      0,
 		SuppressLogs:   expectNoConn,
+		DSCP:           ctx.mgmtDSCP(),
 	})
 	if err != nil {
 		switch rv.Status {
@@ -610,6 +611,7 @@ func sendAttestReqProtobuf(
 			BailOnHTTPErr:    false,
 			WithNetTracing:   false,
 			DiscardOnFailure: true,
+			DSCP:             ctx.mgmtDSCP(),
 		})
 }
 

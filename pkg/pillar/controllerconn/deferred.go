@@ -97,6 +97,9 @@ type DeferredItemOpts struct {
 	// This is currently used only for unit testing purposes to support host operating
 	// systems with DNS proxy (such as systemd with systemd-resolved).
 	AllowLoopbackDNS bool
+	// DSCP has the same meaning as RequestOptions.DSCP. It is the value at the time
+	// the item was queued.
+	DSCP uint8
 }
 
 // We create a timer with really a huge duration to avoid any problems
@@ -424,6 +427,7 @@ func (q *DeferredQueue) sendItem(ctx context.Context,
 			BailOnHTTPErr:    item.opts.BailOnHTTPErr,
 			Iteration:        q.iteration,
 			AllowLoopbackDNS: item.opts.AllowLoopbackDNS,
+			DSCP:             item.opts.DSCP,
 		})
 
 	//try with another interface next time

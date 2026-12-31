@@ -387,7 +387,7 @@ func flowlogTask(ctx *zedagentContext, flowlogQueue <-chan *flowlog.FlowMessage)
 		log.Function("flowlogTask got message")
 		var retry bool
 		expectNoConn := ctx.airgapMode
-		err := publishFlowMessage(msg, iteration, expectNoConn)
+		err := publishFlowMessage(msg, iteration, expectNoConn, ctx.mgmtDSCP())
 		if err == nil {
 			iteration++
 			ctx.flowLogMetrics.Lock()
@@ -457,7 +457,8 @@ func flowlogTask(ctx *zedagentContext, flowlogQueue <-chan *flowlog.FlowMessage)
 	}
 }
 
-func publishFlowMessage(flowMsg *flowlog.FlowMessage, iteration int, expectNoConn bool) error {
+func publishFlowMessage(flowMsg *flowlog.FlowMessage, iteration int, expectNoConn bool,
+	dscp uint8) error {
 	data, err := proto.Marshal(flowMsg)
 	if err != nil {
 		err = fmt.Errorf("publishFlowMessage: proto marshaling error %w", err)
@@ -476,6 +477,7 @@ func publishFlowMessage(flowMsg *flowlog.FlowMessage, iteration int, expectNoCon
 			BailOnHTTPErr:  false,
 			Iteration:      iteration,
 			SuppressLogs:   expectNoConn,
+			DSCP:           dscp,
 		})
 	if err != nil {
 		err = fmt.Errorf("publishFlowMessage: SendOnAllIntf failed with %d: %s",

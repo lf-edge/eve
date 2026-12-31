@@ -818,6 +818,7 @@ func sendToCloud(ctx *loguploaderContext, data []byte, iter int, fName string, f
 		NetTraceFolder: types.NetTraceFolder,
 		Iteration:      iter,
 		SuppressLogs:   ctx.airgapMode,
+		DSCP:           uint8(ctx.globalConfig.GlobalValueInt(types.NetworkMgmtDSCP)),
 	})
 	if rv.HTTPResp != nil {
 		if rv.HTTPResp.StatusCode == http.StatusOK ||

@@ -728,6 +728,7 @@ func (n *nim) applyGlobalConfig(gcp *types.ConfigItemValueMap) {
 	n.dpcManager.UpdateGCP(n.globalConfig)
 	timeout := gcp.GlobalValueInt(types.NetworkTestTimeout)
 	n.connTester.TestTimeout = time.Second * time.Duration(timeout)
+	n.connTester.MgmtDSCP = uint8(gcp.GlobalValueInt(types.NetworkMgmtDSCP))
 	n.connTester.DiagRemoteEndpoints = types.GetDiagRemoteEndpointURLs(n.Log, gcp)
 	metricInterval := gcp.GlobalValueInt(types.MetricInterval)
 	if metricInterval != 0 && n.metricInterval != metricInterval {

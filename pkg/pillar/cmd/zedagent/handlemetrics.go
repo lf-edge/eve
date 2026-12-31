@@ -1810,6 +1810,7 @@ func sendMetricsProtobufByURL(ctx *getconfigContext, metricsURL string,
 			BailOnHTTPErr:  false,
 			Iteration:      iteration,
 			SuppressLogs:   expectNoConn,
+			DSCP:           ctx.zedagentCtx.mgmtDSCP(),
 		})
 	if err != nil {
 		// Hopefully next timeout will be more successful
@@ -1871,6 +1872,7 @@ func sendHardwareHealthProtobufByURL(ctx *getconfigContext, hardwareHealthURL st
 			BailOnHTTPErr:  false,
 			Iteration:      iteration,
 			SuppressLogs:   expectNoConn,
+			DSCP:           ctx.zedagentCtx.mgmtDSCP(),
 		})
 	if err != nil {
 		// Hopefully next timeout will be more successful
