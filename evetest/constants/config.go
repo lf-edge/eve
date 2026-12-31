@@ -163,6 +163,18 @@ const (
 	// <build-dir>/installer/firmware.
 	EVEFirmwareDirEnv = "EVE_FIRMWARE_DIR"
 
+	// NetbootSignerEnv names the Secure Boot signer image (tools/secureboot,
+	// built by its sign.sh) the harness runs on the installer_net bundle of
+	// network-boot devices, so that they PXE boot and install under firmware
+	// Secure Boot. Unset, the bundle is served as built.
+	NetbootSignerEnv = "NETBOOT_SIGNER"
+
+	// NetbootSigningKeysEnv is the host directory with the keys the signer
+	// uses (see tools/secureboot/sign-image.sh), mounted read-only into the
+	// signer. Required with NetbootSignerEnv. It must be the lab's keys: the
+	// config the bundle carries is signed afresh on every run.
+	NetbootSigningKeysEnv = "NETBOOT_SIGNING_KEYS"
+
 	// EVEDistDirEnv locates the EVE build output directory, whose
 	// <arch>/<version>/ subdirectories (and the <arch>/current symlink) hold the
 	// local builds EVELiveImageEnv delivers. It must be an absolute path: the
@@ -530,6 +542,8 @@ func InitViperConfig() {
 	viper.SetDefault(EVERepoEnv, DefaultEVERepo)
 	viper.SetDefault(EVELiveImageEnv, "")
 	viper.SetDefault(EVEFirmwareDirEnv, "")
+	viper.SetDefault(NetbootSignerEnv, "")
+	viper.SetDefault(NetbootSigningKeysEnv, "")
 	viper.SetDefault(EVEDistDirEnv, "")
 	viper.SetDefault(PreferredArchEnv, DefaultPreferredArch)
 

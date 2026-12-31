@@ -15,6 +15,25 @@ if [ -n "$debug_param" ]; then
     set -x
 fi
 
+# verify_files: every verifysha256=<path>:<sha256> on the command line names a
+# file in the initramfs that must hash to <sha256>, or the boot stops. A netboot
+# loader hands over the installer root and config.img from an HTTP server, and
+# the command line comes from the loader the firmware authenticated.
+verify_files() {
+    for param in $(tr ' ' '\n' < /proc/cmdline | grep '^verifysha256='); do
+        spec=${param#verifysha256=}
+        path=${spec%:*}
+        want=${spec##*:}
+        got=$(sha256sum "$path" 2>/dev/null | cut -d' ' -f1)
+        if [ -z "$got" ] || [ "$got" != "$want" ]; then
+            echo "FATAL: $path does not match its sha256 $want" > /dev/kmsg
+            echo "FATAL: $path does not match its sha256 $want" > /dev/console
+            sleep 1
+            echo c > /proc/sysrq-trigger
+        fi
+    done
+}
+verify_files
 
 # Search for the root= cmdline property
 # shellcheck disable=SC2002

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -1211,6 +1212,69 @@ func (d *EdgeDevice) ConsoleOutput() (string, error) {
 		return "", err
 	}
 	return resp.GetConsoleOutput(), nil
+}
+
+// SendConsoleInput types text on the device's serial console as if entered at a
+// keyboard, and returns once the broker has written it to the console. Control
+// characters go in as themselves, e.g. "\x1b" for Escape and "\r" for Enter.
+// The device's reaction shows up in ConsoleOutput. It attaches to the console
+// for the duration of the call, so it fails when another session holds it.
+func (d *EdgeDevice) SendConsoleInput(text string) error {
+	d.th.devicesM.Lock()
+	devState, found := d.th.devices[d.devName]
+	if !found {
+		d.th.devicesM.Unlock()
+		return fmt.Errorf("device %q not found", d.devName)
+	}
+	if devState.consoleInUse {
+		d.th.devicesM.Unlock()
+		return fmt.Errorf("device %q console is already being used", d.devName)
+	}
+	devState.consoleInUse = true
+	d.th.devicesM.Unlock()
+	defer func() {
+		d.th.devicesM.Lock()
+		devState.consoleInUse = false
+		d.th.devicesM.Unlock()
+	}()
+
+	ctx, cancel := context.WithTimeout(d.th.ctx, brokerConsoleInputTimeout)
+	defer cancel()
+	stream, err := d.th.brokerClient.ConnectConsoleToDevice(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to open the console stream: %w", err)
+	}
+	if err := stream.Send(&api.ConnectConsoleRequest{
+		Payload: &api.ConnectConsoleRequest_Connect{
+			Connect: &api.DeviceControlRequest{
+				ClientId:   d.th.brokerClientID,
+				DeviceName: d.devName,
+			},
+		},
+	}); err != nil {
+		return fmt.Errorf("failed to send the console connect request: %w", err)
+	}
+	if _, err := stream.Recv(); err != nil {
+		return fmt.Errorf("failed to attach to the console: %w", err)
+	}
+	if err := stream.Send(&api.ConnectConsoleRequest{
+		Payload: &api.ConnectConsoleRequest_Data{Data: []byte(text)},
+	}); err != nil {
+		return fmt.Errorf("failed to send console input: %w", err)
+	}
+	if err := stream.CloseSend(); err != nil {
+		return fmt.Errorf("failed to close the console stream: %w", err)
+	}
+	// The broker ends the stream after writing the input to the console, so
+	// reading until it ends is what confirms the delivery.
+	for {
+		if _, err := stream.Recv(); err != nil {
+			if err == io.EOF {
+				return nil
+			}
+			return fmt.Errorf("console stream ended with an error: %w", err)
+		}
+	}
 }
 
 // PowerOff hard-powers off the device through the broker (bypassing any

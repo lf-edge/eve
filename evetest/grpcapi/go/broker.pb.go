@@ -1426,10 +1426,10 @@ type BuildImageRequest struct {
 	// to install EVE onto it by booting over the network (see
 	// DHCP.netboot_server_ip in sdn.proto) rather than from a locally attached
 	// installer/live image. `image` is still used -- to extract the UEFI
-	// firmware the device boots with -- but `live_image` and
-	// `live_image_source` are ignored: the local live-image transport
-	// delivers a pre-built bootable disk, the opposite of what this device
-	// needs.
+	// firmware the device boots with, unless `live_image_source` names a
+	// firmware_dir, which then replaces it -- but `live_image` and the rest of
+	// `live_image_source` are ignored: the local live-image transport delivers
+	// a pre-built bootable disk, the opposite of what this device needs.
 	NetworkBoot   bool `protobuf:"varint,10,opt,name=network_boot,json=networkBoot,proto3" json:"network_boot,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

@@ -327,18 +327,26 @@ func (th *TestHarness) prepareImageForEVEDevice(dev *deviceState) {
 					"which provides it", dev.name, required, buildHV)
 			}
 		}
-		sum, err := liveImageSHA256(localImg.DiskPath)
+		diskPath, diskBytes, diskFile := localImg.DiskPath, localImg.DiskBytes, "live.qcow2"
+		if dev.requirement.DeviceReusePolicy == CreateFromScratchWithInstaller {
+			diskPath, diskBytes = localImg.InstallerPath, localImg.InstallerBytes
+			diskFile = installerImageFile
+		}
+		if diskPath == "" {
+			th.t.Fatalf("Local EVE build %q has no %s for device %q",
+				localImg.Version, diskFile, dev.name)
+		}
+		sum, err := liveImageSHA256(diskPath)
 		if err != nil {
-			th.t.Fatalf("Failed to hash local EVE live image %q: %v",
-				localImg.DiskPath, err)
+			th.t.Fatalf("Failed to hash local EVE image %q: %v", diskPath, err)
 		}
 		dev.liveImage = &api.LiveImageRef{Sha256: sum, Version: localImg.Version}
 		// Sent unconditionally: whether the broker can actually read these paths
 		// is for the broker to determine, not for the harness to guess from its
 		// deployment mode. One that cannot asks for the upload as before.
 		dev.liveImageSource = &api.LocalLiveImageSource{
-			DiskPath:      localImg.DiskPath,
-			DiskBytes:     uint64(localImg.DiskBytes),
+			DiskPath:      diskPath,
+			DiskBytes:     uint64(diskBytes),
 			ConfigImgPath: localImg.ConfigImgPath,
 			FirmwareDir:   localImg.FirmwareDir,
 		}
@@ -376,6 +384,13 @@ func (th *TestHarness) prepareImageForEVEDevice(dev *deviceState) {
 	diskSizeInMiB := dev.requirement.MinDiskSizeInMiB
 	if diskSizeInMiB == 0 {
 		diskSizeInMiB = constants.DefaultEVEDeviceDiskSizeInMiB
+	}
+
+	if dev.requirement.DeviceReusePolicy == CreateFromScratchWithNetworkBoot &&
+		dev.liveImageSource == nil {
+		if dir := viper.GetString(constants.EVEFirmwareDirEnv); dir != "" {
+			dev.liveImageSource = &api.LocalLiveImageSource{FirmwareDir: dir}
+		}
 	}
 
 	buildReq := &api.BuildImageRequest{
@@ -927,6 +942,10 @@ func (th *TestHarness) setupEVEDevices(
 		setupResp, err = th.brokerClient.SetupDevices(ctx, setupReq)
 		cancel()
 	}
+	if err != nil && th.expectSetupFailure {
+		th.setupFailure = err
+		return nil
+	}
 	if err != nil {
 		th.t.Fatalf("Failed to setup devices %v: %v", devNames, err)
 	}
@@ -1219,10 +1238,18 @@ func (th *TestHarness) onboardEVEDevices() {
 			powerOnErrCh <- nil
 		}(dev)
 	}
+	var powerOnErr error
 	for range devices {
-		if err := <-powerOnErrCh; err != nil {
-			th.t.Fatal(err)
+		if err := <-powerOnErrCh; err != nil && powerOnErr == nil {
+			powerOnErr = err
 		}
+	}
+	if powerOnErr != nil && th.expectSetupFailure {
+		th.setupFailure = powerOnErr
+		return
+	}
+	if powerOnErr != nil {
+		th.t.Fatal(powerOnErr)
 	}
 
 	// Perform onboarding in parallel.
