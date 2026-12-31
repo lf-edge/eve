@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/docker/cli/cli/config"
+	"github.com/moby/moby/api/types/container"
 	"github.com/sirupsen/logrus"
 )
 
@@ -216,5 +217,27 @@ func TestGetRegistryAuthPicksTheImagesRegistry(t *testing.T) {
 		if got.Username != tc.user || got.Password != tc.password {
 			t.Errorf("%s: got %q:%q, want %q:%q", tc.image, got.Username, got.Password, tc.user, tc.password)
 		}
+	}
+}
+
+func TestContainerExitError(t *testing.T) {
+	if err := containerExitError(container.WaitResponse{}, "done"); err != nil {
+		t.Errorf("successful exit reported as %v", err)
+	}
+
+	output := "start" + strings.Repeat("x", 2*maxExitErrorOutput) +
+		"dd: No space left on device\r\n"
+	err := containerExitError(container.WaitResponse{StatusCode: 1}, output)
+	if err == nil {
+		t.Fatal("non-zero exit not reported")
+	}
+	msg := err.Error()
+	for _, want := range []string{"status 1", "No space left on device"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error lacks %q: %s", want, msg)
+		}
+	}
+	if strings.Contains(msg, "start") {
+		t.Error("output was not truncated to its end")
 	}
 }

@@ -264,9 +264,10 @@ func PullDockerImage(ctx context.Context, log *logrus.Entry, imageName string,
 //   - platform: Optional platform (e.g., "linux/arm64" or "linux/amd64") to run
 //     the container under. If empty, the host's default platform is used.
 //
-// Returns the container output as a string. If any Docker API call fails,
-// an error is returned. Even if cleanup fails, the output (if available)
-// is still returned.
+// Returns the container output as a string. An error is returned if any Docker
+// API call fails or the container exits with a non-zero status; in the latter
+// case the output is returned too and the error quotes its end. Even if cleanup
+// fails, the output (if available) is still returned.
 func RunDockerCommand(ctx context.Context, log *logrus.Entry, image string, command string,
 	volumeMap map[string]string, platform string) (result string, err error) {
 
@@ -326,12 +327,13 @@ func RunDockerCommand(ctx context.Context, log *logrus.Entry, image string, comm
 	waitResult := cli.ContainerWait(ctx, containerID, client.ContainerWaitOptions{
 		Condition: container.WaitConditionNotRunning,
 	})
+	var status container.WaitResponse
 	select {
 	case err := <-waitResult.Error:
 		if err != nil {
 			return "", fmt.Errorf("container wait error: %w", err)
 		}
-	case <-waitResult.Result:
+	case status = <-waitResult.Result:
 	}
 
 	// Collect logs.
@@ -352,7 +354,29 @@ func RunDockerCommand(ctx context.Context, log *logrus.Entry, image string, comm
 		log.Errorf("failed to remove container %q: %v", containerID, removeErr)
 	}
 
+	if err := containerExitError(status, string(b)); err != nil {
+		return string(b), err
+	}
 	return string(b), readErr
+}
+
+// maxExitErrorOutput bounds how much container output an exit error quotes.
+const maxExitErrorOutput = 2048
+
+// containerExitError returns nil for a container that exited successfully.
+// The end of the output is quoted because that is where the failure is reported.
+func containerExitError(status container.WaitResponse, output string) error {
+	if status.Error != nil {
+		return fmt.Errorf("container wait error: %s", status.Error.Message)
+	}
+	if status.StatusCode == 0 {
+		return nil
+	}
+	output = strings.TrimSpace(output)
+	if len(output) > maxExitErrorOutput {
+		output = "..." + strings.ToValidUTF8(output[len(output)-maxExitErrorOutput:], "")
+	}
+	return fmt.Errorf("container exited with status %d: %s", status.StatusCode, output)
 }
 
 // ExtractFromDockerImage extracts a file or directory from a Docker image
