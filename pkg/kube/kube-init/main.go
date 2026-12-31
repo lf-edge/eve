@@ -529,8 +529,12 @@ type daemon struct {
 	witnessIP string
 
 	// FSM state.
-	state          State
-	phase          Phase
+	state State
+	phase Phase
+	// deployPending is set on a first boot until SNAPSHOT is done. It
+	// routes a ready k3s to DEPLOYING, whatever restarts have changed
+	// phase to in between.
+	deployPending  bool
 	pendingRestart *restartReason // queued restart reason, or nil
 	lastError      error          // last error, surfaced via status socket
 	restartReason  restartReason  // reason for current stop cycle
@@ -1255,6 +1259,7 @@ func (d *daemon) handleInit(ctx context.Context, ev Event) {
 			d.installKubevirt = d.initRes.installKubevirt
 			d.installCDI = d.initRes.installCDI
 			d.phase = d.initRes.phase
+			d.deployPending = d.phase == PhaseFirstBoot
 			d.initRes = nil
 		}
 		d.transition(ctx, StateInstalling, "prereqs-done")
@@ -1476,7 +1481,7 @@ func (d *daemon) handleWaitK3sReady(ctx context.Context, ev Event) {
 			witnessstatus.SetState(types.WitnessEtcdStateJoined, d.witnessIP)
 		}
 		switch {
-		case d.phase == PhaseFirstBoot:
+		case d.deployPending:
 			d.transition(ctx, StateDeploying, "k3s-ready/first-boot")
 		case d.componentPassPending():
 			d.transition(ctx, StateWaitUpgrade, "k3s-ready/update-pending")
@@ -1520,9 +1525,8 @@ func (d *daemon) handleDeploying(ctx context.Context, ev Event) {
 	case EvDeployDone:
 		// Clear lastError so the status socket doesn't show a
 		// stale DEPLOYING-retry error after a successful pass.
-		// Phase stays PhaseFirstBoot until the snapshot is on disk;
-		// SNAPSHOT flips it so the k3s restart it performs routes
-		// straight to RUNNING instead of re-entering DEPLOYING.
+		// deployPending stays set until the snapshot is on disk;
+		// SNAPSHOT clears it, which is what stops a second deploy.
 		d.lastError = nil
 		d.transition(ctx, StateSnapshot, "deploy-done")
 
@@ -1825,10 +1829,12 @@ func (d *daemon) handleSnapshot(ctx context.Context, ev Event) {
 
 	case EvSnapshotDone:
 		// k3s was never stopped, so there is nothing to restart.
-		// PhaseSteady + WaitK3sReady confirms the API is still serving
-		// and routes to RUNNING instead of back into DEPLOYING; against
-		// a healthy k3s that check returns nearly instantly.
+		// WaitK3sReady confirms the API is still serving; against a
+		// healthy k3s that check returns nearly instantly. With
+		// deployPending cleared it routes to RUNNING instead of back
+		// into DEPLOYING.
 		d.lastError = nil
+		d.deployPending = false
 		d.phase = PhaseSteady
 		d.transition(ctx, StateWaitK3sReady, "snapshot-done")
 
