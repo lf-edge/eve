@@ -72,7 +72,7 @@ import (
 //
 // Suite placement
 // ---------------
-//   - TestUpgradeSuite.
+//   - TestClusterUpgradeSuite.
 func TestKubeComponentsUpgradeSingleNode(test *testing.T) {
 	evetestT := evetest.Init(test)
 	t := NewGomegaWithT(evetestT)
