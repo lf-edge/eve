@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lf-edge/eve/pkg/pillar/base"
@@ -21,6 +22,10 @@ import (
 	"kubevirt.io/client-go/kubecli"
 )
 
+// vncFileLock keeps releaseAppVNC from running between runAppVNC's check that
+// the app still wants its console and the write of the VNC file.
+var vncFileLock sync.Mutex
+
 // runAppVNC - run vnc for EVE 'k' VMI remote console
 func (z *zedkube) runAppVNC(config *types.AppInstanceConfig) {
 	log.Noticef("runAppVNC: starting for app %s, RemoteConsole=%v",
@@ -28,27 +33,36 @@ func (z *zedkube) runAppVNC(config *types.AppInstanceConfig) {
 
 	vmconfig := config.FixedResources
 
-	var vmiName string
-	for i := 5; i >= 0; i-- {
-		var err error
-		vmiName, err = z.getVMIdomainName(config)
-		if err != nil {
-			log.Noticef("runAppVNC: get vmi domainname error %v, retries left %d", err, i)
-			time.Sleep(3 * time.Second)
-			continue
-		}
-		break
-	}
-	if vmiName == "" {
-		log.Errorf("runAppVNC: can not find vmiName for app %s", config.DisplayName)
-		return
-	}
-	log.Noticef("runAppVNC: found vmiName %s for app %s", vmiName, config.DisplayName)
-
 	vncPort := vmconfig.VncDisplay + 5900
 
 	appUUID := config.UUIDandVersion.UUID.String()
 	if config.RemoteConsole {
+		var vmiName string
+		for i := 5; i >= 0; i-- {
+			var err error
+			vmiName, err = z.getVMIdomainName(config)
+			if err != nil {
+				log.Noticef("runAppVNC: get vmi domainname error %v, retries left %d", err, i)
+				time.Sleep(3 * time.Second)
+				continue
+			}
+			break
+		}
+		if vmiName == "" {
+			log.Errorf("runAppVNC: can not find vmiName for app %s", config.DisplayName)
+			return
+		}
+		log.Noticef("runAppVNC: found vmiName %s for app %s", vmiName, config.DisplayName)
+
+		// The app may have been deleted or its console turned off during the
+		// lookup.
+		vncFileLock.Lock()
+		defer vncFileLock.Unlock()
+		if !z.wantsRemoteConsole(appUUID) {
+			log.Noticef("runAppVNC: app %s no longer wants its remote console", config.DisplayName)
+			return
+		}
+
 		// Block only on an active session; reclaim the file otherwise.
 		if !canClaimVNCFile(appUUID) {
 			return
@@ -91,16 +105,37 @@ func (z *zedkube) runAppVNC(config *types.AppInstanceConfig) {
 			}
 		}
 	} else {
-		if _, err := os.Stat(types.VmiVNCFileName); err == nil {
-			log.Noticef("runAppVNC: RemoteConsole disabled, removing VNC file %s", types.VmiVNCFileName)
-			err = os.Remove(types.VmiVNCFileName)
-			if err != nil {
-				log.Errorf("runAppVNC: Error remove file %v", err)
-				return
-			}
-		}
+		releaseAppVNC(appUUID)
 	}
-	log.Noticef("runAppVNC: %s done", vmiName)
+	log.Noticef("runAppVNC: done for app %s", config.DisplayName)
+}
+
+// wantsRemoteConsole reports whether the app still exists with its remote
+// console turned on.
+func (z *zedkube) wantsRemoteConsole(appUUID string) bool {
+	item, err := z.subAppInstanceConfig.Get(appUUID)
+	return err == nil && item.(types.AppInstanceConfig).RemoteConsole
+}
+
+// releaseAppVNC ends the remote console of appUUID by removing the VNC file,
+// if the file holds that console. Another app's remote console or an
+// edgeview session stays.
+func releaseAppVNC(appUUID string) {
+	vncFileLock.Lock()
+	defer vncFileLock.Unlock()
+	data, err := os.ReadFile(types.VmiVNCFileName)
+	if err != nil {
+		return
+	}
+	var existing types.VmiVNCConfig
+	if err := json.Unmarshal(data, &existing); err != nil ||
+		existing.CallerPID != 0 || existing.AppUUID != appUUID {
+		return
+	}
+	log.Noticef("releaseAppVNC: removing VNC file %s of app %s", types.VmiVNCFileName, appUUID)
+	if err := os.Remove(types.VmiVNCFileName); err != nil && !os.IsNotExist(err) {
+		log.Errorf("releaseAppVNC: %v", err)
+	}
 }
 
 // canClaimVNCFile returns true if the current vmiVNC.run (if any) is safe to
@@ -164,8 +199,11 @@ func isPortListening(port uint32) bool {
 	return netutils.IsLocalPortListening(port)
 }
 
+// getKubeConfig is a variable so that tests can point it at a fake API.
+var getKubeConfig = kubeapi.GetKubeConfig
+
 func (z *zedkube) getVMIdomainName(config *types.AppInstanceConfig) (string, error) {
-	kubeConfig, err := kubeapi.GetKubeConfig()
+	kubeConfig, err := getKubeConfig()
 	if err != nil {
 		log.Errorf("getVMIs: config is nil")
 		return "", fmt.Errorf("getVMIs: config get failed error %v", err)
