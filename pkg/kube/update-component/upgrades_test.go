@@ -67,14 +67,14 @@ func TestNoHTTPSDowngrade(t *testing.T) {
 	}
 }
 
-// fakeComponent is ready at readyAt only; as a resumer it reports applied
-// for appliedAt.
+// fakeComponent is ready at readyAt only, and configured at configured.
 type fakeComponent struct {
-	readyAt, appliedAt string
-	appliedErr         error
+	readyAt, configured string
+	configuredErr       error
 }
 
-func (f fakeComponent) GetVersion() (string, error)           { return "", nil }
+func (f fakeComponent) ConfiguredVersion() (string, error)    { return f.configured, f.configuredErr }
+func (f fakeComponent) DeployedVersion() (string, error)      { return "", nil }
 func (f fakeComponent) UpgradeSupported(string, string) error { return nil }
 func (f fakeComponent) Uptime(string) (time.Time, error)      { return time.Time{}, nil }
 func (f fakeComponent) UpgradeStart(string) error             { return nil }
@@ -86,15 +86,6 @@ func (f fakeComponent) Ready(version string) error {
 	return nil
 }
 
-func (f fakeComponent) Applied(version string) (bool, error) {
-	return version == f.appliedAt, f.appliedErr
-}
-
-// plainComponent has no Applied, so it can never resume.
-type plainComponent struct{ fakeComponent }
-
-func (p plainComponent) Applied() {}
-
 func TestUpgradeReady(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -102,13 +93,12 @@ func TestUpgradeReady(t *testing.T) {
 		wantResume bool
 		wantErr    bool
 	}{
-		{"ready at current", fakeComponent{readyAt: "v1"}, false, false},
-		{"not ready, nothing applied", fakeComponent{}, false, true},
-		{"not ready, target applied", fakeComponent{appliedAt: "v2"}, true, false},
-		{"not ready, other version applied", fakeComponent{appliedAt: "v3"}, false, true},
-		{"not ready, applied unknown", fakeComponent{appliedAt: "v2",
-			appliedErr: errors.New("api")}, false, true},
-		{"not ready, no resumer", plainComponent{fakeComponent{appliedAt: "v2"}}, false, true},
+		{"ready at current", fakeComponent{readyAt: "v1", configured: "v1"}, false, false},
+		{"not ready, current configured", fakeComponent{configured: "v1"}, false, true},
+		{"not ready, target configured", fakeComponent{configured: "v2"}, true, false},
+		{"not ready, other version configured", fakeComponent{configured: "v3"}, false, true},
+		{"not ready, configured unknown", fakeComponent{configured: "v2",
+			configuredErr: errors.New("api")}, false, true},
 	}
 	for _, tc := range tests {
 		resume, err := upgradeReady(tc.comp, "v1", "v2")

@@ -21,7 +21,6 @@ import (
 
 const (
 	longhornNamespace        = "longhorn-system"
-	compLonghornDeployment   = "longhorn-driver-deployer"
 	longhornSettingsYamlPath = "/etc/settings_longhorn.yaml"
 	// longhornVersionSetting is Longhorn's own record of the installed
 	// version. It only advances once longhorn-manager has completed an
@@ -48,7 +47,22 @@ func longhornClient() (*versioned.Clientset, error) {
 	return versioned.NewForConfig(config)
 }
 
-func (ctx *longhornComponent) GetVersion() (string, error) {
+// ConfiguredVersion returns the version of the longhorn-manager
+// DaemonSet spec, the one the manifest applied last asks for.
+func (ctx *longhornComponent) ConfiguredVersion() (string, error) {
+	ds, err := ctx.cs.AppsV1().DaemonSets(longhornNamespace).
+		Get(context.Background(), longhornManagerDaemonSet, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("failed to get daemonset/%s: %v", longhornManagerDaemonSet, err)
+	}
+	return ds.Spec.Template.GetLabels()["app.kubernetes.io/version"], nil
+}
+
+// DeployedVersion returns the version longhorn-manager records once it
+// has completed an upgrade, "" before it records one. Volume engines move
+// to it after that, which Ready checks, so kube-init waits for Ready on
+// an interrupted Longhorn update that is already at this version.
+func (ctx *longhornComponent) DeployedVersion() (string, error) {
 	lhClient, err := longhornClient()
 	if err != nil {
 		return "", err
@@ -56,29 +70,13 @@ func (ctx *longhornComponent) GetVersion() (string, error) {
 	setting, err := lhClient.LonghornV1beta2().Settings(longhornNamespace).
 		Get(context.Background(), longhornVersionSetting, metav1.GetOptions{})
 	switch {
-	case err == nil && setting.Value != "":
-		return setting.Value, nil
-	case err != nil && !apierrors.IsNotFound(err):
+	case apierrors.IsNotFound(err):
+		return "", nil
+	case err != nil:
 		return "", fmt.Errorf("failed to get longhorn setting %s: %v",
 			longhornVersionSetting, err)
 	}
-	// longhorn-manager has not recorded a version yet.
-	return ctx.deployerVersion()
-}
-
-// deployerVersion returns the image tag of the driver deployer.
-func (ctx *longhornComponent) deployerVersion() (string, error) {
-	cs := ctx.cs
-	lhDriverDeployer, err := cs.AppsV1().Deployments(longhornNamespace).Get(context.Background(), compLonghornDeployment, metav1.GetOptions{})
-	if lhDriverDeployer == nil || err != nil {
-		return "", fmt.Errorf("failed to list longhorn deployment/%s: %v", compLonghornDeployment, err)
-	}
-	lhImage := lhDriverDeployer.Spec.Template.Spec.Containers[0].Image
-	imageParts := strings.Split(lhImage, ":")
-	if len(imageParts) < 2 {
-		return "", fmt.Errorf("failed to parse longhorn image: %v", lhImage)
-	}
-	return imageParts[1], nil
+	return setting.Value, nil
 }
 
 func (ctx *longhornComponent) UpgradeSupported(sourceVer string, destVer string) error {
@@ -133,7 +131,7 @@ func (ctx *longhornComponent) Ready(version string) error {
 		return err
 	}
 
-	installed, err := ctx.GetVersion()
+	installed, err := ctx.DeployedVersion()
 	if err != nil {
 		return err
 	}
@@ -231,19 +229,12 @@ func (ctx *longhornComponent) preUpgradeChecks(sourceVer, destVer string,
 	return nil
 }
 
-// Applied reports whether longhorn-manager already runs version, that is
-// an earlier run applied its manifest before Longhorn moved its version.
-func (ctx *longhornComponent) Applied(version string) (bool, error) {
-	ds, err := ctx.cs.AppsV1().DaemonSets(longhornNamespace).
-		Get(context.Background(), longhornManagerDaemonSet, metav1.GetOptions{})
-	if err != nil {
-		return false, err
-	}
-	return ds.Spec.Template.GetLabels()["app.kubernetes.io/version"] == version, nil
-}
-
 func (ctx *longhornComponent) UpgradeStart(version string) error {
-	sourceVer, err := ctx.GetVersion()
+	sourceVer, err := ctx.DeployedVersion()
+	if err != nil {
+		return fmt.Errorf("%w: %w", errNotStarted, err)
+	}
+	configured, err := ctx.ConfiguredVersion()
 	if err != nil {
 		return fmt.Errorf("%w: %w", errNotStarted, err)
 	}
@@ -254,7 +245,7 @@ func (ctx *longhornComponent) UpgradeStart(version string) error {
 	// The checks describe the cluster before the upgrade. An interrupted
 	// run passed them and changed the cluster since, so a resumed run
 	// only applies again.
-	if resumed, _ := ctx.Applied(version); !resumed {
+	if configured != version {
 		if err := ctx.preUpgradeChecks(sourceVer, version, largeStep); err != nil {
 			return fmt.Errorf("longhorn pre-upgrade check: %w", err)
 		}

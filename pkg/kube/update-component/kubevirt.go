@@ -18,14 +18,17 @@ const (
 	kubevirtNamespace                = "kubevirt"
 	compKubevirtDeploymentOperator   = "virt-operator"
 	compKubevirtDeploymentController = "virt-controller"
+	// kubevirtVersionEnv is the virt-operator env that names the KubeVirt
+	// version it deploys.
+	kubevirtVersionEnv = "KUBEVIRT_VERSION"
 )
 
 type kubevirtComponent struct {
 	commonComponent
 }
 
-// getKubeVirt reads the KubeVirt CR.
-func getKubeVirt() (*kvv1.KubeVirt, error) {
+// kubevirtClient returns a client for the KubeVirt and CDI APIs.
+func kubevirtClient() (kubecli.KubevirtClient, error) {
 	kubeConfig, err := GetKubeConfig()
 	if err != nil {
 		return nil, fmt.Errorf("can't get kubeconfig %v", err)
@@ -34,6 +37,15 @@ func getKubeVirt() (*kvv1.KubeVirt, error) {
 	if err != nil {
 		return nil, fmt.Errorf("can't get kubevirt client %v", err)
 	}
+	return kvClient, nil
+}
+
+// getKubeVirt reads the KubeVirt CR.
+func getKubeVirt() (*kvv1.KubeVirt, error) {
+	kvClient, err := kubevirtClient()
+	if err != nil {
+		return nil, err
+	}
 	kv, err := kvClient.KubeVirt(kubevirtNamespace).Get(context.Background(), "kubevirt", metav1.GetOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("can't fetch kubevirt %v", err)
@@ -41,31 +53,25 @@ func getKubeVirt() (*kvv1.KubeVirt, error) {
 	return kv, nil
 }
 
-// GetVersion returns the version KubeVirt has rolled out. The operator
-// version moves as soon as the new operator runs, before the rollout.
-func (ctx *kubevirtComponent) GetVersion() (string, error) {
+// ConfiguredVersion returns the version in the virt-operator Deployment,
+// the one the manifest applied last asks for.
+func (ctx *kubevirtComponent) ConfiguredVersion() (string, error) {
+	dep, err := ctx.cs.AppsV1().Deployments(kubevirtNamespace).
+		Get(context.Background(), compKubevirtDeploymentOperator, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("failed to get deployment/%s: %v", compKubevirtDeploymentOperator, err)
+	}
+	return containerEnv(dep.Spec.Template.Spec.Containers, kubevirtVersionEnv), nil
+}
+
+// DeployedVersion returns the version KubeVirt has rolled out, "" before
+// its first deployment completes. During a rollout it is the old version.
+func (ctx *kubevirtComponent) DeployedVersion() (string, error) {
 	kv, err := getKubeVirt()
 	if err != nil {
 		return "", err
 	}
-	return kubevirtVersion(kv), nil
-}
-
-func kubevirtVersion(kv *kvv1.KubeVirt) string {
-	if kv.Status.ObservedKubeVirtVersion != "" {
-		return kv.Status.ObservedKubeVirtVersion
-	}
-	return kv.Status.OperatorVersion
-}
-
-// Applied reports whether virt-operator already deploys version, that is
-// an earlier run applied its manifest before the rollout completed.
-func (ctx *kubevirtComponent) Applied(version string) (bool, error) {
-	kv, err := getKubeVirt()
-	if err != nil {
-		return false, err
-	}
-	return kv.Status.TargetKubeVirtVersion == version, nil
+	return kv.Status.ObservedKubeVirtVersion, nil
 }
 
 func (ctx *kubevirtComponent) UpgradeSupported(sourceVer string, destVer string) error {
