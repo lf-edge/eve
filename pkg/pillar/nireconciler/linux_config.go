@@ -348,6 +348,10 @@ func portPhysIfName(port Port) string {
 	return port.IfName
 }
 
+// mirrorRulePrioBase is added to the tc priority of every mirror rule, keeping
+// the lower priorities (evaluated first) free for linux.SrcAddrGuard.
+const mirrorRulePrioBase = 10
+
 // Ipset with all the addresses from the DNSNameToIPList plus the VIF IP itself.
 func eidsIpsetName(vif vifInfo, ipv6 bool) string {
 	if ipv6 {
@@ -1061,7 +1065,7 @@ func (r *LinuxNIReconciler) getIntendedNIMirrorRules(niID uuid.UUID,
 	icmpv6 := uint8(58)
 	// Rule 1: mirror DHCP replies.
 	rules = append(rules, linux.TCMirror{
-		RulePriority:      1,
+		RulePriority:      mirrorRulePrioBase + 1,
 		FromNetIf:         fromNetIf,
 		ToNetIf:           mirrorIfRef,
 		Protocol:          linux.TCMatchProtoIPv4,
@@ -1070,7 +1074,7 @@ func (r *LinuxNIReconciler) getIntendedNIMirrorRules(niID uuid.UUID,
 	})
 	// Rule 2: mirror DHCPv6 replies.
 	rules = append(rules, linux.TCMirror{
-		RulePriority:      2,
+		RulePriority:      mirrorRulePrioBase + 2,
 		FromNetIf:         fromNetIf,
 		ToNetIf:           mirrorIfRef,
 		Protocol:          linux.TCMatchProtoIPv6,
@@ -1081,7 +1085,7 @@ func (r *LinuxNIReconciler) getIntendedNIMirrorRules(niID uuid.UUID,
 	// Configured only if flow logging is enabled.
 	if ni.config.EnableFlowlog {
 		rules = append(rules, linux.TCMirror{
-			RulePriority:      3,
+			RulePriority:      mirrorRulePrioBase + 3,
 			FromNetIf:         fromNetIf,
 			ToNetIf:           mirrorIfRef,
 			Protocol:          linux.TCMatchProtoIPv4,
@@ -1089,7 +1093,7 @@ func (r *LinuxNIReconciler) getIntendedNIMirrorRules(niID uuid.UUID,
 			TransportSrcPort:  53,
 		})
 		rules = append(rules, linux.TCMirror{
-			RulePriority:      4,
+			RulePriority:      mirrorRulePrioBase + 4,
 			FromNetIf:         fromNetIf,
 			ToNetIf:           mirrorIfRef,
 			Protocol:          linux.TCMatchProtoIPv4,
@@ -1097,7 +1101,7 @@ func (r *LinuxNIReconciler) getIntendedNIMirrorRules(niID uuid.UUID,
 			TransportSrcPort:  53,
 		})
 		rules = append(rules, linux.TCMirror{
-			RulePriority:      5,
+			RulePriority:      mirrorRulePrioBase + 5,
 			FromNetIf:         fromNetIf,
 			ToNetIf:           mirrorIfRef,
 			Protocol:          linux.TCMatchProtoIPv6,
@@ -1105,7 +1109,7 @@ func (r *LinuxNIReconciler) getIntendedNIMirrorRules(niID uuid.UUID,
 			TransportSrcPort:  53,
 		})
 		rules = append(rules, linux.TCMirror{
-			RulePriority:      6,
+			RulePriority:      mirrorRulePrioBase + 6,
 			FromNetIf:         fromNetIf,
 			ToNetIf:           mirrorIfRef,
 			Protocol:          linux.TCMatchProtoIPv6,
@@ -1115,7 +1119,7 @@ func (r *LinuxNIReconciler) getIntendedNIMirrorRules(niID uuid.UUID,
 	}
 	// Rule 7: mirror all ARP packets.
 	rules = append(rules, linux.TCMirror{
-		RulePriority: 7,
+		RulePriority: mirrorRulePrioBase + 7,
 		FromNetIf:    fromNetIf,
 		ToNetIf:      mirrorIfRef,
 		Protocol:     linux.TCMatchProtoARP,
@@ -1123,7 +1127,7 @@ func (r *LinuxNIReconciler) getIntendedNIMirrorRules(niID uuid.UUID,
 	// Rule 8: mirror ICMPv6 Neighbor Solicitation messages.
 	neighSolicitation := uint8(135)
 	rules = append(rules, linux.TCMirror{
-		RulePriority:      8,
+		RulePriority:      mirrorRulePrioBase + 8,
 		FromNetIf:         fromNetIf,
 		ToNetIf:           mirrorIfRef,
 		Protocol:          linux.TCMatchProtoIPv6,
@@ -1747,6 +1751,12 @@ func (r *LinuxNIReconciler) getIntendedAppConnCfg(niID uuid.UUID,
 		for _, mirrorRule := range r.getIntendedNIMirrorRules(niID, vifRef, 0) {
 			intendedAppConnCfg.PutItem(mirrorRule, nil)
 		}
+	}
+	if guard := r.getIntendedSrcAddrGuard(vif); guard != nil {
+		intendedAppConnCfg.PutItem(linux.TCIngress{
+			NetIf: guard.(linux.SrcAddrGuard).NetIf,
+		}, nil)
+		intendedAppConnCfg.PutItem(guard, nil)
 	}
 	// Create ipset with all the addresses from the DNSNameToIPList plus the VIF IP itself.
 	var ips []net.IP

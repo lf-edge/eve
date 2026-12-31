@@ -293,9 +293,10 @@ func TestDeviceConnectivitySuite(test *testing.T) {
 // TestLocalNetworkInstanceSuite drives the application-side behavior of
 // Local (L3/NAT) Network Instances: the NI life-cycle, DHCP/DNS and NTP
 // service to apps, IP allocation limits, rapid NI replacement, moving an app
-// between NIs, per-VIF ACLs, port-forwarding (D-NAT), flow logging and the
-// NI's resilience to uplink flaps. All subtests deploy at least one application and
-// therefore share the HYPERVISOR parameter -- the suite declares
+// between NIs, per-VIF ACLs, port-forwarding (D-NAT), flow logging, source
+// address filtering between apps and the NI's resilience to uplink flaps.
+// All subtests deploy at least one application and therefore share the
+// HYPERVISOR parameter -- the suite declares
 // evetest.HypervisorParameter() once and every subtest reads it via
 // evetest.GetHypervisorParameterValue() (defaults to KVM).
 //
@@ -346,6 +347,9 @@ func TestLocalNetworkInstanceSuite(test *testing.T) {
 		},
 		evetest.TestCase{
 			Test: TestPortForwarding,
+		},
+		evetest.TestCase{
+			Test: TestAppSourceAddrFilter,
 		},
 		evetest.TestCase{
 			Test: TestApplicationNTPConfig,

@@ -1759,8 +1759,11 @@ func TestIPv4LocalAndSwitchNIs(test *testing.T) {
 	}
 
 	// 2 VIFs and one device port are connected to switch NI.
-	t.Expect(itemCountWithType(linuxitems.TCIngressTypename)).To(Equal(1 * 3))
+	// VIFs connected to Local NIs have tc-ingress for the ARP guard, which keeps
+	// them from announcing the bridge IP.
+	t.Expect(itemCountWithType(linuxitems.TCIngressTypename)).To(Equal(1*3 + 2))
 	t.Expect(itemCountWithType(linuxitems.TCMirrorTypename)).To(Equal(4 * 3))
+	t.Expect(itemCountWithType(linuxitems.SrcAddrGuardTypename)).To(Equal(2))
 
 	ni1PortMapRule1 := iptables.Rule{
 		RuleLabel: "User-configured PORTMAP ACL rule 1 for port eth0 IP 192.168.10.5 from inside",
@@ -4617,4 +4620,135 @@ func TestTCPMSSClampingConfig(test *testing.T) {
 
 	t.Expect(itemIsCreated(ipv4ClampingRuleRef)).To(BeFalse())
 	t.Expect(itemIsCreated(ipv6ClampingRuleRef)).To(BeFalse())
+}
+
+func intendedItem(itemRef dg.ItemRef) dg.Item {
+	item, _, _, found := niReconciler.GetIntendedState().Item(itemRef)
+	if !found {
+		return nil
+	}
+	return item
+}
+
+// intendedDeniedAddrs returns the addresses denied to the VIF, nil if it has no guard.
+func intendedDeniedAddrs(hostIfName string) []string {
+	item := intendedItem(dg.Reference(linuxitems.SrcAddrGuard{
+		NetIf: genericitems.NetworkIf{IfName: hostIfName}}))
+	if item == nil {
+		return nil
+	}
+	var denied []string
+	for _, ip := range item.(linuxitems.SrcAddrGuard).DeniedIPs {
+		denied = append(denied, ip.String())
+	}
+	return denied
+}
+
+func TestVIFSourceAddrFilter(test *testing.T) {
+	t := initTest(test, false)
+	networkMonitor.AddOrUpdateInterface(eth0)
+	networkMonitor.UpdateRoutes(eth0Routes)
+	ctx := reconciler.MockRun(context.Background())
+	niReconciler.RunInitialReconcile(ctx)
+	_, err := niReconciler.AddNI(ctx, ni1Config, ni1Bridge)
+	t.Expect(err).ToNot(HaveOccurred())
+	networkMonitor.AddOrUpdateInterface(ni1BridgeIf)
+
+	// Second app on the same Local NI as app1.
+	appXUUID := makeUUID("5b5c5d2e-1a77-4b3e-9a64-3b2c2f3c9e11")
+	appXNum := 9
+	appXNetConfig := types.AppNetworkConfig{
+		UUIDandVersion: appXUUID,
+		DisplayName:    "appX",
+		Activate:       true,
+		AppNetAdapterList: []types.AppNetAdapterConfig{
+			{Name: "adapter1", Network: ni1UUID.UUID},
+		},
+	}
+	appXVIFs := []nirec.AppVIF{
+		{
+			App:            appXUUID.UUID,
+			NI:             ni1UUID.UUID,
+			NetAdapterName: "adapter1",
+			VIFNum:         1,
+			GuestIfMAC:     macAddress("02:00:00:00:04:09"),
+			GuestIP:        ipAddress("10.10.10.3"),
+		},
+	}
+	_, err = niReconciler.AddAppConn(ctx, app1NetConfig, app1Num, cnirpc.AppPod{}, app1VIFs)
+	t.Expect(err).ToNot(HaveOccurred())
+	_, err = niReconciler.AddAppConn(ctx, appXNetConfig, appXNum, cnirpc.AppPod{}, appXVIFs)
+	t.Expect(err).ToNot(HaveOccurred())
+
+	t.Expect(intendedDeniedAddrs("nbu1x1")).To(ConsistOf("10.10.10.1", "10.10.10.3", "169.254.169.254"))
+	t.Expect(intendedDeniedAddrs("nbu1x9")).To(ConsistOf("10.10.10.1", "10.10.10.2", "169.254.169.254"))
+
+	// Once appX is gone, app1 is denied only the bridge IP and the metadata server IP.
+	_, err = niReconciler.DelAppConn(ctx, appXUUID.UUID)
+	t.Expect(err).ToNot(HaveOccurred())
+	t.Expect(intendedDeniedAddrs("nbu1x1")).To(ConsistOf("10.10.10.1", "169.254.169.254"))
+
+	// Kill switch removes the filter.
+	gcp := types.DefaultConfigItemValueMap()
+	gcp.SetGlobalValueBool(types.AppAllowAnySourceAddr, true)
+	niReconciler.ApplyUpdatedGCP(ctx, *gcp)
+	t.Expect(intendedDeniedAddrs("nbu1x1")).To(BeNil())
+}
+
+func TestVIFSourceAddrFilterIPv6(test *testing.T) {
+	t := initTest(test, false)
+	networkMonitor.AddOrUpdateInterface(keth2)
+	networkMonitor.AddOrUpdateInterface(eth2)
+	networkMonitor.UpdateRoutes(eth2Routes)
+	ctx := reconciler.MockRun(context.Background())
+	niReconciler.RunInitialReconcile(ctx)
+	networkMonitor.AddOrUpdateInterface(ni3BridgeIf)
+	_, err := niReconciler.AddNI(ctx, ni3Config, ni3Bridge)
+	t.Expect(err).ToNot(HaveOccurred())
+	_, err = niReconciler.AddNI(ctx, ni4Config, ni4Bridge)
+	t.Expect(err).ToNot(HaveOccurred())
+
+	// app3 has one VIF on the IPv6 Local NI (2001::1111:2) and one on the Switch NI.
+	// appZ joins the Local NI.
+	appZUUID := makeUUID("7c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f")
+	appZNum := 9
+	appZNetConfig := types.AppNetworkConfig{
+		UUIDandVersion: appZUUID,
+		DisplayName:    "appZ",
+		Activate:       true,
+		AppNetAdapterList: []types.AppNetAdapterConfig{
+			{Name: "adapter1", Network: ni3UUID.UUID},
+		},
+	}
+	appZVIFs := []nirec.AppVIF{
+		{
+			App:            appZUUID.UUID,
+			NI:             ni3UUID.UUID,
+			NetAdapterName: "adapter1",
+			VIFNum:         1,
+			GuestIfMAC:     macAddress("02:00:00:00:04:19"),
+			GuestIP:        ipAddress("2001::1111:3"),
+		},
+	}
+	_, err = niReconciler.AddAppConn(ctx, app3NetConfig, app3Num, cnirpc.AppPod{}, app3VIFs)
+	t.Expect(err).ToNot(HaveOccurred())
+	_, err = niReconciler.AddAppConn(ctx, appZNetConfig, appZNum, cnirpc.AppPod{}, appZVIFs)
+	t.Expect(err).ToNot(HaveOccurred())
+
+	t.Expect(intendedDeniedAddrs("nbu1x3")).To(ConsistOf("2001::1111:1", "2001::1111:3"))
+	t.Expect(intendedDeniedAddrs("nbu1x9")).To(ConsistOf("2001::1111:1", "2001::1111:2"))
+
+	// The VIF on the Switch NI is not filtered.
+	t.Expect(intendedDeniedAddrs("nbu2x3")).To(BeNil())
+
+	// Once appZ is gone, app3 is denied only the bridge IP.
+	_, err = niReconciler.DelAppConn(ctx, appZUUID.UUID)
+	t.Expect(err).ToNot(HaveOccurred())
+	t.Expect(intendedDeniedAddrs("nbu1x3")).To(ConsistOf("2001::1111:1"))
+
+	// Kill switch removes the filter.
+	gcp := types.DefaultConfigItemValueMap()
+	gcp.SetGlobalValueBool(types.AppAllowAnySourceAddr, true)
+	niReconciler.ApplyUpdatedGCP(ctx, *gcp)
+	t.Expect(intendedDeniedAddrs("nbu1x3")).To(BeNil())
 }
