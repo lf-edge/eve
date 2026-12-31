@@ -307,10 +307,10 @@ func (z *zedrouter) processAppContainerStats(stats containertypes.StatsResponseR
 
 func (z *zedrouter) getAppContainerLogs(status types.AppNetworkStatus,
 	last map[string]time.Time, cli *client.Client, containers []containertypes.Summary) int {
-	var buf bytes.Buffer
 	var numlogs int
 
 	for _, container := range containers {
+		var buf bytes.Buffer
 		var lasttime, newtime, message string
 		containerName := strings.Trim(container.Names[0], "/")
 		if lt, ok := last[containerName]; ok {

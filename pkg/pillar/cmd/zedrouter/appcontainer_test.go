@@ -11,15 +11,22 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"strings"
 	"testing"
 	"time"
 
+	containertypes "github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/client"
+	"github.com/docker/docker/pkg/stdcopy"
 	info "github.com/lf-edge/eve-api/go/info"
 	nestedapp "github.com/lf-edge/eve-api/go/nestedappinstancemetrics"
+	"github.com/lf-edge/eve/pkg/pillar/base"
 	"github.com/lf-edge/eve/pkg/pillar/types"
 	// revive:disable:dot-imports
 	. "github.com/onsi/gomega"
+	uuid "github.com/satori/go.uuid"
+	"github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -116,6 +123,83 @@ func TestFetchHTTPData(t *testing.T) {
 	var statusErr *httpStatusError
 	g.Expect(errors.As(err, &statusErr)).To(BeTrue())
 	g.Expect(statusErr.statusCode).To(Equal(http.StatusNotFound))
+}
+
+// fakeDockerLogs answers the container logs requests of a Docker client.
+type fakeDockerLogs struct {
+	logs  map[string]string // container ID to its log
+	since map[string]string // container ID to the "since" of its last request
+}
+
+func (f *fakeDockerLogs) RoundTrip(req *http.Request) (*http.Response, error) {
+	id := path.Base(path.Dir(req.URL.Path)) // /v1.40/containers/<id>/logs
+	f.since[id] = req.URL.Query().Get("since")
+	var body bytes.Buffer
+	if log := f.logs[id]; log != "" {
+		if _, err := stdcopy.NewStdWriter(&body, stdcopy.Stdout).Write([]byte(log)); err != nil {
+			return nil, err
+		}
+	}
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(&body)}, nil
+}
+
+// fakeAppDocker returns a client for an app whose containers have the given logs.
+func fakeAppDocker(g *GomegaWithT, logs map[string]string) (*client.Client, *fakeDockerLogs) {
+	fake := &fakeDockerLogs{logs: logs, since: make(map[string]string)}
+	cli, err := client.NewClientWithOpts(
+		client.WithVersion(dockerAPIVersion),
+		client.WithHTTPClient(&http.Client{Transport: fake}))
+	g.Expect(err).ToNot(HaveOccurred())
+	return cli, fake
+}
+
+func containerList(names ...string) []containertypes.Summary {
+	var containers []containertypes.Summary
+	for _, name := range names {
+		containers = append(containers,
+			containertypes.Summary{ID: name, Names: []string{"/" + name}})
+	}
+	return containers
+}
+
+func newAppLogCollector(logOutput io.Writer) *zedrouter {
+	logger := logrus.New()
+	logger.SetOutput(logOutput)
+	logger.SetFormatter(&logrus.JSONFormatter{})
+	return &zedrouter{
+		log:                base.NewSourceLogObject(logrus.StandardLogger(), "zedrouter", 0),
+		appContainerLogger: logger,
+	}
+}
+
+// TestAppContainerLogsPerContainer checks that each log line is reported once,
+// under the container which wrote it, and that a container without new lines
+// does not take over the log time of another one.
+func TestAppContainerLogsPerContainer(t *testing.T) {
+	g := NewWithT(t)
+
+	var output bytes.Buffer
+	z := newAppLogCollector(&output)
+	cli, _ := fakeAppDocker(g, map[string]string{
+		"edgeAgent": "2026-01-01T10:00:05Z from agent\n",
+		"edgeHub":   "2026-01-01T10:00:01Z from hub\n",
+	})
+	status := types.AppNetworkStatus{
+		UUIDandVersion: types.UUIDandVersion{UUID: uuid.Must(uuid.NewV4())}}
+	last := make(map[string]time.Time)
+
+	z.getAppContainerLogs(status, last, cli, containerList("edgeAgent", "edgeHub", "idle"))
+
+	var got []string
+	dec := json.NewDecoder(&output)
+	for dec.More() {
+		var entry struct{ ContainerName, Msg string }
+		g.Expect(dec.Decode(&entry)).To(Succeed())
+		got = append(got, entry.ContainerName+": "+entry.Msg)
+	}
+	g.Expect(got).To(Equal([]string{"edgeAgent: from agent", "edgeHub: from hub"}))
+	g.Expect(last).To(HaveLen(2))
+	g.Expect(last).ToNot(HaveKey("idle"))
 }
 
 func rtErr(desc string, sev info.Severity, ts *timestamppb.Timestamp) *nestedapp.RuntimeErrorInfo {
