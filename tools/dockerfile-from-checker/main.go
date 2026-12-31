@@ -1,4 +1,4 @@
-// Copyright (c) 2024 Zededa, Inc.
+// Copyright (c) 2024-2026 Zededa, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 // Package main is the only package of this tool
@@ -47,6 +47,11 @@ func rootFunc(cmd *cobra.Command, args []string) {
 
 	err = filepath.Walk(args[0], func(p string, info fs.FileInfo, err error) error {
 		if info.Name() == "vendor" {
+			return filepath.SkipDir
+		}
+		// .claude holds AI agent state, including whole checkouts of this
+		// repository whose packages would shadow the real ones.
+		if info.IsDir() && info.Name() == ".claude" {
 			return filepath.SkipDir
 		}
 		if info.IsDir() {
