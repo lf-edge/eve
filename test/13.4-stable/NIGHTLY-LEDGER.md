@@ -2,6 +2,73 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2027-01-01 -- 0.0.0-13.4-stable-b1df551f (run #233)](https://github.com/lf-edge/eve/actions/runs/53091633174)
+
+[Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/233/)
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000525382s (excluding download) waiting for app "37fa4e30-78cb-421b-ae8e-808ba15a346f" (flowlog-test-app) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+This is a known, long-recurring issue for this exact test family, with 35 prior matching entries in the ledger dating back to at least run #30 (2026-11-20).
+
+**Root cause**: `flowlog-test-app`'s content tree (`lfedge/evetest-ubuntu-ctr:1.0` from registry `192.168.170.2:5000`) is stuck in `RESOLVING_TAG`. Live device logs show `downloader` issued its OCI `syncOp` tag-resolve call at `05:20:35.045Z`, and that is the last log line ever emitted for that resolve request — no completion, error, or retry through the test's 5-minute timeout (`05:25:35`) and still none at my live check (`05:26:17`, ~5.7 min later). A live `curl` from the device to the same registry's `/v2/` endpoint returns instantly (`http_code=200`, 6ms), ruling out registry/network unavailability — the resolve goroutine itself stalled and never returned, retried, or logged again. `evetest app-info` confirms the app is still live in `RESOLVING_TAG`. `evetest broker status` shows the host moderately loaded (16% CPU, no swap, 71% memory assigned to VMs, 66/72 VMs running) but not overcommitted, ruling out infra contention as the trigger.
+
+This is the identical, long-recurring `RESOLVING_TAG` hang against this same registry affecting the `TestFlowLog`/`TestSwitchNetInstanceACLsWithFlowLog`/`TestLocalNetInstanceACLsWithFlowLog` family, recorded in `live-ledger.md` across 35 prior entries dating back to at least run #30 (2026-11-20) and recurring in nearly every nightly run since (most recently run #228, 2026-12-31), each attributed to `downloader`'s stall-detector (`maxStalledTime`, default 600s) being structurally unable to fire before the test's fixed 5-minute timeout. No PR diff was supplied for this investigation, so no relatedness judgment applies.
+
+### TestSecuritySuite: failure analysis
+
+#### TestAppVTPM
+
+##### Failure
+
+```
+
+Timed out after 120.001s.
+The function passed to Eventually failed at /evetest/tests/security/vtpm_test.go:187 with:
+no SWTPM process for app 56b9b22a-6288-4d02-bf73-eddf08ba1a6c found on the host: SWTPM_OWNER=none
+STATE_ENCRYPTED=false
+
+Expected
+    <string>: SWTPM_OWNER=none
+    STATE_ENCRYPTED=false
+    
+not to contain substring
+    <string>: SWTPM_OWNER=none
+```
+
+##### Claude's conclusion
+
+Host load is moderate (11% CPU, no swap), ruling out infra contention. This confirms the finding.
+
+**Root cause**: This is the known, long-recurring `TestAppVTPM`/`SWTPM_OWNER=none` regression, seen in the ledger every nightly run since 2026-12-19 (run #168) through at least #223 (2026-12-30) — 12+ consecutive days unfixed, and confirmed live again today. Device logs show `vtpm` logging `SHA-256 PCR bank supported: false (TPM enabled: false)` followed at `05:08:30.934Z` by `domainmgr` failing to launch SWTPM for app `56b9b22a-6288-4d02-bf73-eddf08ba1a6c` with `refusing the legacy disk key: the TPM reports no SHA-256 PCR bank but holds a sealed disk key` — exactly producing the observed `SWTPM_OWNER=none`. Live SSH confirms the mechanism: the `vtpm` container (pid 2942, uid 101) has no `/config` directory in its mount namespace, so `evetpm.IsTpmEnabled()`'s file-existence check for `device.cert.pem` can never succeed there regardless of actual TPM state, while `vaultmgr` (which does have that mount) correctly reports TPM enabled. `evetest broker status` shows the host lightly loaded (11% CPU, no swap), ruling out infra contention. HEAD still carries the same vendored `vtpm`/`evetpm` commits (`6fa27fa9d`, `2375faaca`, `cf0d045c1`, `702803088`) the ledger has attributed this to throughout its run; no PR diff was supplied for this investigation, so no relatedness judgment applies.
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.000828712s (excluding download) waiting for app "b780c740-6917-44a2-b2da-8801b070a8ae" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Registry is reachable instantly (9ms), zedbox process is alive and running, device is idle. This confirms the stall is in the resolve goroutine itself, not network/registry/host issues, consistent with the ledger's documented mechanism.
+
+**Root cause:** `acl-app-1`'s content tree (`87a66f7e-1427-4008-a382-1a24a1dd37cf`, volume `982c7957-4afa-4128-b70c-9dcd2e0f68da`) entered `RESOLVING_TAG` at 05:32:23.539 after `downloader`/`zedbox` issued its OCI tag-resolve call (`manifestsDescImg(192.168.170.2:5000/lfedge/evetest-ubuntu-ctr:1.0)`) at 05:32:23.621–626 — that is the last log line ever emitted for that request, with no completion, retry, or error through the 5-minute test timeout and still none at my live check (~05:38). The device is healthy and idle (`uptime` load 0.08/0.23/0.25, `zedbox` alive), and a live `curl` from the device to the exact registry endpoint returns instantly (`200`, 9ms), ruling out registry/network unavailability — the resolve goroutine itself simply stalled. `evetest broker status` shows a lightly loaded host (13% CPU, no swap), ruling out infra contention.
+
+This is a well-known, long-recurring issue: the `TestFlowLog`/`TestSwitchNetInstanceACLsWithFlowLog` family hanging in `RESOLVING_TAG` against registry `192.168.170.2:5000` dates back to at least run #30 (2026-11-20) and has recurred dozens of times since, most recently on 2026-12-31 (run #228, same run as tonight in the ledger) — each time attributed to `downloader`'s stall-detector (`maxStalledTime`, default 600s) being structurally unable to fire before the test's fixed 5-minute timeout. This is the identical, unrelated mechanism, not a new regression, and it does not share a root cause with the other failures already logged tonight for this same suite (`CREATING_VOLUME`/unpack-stall class). No PR diff was supplied for this investigation, so no RELATED line applies.
+
 ## [2026-12-31 -- 0.0.0-13.4-stable-b1df551f (run #228)](https://github.com/lf-edge/eve/actions/runs/52905256082)
 
 [Full report](https://lf-edge.github.io/eve/test/13.4-stable/runs/228/)
