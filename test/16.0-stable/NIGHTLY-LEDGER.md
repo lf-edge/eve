@@ -2,6 +2,79 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2027-01-01 -- 0.0.0-16.0-stable-c114805c (run #231)](https://github.com/lf-edge/eve/actions/runs/53079274656)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/231/)
+
+### TestDatastoreSuite: failure analysis
+
+#### TestDownloadBurstWithDeadMgmtPorts
+
+##### Failure
+
+```
+
+Timed out after 300.001s.
+the downloader did not report a transport with 1 worker(s) after the reboot, so the downloader.transport.handlers property did not take effect
+Expected
+    <[]evetest.LogMsg | len:0, cap:0>: nil
+not to be empty
+```
+
+##### Claude's conclusion
+
+###### Root cause
+
+Live evidence shows downloader is alive at the OS/pubsub level but has emitted **zero** log lines of its own since the reboot: `grep -c '"source":"downloader"'` across the entire collect log and all `keepSentQueue/*.gz` chunks returns 0, even though `/run/downloader.pid` and `/run/downloader.touch` (refreshed every ~25–60s) prove its goroutine is still executing inside `Run()`'s wait loops, its pubsub sockets (`DownloaderStatus.sock`, etc.) exist, and zedagent reports a registered (if all-zero) `CipherMetrics for downloader`. Every other agent — including quiet ones like `verifier`, `baseosmgr`, `vaultmgr`, `tpmmgr` — logged normally throughout, and the logging pipeline itself is healthy right now (`watcher`/`zedagent` debug lines are still flowing live as of 03:49, 5 min past the failure), ruling out the known newlogd→vector relay stall. The config it's waiting to report (`downloader.transport.handlers=1`) is already correctly present in zedagent's published `ConfigItemValueMap`, and `DeviceNetworkStatus`/`DevicePortConfigList` show valid non-link-local addresses on all ports by `LastIPAndDNS: 03:39:45` — well inside the 5-minute budget — so a simple late-arriving-address explanation doesn't fit either. This points to downloader's own startup goroutine (the `WaitForOnboarded`/`GCInitialized`/mgmt-port-address wait chain in `pkg/pillar/cmd/downloader/downloader.go`, before it reaches `downloaderInit()` and its `Noticef("zedUpload transport handlers...")`) being stuck on something that produces no log output at all, rather than the previously-documented relay stall. The broker host itself is healthy (12% CPU, no swap, 71% memory committed), ruling out host overcommit.
+
+This is the same test and identical failure text as the **2026-12-26 (run #201)** ledger entry, making it a known recurring failure for `TestDownloadBurstWithDeadMgmtPorts`. However, tonight's live mechanism differs from that prior analysis: in 2026-12-26 the expected log line *was* found locally (just stuck behind a dead newlogd→vector socket connection), whereas tonight the message was never logged by downloader at all, anywhere, despite a healthy logging pipeline — so while it's the same symptom/test, it looks like a distinct (and so far undocumented) underlying stall in downloader's own startup path.
+
+### TestLPSSuite: failure analysis
+
+#### TestProfile
+
+##### Failure
+
+```
+Device "edge-dev" failed to confirm the latest config (version 1): timed out waiting for LastProcessedConfig >= 2027-01-01 03:07:11.160640682 +0000 UTC
+```
+
+##### Claude's conclusion
+
+Only `TestProfile` is in this run so far (test paused on failure, no other suites completed to compare). This is the sole failure in this run.
+
+###### Root cause
+
+zedbox crashed with a Go panic — `panic: send on closed channel` — on the device at `2027-01-01T03:08:23Z`, with the reboot/restart sequence visible in the live console log right after the harness applied config version 1 (fetched 03:07:13, confirm deadline 03:09:13). The watchdog detected the missing `zedbox.pid` and force-rebooted the device, with shim teardown starting at 03:09:27 — i.e., zedagent died mid-flight before it could report `LastProcessedConfig` back to the controller, which is exactly why the harness's confirmation wait timed out at the deadline. This explains why the device is currently unreachable over SSH ("no reachable endpoint for port 22") and why `collect-info` also fails — it's still mid-reboot. The broker host itself is healthy (29% CPU, 75% VM memory, no swap), ruling out host/environment contention as a trigger; this looks like a genuine pillar-side bug (an unsynchronized channel close/send race in zedbox), not an infra flake.
+
+This does not match any prior entry in `live-ledger.md` — no earlier failure mentions a panic or "send on closed channel" — so this is a **new**, not previously recorded, failure signature for `TestProfile`. I don't have access to the actual goroutine stack trace (only the one-line panic reason surfaced by the watchdog script) since the device is still rebooting and SSH/collect-info can't reach it yet, so I can't pinpoint which goroutine/channel in zedbox triggered it.
+
+### TestLocalNetworkInstanceSuite: failure analysis
+
+#### TestLocalNetInstanceACLsWithFlowLog
+
+##### Failure
+
+```
+timed out after 5m0.002324178s (excluding download) waiting for app "dc529121-dfe9-4639-9cb9-de20397b930e" (acl-app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+Host is not overcommitted for CPU (13%) and no swap, ruling out environment contention as the cause.
+
+###### Root cause
+
+This is the same recurring TCP black-hole bug affecting `TestFlowLog`/`TestLocalNetInstanceACLsWithFlowLog` in this suite. Live evidence on `edge-dev`:
+
+- `ContentTreeStatus` for `acl-app-1-image` (`lfedge/evetest-ubuntu-ctr:1.0` from registry `docker://192.168.170.2:5000`) is still stuck in `State:101` (RESOLVING_TAG), unchanged since the resolve attempt began at `03:33:33.795`.
+- Downloader logs show `handleResolveCreate`/`lookupResolveStatus ... not found` at `03:33:33` and then **zero** further resolve log activity for 6+ minutes, through the 5-minute test timeout.
+- `/proc/net/tcp` shows two connections from the device to `192.168.170.2:5000` sitting `ESTABLISHED` with unacked send-queue data (`tx_queue=0x166`) and 11 retransmits (`0xB`) — silently black-holed.
+- A fresh `curl` to the same registry from the same device succeeds instantly (200 OK, 6ms), proving the registry itself is healthy and only the existing resolve connections are stuck.
+- Broker host is healthy (13% CPU, no swap used), ruling out host overcommit.
+
+This is the identical fingerprint documented in the ledger for `TestLocalNetInstanceACLsWithFlowLog`/`TestFlowLog`: a TCP black-hole against the test registry combined with pillar's OCI resolve path having no end-to-end timeout (`pkg/pillar/cmd/downloader`), so a single stalled connection hangs the resolve indefinitely. This exact test has hit this root cause repeatedly per the ledger (first seen 2026-11-23, recurring through 2026-12-26, and again yesterday 2026-12-31 run #226 on this very test). Notably, `TestFlowLog` in *this* run passed (546s, slow but succeeded), so only this one resolve connection in this run was unlucky enough to get black-holed — consistent with the flake being connection-specific rather than a registry-wide outage.
+
 ## [2026-12-31 -- 0.0.0-16.0-stable-c114805c (run #226)](https://github.com/lf-edge/eve/actions/runs/52890451646)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/226/)
