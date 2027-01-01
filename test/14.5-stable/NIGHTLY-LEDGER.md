@@ -2,6 +2,53 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2027-01-01 -- 0.0.0-14.5-stable-08dcec0a (run #232)](https://github.com/lf-edge/eve/actions/runs/53085535958)
+
+[Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/232/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestDNSFunctionality
+
+##### Failure
+
+```
+
+Timed out after 420.000s.
+When passed a matcher, ReceiveMatcher's channel *must* receive something.
+```
+
+##### Claude's conclusion
+
+Host is lightly loaded (9% CPU, no swap), ruling out resource contention. I have sufficient evidence now.
+
+**Root cause:** This is the well-documented "check-then-watch gap" failure mode of `TestDNSFunctionality`'s Phase 1 wait — not a genuine networking defect. Live evidence (`evetest eve info -t`) confirms the device state is actually correct right now: eth0/eth1/eth2 have empty `networkErr` descriptions (no error) and eth3 has the expected "no DNS server available" error — exactly satisfying the test's predicate. However, `adam-stdout` shows the device's last `/info` POST to the controller landed at 04:33:17, while the Phase 1 `Eventually`/`WatchDeviceInfo` wait ran from 04:29:44 to the 04:36:44 timeout — no fresh `ZInfoDevice` push arrived in the final ~3m27s, so gomega's `Receive` matcher never fired even though the underlying state had already converged correctly. `evetest broker status` shows the host lightly loaded (9% CPU, no swap), ruling out environmental contention. This is a long-known, heavily recurring issue per `live-ledger.md`: this exact "check-then-watch gap" variant was first documented on 2026-12-06 (run #110) and has recurred repeatedly since (including 2026-12-13, 2026-12-19, 2026-12-25, and others) — tonight is simply another occurrence of that same zedagent-info-republish-throttling mechanism, not a new regression. No PR diff was supplied for this investigation, so no relatedness verdict applies.
+
+### TestSecuritySuite: failure analysis
+
+#### TestAppVTPM
+
+##### Failure
+
+```
+
+Timed out after 120.195s.
+The function passed to Eventually failed at /evetest/tests/security/vtpm_test.go:187 with:
+no SWTPM process for app 3f16770b-e830-4be9-87ed-2663e7cd810d found on the host: SWTPM_OWNER=none
+STATE_ENCRYPTED=false
+
+Expected
+    <string>: SWTPM_OWNER=none
+    STATE_ENCRYPTED=false
+    
+not to contain substring
+    <string>: SWTPM_OWNER=none
+```
+
+##### Claude's conclusion
+
+**Root cause:** This is the same known, persistent `TestAppVTPM` regression documented in the ledger since 2026-12-19 — tonight (2027-01-01) is at least its **14th consecutive** nightly occurrence. Live device logs for app `3f16770b-e830-4be9-87ed-2663e7cd810d` reproduce the exact mechanism seen every prior night: at 04:11:26.178 `vtpm` logs `SHA-256 PCR bank supported: false (TPM enabled: false)`, and 78ms later `domainmgr` logs `Failed to setup vTPM ... refusing the legacy disk key: the TPM reports no SHA-256 PCR bank but holds a sealed disk key` — the intentional fail-closed path from `3f1d28aad` ("vtpm: fail a launch when the PCR bank probe fails"). As a result, no SWTPM process was ever launched for the app, exactly matching the test's assertion. HEAD (`08dcec0a6`, 2026-12-22) is unchanged from prior nights, with the only more-recent vtpm-adjacent commit (`34c345c7b`) being a dom0-ztools pin refresh, not a logic change. `evetest broker status` shows the host only moderately loaded (19% CPU, 70% memory assigned to VMs, no swap), ruling out resource contention as a contributing factor. No PR diff was supplied for this investigation, so no relatedness verdict applies.
+
 ## [2026-12-31 -- 0.0.0-14.5-stable-08dcec0a (run #227)](https://github.com/lf-edge/eve/actions/runs/52897895202)
 
 [Full report](https://lf-edge.github.io/eve/test/14.5-stable/runs/227/)
