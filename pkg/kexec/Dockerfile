@@ -1,4 +1,4 @@
-FROM lfedge/eve-alpine:3f2b73223e840d8cbc284082318016d969235d5a AS build
+FROM lfedge/eve-alpine:a026d7bc686ba6bd5ee5e53ce07a22cc09ec419f AS build
 
 ENV BUILD_PKGS patch curl make gcc perl util-linux-dev git mtools linux-headers musl-dev xz-dev elfutils-dev libbz2
 ENV PKGS xz-libs util-linux elfutils-dev libbz2

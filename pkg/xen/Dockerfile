@@ -1,4 +1,4 @@
-FROM lfedge/eve-alpine:3f2b73223e840d8cbc284082318016d969235d5a AS kernel-build
+FROM lfedge/eve-alpine:a026d7bc686ba6bd5ee5e53ce07a22cc09ec419f AS kernel-build
 
 ENV BUILD_PKGS argp-standalone automake bash bc binutils-dev bison build-base \
                diffutils flex git gmp-dev gnupg installkernel kmod \

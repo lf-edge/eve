@@ -1,4 +1,4 @@
-FROM lfedge/eve-alpine:3f2b73223e840d8cbc284082318016d969235d5a AS tools
+FROM lfedge/eve-alpine:a026d7bc686ba6bd5ee5e53ce07a22cc09ec419f AS tools
 ENV PKGS="qemu-img tar u-boot-tools coreutils dosfstools"
 RUN eve-alpine-deploy.sh
 
