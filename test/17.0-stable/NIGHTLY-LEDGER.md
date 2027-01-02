@@ -2,6 +2,182 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2027-01-02 -- 0.0.0-17.0-stable-0dcca07b (run #235)](https://github.com/lf-edge/eve/actions/runs/53226451841)
+
+[Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/235/)
+
+### TestNativeKubeSuite: failure analysis
+
+#### TestKubeServiceNetworkingWithFlowLogging
+
+##### Failure
+
+```
+
+Told to stop trying after 30.470s.
+kubectl apply manifest:
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: svc-test
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: np-server
+  namespace: svc-test
+  labels:
+    app: np-server
+spec:
+  containers:
+  - name: np-server
+    image: lfedge/evetest-ubuntu-ctr:1.2
+    command: ["perl", "-e", "use IO::Socket::INET;\n$s = IO::Socket::INET->new(Listen=>20, LocalPort=>$ARGV[0], ReuseAddr=>1) or die $!;\nwhile ($c = $s->accept) {\n  while (defined($l = <$c>) && $l =~ /\\S/) {}\n  print $c \"HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n$ARGV[1]\\n\";\n  close $c;\n}", "8080", "nodeport-ok"]
+    ports:
+    - containerPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: np-server
+  namespace: svc-test
+spec:
+  type: NodePort
+  selector:
+    app: np-server
+  ports:
+  - port: 8080
+    targetPort: 8080
+    nodePort: 30080
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ing-server
+  namespace: svc-test
+  labels:
+    app: ing-server
+spec:
+  containers:
+  - name: ing-server
+    image: lfedge/evetest-ubuntu-ctr:1.2
+    command: ["perl", "-e", "use IO::Socket::INET;\n$s = IO::Socket::INET->new(Listen=>20, LocalPort=>$ARGV[0], ReuseAddr=>1) or die $!;\nwhile ($c = $s->accept) {\n  while (defined($l = <$c>) && $l =~ /\\S/) {}\n  print $c \"HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n$ARGV[1]\\n\";\n  close $c;\n}", "80", "ingress-ok"]
+    ports:
+    - containerPort: 80
+      hostPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ing-server
+  namespace: svc-test
+spec:
+  type: ClusterIP
+  selector:
+    app: ing-server
+  ports:
+  - port: 80
+    targetPort: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ing-server
+  namespace: svc-test
+spec:
+  rules:
+  - host: ingress.test
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: ing-server
+            port:
+              number: 80
+
+kubectl apply failed: failed to execute script over SSH for EVE device edge-dev: Process exited with status 1 (stderr: time="2027-01-02T01:13:45Z" level=warning msg="DEPRECATION: The support for cgroup v1 is deprecated since containerd v2.2 and will be removed by no later than May 2029. Upgrade the host to use cgroup v2."
+Error from server (Forbidden): error when creating "STDIN": pods "np-server" is forbidden: error looking up service account svc-test/default: serviceaccount "default" not found
+Error from server (Forbidden): error when creating "STDIN": pods "ing-server" is forbidden: error looking up service account svc-test/default: serviceaccount "default" not found
+)
+At one point, however, the function did return successfully.
+Yet, Eventually failed because the matcher was not satisfied:
+Expected success, but got an error:
+    <*fmt.wrapError | 0x1c3f2c52dc00>: 
+    failed to execute script over SSH for EVE device edge-dev: Process exited with status 1 (stderr: time="2027-01-02T01:13:34Z" level=warning msg="DEPRECATION: The support for cgroup v1 is deprecated since containerd v2.2 and will be removed by no later than May 2029. Upgrade the host to use cgroup v2."
+    error: error validating "STDIN": error validating data: failed to download openapi: the server is currently unable to handle the request; if you choose to ignore these errors, turn validation off with --validate=false
+    )
+    {
+        msg: "failed to execute script over SSH for EVE device edge-dev: Process exited with status 1 (stderr: time=\"2027-01-02T01:13:34Z\" level=warning msg=\"DEPRECATION: The support for cgroup v1 is deprecated since containerd v2.2 and will be removed by no later than May 2029. Upgrade the host to use cgroup v2.\"\nerror: error validating \"STDIN\": error validating data: failed to download openapi: the server is currently unable to handle the request; if you choose to ignore these errors, turn validation off with --validate=false\n)",
+        err: <*ssh.ExitError | 0x1c3f2cfa7800>{
+            Waitmsg: {status: 1, signal: "", msg: "", lang: ""},
+        },
+    }
+```
+
+##### Claude's conclusion
+
+Broker is fairly busy (34% CPU, load ~52 on 96 CPUs, 79% of host memory assigned to VMs) but no swap used — consistent with contention under load rather than outright overcommit.
+
+**Root cause:** This is the same known bootstrap-race bug documented in the ledger for `TestKubeServiceNetworkingWithFlowLogging` in the `HV=k` single-node suite, recurring on 2026-12-30 (run #220) and 2026-12-24 (run #190), and again last night (2027-01-01, run #230) — so this is a recurring issue dating back at least 9 days. Live evidence matches exactly: `edge-dev` was up only ~7 minutes when the test ran its `kubectl apply` at 01:13:34-45; `zedkube` logs show the node still at `admission_status:NODE_ADMISSION_JOINING` with the apiserver refusing connections (`dial tcp 127.0.0.1:6443: connection refused`, then `apiserver not ready`) and leader-election repeatedly failing through 01:13:44, flipping to `NODE_ADMISSION_JOINED` only at 01:14:36 — well after both kubectl attempts failed with `serviceaccount "default" not found` (token-controller race) and `failed to download openapi` (apiserver still not serving). Broker host shows elevated load but no swap, so it's a contributing factor at most, not the root cause. No PR diff was given, so this is a known, unfixed, recurring infra/bring-up timing issue, not a new regression.
+
+### TestNodeClusterResilienceSuite: failure analysis
+
+#### TestVMAppPurgeDuringFailover
+
+##### Failure
+
+```
+
+Timed out after 900.000s.
+The function passed to Eventually failed at /evetest/tests/cluster/purge_during_failover_test.go:169 with:
+expected exactly one VMIRS for the app, found []
+Expected
+    <[]string | len:0, cap:0>: nil
+to have length 1
+```
+
+##### Claude's conclusion
+
+This is an exact match to the ledger's documented signature. The evidence confirms the known recurring bug continues unresolved.
+
+Live evidence on `edge-dev3` confirms the exact signature documented in the ledger: `kubectl get vmirs,vmi,pods -n eve-kube-app` returns "No resources found," matching the test's `found []` at `purge_during_failover_test.go:169`, while `edge-dev1` (the DNID node, powered off to force failover) is `NotReady`/`EVE_DEVICE_STATE_SUSPECT` and `edge-dev2`/`edge-dev3` are `Ready`/`ONLINE`. `zedbox` logs on `edge-dev3` are still looping, right now (02:27–02:30), the identical deadlock: `zedkube.checkAppsStatus` permanently reports the app as `IsDNidNode:false ScheduledOnThisNode:false AppKubeStatus:NotInCluster`, and `zedmanager.getKubeAppActivateStatus`/`publishAppInstanceStatus` continuously log "not designated"/"suppressed" — so no domain config is ever handed to `domainmgr` and no replacement VMIRS is created. The broker is healthy (21% CPU, no swap), ruling out infra contention. This is the same long-standing, known `zedkube`/`zedmanager` failover-designation deadlock documented in the ledger since 2026-11-15/19, and it has now recurred on essentially every nightly run through 2026-12-31 (run #225) and 2027-01-01 (run #230) up to tonight — not a new regression. No PR diff was supplied for this investigation, so no RELATED verdict applies.
+
+### TestUpgradeSuite: failure analysis
+
+#### TestThreeNodesUpgrade
+
+##### Failure
+
+```
+
+Timed out after 903.270s.
+The function passed to Eventually failed at /evetest/tests/upgrade/cluster_upgrade_test.go:191 with:
+Unexpected error:
+    <*fmt.wrapError | 0x1a243a384200>: 
+    unable to reach app "03976194-73f5-4bdc-8ea5-abf590ece866" SSH on device "edge-dev1": no reachable endpoint among [172.20.20.226:2222]
+    {
+        msg: "unable to reach app \"03976194-73f5-4bdc-8ea5-abf590ece866\" SSH on device \"edge-dev1\": no reachable endpoint among [172.20.20.226:2222]",
+        err: <*errors.errorString | 0x1a243a58a2d0>{
+            s: "no reachable endpoint among [172.20.20.226:2222]",
+        },
+    }
+occurred
+```
+
+##### Claude's conclusion
+
+Host is healthy (26% CPU, no swap), so this isn't infra overcommit. I have enough evidence to write the conclusion.
+
+###### Root cause
+
+**Known, recurring harness bug — not a new regression.** This exact test (`TestThreeNodesUpgrade`) has hit the same failure signature (`unable to reach app ... SSH on device "edge-dev1": no reachable endpoint among [172.20.20.226:2222]`) at `cluster_upgrade_test.go:191` three times before in the ledger: 2026-11-27 (run #63), 2026-12-14 (run #140), and most recently last night, 2026-12-30/31 (run #225) — so this dates back over a month.
+
+Live `evetest cluster info` confirms the same mechanism again tonight: the test's upgrade app (UUID `03976194-...`) was recreated across nodes during the rolling upgrade (`upgrade-app-03976-0jw9qd` → `upgrade-app-03976-0dt8bw`), and the current instance is `KUBE_VMI_STATUS_RUNNING`/`is_ready:true` with `node_name:"edge-dev2"` — not `edge-dev1`, which is the node the test tried to SSH (`172.20.20.226:2222`, edge-dev1's IP). `edge-dev2` itself is confirmed live and SSH-reachable (`uptime` succeeds). This is the harness's `FindDeviceHostingApp` logic using a stale per-node snapshot and targeting the node the app *previously* ran on rather than its current placement after the rolling upgrade moved it — identical to the three prior occurrences.
+
+`evetest broker status` shows the host healthy (26% CPU, no swap), ruling out infra contention. No PR diff was supplied for this investigation, so no relatedness verdict applies.
+
 ## [2027-01-01 -- 0.0.0-17.0-stable-0dcca07b (run #230)](https://github.com/lf-edge/eve/actions/runs/53065982470)
 
 [Full report](https://lf-edge.github.io/eve/test/17.0-stable/runs/230/)
