@@ -3,7 +3,7 @@
 # Copyright (c) 2025-2026 Zededa, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-FROM lfedge/eve-alpine:44327feff13d28d971cedf9f557b74685e0069d0 as grub-build-base
+FROM lfedge/eve-alpine:55cb0e8dc93f7ebabcad339df6dc9b4dca05b317 as grub-build-base
 ENV BUILD_PKGS automake \
                make \
                bison \
