@@ -1,4 +1,4 @@
-FROM lfedge/eve-alpine:44327feff13d28d971cedf9f557b74685e0069d0 as build-base
+FROM lfedge/eve-alpine:55cb0e8dc93f7ebabcad339df6dc9b4dca05b317 as build-base
 ENV BUILD_PKGS bash binutils-dev build-base bc bison flex openssl-dev python3 swig dtc
 ENV BUILD_PKGS_amd64 python3-dev py-pip
 RUN eve-alpine-deploy.sh

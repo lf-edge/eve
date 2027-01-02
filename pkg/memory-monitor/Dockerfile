@@ -1,4 +1,4 @@
-FROM lfedge/eve-alpine:44327feff13d28d971cedf9f557b74685e0069d0 as memory-monitor-build
+FROM lfedge/eve-alpine:55cb0e8dc93f7ebabcad339df6dc9b4dca05b317 as memory-monitor-build
 
 ENV BUILD_PKGS gcc musl-dev make linux-headers cmake build-base
 ENV PKGS alpine-baselayout curl strace
