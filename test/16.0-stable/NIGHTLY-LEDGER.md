@@ -2,6 +2,55 @@
 
 One section per nightly run with at least one failing suite.
 
+## [2027-01-02 -- 0.0.0-16.0-stable-c114805c (run #236)](https://github.com/lf-edge/eve/actions/runs/53239115620)
+
+[Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/236/)
+
+### TestDeviceConnectivitySuite: failure analysis
+
+#### TestIntermittentConnectivity
+
+##### Failure
+
+```
+
+Unexpected error:
+    <*fmt.wrapError | 0x15a89bef1d00>: 
+    failed to execute script over SSH for app e8d82fd6-a941-490a-8113-815d61133ee0: Process exited with status 2 (stderr: ping: http-server.test: Temporary failure in name resolution
+    )
+    {
+        msg: "failed to execute script over SSH for app e8d82fd6-a941-490a-8113-815d61133ee0: Process exited with status 2 (stderr: ping: http-server.test: Temporary failure in name resolution\n)",
+        err: <*ssh.ExitError | 0x15a89c56ae00>{
+            Waitmsg: {status: 2, signal: "", msg: "", lang: ""},
+        },
+    }
+occurred
+```
+
+##### Claude's conclusion
+
+This confirms the exact same mechanism as before: dnsmasq forwards DNS queries upstream to `10.16.16.25` over `eth0`, which is the same interface carrying the 20% packet-loss impairment (`netem ... loss 20%`) that `TestIntermittentConnectivity`'s Phase 2 intentionally injects.
+
+**Root cause:** `TestIntermittentConnectivity` failed because the scripted `ping http-server.test` inside the app hit a dropped DNS query/reply under the test's own intentionally injected 20% packet loss on `eth0`. Live evidence confirms this: `tc qdisc show` on the SDN shows `netem ... loss 20%` still active on `eth0` right now, and on the device, `dnsmasq.bn1.servers` shows DNS for the app's local NI is forwarded to `10.16.16.25@eth0` — the same impaired link. Since `ping` issues a single, non-retried DNS query, one dropped UDP packet under 20% loss is fully sufficient to produce exactly the observed `ping: ... Temporary failure in name resolution` / exit status 2, with no EVE/pillar defect required. The broker host is healthy (21% CPU, no swap, 75% VM memory), ruling out environment overcommit.
+
+This is a **known, recurring issue**: the ledger records the identical signature and mechanism on `2026-12-30` (run #221) — same test, same exit status 2, same DNS-over-impaired-`eth0` explanation. A related but distinct symptom (ping exit status 1, empty stderr — DNS succeeded but zero ICMP replies) was also logged once on `2026-12-21`. Together these suggest the test's single, non-retried diagnostic probe is simply too fragile for the loss level it deliberately injects, rather than pointing to a product defect.
+
+### TestSwitchNetworkInstanceSuite: failure analysis
+
+#### TestSwitchNIDeletedWithAppsAttached
+
+##### Failure
+
+```
+timed out after 5m0.000421431s (excluding download) waiting for app "0ae84619-f7c1-4c6d-b187-d5d9a1e2c895" (app-1) on device "edge-dev" to reach RUNNING state (last state: RESOLVING_TAG)
+```
+
+##### Claude's conclusion
+
+I have enough evidence now to write the conclusion.
+
+**Likely root cause:** `app-1`'s container image resolve against the test registry (`192.168.170.2:5000/lfedge/evetest-ubuntu-ctr:1.2`, UUID `aa6f2a95-acb0-4958-bf41-2df4d5c96f4f`) started normally at `03:44:27.523` (downloader got the datastore credential and began the resolve), then produced **zero** further log lines for the rest of the 5-minute run — no success, error, or retry. Live inspection confirms a TCP black-hole: `netstat`/`conntrack` on the device show the two resolve connections to `192.168.170.2:5000` still `ESTABLISHED` with 358 bytes stuck unacknowledged in the send queue since `03:44:27`, while a fresh `curl` to the same registry from the same device succeeds instantly (`200`, 7.7ms) — the registry is reachable, but these specific connections are silently dropped on-path. This is the **same known, recurring issue** already logged in the ledger for this exact test (`TestSwitchNIDeletedWithAppsAttached`), first seen `2026-11-23` (run #43) and recurring `2026-11-26`, `2026-11-27`, and `2026-11-29/30` — always the same signature: OCI resolve hangs forever because pillar's `zedUpload` OCI datastore path sets no end-to-end timeout on `remote.Get()`, so a stalled-but-established connection blocks the resolve indefinitely. Not a product or test-logic bug newly introduced; it's an environment/network flake against the test registry.
+
 ## [2027-01-01 -- 0.0.0-16.0-stable-c114805c (run #231)](https://github.com/lf-edge/eve/actions/runs/53079274656)
 
 [Full report](https://lf-edge.github.io/eve/test/16.0-stable/runs/231/)
