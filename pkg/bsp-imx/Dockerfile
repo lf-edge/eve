@@ -4,10 +4,10 @@
 ARG BUILD_PKGS_BASE="bash binutils-dev build-base bc bison flex openssl-dev util-linux-dev swig gnutls-dev perl python3 python3-dev py3-setuptools py3-pycryptodome py3-elftools"
 
 # we use the same image in several places
-ARG EVE_ALPINE_IMAGE=lfedge/eve-alpine:cda433a7600c2486a9011c2de8b7e676483e25ac
+ARG EVE_ALPINE_IMAGE=lfedge/eve-alpine:e1a7108e4cd3421696656e83607de8469ffefb2c
 
 # OPTEE-OS images
-FROM lfedge/eve-optee-os:8a7a0e474f0d53246025cce89c364b44daa96ae0 AS optee-os
+FROM lfedge/eve-optee-os:d96bbe3f75375283008b074f51cb395c6bf090bb AS optee-os
 
 # hadolint ignore=DL3006
 FROM ${EVE_ALPINE_IMAGE} AS build-native
