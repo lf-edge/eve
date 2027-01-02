@@ -2,7 +2,7 @@
 # Copyright (c) 2025-2026 Zededa, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-FROM lfedge/eve-alpine:3f2b73223e840d8cbc284082318016d969235d5a AS build-base
+FROM lfedge/eve-alpine:a026d7bc686ba6bd5ee5e53ce07a22cc09ec419f AS build-base
 ENV BUILD_PKGS bash binutils-dev build-base bc bison flex gnutls gnutls-dev openssl-dev python3 swig dtc git
 # The pylibfdt of the U-Boot tree needs setuptools, which py-pip no longer brings.
 ENV BUILD_PKGS_amd64 linux-headers python3-dev py-pip py3-setuptools

@@ -1,7 +1,7 @@
 # Copyright (c) 2023 Zededa, Inc.
 # SPDX-License-Identifier: Apache-2.0
 # hadolint ignore=DL3029
-FROM --platform=$BUILDPLATFORM lfedge/eve-alpine:3f2b73223e840d8cbc284082318016d969235d5a AS build
+FROM --platform=$BUILDPLATFORM lfedge/eve-alpine:a026d7bc686ba6bd5ee5e53ce07a22cc09ec419f AS build
 ARG TARGETARCH
 
 COPY src/  /measure-config/.
