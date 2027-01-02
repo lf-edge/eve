@@ -1,4 +1,4 @@
-FROM lfedge/eve-alpine:baaf760745e9195ab7785673983a7d9d51586166 AS tools
+FROM lfedge/eve-alpine:61f5ee858943c9c4aacb3dc580c6e5ea793fc05d AS tools
 
 COPY collected_sources.tar.gz /var/collected_sources.tar.gz
 RUN mkdir -p /var/sources && tar -C /var/sources -xzf /var/collected_sources.tar.gz

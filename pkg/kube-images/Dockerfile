@@ -5,7 +5,7 @@
 # kube-vip, the descheduler) as an OCI layout, layers already converted to
 # EROFS; it lands under /images in the kube container. Both stages run natively
 # on the builder; TARGETARCH decides what the payload holds.
-FROM --platform=$BUILDPLATFORM lfedge/eve-alpine:baaf760745e9195ab7785673983a7d9d51586166 AS erofs-tools
+FROM --platform=$BUILDPLATFORM lfedge/eve-alpine:61f5ee858943c9c4aacb3dc580c6e5ea793fc05d AS erofs-tools
 
 ENV BUILD_PKGS="skopeo python3 build-base autoconf automake libtool pkgconf git \
         lz4-dev zlib-dev xz-dev util-linux-dev"

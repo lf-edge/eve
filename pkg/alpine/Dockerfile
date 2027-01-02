@@ -3,7 +3,7 @@
 #
 # DON'T FORGET TO UPDATE THE HASH WHEN SOMETHING CHANGES!
 # please see https://github.com/lf-edge/eve/blob/master/docs/BUILD.md#how-to-update-eve-alpine-package
-FROM lfedge/eve-alpine-base:d6cb40645d10134d768e8aa4443f2df8bb505277 AS cache-build
+FROM lfedge/eve-alpine:baaf760745e9195ab7785673983a7d9d51586166 AS cache-build
 
 ARG ALPINE_VERSION=3.24
 # this is only needed once, when this package
