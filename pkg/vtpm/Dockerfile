@@ -3,8 +3,8 @@
 # Copyright (c) 2023-2025 Zededa, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-FROM lfedge/eve-dom0-ztools:4af96234c81b531c04796e3e5ad0da11beacef53 AS dom0
-FROM lfedge/eve-alpine:cda433a7600c2486a9011c2de8b7e676483e25ac AS build
+FROM lfedge/eve-dom0-ztools:6bfb60cf8eeff531f75e57fe85ceeb86d0e4d605 AS dom0
+FROM lfedge/eve-alpine:e1a7108e4cd3421696656e83607de8469ffefb2c AS build
 ENV BUILD_PKGS="gcc g++ autoconf automake libtool make openssl-dev libtasn1-dev \
     json-glib-dev gnutls bash expect gawk socat libseccomp-dev gmp-dev \
     musl-utils autoconf-archive git json-c json-c-dev libcurl curl-dev \
